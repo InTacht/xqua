@@ -1267,6 +1267,20 @@ fn has_external_reads(cas: &Cas<'_>, record: &TestResultRecord) -> Result<bool> 
     Ok(serde_json::from_slice::<ReadPatch>(&blob).is_ok_and(|patch| patch.has_external_reads()))
 }
 
+/// True when the record of a native engine unit holds only for one root on this
+/// machine. Records of tasks name absolute paths too, but stay portable.
+fn is_root_bound(cas: &Cas<'_>, record: &ResultRecord) -> Result<bool> {
+    if record.read_patch_blob.is_empty() {
+        return Ok(false);
+    }
+    let blob = cas.get_blob(&BlobKey::parse(record.read_patch_blob.clone())?)?;
+    Ok(is_root_bound_patch(&blob))
+}
+
+fn is_root_bound_patch(blob: &[u8]) -> bool {
+    serde_json::from_slice::<ReadPatch>(blob).is_ok_and(|patch| patch.is_root_bound())
+}
+
 fn push_test_result_record(
     cas: &Cas<'_>,
     client: &dyn RemoteCas,
@@ -1365,6 +1379,12 @@ fn push_action_record(
                 "refusing to push non-zero/incomplete action record {}",
                 record.key
             ),
+        ));
+    }
+    if is_root_bound(cas, record)? {
+        return Err(Error::operational(
+            "remote.push_non_portable",
+            format!("refusing to push non-portable action record {}", record.key),
         ));
     }
     let mut blob_keys = BTreeSet::new();
@@ -1573,7 +1593,8 @@ fn list_exited_zero_records(home: &Home, host: &Host<'_>, cas: &Cas<'_>) -> Resu
         };
         match decode_cas_record(&key, &bytes, "result.corrupt") {
             Ok(CasRecord::Action(record))
-                if matches!(record.outcome, ProcessOutcome::Exited { exit: 0 }) =>
+                if matches!(record.outcome, ProcessOutcome::Exited { exit: 0 })
+                    && !is_root_bound(cas, &record)? =>
             {
                 records.push(CasRecord::Action(record));
             }
@@ -1679,11 +1700,20 @@ fn run_pull(
                             format!("invalid blob key: {}", e.message),
                         )
                     })?;
-                    if let Some(bytes) =
-                        fetch_and_verify_blob(&cas, client.as_ref(), &blob_key, &mut bytes_down)?
+                    let fetched =
+                        fetch_and_verify_blob(&cas, client.as_ref(), &blob_key, &mut bytes_down)?;
+                    if *blob_str == record.read_patch_blob
+                        && match &fetched {
+                            Some(bytes) => is_root_bound_patch(bytes),
+                            None => is_root_bound(&cas, &record)?,
+                        }
                     {
-                        blobs_to_commit.push(bytes);
+                        return Err(Error::operational(
+                            "remote.pull_non_portable",
+                            format!("refusing to pull non-portable action record {record_key}"),
+                        ));
                     }
+                    blobs_to_commit.extend(fetched);
                 }
                 if !record.output_tree.is_empty() {
                     let tree_key = TreeHash::parse(record.output_tree.clone()).map_err(|e| {

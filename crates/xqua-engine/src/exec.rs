@@ -20,7 +20,7 @@ use xqua_build::{
     ActionSpec, DiagnosticSummary, DiagnosticsReport, ProcessOutcome, RUN_CANCELLED, ReadPatch,
     ReadPatchEntry, ReadPatchVerification, RelPath, RemoteActionStore, ReplayPolicy, ResultRecord,
     RunRequest, Scheduler, Sink, SlotWait, Stream, ToolId, WarmFileHasher,
-    read_patch_status_allows_replay, tool_at, verify_read_patch,
+    read_patch_status_allows_replay, tool_at, verify_read_patch_sandboxed,
 };
 use xqua_cas::{BlobKey, Cas, Confirmed, RootConfirm};
 use xqua_home::{Config, Home};
@@ -797,6 +797,8 @@ struct Coordinator<'r> {
     /// apart from a plain build's.
     sandbox_scope: Option<&'static str>,
     sandbox_network: bool,
+    /// Label of the sandbox that a unit run now would get.
+    sandbox_label: String,
     observed_sandbox: Option<String>,
     progress: ProgressReporter<'r, std::io::Stderr>,
     completed: usize,
@@ -1086,6 +1088,7 @@ impl PreparedEngine {
             sandbox_mode,
             sandbox_scope,
             sandbox_network,
+            sandbox_label: predicted.label(),
             observed_sandbox: Some(predicted.label()),
             progress: ProgressReporter::stderr(progress, host.clock),
             completed: 0,
@@ -3108,7 +3111,13 @@ impl Coordinator<'_> {
                 .dir_digest(path)
                 .map_err(hash_error(graph, unit))
         };
-        verify_read_patch(root, patch, &mut hash_file, &mut hash_dir)
+        verify_read_patch_sandboxed(
+            root,
+            patch,
+            &self.sandbox_label,
+            &mut hash_file,
+            &mut hash_dir,
+        )
     }
 
     fn verify_patch_freshness(
@@ -3228,10 +3237,17 @@ impl Coordinator<'_> {
     /// Why this run may not use `entry`, whose key already matches; `None`
     /// when its recorded reads are unchanged.
     fn shared_entry_reject(&mut self, unit: usize, entry: &Entry) -> Result<Option<SharedReject>> {
+        let unusable = || Some(SharedReject::new("trace_unusable", None));
+        // Facts of one machine are never published, so this entry is forged.
+        if entry
+            .read_patch()
+            .is_some_and(|patch| patch.is_root_bound() || patch.has_external_reads())
+        {
+            return Ok(unusable());
+        }
         if self.read_patch_mode == ReadPatchMode::Off {
             return Ok(None);
         }
-        let unusable = || Some(SharedReject::new("trace_unusable", None));
         let status = entry.read_patch_status();
         match (status, entry.read_patch()) {
             ("verified", Some(patch)) => self.shared_patch_reject(unit, patch),
@@ -5820,7 +5836,15 @@ impl Coordinator<'_> {
                     }
                 }
             }
-            let shared_patch = if shared && graph.pkg(unit).registry.is_none() {
+            // A fact about this machine keeps the unit out of the shared store.
+            let external = patch
+                .as_ref()
+                .and_then(|p| p.entries.iter().find(|e| e.is_external()))
+                .filter(|_| shared);
+            let shared_patch = if let Some(entry) = external {
+                outside_pkg.get_or_insert_with(|| entry.path().to_string());
+                None
+            } else if shared && graph.pkg(unit).registry.is_none() {
                 match patch.as_ref() {
                     Some(p) => {
                         let canon_pkg = xqua_os::simplify_windows_verbatim(
@@ -6319,6 +6343,8 @@ fn relativize_ws_patch_to_pkg(
         outside_root: patch.outside_root,
         outside_root_samples: patch.outside_root_samples.clone(),
         output_reads: false,
+        root: None,
+        sandbox: None,
         racy: patch.racy,
         unexpected_writes: false,
         unexpected_write_samples: Vec::new(),
@@ -6388,6 +6414,8 @@ fn expand_pkg_patch_to_ws(patch: &ReadPatch, pkg_dir: &Path, ws_root: &Path) -> 
         outside_root: patch.outside_root,
         outside_root_samples: patch.outside_root_samples.clone(),
         output_reads: false,
+        root: None,
+        sandbox: None,
         racy: patch.racy,
         unexpected_writes: patch.unexpected_writes,
         unexpected_write_samples: patch.unexpected_write_samples.clone(),
@@ -7153,6 +7181,8 @@ mod tests {
             outside_root: false,
             outside_root_samples: Vec::new(),
             output_reads: false,
+            root: None,
+            sandbox: None,
             racy: false,
             unexpected_writes: false,
             unexpected_write_samples: Vec::new(),
@@ -7221,6 +7251,8 @@ mod tests {
             outside_root: false,
             outside_root_samples: Vec::new(),
             output_reads: false,
+            root: None,
+            sandbox: None,
             racy: false,
             unexpected_writes: false,
             unexpected_write_samples: Vec::new(),
@@ -7249,6 +7281,8 @@ mod tests {
                 outside_root: false,
                 outside_root_samples: Vec::new(),
                 output_reads: false,
+                root: None,
+                sandbox: None,
                 racy: false,
                 unexpected_writes: false,
                 unexpected_write_samples: Vec::new(),
@@ -7266,6 +7300,8 @@ mod tests {
                 outside_root: false,
                 outside_root_samples: Vec::new(),
                 output_reads: false,
+                root: None,
+                sandbox: None,
                 racy: false,
                 unexpected_writes: false,
                 unexpected_write_samples: Vec::new(),
@@ -7283,6 +7319,8 @@ mod tests {
                 outside_root: false,
                 outside_root_samples: Vec::new(),
                 output_reads: false,
+                root: None,
+                sandbox: None,
                 racy: false,
                 unexpected_writes: false,
                 unexpected_write_samples: Vec::new(),
@@ -7301,6 +7339,8 @@ mod tests {
                 outside_root: false,
                 outside_root_samples: Vec::new(),
                 output_reads: false,
+                root: None,
+                sandbox: None,
                 racy: false,
                 unexpected_writes: false,
                 unexpected_write_samples: Vec::new(),
@@ -7318,6 +7358,8 @@ mod tests {
                 outside_root: false,
                 outside_root_samples: Vec::new(),
                 output_reads: false,
+                root: None,
+                sandbox: None,
                 racy: false,
                 unexpected_writes: false,
                 unexpected_write_samples: Vec::new(),
@@ -7340,6 +7382,8 @@ mod tests {
             outside_root: false,
             outside_root_samples: Vec::new(),
             output_reads: false,
+            root: None,
+            sandbox: None,
             racy: false,
             unexpected_writes: false,
             unexpected_write_samples: Vec::new(),
@@ -7372,6 +7416,8 @@ mod tests {
             outside_root: false,
             outside_root_samples: Vec::new(),
             output_reads: false,
+            root: None,
+            sandbox: None,
             racy: false,
             unexpected_writes: false,
             unexpected_write_samples: Vec::new(),

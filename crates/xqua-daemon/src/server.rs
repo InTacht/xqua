@@ -1547,6 +1547,8 @@ mod tests {
             outside_root: false,
             outside_root_samples: Vec::new(),
             output_reads: false,
+            root: None,
+            sandbox: None,
             racy: false,
             unexpected_writes: false,
             unexpected_write_samples: Vec::new(),

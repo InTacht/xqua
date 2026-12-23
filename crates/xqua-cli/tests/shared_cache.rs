@@ -915,6 +915,81 @@ fn test_shared_window_rule() {
     );
 }
 
+/// A build script that looks for a `Cargo.toml` above its package learns
+/// something about this machine, so its run stays out of the store. One that
+/// only looks at a cargo home on `PATH` is published as before.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn test_shared_store_takes_no_parent_facts() {
+    let dir = xqua_test_support::scratch("shared-parent-facts");
+    let cargo_home = dir.join(".cargo");
+    std::fs::create_dir_all(cargo_home.join("bin")).expect("cargo home");
+    let manifest = dir.join("Cargo.toml");
+    let looks_at = |path: &Path| format!("std::path::Path::new({path:?}).exists().to_string()");
+    let rerun = "cargo:rerun-if-changed=build.rs";
+    let fx = Fx::new(
+        dir.clone(),
+        dir.join("ctl"),
+        vec![
+            RegCrate::script_lib("homereg", rerun, &looks_at(&cargo_home)),
+            RegCrate::script_lib("upreg", rerun, &looks_at(&manifest)),
+        ],
+        "fn main() {\n    println!(\"{} {}\", homereg::get(), upreg::get());\n}\n",
+        None,
+    );
+    let ws = fx.checkout("co/ws", "");
+    settle();
+    let path = std::env::var_os("PATH").expect("PATH");
+    let path = std::env::join_paths(
+        std::iter::once(cargo_home.join("bin")).chain(std::env::split_paths(&path)),
+    )
+    .expect("join PATH");
+    let out = command(&fx.home, &ws)
+        .args(["build", "--json"])
+        .env("PATH", path)
+        .output()
+        .expect("run xqua");
+    ok(&out, "build");
+    let data = json(&out)["data"].clone();
+
+    let home_run = unit(&data, "homereg 0.1.0 (build-script run)");
+    assert_eq!(home_run["shared"], "published", "{home_run}");
+    let up_run = unit(&data, "upreg 0.1.0 (build-script run)");
+    assert_eq!(up_run["shared"], "withheld:outside_pkg", "{up_run}");
+    assert_eq!(
+        up_run["shared_withheld_path"].as_str(),
+        manifest.to_str(),
+        "{up_run}"
+    );
+    assert_eq!(run_bin(&ws, "debug"), "true false");
+
+    let mut entries = 0;
+    let mut stack = vec![fx.home.join("build/shared")];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).expect("read store") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() && !path.is_symlink() {
+                stack.push(path);
+            } else if path.ends_with("entry.json") {
+                entries += 1;
+                let entry: Value =
+                    serde_json::from_slice(&std::fs::read(&path).expect("entry")).expect("json");
+                let patch = &entry["read_patch"];
+                let reads = patch["entries"].as_array().into_iter().flatten();
+                for read in reads {
+                    let read = read["path"].as_str().expect("path");
+                    assert!(!Path::new(read).is_absolute(), "{read} in {path:?}");
+                }
+                assert!(patch["root"].is_null(), "{patch}");
+            }
+        }
+    }
+    assert!(entries > 0);
+}
+
 /// The preflight shared GC reaches the receipt's `shared_gc`, not only the
 /// event log.
 #[test]
