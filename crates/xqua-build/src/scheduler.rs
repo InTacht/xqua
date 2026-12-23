@@ -1509,9 +1509,12 @@ impl<'a> Scheduler<'a> {
             })
         });
 
-        let status = tree
-            .wait()
-            .map_err(|e| Error::operational("run.wait", e.to_string()))?;
+        let status = if self.kill_leftovers && !foreground {
+            tree.wait_killing_leftovers()
+        } else {
+            tree.wait()
+        }
+        .map_err(|e| Error::operational("run.wait", e.to_string()))?;
         done.store(true, Ordering::SeqCst);
         if let Some(handle) = watcher {
             let _ = handle.join();
@@ -1520,7 +1523,7 @@ impl<'a> Scheduler<'a> {
         // left descendants alive; never let them outlive a cancelled result.
         // Terminate the whole tree (Job Object on Windows) and drop `tree`
         // before joining pipe readers so inherited grandchild pipes close.
-        if killed.load(Ordering::SeqCst) || self.kill_leftovers {
+        if killed.load(Ordering::SeqCst) {
             if !foreground {
                 let _ = tree.kill();
             }

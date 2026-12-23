@@ -56,6 +56,7 @@ pub use fix::{
     WorkspaceFixTransaction, resolve_char_coord_to_byte_offset, resolve_raw_fix_candidates,
     run_fix, run_fix_with_transaction,
 };
+pub use flags::{DropReason, DroppedRoot};
 pub use gc::{CleanAreaReport, CleanOptions, CleanReport, CleanScope, clean, preflight_gc};
 pub use go::{
     GoMode, GoOwnerRecord, GoPrepared, GoReadPatch, GoReplayStamp, GoRun, GoRunOptions,

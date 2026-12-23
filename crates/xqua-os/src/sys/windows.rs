@@ -983,6 +983,11 @@ impl SysChild {
         }
     }
 
+    /// Block until the child has exited.
+    pub fn wait_exited(&mut self) -> io::Result<()> {
+        self.wait().map(|_| ())
+    }
+
     pub fn kill_tree(&mut self) -> io::Result<()> {
         if !self.job.is_null() && self.job != INVALID_HANDLE_VALUE {
             let ok = unsafe { TerminateJobObject(self.job, 1) };
@@ -1279,6 +1284,11 @@ pub fn file_stat(path: &Path) -> io::Result<Option<super::FileStat>> {
         is_symlink,
         mode: 0o644,
     }))
+}
+
+/// Open `path` for reading; Windows has no FIFO in the file tree to wait for.
+pub fn open_read_nonblocking(path: &Path) -> io::Result<std::fs::File> {
+    std::fs::File::open(path)
 }
 
 static TERMINATION: AtomicBool = AtomicBool::new(false);

@@ -467,10 +467,10 @@ fn ledger_sum(bytes: &[u8]) -> u64 {
     total.clamp(0, i128::from(u64::MAX)) as u64
 }
 
-/// An uncached tree digest in the stat cache's format.
+/// An uncached `OUT_DIR` tree digest in the stat cache's format.
 pub(crate) fn tree_digest(dir: &Path) -> io::Result<String> {
     let mut cache = StatCache::load(Path::new(""), Vec::new(), true);
-    cache.tree(dir, &|_| false, &mut |_, _| {})
+    cache.out_dir_tree(dir)
 }
 
 impl Store {

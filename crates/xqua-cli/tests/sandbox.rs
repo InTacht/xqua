@@ -501,6 +501,573 @@ fn test_build_script_cannot_write_outside_out_dir() {
     assert!(!leak.exists(), "leak file");
 }
 
+/// A single package whose build script is `build_rs`, under
+/// `sandbox = "require"`, with an adopted toolchain.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn script_package(dir: &Path, build_rs: &str) -> (PathBuf, PathBuf) {
+    let home = dir.join("home");
+    fs::create_dir_all(&home).expect("home");
+    fs::write(
+        home.join("config.toml"),
+        "[jobs]\ncpu = 2\nmem_bytes = 1073741824\nmem_per_job = 268435456\n\n\
+         [gc]\nbudget_bytes = 10737418240\ngrace_secs = 0\n\n[daemon]\nenabled = false\n\
+         [build]\nsandbox = \"require\"\n",
+    )
+    .expect("config");
+    let ws = dir.join("ws");
+    fs::create_dir_all(ws.join("src")).expect("src");
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[package]\nname = \"scripted\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .expect("manifest");
+    fs::write(ws.join("src/lib.rs"), "pub fn scripted() {}\n").expect("lib");
+    fs::write(ws.join("build.rs"), build_rs).expect("build.rs");
+    fs::write(
+        ws.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"scripted\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("Cargo.lock");
+    adopt_toolchain(&home, &ws);
+    (home, ws)
+}
+
+/// A build script formats code the way `bindgen` does: `RUSTFMT` first, then
+/// `rustfmt` on `PATH`. The rustup proxy on `PATH` lives in the cargo home,
+/// which stays closed, so `RUSTFMT` has to name the toolchain's own binary.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn test_build_script_runs_toolchain_rustfmt_while_cargo_home_and_ssh_stay_denied() {
+    let dir = unique("script-rustfmt");
+    let _ = fs::remove_dir_all(&dir);
+    let user_home = dir.join("user-home");
+    let secrets = [
+        user_home.join(".ssh/id_ed25519"),
+        user_home.join(".cargo/credentials.toml"),
+    ];
+    for secret in &secrets {
+        fs::create_dir_all(secret.parent().unwrap()).expect("secret dir");
+        fs::write(secret, "secret\n").expect("secret");
+    }
+    let proxy = user_home.join(".cargo/bin/rustfmt");
+    fs::create_dir_all(proxy.parent().unwrap()).expect("proxy dir");
+    fs::copy("/bin/sh", &proxy).expect("proxy");
+    let build_rs = format!(
+        r##"use std::io::Write;
+use std::process::{{Command, Stdio}};
+fn main() {{
+    let proxy = Command::new({proxy:?}).args(["-c", "exit 0"]).status();
+    assert!(proxy.is_err(), "the cargo home proxy must stay denied: {{proxy:?}}");
+    for secret in {secrets:?} {{
+        let read = std::fs::read(secret);
+        assert!(read.is_err(), "{{secret}} must stay unreadable");
+    }}
+    let rustfmt = std::env::var("RUSTFMT").unwrap_or_else(|_| {proxy:?}.to_string());
+    let mut child = Command::new(&rustfmt)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("cannot run {{rustfmt}}: {{e}}"));
+    child.stdin.take().unwrap().write_all(b"# [ link_name = \"x\" ] fn  f( ) {{ }}").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{{rustfmt}}: {{out:?}}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.starts_with("#[link_name = \"x\"]\nfn f() {{}}"), "{{text}}");
+}}
+"##,
+        proxy = proxy.to_str().unwrap(),
+        secrets = secrets.each_ref().map(|p| p.to_str().unwrap()),
+    );
+    let (home, ws) = script_package(&dir, &build_rs);
+    // rustfmt searches upward for its config and must stop inside the package.
+    fs::write(ws.join("rustfmt.toml"), "").expect("rustfmt.toml");
+    // The rustup home must stay reachable once `HOME` moves.
+    let rustup_home = std::env::var("RUSTUP_HOME")
+        .unwrap_or_else(|_| format!("{}/.rustup", std::env::var("HOME").expect("HOME")));
+    let built = command(&home, &ws)
+        .args(["build", "--json"])
+        .env("HOME", &user_home)
+        .env("RUSTUP_HOME", rustup_home)
+        .env("CARGO_HOME", user_home.join(".cargo"))
+        .env("RUSTFMT", &proxy)
+        .output()
+        .expect("run xqua");
+    assert!(
+        built.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&built.stdout),
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let body = json_stdout(&built);
+    assert_enforced_sandbox(
+        body["data"]["receipt"]["sandbox"].as_str().unwrap_or(""),
+        &body,
+    );
+}
+
+/// An SDK below `$HOME/.*` stays closed to the build script, and the build
+/// says so: with the variable and the path, only when the script fails, and in
+/// the receipt either way.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn test_dropped_sdk_root_is_reported_and_stays_denied() {
+    let dir = unique("dropped-sdk");
+    let _ = fs::remove_dir_all(&dir);
+    let user_home = dir.join("user-home");
+    let clang = user_home.join(".sdk/ndk/bin/clang");
+    fs::create_dir_all(clang.parent().unwrap()).expect("sdk");
+    fs::copy("/bin/sh", &clang).expect("clang");
+    let build_rs = r#"fn main() {
+    println!("cargo:rerun-if-changed=mode");
+    let cc = std::env::var("CC").unwrap();
+    let run = std::process::Command::new(&cc).args(["-c", "exit 0"]).status();
+    assert!(run.is_err(), "the hidden SDK must stay denied: {run:?}");
+    if std::fs::read_to_string("mode").unwrap() == "fail" {
+        panic!("{cc}: {run:?}");
+    }
+}
+"#;
+    let (home, ws) = script_package(&dir, build_rs);
+    let rustup_home = std::env::var("RUSTUP_HOME")
+        .unwrap_or_else(|_| format!("{}/.rustup", std::env::var("HOME").expect("HOME")));
+    let build = |mode: &str| {
+        fs::write(ws.join("mode"), mode).expect("mode");
+        let out = command(&home, &ws)
+            .args(["build", "--json"])
+            .env("HOME", &user_home)
+            .env("RUSTUP_HOME", &rustup_home)
+            .env("CC", &clang)
+            .output()
+            .expect("run xqua");
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.success(), json_stdout(&out), stderr)
+    };
+    let root = fs::canonicalize(user_home.join(".sdk/ndk")).expect("canonical root");
+    let expected = serde_json::json!([
+        {"variable": "CC", "path": root.to_str().unwrap(), "reason": "hidden_home"}
+    ]);
+    let dropped = |body: &Value| {
+        body["data"]["receipt"]["units"]
+            .as_array()
+            .unwrap_or_else(|| panic!("units: {body}"))
+            .iter()
+            .find(|unit| unit["kind"] == "run")
+            .unwrap_or_else(|| panic!("run unit: {body}"))["sandbox_dropped_roots"]
+            .clone()
+    };
+
+    let (ok, body, stderr) = build("fail");
+    assert!(!ok, "{body}");
+    assert_eq!(dropped(&body), expected, "{body}");
+    let note = format!("the sandbox denies {} (from CC)", root.display());
+    assert!(stderr.contains(&note), "{stderr}");
+
+    let (ok, body, stderr) = build("pass");
+    assert!(ok, "{body}{stderr}");
+    assert_eq!(dropped(&body), expected, "{body}");
+    assert!(!stderr.contains("the sandbox denies"), "{stderr}");
+}
+
+/// A tracked directory may hold links to directories, as the
+/// `/usr/lib/x86_64-linux-gnu` that `pkg-config` scripts search does. They are
+/// followed, so a change behind the link causes a rebuild, and an unhashable
+/// input is named.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn test_directory_link_in_a_tracked_directory_is_hashed_and_named_on_error() {
+    use std::os::unix::fs::symlink;
+    let dir = unique("dir-link");
+    let _ = fs::remove_dir_all(&dir);
+    let (home, ws) = script_package(
+        &dir,
+        r#"fn main() {
+    println!("cargo:rerun-if-changed=assets");
+    let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+    println!("cargo:rustc-link-search=native={dir}/native");
+}
+"#,
+    );
+    fs::create_dir_all(ws.join("assets")).expect("assets");
+    fs::create_dir_all(ws.join("shared/icons")).expect("shared");
+    fs::write(ws.join("shared/icons/a.svg"), "one").expect("icon");
+    symlink("../shared", ws.join("assets/shared")).expect("link");
+    fs::create_dir_all(ws.join("native")).expect("native");
+    fs::create_dir_all(ws.join("versions/1")).expect("versions");
+    fs::write(ws.join("versions/1/data"), "one").expect("data");
+    symlink("../versions/1", ws.join("native/current")).expect("link");
+    // Whether the build script and the library were executed.
+    let build = || {
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        let body = json_stdout(&xqua(&home, &ws, &["build", "--json"]));
+        let units = body["data"]["receipt"]["units"].as_array().expect("units");
+        ["run", "lib"].map(|kind| {
+            let unit = units.iter().find(|unit| unit["kind"] == kind);
+            !unit.expect("unit")["fresh"].as_bool().expect("fresh")
+        })
+    };
+    assert_eq!(build(), [true, true]);
+    assert_eq!(build(), [false, false], "unchanged targets must stay fresh");
+    fs::write(ws.join("shared/icons/a.svg"), "two").expect("icon");
+    assert!(build()[0], "a change behind the link must rerun the script");
+    fs::write(ws.join("versions/1/data"), "two").expect("data");
+    assert_eq!(build(), [false, true], "only the library searches `native`");
+
+    symlink("looped", ws.join("assets/looped")).expect("looped link");
+    let failed = output(&home, &ws, &["build", "--json"]);
+    assert_eq!(failed.status.code(), Some(2));
+    let text = String::from_utf8_lossy(&failed.stdout).into_owned();
+    for part in ["engine.hash", "scripted 0.1.0 (", "assets/looped: "] {
+        assert!(text.contains(part), "missing {part:?}: {text}");
+    }
+}
+
+/// `cxx-build` links the package directory into `OUT_DIR`. The link is part of
+/// the output, but the target directory behind it is not.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn test_link_to_the_package_in_out_dir_stays_fresh() {
+    use std::os::unix::fs::symlink;
+    let dir = unique("out-dir-link");
+    let _ = fs::remove_dir_all(&dir);
+    let (home, ws) = script_package(
+        &dir,
+        r#"fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    let link = out.join("crate/me");
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink(std::env::var("CARGO_MANIFEST_DIR").unwrap(), &link).unwrap();
+}
+"#,
+    );
+    let build = || {
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        json_stdout(&xqua(&home, &ws, &["build", "--json"]))["data"]["receipt"]["units"].take()
+    };
+    let stale = |units: &Value| {
+        let units = units.as_array().expect("units");
+        units.iter().filter(|unit| unit["fresh"] != true).count()
+    };
+    assert_ne!(stale(&build()), 0);
+    for _ in 0..2 {
+        let units = build();
+        assert_eq!(stale(&units), 0, "{units:#}");
+    }
+    let mut stack = vec![home.clone(), ws.clone()];
+    let mut link = None;
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).expect("read_dir").flatten() {
+            if entry.file_type().expect("type").is_dir() {
+                stack.push(entry.path());
+            } else if entry.path().ends_with("crate/me") {
+                link = Some(entry.path());
+            }
+        }
+    }
+    let link = link.expect("the link in OUT_DIR");
+    let parent = link.parent().unwrap();
+    let mut mode = fs::metadata(parent).expect("mode").permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut mode, 0o755);
+    fs::set_permissions(parent, mode).expect("writable");
+    fs::remove_file(&link).expect("remove link");
+    symlink(ws.join("src"), &link).expect("retarget");
+    let units = build();
+    assert_ne!(
+        stale(&units),
+        0,
+        "a retargeted link must be noticed: {units:#}"
+    );
+}
+
+/// A dependency links `prebuilt/` into its `OUT_DIR` and declares it. Every way
+/// a dependent can read through that link, or a regular file beside it, has to
+/// notice a change. Both read patch modes run: a patch leaves out the engine
+/// directories, so the keys have to notice a regular file in either mode.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn test_change_behind_a_link_in_out_dir_reaches_dependents() {
+    for read_patch in ["off", "auto"] {
+        check_out_dir_dependents(read_patch);
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn check_out_dir_dependents(read_patch: &str) {
+    let dir = unique(&format!("out-dir-dependents-{read_patch}"));
+    let _ = fs::remove_dir_all(&dir);
+    let (home, ws) = script_package(&dir, "fn main() {}\n");
+    fs::remove_dir_all(ws.join("src")).expect("src");
+    fs::remove_file(ws.join("build.rs")).expect("build.rs");
+    let link_and = |rest: &str| {
+        format!(
+            r#"use std::{{env::var, fs, os::unix::fs::symlink}};
+fn main() {{
+    let out = var("OUT_DIR").unwrap();
+    let dir = var("CARGO_MANIFEST_DIR").unwrap();
+    {rest}
+}}
+"#
+        )
+    };
+    let files = [
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"foo-sys\", \"mid-sys\", \"direct\", \"helper\", \"relay\", \"app\"]\nresolver = \"2\"\n"
+                .to_string(),
+        ),
+        (
+            "Cargo.lock",
+            "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\n \"direct\",\n \"foo-sys\",\n \"mid-sys\",\n \"relay\",\n]\n\n\
+             [[package]]\nname = \"direct\"\nversion = \"0.1.0\"\n\n\
+             [[package]]\nname = \"foo-sys\"\nversion = \"0.1.0\"\n\n\
+             [[package]]\nname = \"helper\"\nversion = \"0.1.0\"\n\n\
+             [[package]]\nname = \"mid-sys\"\nversion = \"0.1.0\"\ndependencies = [\n \"foo-sys\",\n]\n\n\
+             [[package]]\nname = \"relay\"\nversion = \"0.1.0\"\ndependencies = [\n \"helper\",\n]\n"
+                .to_string(),
+        ),
+        (
+            "foo-sys/Cargo.toml",
+            "[package]\nname = \"foo-sys\"\nversion = \"0.1.0\"\nedition = \"2021\"\nlinks = \"foo\"\n"
+                .to_string(),
+        ),
+        (
+            "foo-sys/build.rs",
+            link_and(
+                r#"println!("cargo:rerun-if-changed=prebuilt");
+    let _ = fs::remove_file(format!("{out}/libs"));
+    symlink(format!("{dir}/prebuilt"), format!("{out}/libs")).unwrap();
+    println!("cargo:rerun-if-changed=objects");
+    let _ = fs::remove_file(format!("{out}/objects"));
+    symlink(format!("{dir}/objects"), format!("{out}/objects")).unwrap();
+    fs::copy(format!("{dir}/prebuilt/copied"), format!("{out}/copied")).unwrap();
+    println!("cargo:rustc-link-search=native={out}/libs");
+    println!("cargo:rustc-link-lib=static:-bundle=foo");
+    println!("cargo:out={out}");"#,
+            ),
+        ),
+        (
+            "foo-sys/src/lib.rs",
+            "pub const INCLUDED: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/libs/include\"));\n\
+             extern \"C\" { fn foo() -> i32; }\npub fn native() -> i32 { unsafe { foo() } }\n"
+                .to_string(),
+        ),
+        // Links into the `OUT_DIR` of `foo-sys` and passes that on.
+        (
+            "mid-sys/Cargo.toml",
+            "[package]\nname = \"mid-sys\"\nversion = \"0.1.0\"\nedition = \"2021\"\nlinks = \"mid\"\n\
+             [dependencies]\nfoo-sys = { path = \"../foo-sys\" }\n"
+                .to_string(),
+        ),
+        (
+            "mid-sys/build.rs",
+            link_and(
+                r#"let _ = dir;
+    println!("cargo:rerun-if-changed=build.rs");
+    let _ = fs::remove_file(format!("{out}/foo"));
+    symlink(var("DEP_FOO_OUT").unwrap(), format!("{out}/foo")).unwrap();
+    println!("cargo:out={out}");"#,
+            ),
+        ),
+        ("mid-sys/src/lib.rs", String::new()),
+        // Declares only its script, but searches the directory natively.
+        (
+            "direct/Cargo.toml",
+            "[package]\nname = \"direct\"\nversion = \"0.1.0\"\nedition = \"2021\"\n".to_string(),
+        ),
+        (
+            "direct/build.rs",
+            link_and(
+                r#"println!("cargo:rerun-if-changed=build.rs");
+    let _ = fs::remove_file(format!("{out}/libs"));
+    symlink(format!("{dir}/prebuilt"), format!("{out}/libs")).unwrap();
+    println!("cargo:rustc-link-search=native={out}/libs");
+    println!("cargo:rustc-link-lib=static:-bundle=bar");"#,
+            ),
+        ),
+        (
+            "direct/src/lib.rs",
+            "extern \"C\" { fn bar() -> i32; }\npub fn native() -> i32 { unsafe { bar() } }\n"
+                .to_string(),
+        ),
+        // A build-dependency that hands out its `OUT_DIR` as a path.
+        (
+            "helper/Cargo.toml",
+            "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2021\"\n".to_string(),
+        ),
+        (
+            "helper/build.rs",
+            link_and(
+                r#"println!("cargo:rerun-if-changed=prebuilt");
+    let _ = fs::remove_file(format!("{out}/libs"));
+    symlink(format!("{dir}/prebuilt"), format!("{out}/libs")).unwrap();
+    for name in ["file", "passed"] {
+        fs::copy(format!("{dir}/prebuilt/{name}"), format!("{out}/{name}")).unwrap();
+    }"#,
+            ),
+        ),
+        (
+            "helper/src/lib.rs",
+            "pub fn dir() -> &'static str { env!(\"OUT_DIR\") }\n".to_string(),
+        ),
+        // Passes that path on without an output of its own.
+        (
+            "relay/Cargo.toml",
+            "[package]\nname = \"relay\"\nversion = \"0.1.0\"\nedition = \"2021\"\nlinks = \"relay\"\n\
+             [build-dependencies]\nhelper = { path = \"../helper\" }\n"
+                .to_string(),
+        ),
+        (
+            "relay/build.rs",
+            r#"fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:out={}", helper::dir());
+    for (name, file) in [("BEHIND", "libs/behind"), ("FILE", "file")] {
+        let value = std::fs::read_to_string(format!("{}/{file}", helper::dir())).unwrap();
+        println!("cargo:rustc-env={name}={value}");
+    }
+}
+"#
+            .to_string(),
+        ),
+        (
+            "relay/src/lib.rs",
+            "pub const READ: [&str; 2] = [env!(\"BEHIND\"), env!(\"FILE\")];\n".to_string(),
+        ),
+        (
+            "app/Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\n\
+             foo-sys = { path = \"../foo-sys\" }\nmid-sys = { path = \"../mid-sys\" }\ndirect = { path = \"../direct\" }\nrelay = { path = \"../relay\" }\n"
+                .to_string(),
+        ),
+        (
+            "app/build.rs",
+            r#"fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    let foo = std::env::var("DEP_FOO_OUT").unwrap();
+    let mid = std::env::var("DEP_MID_OUT").unwrap();
+    let helper = std::env::var("DEP_RELAY_OUT").unwrap();
+    for (name, path) in [
+        ("LINKED", format!("{foo}/libs/linked")),
+        ("COPIED", format!("{foo}/copied")),
+        ("NESTED", format!("{mid}/foo/libs/nested")),
+        ("PASSED", format!("{helper}/passed")),
+        ("ONWARD", format!("{helper}/libs/onward")),
+    ] {
+        let value = std::fs::read_to_string(path).unwrap();
+        println!("cargo:rustc-env={name}={value}");
+    }
+    println!("cargo:rustc-link-arg-bins={foo}/objects/arg.o");
+}
+"#
+            .to_string(),
+        ),
+        (
+            "app/src/main.rs",
+            r#"extern "C" { fn arg() -> i32; }
+fn main() {
+    let arg = unsafe { arg() };
+    let [behind, file] = relay::READ;
+    print!(
+        "lib={} arg={arg} include={} linked={} copied={} nested={} direct={} \
+         behind={behind} file={file} passed={} onward={}",
+        foo_sys::native(), foo_sys::INCLUDED, env!("LINKED"), env!("COPIED"), env!("NESTED"),
+        direct::native(), env!("PASSED"), env!("ONWARD"),
+    );
+}
+"#
+            .to_string(),
+        ),
+    ];
+    for (name, text) in files {
+        let path = ws.join(name);
+        fs::create_dir_all(path.parent().unwrap()).expect("dir");
+        fs::write(path, text).expect("write");
+    }
+    let run = |program: &str, args: &[&str], cwd: &Path| {
+        let status = Command::new(program).args(args).current_dir(cwd).status();
+        assert!(status.expect(program).success(), "{program} {args:?}");
+    };
+    // One input: a file of `foo-sys` or `helper`, or `libbar.a` of `direct`.
+    let write = |name: &str, value: u32| {
+        let package = match name {
+            "direct" => "direct",
+            "behind" | "file" | "passed" | "onward" => "helper",
+            _ => "foo-sys",
+        };
+        let sub = if name == "arg" { "objects" } else { "prebuilt" };
+        let dir = ws.join(package).join(sub);
+        fs::create_dir_all(&dir).expect("prebuilt");
+        let symbol = match name {
+            "lib" => "foo",
+            "direct" => "bar",
+            "arg" => "arg",
+            _ => return fs::write(dir.join(name), value.to_string()).expect("value"),
+        };
+        let source = ws.join(format!("{symbol}.c"));
+        let object = if name == "arg" {
+            dir.join("arg.o")
+        } else {
+            ws.join(format!("{symbol}.o"))
+        };
+        let code = format!("int {symbol}(void) {{ return {value}; }}\n");
+        fs::write(&source, code).expect("c");
+        let object = object.to_str().expect("utf-8");
+        let source = source.to_str().expect("utf-8");
+        run("cc", &["-c", source, "-o", object], &dir);
+        if name != "arg" {
+            let archive = format!("lib{symbol}.a");
+            let _ = fs::remove_file(dir.join(&archive));
+            run("ar", &["rcs", &archive, object], &dir);
+        }
+    };
+    let build = || {
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        xqua(&home, &ws, &["build", "--read-patch", read_patch, "--json"])
+    };
+    let mut want = [
+        "lib", "arg", "include", "linked", "copied", "nested", "direct", "behind", "file",
+        "passed", "onward",
+    ]
+    .map(|name| (name, 1));
+    let check = |want: &[(&str, u32)], what: &str| {
+        let out = Command::new(ws.join("target/debug/app")).output();
+        let printed = String::from_utf8_lossy(&out.expect("app").stdout).into_owned();
+        let want: Vec<String> = want.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        assert_eq!(printed, want.join(" "), "{what}");
+    };
+    for (name, value) in want {
+        write(name, value);
+    }
+    build();
+    check(&want, "first build");
+    let units = json_stdout(&build())["data"]["receipt"]["units"].take();
+    let units = units.as_array().expect("units");
+    assert!(units.iter().all(|unit| unit["fresh"] == true), "{units:#?}");
+    // One file at a time, so that no other change can hide a stale one.
+    let mut stale = Vec::new();
+    for (name, value) in &mut want {
+        *value = 2;
+        write(name, 2);
+        build();
+        let out = Command::new(ws.join("target/debug/app")).output();
+        let printed = String::from_utf8_lossy(&out.expect("app").stdout).into_owned();
+        if !printed.contains(&format!("{name}=2")) {
+            stale.push(*name);
+        }
+    }
+    assert!(
+        stale.is_empty(),
+        "stale after a change (read patch {read_patch}): {stale:?}"
+    );
+    // Units restored from the shared store are keyed the same way.
+    want[1].1 = 1;
+    write("arg", 1);
+    fs::remove_dir_all(home.join("build/engine")).expect("engine dirs");
+    build();
+    check(&want, "restored units");
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn rustup_tool_exists(toolchain: &str, tool: &str) -> bool {
     let Ok(output) = Command::new("rustup")
