@@ -153,6 +153,23 @@ impl Layout {
                 && is_artifact_path(value, &self.store_runs))
     }
 
+    /// The real directory of an artifact search path that leads out of the
+    /// engine dir and the shared run roots through a link.
+    pub(crate) fn linked_out(&self, value: &str) -> Option<PathBuf> {
+        let real = |path: &Path| {
+            std::fs::canonicalize(path)
+                .map(xqua_os::simplify_windows_verbatim)
+                .ok()
+        };
+        let target = real(Path::new(search_path(value)))?;
+        let inside = [&self.engine_dir, &self.store_runs]
+            .into_iter()
+            .filter(|root| !root.as_os_str().is_empty())
+            .filter_map(|root| real(root))
+            .any(|root| target.starts_with(root));
+        (!inside).then_some(target)
+    }
+
     pub(crate) fn new(plan: &EnginePlan) -> Self {
         let default_auth = if cfg!(windows) {
             format!("-j --jobserver-auth=xqua-js-{}-pending", plan.enginekey)

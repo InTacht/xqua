@@ -208,12 +208,13 @@ impl StatCache {
         {
             return Ok(Some(hashed.clone()));
         }
+        let special = |kind: &str| Hashed {
+            blob: kind.to_owned(),
+            stat: before,
+        };
         if let Some(kind) = special_kind(path)? {
             self.forget(path);
-            return Ok(Some(Hashed {
-                blob: kind.to_owned(),
-                stat: before,
-            }));
+            return Ok(Some(special(kind)));
         }
         if !self.bypass
             && let (Some(workdir), Some(hasher)) = (&self.workdir, &self.warm_hasher)
@@ -225,8 +226,12 @@ impl StatCache {
             }
             return Ok(Some(Hashed { blob, stat: after }));
         }
-        let blob = match std::fs::File::open(path) {
-            Ok(mut file) => hex_encode(&hash_stream(DOMAIN_BLOB, &mut file as &mut dyn Read)?),
+        let blob = match open_input(path) {
+            Ok(Ok(mut file)) => hex_encode(&hash_stream(DOMAIN_BLOB, &mut file as &mut dyn Read)?),
+            Ok(Err(kind)) => {
+                self.forget(path);
+                return Ok(Some(special(kind)));
+            }
             Err(error) if clock::absent(&error) => {
                 self.forget(path);
                 return Ok(None);
@@ -439,7 +444,9 @@ impl StatCache {
     /// The tree digest of a build script's `OUT_DIR`. A link to a directory
     /// is recorded as its text and not entered: the script's output is the
     /// link, and its target may hold the target directory (`cxx-build` links
-    /// to the package root), which every build changes.
+    /// to the package root), which every build changes. Such a digest starts
+    /// with `LINKED` instead of `t:`, because it does not cover the output's
+    /// content: see `linked_out_dir`.
     pub(crate) fn out_dir_tree(&mut self, root: &Path) -> io::Result<String> {
         let mut files = Vec::new();
         let mut links = BTreeSet::new();
@@ -447,12 +454,17 @@ impl StatCache {
         self.walk(root, root, &mut files, &mut links, None, seen, &mut |_| {
             Visit::Read
         })?;
+        let linked = !links.is_empty();
         for link in links {
             let text = std::fs::read_link(&link).map_err(|e| at(&link, e))?;
             let text = format!("link:{}", text.to_string_lossy());
             files.push((relative(&link, root), false, text));
         }
-        Ok(tree_key(files))
+        let key = tree_key(files);
+        Ok(match key.strip_prefix("t:") {
+            Some(hash) if linked => format!("{LINKED}{hash}"),
+            _ => key,
+        })
     }
 
     fn check_link_target(&self, target: &Path) -> io::Result<()> {
@@ -555,6 +567,15 @@ impl LinkCap {
     }
 }
 
+/// The prefix of an `OUT_DIR` digest that holds links to directories.
+const LINKED: &str = "l:";
+
+/// Whether an `out_dir_tree` digest holds links to directories, whose content
+/// it does not cover.
+pub(crate) fn linked_out_dir(digest: &str) -> bool {
+    digest.starts_with(LINKED)
+}
+
 /// One tree digest row: the relative path, the executable bit, and the blob
 /// id or a marker.
 type TreeFile = (String, bool, String);
@@ -574,27 +595,38 @@ fn closed(dir: &Path, error: &io::Error) -> bool {
 
 /// The type of a FIFO, socket, or device, which must not be opened: a FIFO
 /// blocks or hands over job tokens, and a device may never end.
-#[cfg(unix)]
 fn special_kind(path: &Path) -> io::Result<Option<&'static str>> {
+    match std::fs::metadata(path) {
+        Ok(meta) => Ok(special_type(meta.file_type())),
+        Err(error) if clock::absent(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(unix)]
+fn special_type(kind: std::fs::FileType) -> Option<&'static str> {
     use std::os::unix::fs::FileTypeExt;
-    let kind = match std::fs::metadata(path) {
-        Ok(meta) => meta.file_type(),
-        Err(error) if clock::absent(&error) => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    Ok([
+    [
         (kind.is_fifo(), "special:fifo"),
         (kind.is_socket(), "special:socket"),
         (kind.is_char_device(), "special:char"),
         (kind.is_block_device(), "special:block"),
     ]
     .into_iter()
-    .find_map(|(is, name)| is.then_some(name)))
+    .find_map(|(is, name)| is.then_some(name))
 }
 
 #[cfg(not(unix))]
-fn special_kind(_path: &Path) -> io::Result<Option<&'static str>> {
-    Ok(None)
+fn special_type(_kind: std::fs::FileType) -> Option<&'static str> {
+    None
+}
+
+/// Open a file to hash it, or return its type when a FIFO or device took its
+/// place after `special_kind`. The open never waits.
+fn open_input(path: &Path) -> io::Result<Result<std::fs::File, &'static str>> {
+    let file = xqua_os::open_read_nonblocking(path)?;
+    let special = special_type(file.metadata()?.file_type());
+    Ok(special.map_or(Ok(file), Err))
 }
 
 /// What a tree walk does with a directory.
@@ -822,6 +854,7 @@ mod tests {
         symlink("../../pkg", out.join("crate/me")).unwrap();
         let linked = digest();
         assert_ne!(linked, plain);
+        assert!(linked_out_dir(&linked) && !linked_out_dir(&plain));
         std::fs::write(dir.join("pkg/target/built"), b"new").unwrap();
         assert_eq!(digest(), linked, "the target is not part of the output");
         std::fs::remove_file(out.join("crate/me")).unwrap();
@@ -838,10 +871,14 @@ mod tests {
         std::fs::create_dir_all(dir.join("outside")).unwrap();
         // Opening a FIFO without a writer blocks, and `/dev/zero` never ends,
         // so the digests run on a thread with a deadline.
-        for fifo in [root.join("fifo"), dir.join("outside/fifo")] {
-            let made = std::process::Command::new("mkfifo").arg(&fifo).status();
-            assert!(made.unwrap().success());
-        }
+        let _fifos = [root.join("fifo"), dir.join("outside/fifo")]
+            .map(|fifo| xqua_os::Jobserver::create(&fifo, 0).unwrap());
+        // The handle keeps a writer open and removes its path when dropped, so
+        // a renamed FIFO is left without a writer.
+        let idle = dir.join("idle");
+        let made = xqua_os::Jobserver::create(&dir.join("made"), 0).unwrap();
+        std::fs::rename(dir.join("made"), &idle).unwrap();
+        drop(made);
         std::os::unix::fs::symlink("/dev/zero", root.join("zero")).unwrap();
         std::os::unix::fs::symlink("../outside", root.join("link")).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -851,6 +888,9 @@ mod tests {
                     .path(path, &mut |_, _| {})
                     .unwrap()
             };
+            // As when a FIFO replaces a file after the type check.
+            let swapped = open_input(&idle).unwrap().unwrap_err();
+            assert_eq!(swapped, "special:fifo");
             let direct = digest(&root.join("fifo"));
             let before = digest(&root);
             std::fs::remove_file(root.join("fifo")).unwrap();

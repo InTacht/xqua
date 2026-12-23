@@ -55,7 +55,7 @@ use crate::{
         PORTABLE_SCOPE, Placement, Producer, Published, RunEntry, Scope, SharedPushItem, Store,
         StoreHold,
     },
-    statcache::{StatCache, at},
+    statcache::{StatCache, at, linked_out_dir},
     test_run::{self, TestCacheRoots, TestSummary},
     uplift,
 };
@@ -528,6 +528,20 @@ struct RunProduced {
     directives_blob: String,
     out_dir: String,
     bs_key: String,
+}
+
+impl RunProduced {
+    /// What a dependent keys of this run. An `OUT_DIR` digest does not cover
+    /// what is behind a link to a directory, so such a run adds its own key:
+    /// as in cargo, dependents then rebuild whenever an input of the script
+    /// changed.
+    fn digest(&self) -> String {
+        let mut fields = vec![self.directives_blob.as_bytes(), self.out_dir.as_bytes()];
+        if linked_out_dir(&self.out_dir) {
+            fields.push(self.bs_key.as_bytes());
+        }
+        keys::key(SCRIPT_OUT, &fields)
+    }
 }
 
 /// A unit slot.
@@ -3829,7 +3843,25 @@ impl Coordinator<'_> {
                 &checkout_out,
                 self.plan.jobs,
             );
-            let local_norm = local_env.keyed_norm(unit_tokens);
+            // `DEP_*` values may name files below a dependency's `OUT_DIR`, so
+            // the script reruns when that output changed. The name cannot be a
+            // variable's.
+            let dep_outputs: BTreeMap<String, String> = u
+                .deps
+                .iter()
+                .filter(|dep| graph.units[dep.unit].key.pkg != u.key.pkg)
+                .filter_map(|dep| {
+                    let out = self.runs[dep.unit].as_ref()?;
+                    let name = format!("DEP={}", graph.units[dep.unit].metadata);
+                    Some((name, out.digest()))
+                })
+                .collect();
+            let keyed_norm = |env: &rustc_args::ScriptEnv, tokens: &Tokens| {
+                let mut norm = env.keyed_norm(tokens);
+                norm.extend(dep_outputs.clone());
+                norm
+            };
+            let local_norm = keyed_norm(&local_env, unit_tokens);
             let portable = static_portable
                 && !local_norm
                     .values()
@@ -3845,7 +3877,7 @@ impl Coordinator<'_> {
                     &checkout_out,
                     self.home_cpu,
                 );
-                let mut norm = env.keyed_norm(&unit_tokens.with(&checkout_out, "<OUT_DIR>"));
+                let mut norm = keyed_norm(&env, &unit_tokens.with(&checkout_out, "<OUT_DIR>"));
                 xqua_os::env_remove(&mut norm, "OUT_DIR");
                 let meta16 = u.metadata.clone();
                 let profile_dir = self.plan.profile.dir();
@@ -3893,7 +3925,7 @@ impl Coordinator<'_> {
                         Some(placement),
                     )
                 } else {
-                    let norm = env.keyed_norm(unit_tokens);
+                    let norm = keyed_norm(&env, unit_tokens);
                     let bs = BsPre {
                         script_digest: &script_digest,
                         env_norm: &norm,
@@ -3968,13 +4000,7 @@ impl Coordinator<'_> {
             if let Some(run) = graph.own_run(dep)
                 && let Some(out) = &self.runs[run]
             {
-                script_digests.insert(
-                    graph.units[run].metadata.clone(),
-                    keys::key(
-                        SCRIPT_OUT,
-                        &[out.directives_blob.as_bytes(), out.out_dir.as_bytes()],
-                    ),
-                );
+                script_digests.insert(graph.units[run].metadata.clone(), out.digest());
             }
         }
         if u.key.target != Target::BuildScript
@@ -3994,18 +4020,24 @@ impl Coordinator<'_> {
             );
         }
         // A -L native directory outside the engine dir and the shared run
-        // roots is digested as a tree.
+        // roots is digested as a tree, also when a link in `OUT_DIR` leads
+        // there.
         for &run in &self.map.to_link[unit] {
             if let Some(directives) = &self.directives[run] {
                 for value in &directives.link_search {
-                    if !self.layout.is_artifact(value) {
-                        let path = PathBuf::from(script::search_path(value));
-                        let digest = self
-                            .stat
-                            .path(&path, &mut |_, _| {})
-                            .map_err(hash_error(&self.plan.graph, unit))?;
-                        script_digests.insert(format!("native:{}", path.display()), digest);
-                    }
+                    let path = if self.layout.is_artifact(value) {
+                        let Some(path) = self.layout.linked_out(value) else {
+                            continue;
+                        };
+                        path
+                    } else {
+                        PathBuf::from(script::search_path(value))
+                    };
+                    let digest = self
+                        .stat
+                        .path(&path, &mut |_, _| {})
+                        .map_err(hash_error(&self.plan.graph, unit))?;
+                    script_digests.insert(format!("native:{}", path.display()), digest);
                 }
             }
         }

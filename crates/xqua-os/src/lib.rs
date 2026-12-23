@@ -76,9 +76,9 @@ pub use sharing::{
 pub use short::short_path;
 pub use sys::{
     FileStat, PreparedSandbox, WINDOWS_FALLBACK_LABEL, file_nlink, file_stat, inherit_in_child,
-    install_termination_flag, kill_group, predict_status, prepare_sandbox, probe_landlock_abi,
-    require_satisfiable, run_supervisor_if_requested, set_inheritable, terminate_pid,
-    termination_requested,
+    install_termination_flag, kill_group, open_read_nonblocking, predict_status, prepare_sandbox,
+    probe_landlock_abi, require_satisfiable, run_supervisor_if_requested, set_inheritable,
+    terminate_pid, termination_requested,
 };
 pub use trash::trash;
 pub use vsock::{

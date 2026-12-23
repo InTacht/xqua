@@ -780,6 +780,231 @@ fn test_link_to_the_package_in_out_dir_stays_fresh() {
     );
 }
 
+/// A dependency links `prebuilt/` into its `OUT_DIR` and declares it. Every way
+/// a dependent can read through that link has to notice a change. Read patches
+/// are off, as on systems without a tracer, so only the keys can notice it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn test_change_behind_a_link_in_out_dir_reaches_dependents() {
+    let dir = unique("out-dir-dependents");
+    let _ = fs::remove_dir_all(&dir);
+    let (home, ws) = script_package(&dir, "fn main() {}\n");
+    fs::remove_dir_all(ws.join("src")).expect("src");
+    fs::remove_file(ws.join("build.rs")).expect("build.rs");
+    let link_and = |rest: &str| {
+        format!(
+            r#"use std::{{env::var, fs, os::unix::fs::symlink}};
+fn main() {{
+    let out = var("OUT_DIR").unwrap();
+    let dir = var("CARGO_MANIFEST_DIR").unwrap();
+    {rest}
+}}
+"#
+        )
+    };
+    let files = [
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"foo-sys\", \"mid-sys\", \"direct\", \"app\"]\nresolver = \"2\"\n"
+                .to_string(),
+        ),
+        (
+            "Cargo.lock",
+            "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\n \"direct\",\n \"foo-sys\",\n \"mid-sys\",\n]\n\n\
+             [[package]]\nname = \"direct\"\nversion = \"0.1.0\"\n\n\
+             [[package]]\nname = \"foo-sys\"\nversion = \"0.1.0\"\n\n\
+             [[package]]\nname = \"mid-sys\"\nversion = \"0.1.0\"\ndependencies = [\n \"foo-sys\",\n]\n"
+                .to_string(),
+        ),
+        (
+            "foo-sys/Cargo.toml",
+            "[package]\nname = \"foo-sys\"\nversion = \"0.1.0\"\nedition = \"2021\"\nlinks = \"foo\"\n"
+                .to_string(),
+        ),
+        (
+            "foo-sys/build.rs",
+            link_and(
+                r#"println!("cargo:rerun-if-changed=prebuilt");
+    let _ = fs::remove_file(format!("{out}/libs"));
+    symlink(format!("{dir}/prebuilt"), format!("{out}/libs")).unwrap();
+    println!("cargo:rerun-if-changed=objects");
+    let _ = fs::remove_file(format!("{out}/objects"));
+    symlink(format!("{dir}/objects"), format!("{out}/objects")).unwrap();
+    fs::copy(format!("{dir}/prebuilt/copied"), format!("{out}/copied")).unwrap();
+    println!("cargo:rustc-link-search=native={out}/libs");
+    println!("cargo:rustc-link-lib=static:-bundle=foo");
+    println!("cargo:out={out}");"#,
+            ),
+        ),
+        (
+            "foo-sys/src/lib.rs",
+            "pub const INCLUDED: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/libs/include\"));\n\
+             extern \"C\" { fn foo() -> i32; }\npub fn native() -> i32 { unsafe { foo() } }\n"
+                .to_string(),
+        ),
+        // Links into the `OUT_DIR` of `foo-sys` and passes that on.
+        (
+            "mid-sys/Cargo.toml",
+            "[package]\nname = \"mid-sys\"\nversion = \"0.1.0\"\nedition = \"2021\"\nlinks = \"mid\"\n\
+             [dependencies]\nfoo-sys = { path = \"../foo-sys\" }\n"
+                .to_string(),
+        ),
+        (
+            "mid-sys/build.rs",
+            link_and(
+                r#"let _ = dir;
+    println!("cargo:rerun-if-changed=build.rs");
+    let _ = fs::remove_file(format!("{out}/foo"));
+    symlink(var("DEP_FOO_OUT").unwrap(), format!("{out}/foo")).unwrap();
+    println!("cargo:out={out}");"#,
+            ),
+        ),
+        ("mid-sys/src/lib.rs", String::new()),
+        // Declares only its script, but searches the directory natively.
+        (
+            "direct/Cargo.toml",
+            "[package]\nname = \"direct\"\nversion = \"0.1.0\"\nedition = \"2021\"\n".to_string(),
+        ),
+        (
+            "direct/build.rs",
+            link_and(
+                r#"println!("cargo:rerun-if-changed=build.rs");
+    let _ = fs::remove_file(format!("{out}/libs"));
+    symlink(format!("{dir}/prebuilt"), format!("{out}/libs")).unwrap();
+    println!("cargo:rustc-link-search=native={out}/libs");
+    println!("cargo:rustc-link-lib=static:-bundle=bar");"#,
+            ),
+        ),
+        (
+            "direct/src/lib.rs",
+            "extern \"C\" { fn bar() -> i32; }\npub fn native() -> i32 { unsafe { bar() } }\n"
+                .to_string(),
+        ),
+        (
+            "app/Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\n\
+             foo-sys = { path = \"../foo-sys\" }\nmid-sys = { path = \"../mid-sys\" }\ndirect = { path = \"../direct\" }\n"
+                .to_string(),
+        ),
+        (
+            "app/build.rs",
+            r#"fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    let foo = std::env::var("DEP_FOO_OUT").unwrap();
+    let mid = std::env::var("DEP_MID_OUT").unwrap();
+    for (name, path) in [
+        ("LINKED", format!("{foo}/libs/linked")),
+        ("COPIED", format!("{foo}/copied")),
+        ("NESTED", format!("{mid}/foo/libs/nested")),
+    ] {
+        let value = std::fs::read_to_string(path).unwrap();
+        println!("cargo:rustc-env={name}={value}");
+    }
+    println!("cargo:rustc-link-arg-bins={foo}/objects/arg.o");
+}
+"#
+            .to_string(),
+        ),
+        (
+            "app/src/main.rs",
+            r#"extern "C" { fn arg() -> i32; }
+fn main() {
+    let arg = unsafe { arg() };
+    print!(
+        "lib={} arg={arg} include={} linked={} copied={} nested={} direct={}",
+        foo_sys::native(), foo_sys::INCLUDED, env!("LINKED"), env!("COPIED"), env!("NESTED"),
+        direct::native(),
+    );
+}
+"#
+            .to_string(),
+        ),
+    ];
+    for (name, text) in files {
+        let path = ws.join(name);
+        fs::create_dir_all(path.parent().unwrap()).expect("dir");
+        fs::write(path, text).expect("write");
+    }
+    let run = |program: &str, args: &[&str], cwd: &Path| {
+        let status = Command::new(program).args(args).current_dir(cwd).status();
+        assert!(status.expect(program).success(), "{program} {args:?}");
+    };
+    // One input: a file of `foo-sys`, or `libbar.a` of `direct`.
+    let write = |name: &str, value: u32| {
+        let package = if name == "direct" {
+            "direct"
+        } else {
+            "foo-sys"
+        };
+        let sub = if name == "arg" { "objects" } else { "prebuilt" };
+        let dir = ws.join(package).join(sub);
+        fs::create_dir_all(&dir).expect("prebuilt");
+        let symbol = match name {
+            "lib" => "foo",
+            "direct" => "bar",
+            "arg" => "arg",
+            _ => return fs::write(dir.join(name), value.to_string()).expect("value"),
+        };
+        let source = ws.join(format!("{symbol}.c"));
+        let object = if name == "arg" {
+            dir.join("arg.o")
+        } else {
+            ws.join(format!("{symbol}.o"))
+        };
+        let code = format!("int {symbol}(void) {{ return {value}; }}\n");
+        fs::write(&source, code).expect("c");
+        let object = object.to_str().expect("utf-8");
+        let source = source.to_str().expect("utf-8");
+        run("cc", &["-c", source, "-o", object], &dir);
+        if name != "arg" {
+            let archive = format!("lib{symbol}.a");
+            let _ = fs::remove_file(dir.join(&archive));
+            run("ar", &["rcs", &archive, object], &dir);
+        }
+    };
+    let build = || {
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        xqua(&home, &ws, &["build", "--read-patch", "off", "--json"])
+    };
+    let mut want = [
+        "lib", "arg", "include", "linked", "copied", "nested", "direct",
+    ]
+    .map(|name| (name, 1));
+    let check = |want: &[(&str, u32)], what: &str| {
+        let out = Command::new(ws.join("target/debug/app")).output();
+        let printed = String::from_utf8_lossy(&out.expect("app").stdout).into_owned();
+        let want: Vec<String> = want.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        assert_eq!(printed, want.join(" "), "{what}");
+    };
+    for (name, value) in want {
+        write(name, value);
+    }
+    build();
+    check(&want, "first build");
+    let units = json_stdout(&build())["data"]["receipt"]["units"].take();
+    let units = units.as_array().expect("units");
+    assert!(units.iter().all(|unit| unit["fresh"] == true), "{units:#?}");
+    // One file at a time, so that no other change can hide a stale one.
+    let mut stale = Vec::new();
+    for (name, value) in &mut want {
+        *value = 2;
+        write(name, 2);
+        build();
+        let out = Command::new(ws.join("target/debug/app")).output();
+        let printed = String::from_utf8_lossy(&out.expect("app").stdout).into_owned();
+        if !printed.contains(&format!("{name}=2")) {
+            stale.push(*name);
+        }
+    }
+    assert!(stale.is_empty(), "stale after a change: {stale:?}");
+    // Units restored from the shared store are keyed the same way.
+    want[1].1 = 1;
+    write("arg", 1);
+    fs::remove_dir_all(home.join("build/engine")).expect("engine dirs");
+    build();
+    check(&want, "restored units");
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn rustup_tool_exists(toolchain: &str, tool: &str) -> bool {
     let Ok(output) = Command::new("rustup")
