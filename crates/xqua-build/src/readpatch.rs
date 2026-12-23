@@ -64,8 +64,9 @@ const SHARED_MEMORY: &str = "/dev/shm/";
 /// Certificate directories that TLS libraries look for. Only their absence is
 /// recorded.
 const CERTIFICATE_DIRS: &[&str] = &["/var/ssl", "/opt/etc/ssl"];
-/// Directories that clang looks for on every Linux host. Their absence says
-/// nothing about one machine, so an entry with it can be shared.
+/// Directories that builds were seen to look for on Ubuntu 24.04 with clang as
+/// `cc`. Their absence is common to most hosts and says nothing about one
+/// checkout, so an entry with it can be shared.
 const HOST_PATHS: &[&str] = &["/opt/rh", "/include"];
 const NONDET_HOST_PROBES: &[&str] = &[
     "/etc/machine-id",
@@ -543,15 +544,14 @@ pub fn materialize_read_patch_tracked(
 /// [`materialize_read_patch`] for a native engine unit that ran under the
 /// `sandbox`. What cargo looks up in the directories above the root becomes
 /// entries with absolute paths instead of `outside_root`, and so does the
-/// absence of the well-known certificate directories and of the directories
-/// that clang looks for on every host.
+/// absence of the well-known certificate directories and of the compiler directories in `HOST_PATHS`.
 ///
 /// `ceiling: eligible lookups that an exemption covers (such as ~/.cargo when
 /// ~/.cargo/bin is on PATH), and links outside the root that lead into the root
 /// or an exempt tree (such as a linked ~/.cargo), count only next to another
 /// fact outside the root, so that a registry build script which makes only
-/// those stays shareable. The absence of a directory that clang looks for is no
-/// such fact, revisit: when shared entries can carry facts of this machine`.
+/// those stays shareable. A host fact is no such fact, revisit: when shared
+/// entries can carry facts of this machine`.
 pub fn materialize_read_patch_with_parents(
     outcome: TraceOutcome,
     mode: ReadPatchMode,
