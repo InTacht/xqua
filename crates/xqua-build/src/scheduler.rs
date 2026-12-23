@@ -39,10 +39,10 @@ use xqua_os::{
 use crate::{
     action::{ActionKey, ActionSpec, Budget, ProcessOutcome, RelPath, build_key},
     readpatch::{
-        CaptureClock, DirDigestResult, NormalizeConfig, ReadPatch, ReadPatchVerification,
-        ReplayPolicy, StagedSnapshot, collect_output_parent_stats, hash_dir_listing,
-        hash_regular_file_blob, materialize_read_patch, read_patch_status_allows_replay,
-        verify_read_patch,
+        CaptureClock, DirDigestResult, NormalizeConfig, READ_PATCH_TRACKED_VERSION, ReadPatch,
+        ReadPatchVerification, ReplayPolicy, StagedSnapshot, collect_output_parent_stats,
+        hash_dir_listing, hash_regular_file_blob, is_immutable_system_tree,
+        materialize_read_patch_tracked, read_patch_status_allows_replay, verify_read_patch,
     },
     remote::{RemoteActionStore, RemoteObjKind, RemoteObjRef},
     result::{ResultRecord, load_result, store_result},
@@ -343,6 +343,101 @@ fn is_transient_msvc_lnk1104(tool_path: &Path, argv0: &str, failed: bool, stderr
     String::from_utf8_lossy(stderr).contains("LNK1104")
 }
 
+/// External directories one action may read, split by whether a change there
+/// has to stop a replay.
+struct ExternalReads {
+    /// Never recorded.
+    exempt: Vec<PathBuf>,
+    /// Can change without changing the action key: every read is recorded and
+    /// revalidated before a replay.
+    tracked: Vec<PathBuf>,
+    /// The action has declared outputs in the caller's tree, which may hold
+    /// files the action did not make.
+    outputs: bool,
+}
+
+impl ExternalReads {
+    fn classify(
+        spec: &ActionSpec,
+        base_env: &BTreeMap<String, String>,
+        sandbox: Option<&SandboxPolicy>,
+        declared: Vec<PathBuf>,
+    ) -> Self {
+        let tool_path = &spec.tool.tool_path;
+        let tool_roots = [
+            xqua_os::toolchain_root(tool_path),
+            xqua_os::toolchain_link_root(tool_path),
+        ]
+        .into_iter()
+        .flatten();
+        // Reads under `/tmp` and `/var/tmp` stay `outside_root`, so an action
+        // that makes them is never replayed.
+        let path_dirs = [&spec.env, base_env]
+            .into_iter()
+            .filter_map(|env| xqua_os::env_get(env, "PATH"))
+            .flat_map(std::env::split_paths)
+            .filter(|dir| {
+                dir.is_absolute() && !dir.starts_with("/tmp") && !dir.starts_with("/var/tmp")
+            });
+
+        if !declared.is_empty() {
+            // ceiling: native engine units keep `PATH` directories and the
+            // roots they declare exempt. An enforced build sandbox denies
+            // reading `PATH` content, so a build script can replay a stale
+            // read only with `[build] sandbox = "off"`, an unsupported
+            // sandbox, or files under an explicit linker, `-I`, or sysroot
+            // directory, revisit: when the shared unit store can replace an
+            // entry whose ReadPatch is rejected instead of poisoning its key.
+            let mut exempt = declared;
+            exempt.extend(tool_roots);
+            exempt.extend(path_dirs);
+            return Self {
+                exempt,
+                tracked: Vec::new(),
+                outputs: false,
+            };
+        }
+
+        // The key holds this file's hash, so a large tool binary is not hashed
+        // again on every replay.
+        let mut exempt = vec![tool_path.clone()];
+        let mut tracked: Vec<PathBuf> = path_dirs.collect();
+        if let Some(policy) = sandbox {
+            tracked.extend(policy.ro_paths.iter().cloned());
+            tracked.extend(policy.optional_ro_paths.iter().cloned());
+        }
+        for root in tool_roots {
+            // ceiling: a rustup toolchain is identified by its tool hash and
+            // version output, so `rustup component add` into the same
+            // toolchain goes unseen, revisit: when a toolchain digest enters
+            // `ToolId`.
+            let rustup_layout = root
+                .parent()
+                .is_some_and(|parent| parent.ends_with("toolchains"));
+            if rustup_layout && spec.tool.has_version() {
+                exempt.push(root);
+            } else {
+                tracked.push(root);
+            }
+        }
+        tracked.retain(|path| {
+            !is_immutable_system_tree(path) && !exempt.iter().any(|root| path.starts_with(root))
+        });
+        Self {
+            exempt,
+            tracked,
+            outputs: !spec.outputs.is_empty(),
+        }
+    }
+
+    /// False for a capture from a binary that dropped reads under `tracked` or
+    /// in declared outputs. Actions with neither keep replaying old records.
+    fn recorded_by(&self, patch: &ReadPatch) -> bool {
+        (self.tracked.is_empty() || patch.v >= READ_PATCH_TRACKED_VERSION)
+            && (!self.outputs || patch.output_reads)
+    }
+}
+
 /// The scheduler bound to one home.
 pub struct Scheduler<'a> {
     home: &'a Home,
@@ -351,6 +446,8 @@ pub struct Scheduler<'a> {
     supervisor: Option<PathBuf>,
     remote: Option<Arc<dyn RemoteActionStore>>,
     kill_leftovers: bool,
+    /// Keys whose remote record was refused by [`ExternalReads::recorded_by`].
+    refused_remote: Mutex<BTreeSet<String>>,
 }
 
 impl<'a> Scheduler<'a> {
@@ -363,6 +460,7 @@ impl<'a> Scheduler<'a> {
             supervisor: None,
             remote: None,
             kill_leftovers: false,
+            refused_remote: Mutex::new(BTreeSet::new()),
         }
     }
 
@@ -428,7 +526,12 @@ impl<'a> Scheduler<'a> {
             return Ok(());
         }
         let cas = Cas::new(self.home, self.host);
-        if let Err(error) = try_remote_push(&cas, remote.as_ref(), record) {
+        let refused = self
+            .refused_remote
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&record.key);
+        if let Err(error) = try_remote_push(&cas, remote.as_ref(), record, refused) {
             if remote.is_required() {
                 return Err(error);
             }
@@ -481,6 +584,8 @@ impl<'a> Scheduler<'a> {
             staged_snapshots,
         } = request;
         let rp_root = read_patch_root.as_deref().unwrap_or(&workdir);
+        let external =
+            ExternalReads::classify(&spec, &base_env, sandbox.as_ref(), read_patch_allowed_ro);
         if slot_wait == SlotWait::UntilCancelled && cancel.is_none() {
             return Err(Error::invariant(
                 "scheduler.slot_wait",
@@ -537,7 +642,7 @@ impl<'a> Scheduler<'a> {
                 request_wall_ms,
                 sandbox.as_ref(),
             )
-            && self.read_patch_replay_ok(&home, &record, read_patch, rp_root)?
+            && self.read_patch_replay_ok(&home, &record, read_patch, rp_root, &external)?
         {
             return Ok((Outcome::Replayed(record), hold_lock.then_some(lock_file)));
         }
@@ -554,6 +659,7 @@ impl<'a> Scheduler<'a> {
                 sandbox.as_ref(),
                 read_patch,
                 rp_root,
+                &external,
             ) {
                 Ok(Some(outcome)) => return Ok((outcome, hold_lock.then_some(lock_file))),
                 Ok(None) => {}
@@ -733,32 +839,7 @@ impl<'a> Scheduler<'a> {
                     .iter()
                     .map(|out| PathBuf::from(out.as_str()))
                     .collect();
-                let mut allowed_ro = read_patch_allowed_ro;
-                if allowed_ro.is_empty()
-                    && let Some(policy) = sandbox.as_ref()
-                {
-                    allowed_ro.extend(policy.ro_paths.iter().cloned());
-                    allowed_ro.extend(policy.optional_ro_paths.iter().cloned());
-                }
-                if let Some(root_dir) = xqua_os::toolchain_root(&spec.tool.tool_path) {
-                    allowed_ro.push(root_dir);
-                }
-                if let Some(link_dir) = xqua_os::toolchain_link_root(&spec.tool.tool_path) {
-                    allowed_ro.push(link_dir);
-                }
-                for env_map in [&spec.env, &base_env] {
-                    if let Some(path_val) = xqua_os::env_get(env_map, "PATH") {
-                        for dir in std::env::split_paths(path_val) {
-                            if dir.is_absolute()
-                                && !dir.starts_with("/tmp")
-                                && !dir.starts_with("/var/tmp")
-                            {
-                                allowed_ro.push(dir);
-                            }
-                        }
-                    }
-                }
-                let captured = materialize_read_patch(
+                let captured = materialize_read_patch_tracked(
                     run.trace,
                     read_patch,
                     &NormalizeConfig {
@@ -766,7 +847,8 @@ impl<'a> Scheduler<'a> {
                         scratch_dir: &canonical_scratch,
                         home_root: home.root(),
                         exclude_under_root: &exclude_under_root,
-                        allowed_external_ro: &allowed_ro,
+                        record_output_reads: external.outputs,
+                        allowed_external_ro: &external.exempt,
                         allowed_rw_dirs: &[],
                         exempt_home_root: true,
                         sense_impurities: false,
@@ -774,6 +856,7 @@ impl<'a> Scheduler<'a> {
                         t0,
                         staged_snapshots: staged_snapshots.as_ref(),
                     },
+                    &external.tracked,
                 )?;
                 if read_patch == ReadPatchMode::Require
                     && captured.status != ReadPatchStatus::Verified
@@ -1031,6 +1114,7 @@ impl<'a> Scheduler<'a> {
         record: &ResultRecord,
         mode: ReadPatchMode,
         rp_root: &Path,
+        external: &ExternalReads,
     ) -> Result<bool> {
         if mode == ReadPatchMode::Off {
             return Ok(true);
@@ -1070,6 +1154,9 @@ impl<'a> Scheduler<'a> {
                 };
                 let patch: ReadPatch = serde_json::from_slice(&bytes)
                     .map_err(|e| Error::invariant("readpatch.corrupt", e.to_string()))?;
+                if !external.recorded_by(&patch) {
+                    return Ok(false);
+                }
                 let verification = verify_read_patch(
                     rp_root,
                     &patch,
@@ -1124,6 +1211,7 @@ impl<'a> Scheduler<'a> {
         sandbox: Option<&SandboxPolicy>,
         read_patch: ReadPatchMode,
         rp_root: &Path,
+        external: &ExternalReads,
     ) -> Result<Option<Outcome>> {
         let Some(payload) = remote.get_record(&key.key)? else {
             return Ok(None);
@@ -1181,6 +1269,13 @@ impl<'a> Scheduler<'a> {
                 )
             })?;
             if read_patch != ReadPatchMode::Off {
+                if !external.recorded_by(&patch) {
+                    self.refused_remote
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(key.key.clone());
+                    return Ok(None);
+                }
                 let verification = verify_read_patch(
                     rp_root,
                     &patch,
@@ -1885,10 +1980,23 @@ fn parse_and_validate_tree_blobs(manifest: &[u8]) -> Result<Vec<BlobKey>> {
     Ok(blobs)
 }
 
+/// True when another home can replay `record` where an older one is refused.
+fn replaces_refused(cas: &Cas<'_>, record: &ResultRecord) -> Result<bool> {
+    if record.read_patch_blob.is_empty() {
+        return Ok(false);
+    }
+    let blob = cas.get_blob(&BlobKey::parse(record.read_patch_blob.clone())?)?;
+    let patch: ReadPatch = serde_json::from_slice(&blob)
+        .map_err(|e| Error::invariant("result.corrupt", format!("read patch JSON: {e}")))?;
+    let complete = patch.v >= READ_PATCH_TRACKED_VERSION || patch.output_reads;
+    Ok(complete && !patch.racy && !patch.outside_root)
+}
+
 fn try_remote_push(
     cas: &Cas<'_>,
     remote: &dyn RemoteActionStore,
     record: &ResultRecord,
+    refused: bool,
 ) -> Result<()> {
     const MAX_BATCH: usize = 256;
     let mut blob_keys: BTreeSet<String> = BTreeSet::new();
@@ -1961,6 +2069,11 @@ fn try_remote_push(
         let payload = canonical_json(record)?;
         remote.put_record(&record.key, &payload)?;
         bytes_up = bytes_up.saturating_add(payload.len() as u64);
+    } else if refused && replaces_refused(cas, record)? {
+        let payload = canonical_json(record)?;
+        if remote.replace_record(&record.key, &payload)? {
+            bytes_up = bytes_up.saturating_add(payload.len() as u64);
+        }
     }
     remote.record_push(bytes_up);
     Ok(())
@@ -2138,6 +2251,12 @@ fn build_outputs_write_patch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const NO_EXTERNAL: ExternalReads = ExternalReads {
+        exempt: Vec::new(),
+        tracked: Vec::new(),
+        outputs: false,
+    };
     use crate::action::ToolId;
 
     #[test]
@@ -2527,7 +2646,7 @@ mod tests {
         rec.read_patch_blob = "a".repeat(64);
         assert!(
             !sched
-                .read_patch_replay_ok(&home, &rec, ReadPatchMode::Auto, &dir)
+                .read_patch_replay_ok(&home, &rec, ReadPatchMode::Auto, &dir, &NO_EXTERNAL)
                 .expect("missing blob")
         );
 
@@ -2535,7 +2654,7 @@ mod tests {
         let bad_blob = cas.put_blob(b"{not valid readpatch").expect("put bad blob");
         rec.read_patch_blob = bad_blob.as_str().to_string();
         let err = sched
-            .read_patch_replay_ok(&home, &rec, ReadPatchMode::Auto, &dir)
+            .read_patch_replay_ok(&home, &rec, ReadPatchMode::Auto, &dir, &NO_EXTERNAL)
             .expect_err("corrupt blob");
         assert_eq!(err.code, "readpatch.corrupt");
         assert_eq!(err.exit, xqua_os::EXIT_INVARIANT);
@@ -2548,6 +2667,7 @@ mod tests {
             entries: Vec::new(),
             outside_root: false,
             outside_root_samples: Vec::new(),
+            output_reads: false,
             racy: false,
             unexpected_writes: false,
             unexpected_write_samples: Vec::new(),
@@ -2797,6 +2917,94 @@ mod tests {
     }
 
     #[test]
+    fn test_remote_push_replaces_a_refused_version_1_record() {
+        let (dir_a, home_a, mut spec) = test_home_and_spec("sched-rem-v1-a", "echo ok");
+        let (_, home_b, _) = test_home_and_spec("sched-rem-v1-b", "echo ok");
+        let (_, home_c, _) = test_home_and_spec("sched-rem-v1-c", "echo ok");
+        let tools = dir_a.join("tools");
+        spec.env
+            .insert("PATH".to_string(), tools.to_string_lossy().into_owned());
+        let host = Host::real();
+        let remote = FakeRemote::new(true, true, true);
+        let cas_a = Cas::new(&home_a, &host);
+        let patch = |v: u32, racy: bool| ReadPatch {
+            v,
+            backend: "seccomp-trace-v1".to_string(),
+            entries: Vec::new(),
+            outside_root: false,
+            outside_root_samples: Vec::new(),
+            output_reads: false,
+            racy,
+            unexpected_writes: false,
+            unexpected_write_samples: Vec::new(),
+            network_attempts: false,
+            network_attempt_samples: Vec::new(),
+            nondet_probes: false,
+            nondet_probe_samples: Vec::new(),
+        };
+        let sched = |home| Scheduler::new(home, &host, test_budget()).with_remote(remote.clone());
+        let sched_a = sched(&home_a);
+        let mut old = sched_a
+            .execute(run_req(spec.clone(), &dir_a, false))
+            .expect("seed")
+            .record()
+            .clone();
+        let with_patch = |mut record: ResultRecord, cas: &Cas<'_>, patch: &ReadPatch| {
+            let bytes = canonical_json(patch).unwrap();
+            record.read_patch_status = "verified".to_string();
+            record.read_patch_backend = patch.backend.clone();
+            record.read_patch_blob = cas.put_blob(&bytes).unwrap().as_str().to_string();
+            (record, bytes)
+        };
+        let (planted, bytes) = with_patch(
+            old.clone(),
+            &cas_a,
+            &patch(crate::READ_PATCH_VERSION, false),
+        );
+        old = planted;
+        let publish = |record: &ResultRecord, bytes: &[u8]| {
+            let mut st = remote.state.lock().unwrap();
+            st.blobs
+                .insert(record.read_patch_blob.clone(), bytes.to_vec());
+            st.records
+                .insert(record.key.clone(), canonical_json(record).unwrap());
+        };
+        let remote_patch = || {
+            let st = remote.state.lock().unwrap();
+            let record: ResultRecord = serde_json::from_slice(&st.records[&old.key]).unwrap();
+            record.read_patch_blob
+        };
+        publish(&old, &bytes);
+
+        let sched_b = sched(&home_b);
+        let fresh = sched_b
+            .execute(run_req(spec.clone(), &dir_a, false))
+            .expect("refused, so executed");
+        assert!(matches!(fresh, Outcome::Executed(_)));
+        assert_eq!(remote_patch(), old.read_patch_blob, "untraced: kept");
+        let cas_b = Cas::new(&home_b, &host);
+        let (racy, _) = with_patch(
+            old.clone(),
+            &cas_b,
+            &patch(READ_PATCH_TRACKED_VERSION, true),
+        );
+        sched_b.push_remote_record(&racy).expect("push racy");
+        assert_eq!(remote_patch(), old.read_patch_blob, "racy: kept");
+        let (new, _) = with_patch(
+            old.clone(),
+            &cas_b,
+            &patch(READ_PATCH_TRACKED_VERSION, false),
+        );
+        sched_b.push_remote_record(&new).expect("push new");
+        assert_eq!(remote_patch(), new.read_patch_blob, "version 1: replaced");
+
+        let hit = sched(&home_c)
+            .execute(run_req(spec, &dir_a, false))
+            .expect("new home");
+        assert!(hit.is_remote_replayed());
+    }
+
+    #[test]
     fn test_remote_no_cache_skips_pull() {
         let (dir_a, home_a, spec) = test_home_and_spec("sched-rem-nc-a", "echo ran");
         let (dir_b, home_b, _) = test_home_and_spec("sched-rem-nc-b", "echo ran");
@@ -2856,6 +3064,7 @@ mod tests {
                 req_sb.sandbox.as_ref(),
                 ReadPatchMode::Auto,
                 &dir_b,
+                &NO_EXTERNAL,
             )
             .expect("policy rejection is Ok(None)");
         assert!(res_sb.is_none());
@@ -2870,6 +3079,7 @@ mod tests {
                 None,
                 ReadPatchMode::Require,
                 &dir_b,
+                &NO_EXTERNAL,
             )
             .expect("policy rejection is Ok(None)");
         assert!(res_rp.is_none());

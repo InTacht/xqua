@@ -16,7 +16,8 @@ use clap::{Args, Subcommand};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use xqua_build::{
-    ProcessOutcome, RemoteActionStore, RemoteObjKind, RemoteObjRef, ResultRecord, store_result,
+    ProcessOutcome, ReadPatch, RemoteActionStore, RemoteObjKind, RemoteObjRef, ResultRecord,
+    store_result,
 };
 use xqua_cas::{
     BlobKey, Cas, TreeHash, canonical_json,
@@ -709,6 +710,20 @@ impl RemoteActionStore for CliRemoteAdapter {
         self.client.put_record(key, payload)
     }
 
+    fn replace_record(&self, key: &str, payload: &[u8]) -> Result<bool> {
+        self.check_token_env()?;
+        // ceiling: a signed record is kept, because this push is unsigned and
+        // clients that require attestation would fail on it instead of missing,
+        // revisit: when the automatic push can sign.
+        if let Some(existing) = self.client.get_record(key)?
+            && existing != strip_record_attestation(&existing)?
+        {
+            return Ok(false);
+        }
+        self.client.put_record(key, payload)?;
+        Ok(true)
+    }
+
     fn record_hit(&self, bytes_down: u64) {
         self.hits.fetch_add(1, Ordering::Relaxed);
         self.bytes_down.fetch_add(bytes_down, Ordering::Relaxed);
@@ -1246,6 +1261,12 @@ fn push_cas_record(
     }
 }
 
+/// True when the record vouches for absolute paths of this machine.
+fn has_external_reads(cas: &Cas<'_>, record: &TestResultRecord) -> Result<bool> {
+    let blob = cas.get_blob(&BlobKey::parse(record.read_patch_blob.clone())?)?;
+    Ok(serde_json::from_slice::<ReadPatch>(&blob).is_ok_and(|patch| patch.has_external_reads()))
+}
+
 fn push_test_result_record(
     cas: &Cas<'_>,
     client: &dyn RemoteCas,
@@ -1254,7 +1275,7 @@ fn push_test_result_record(
     signer: Option<(&KeyStore<'_>, &str)>,
 ) -> Result<()> {
     record.validate(&record.key, "result.corrupt")?;
-    if record.replay_scope != "portable" {
+    if record.replay_scope != "portable" || has_external_reads(cas, record)? {
         return Err(Error::operational(
             "remote.push_non_portable",
             format!(
@@ -1556,7 +1577,9 @@ fn list_exited_zero_records(home: &Home, host: &Host<'_>, cas: &Cas<'_>) -> Resu
             {
                 records.push(CasRecord::Action(record));
             }
-            Ok(CasRecord::Test(record)) if record.replay_scope == "portable" => {
+            Ok(CasRecord::Test(record))
+                if record.replay_scope == "portable" && !has_external_reads(cas, &record)? =>
+            {
                 records.push(CasRecord::Test(record));
             }
             _ => {}

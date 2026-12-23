@@ -817,6 +817,7 @@ fn try_remote_lookup(
         || patch.unexpected_writes
         || patch.network_attempts
         || patch.nondet_probes
+        || patch.has_external_reads()
     {
         return Ok(None);
     }
@@ -934,7 +935,8 @@ pub(crate) fn store_local_record(
     Ok(())
 }
 
-/// Push missing blobs and [`TestResultRecord`] to `remote` when `replay_scope == "portable"`.
+/// Push missing blobs and [`TestResultRecord`] to `remote` when `replay_scope == "portable"`
+/// and no recorded read is an absolute path of this machine.
 pub(crate) fn push_remote_record(
     remote: &dyn RemoteActionStore,
     record: &TestResultRecord,
@@ -945,6 +947,11 @@ pub(crate) fn push_remote_record(
     if !remote.can_write()
         || record.replay_scope != "portable"
         || record.read_patch_backend == "confined-seatbelt-v1"
+    {
+        return Ok(0);
+    }
+    if serde_json::from_slice::<ReadPatch>(read_patch_bytes)
+        .is_ok_and(|patch| patch.has_external_reads())
     {
         return Ok(0);
     }
@@ -1187,6 +1194,7 @@ mod tests {
             }],
             outside_root: false,
             outside_root_samples: Vec::new(),
+            output_reads: false,
             racy: false,
             unexpected_writes: false,
             unexpected_write_samples: Vec::new(),
@@ -1300,6 +1308,89 @@ mod tests {
         fn record_hit(&self, _bytes_down: u64) {}
         fn record_push(&self, _bytes_up: u64) {}
         fn record_warning(&self, _code: &str, _message: &str) {}
+    }
+
+    #[test]
+    fn records_with_external_reads_stay_local() {
+        let dir = xqua_test_support::scratch("tc-external-local");
+        let fixture = dir.join("ext/fixture.txt");
+        std::fs::create_dir_all(fixture.parent().unwrap()).unwrap();
+        std::fs::write(&fixture, b"v1").unwrap();
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let env = xqua_home::MapEnv::new()
+            .with_var("XQUA_HOME", dir.join("home").to_string_lossy().into_owned());
+        let host = xqua_os::Host::real();
+        let home = xqua_home::Home::resolve(&env, &host).unwrap();
+        home.ensure(&host).unwrap();
+        let cas = Cas::new(&home, &host);
+
+        for (external, writes) in [(true, 0), (false, 3)] {
+            let blob = hex_encode(&hash_bytes(DOMAIN_BLOB, b"v1"));
+            let patch = ReadPatch {
+                v: xqua_build::READ_PATCH_TRACKED_VERSION,
+                backend: "seccomp-trace-v1".to_string(),
+                entries: if external {
+                    vec![xqua_build::ReadPatchEntry::File {
+                        path: fixture.to_string_lossy().into_owned(),
+                        blob,
+                    }]
+                } else {
+                    Vec::new()
+                },
+                outside_root: false,
+                outside_root_samples: Vec::new(),
+                output_reads: false,
+                racy: false,
+                unexpected_writes: false,
+                unexpected_write_samples: Vec::new(),
+                network_attempts: false,
+                network_attempt_samples: Vec::new(),
+                nondet_probes: false,
+                nondet_probe_samples: Vec::new(),
+            };
+            let bytes = canonical_json(&patch).unwrap();
+            let key = "d".repeat(64);
+            let mut record = sample_record(&key, "portable", true, "landlock-v4");
+            record.read_patch_blob = hex_encode(&hash_bytes(DOMAIN_BLOB, &bytes));
+            let remote = StubRemote {
+                record: Some(canonical_json(&record).unwrap()),
+                blobs: BTreeMap::from([(record.read_patch_blob.clone(), bytes.clone())]),
+                required: true,
+                reads: std::sync::atomic::AtomicUsize::new(0),
+                writes: std::sync::atomic::AtomicUsize::new(0),
+            };
+            push_remote_record(&remote, &record, &bytes, b"", b"").unwrap();
+            assert_eq!(
+                remote.writes.load(std::sync::atomic::Ordering::SeqCst),
+                writes
+            );
+
+            let suite_key = TestSuiteKey {
+                key,
+                env_digest: record.env_digest.clone(),
+                replay_scope: "portable".to_string(),
+                test_args: record.test_args.clone(),
+                confinement_tag: None,
+            };
+            let mut stat = StatCache::load(&dir.join("statcache"), Vec::new(), true);
+            let found = lookup_cached_suite(
+                &cas,
+                Some(&remote),
+                &ws,
+                &Mutex::new(&mut stat),
+                &suite_key,
+                false,
+                TestSandboxMode::Trace,
+                false,
+            )
+            .unwrap();
+            assert_eq!(
+                matches!(found, CacheLookup::Miss { .. }),
+                external,
+                "a remote record must not vouch for paths of another machine"
+            );
+        }
     }
 
     #[test]
@@ -1482,6 +1573,7 @@ mod tests {
             entries: Vec::new(),
             outside_root: false,
             outside_root_samples: Vec::new(),
+            output_reads: false,
             racy: false,
             unexpected_writes: false,
             unexpected_write_samples: Vec::new(),

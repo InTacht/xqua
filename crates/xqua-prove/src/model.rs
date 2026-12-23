@@ -830,6 +830,7 @@ pub fn materialize_prove_read_patch(
         scratch_dir,
         home_root: home.root(),
         exclude_under_root: &[],
+        record_output_reads: false,
         allowed_external_ro,
         allowed_rw_dirs,
         exempt_home_root: false,

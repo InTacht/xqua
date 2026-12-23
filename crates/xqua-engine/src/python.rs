@@ -333,6 +333,7 @@ impl PyPrepared {
                     scratch_dir: &self.scratch_dir,
                     home_root: &self.home_root,
                     exclude_under_root: &[],
+                    record_output_reads: false,
                     allowed_external_ro: &self.read_patch.allowed_external_ro,
                     allowed_rw_dirs: &[&self.scratch_dir],
                     exempt_home_root: !self.read_patch.sense_impurities,
