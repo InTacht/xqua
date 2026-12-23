@@ -3411,7 +3411,7 @@ mod tests {
         let world = Parents::new("rp-parent-unreadable");
         let path = world.up.join("Cargo.toml");
         fs::write(&path, b"x").unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
         if File::open(&path).is_ok() {
             return; // Permissions do not bind this user.
         }
