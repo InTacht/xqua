@@ -43,7 +43,7 @@ mod imp {
         io::{self, Read, Write},
         os::unix::{
             ffi::{OsStrExt, OsStringExt},
-            fs::FileExt,
+            fs::{FileExt, MetadataExt},
             io::{FromRawFd, RawFd},
             process::ExitStatusExt,
         },
@@ -55,8 +55,9 @@ mod imp {
     use crate::readpatch::{
         FOOTER_OK, FOOTER_SETUP_ERROR, FOOTER_TRUNCATED, FOOTER_UNTRACED, MAX_TRACE_EVENTS_RAW,
         MAX_TRACE_PATH_BYTES, MAX_TRACE_PIPE_BYTES, RawTraceKind, ReadPatchBackend, ReadPatchMode,
-        ReadPatchProbe, TAG_DIR, TAG_NET_ATTEMPT, TAG_NONDET_PROBE, TAG_OPAQUE, TAG_PATH,
-        TAG_VANISHED, TAG_WRITE_CREATE, TAG_WRITE_MUTATION, TRACE_MAGIC, TraceSetupErrorKind,
+        ReadPatchProbe, TAG_CONTENT, TAG_DIR, TAG_NET_ATTEMPT, TAG_NONDET_PROBE, TAG_OPAQUE,
+        TAG_PATH, TAG_VANISHED, TAG_WRITE_CREATE, TAG_WRITE_MUTATION, TRACE_MAGIC,
+        TraceSetupErrorKind,
     };
 
     const TRACE_DATA_FOREIGN_ARCH: u32 = 0xFFFF;
@@ -118,9 +119,48 @@ mod imp {
         libc::SYS_symlinkat,
     ];
 
+    /// Other calls that report whether a path exists, as `(call, directory
+    /// argument, path argument)`. `None` is the working directory.
+    const EXISTENCE_SYSCALLS: &[(libc::c_long, Option<usize>, usize)] = &[
+        (libc::SYS_getxattr, None, 0),
+        (libc::SYS_lgetxattr, None, 0),
+        (libc::SYS_listxattr, None, 0),
+        (libc::SYS_llistxattr, None, 0),
+        (libc::SYS_setxattr, None, 0),
+        (libc::SYS_lsetxattr, None, 0),
+        (libc::SYS_removexattr, None, 0),
+        (libc::SYS_lremovexattr, None, 0),
+        (libc::SYS_statfs, None, 0),
+        (libc::SYS_truncate, None, 0),
+        (libc::SYS_inotify_add_watch, None, 1),
+        (libc::SYS_fchmodat, Some(0), 1),
+        (libc::SYS_fchownat, Some(0), 1),
+        (libc::SYS_utimensat, Some(0), 1),
+        (libc::SYS_name_to_handle_at, Some(0), 1),
+        // fchmodat2, setxattrat, getxattrat, listxattrat, removexattrat
+        (452, Some(0), 1),
+        (463, Some(0), 1),
+        (464, Some(0), 1),
+        (465, Some(0), 1),
+        (466, Some(0), 1),
+        #[cfg(target_arch = "x86_64")]
+        (libc::SYS_chmod, None, 0),
+        #[cfg(target_arch = "x86_64")]
+        (libc::SYS_chown, None, 0),
+        #[cfg(target_arch = "x86_64")]
+        (libc::SYS_lchown, None, 0),
+        #[cfg(target_arch = "x86_64")]
+        (libc::SYS_utime, None, 0),
+        #[cfg(target_arch = "x86_64")]
+        (libc::SYS_utimes, None, 0),
+        #[cfg(target_arch = "x86_64")]
+        (libc::SYS_futimesat, Some(0), 1),
+    ];
+
     #[cfg(target_arch = "x86_64")]
     const INTERCEPTED_SYSCALLS: &[u32] = &[
         libc::SYS_open as u32,
+        libc::SYS_creat as u32,
         libc::SYS_openat as u32,
         NR_OPENAT2,
         libc::SYS_stat as u32,
@@ -141,24 +181,12 @@ mod imp {
 
     #[cfg(target_arch = "x86_64")]
     const IMPURITY_INTERCEPTED_SYSCALLS: &[u32] = &[
-        libc::SYS_creat as u32,
         libc::SYS_unlink as u32,
         libc::SYS_unlinkat as u32,
         libc::SYS_mkdir as u32,
         libc::SYS_mkdirat as u32,
         libc::SYS_rmdir as u32,
-        libc::SYS_truncate as u32,
         libc::SYS_ftruncate as u32,
-        libc::SYS_utimensat as u32,
-        libc::SYS_chmod as u32,
-        libc::SYS_fchmodat as u32,
-        libc::SYS_chown as u32,
-        libc::SYS_fchownat as u32,
-        libc::SYS_lchown as u32,
-        libc::SYS_setxattr as u32,
-        libc::SYS_lsetxattr as u32,
-        libc::SYS_removexattr as u32,
-        libc::SYS_lremovexattr as u32,
         libc::SYS_mknod as u32,
         libc::SYS_mknodat as u32,
         libc::SYS_socket as u32,
@@ -187,15 +215,7 @@ mod imp {
     const IMPURITY_INTERCEPTED_SYSCALLS: &[u32] = &[
         libc::SYS_unlinkat as u32,
         libc::SYS_mkdirat as u32,
-        libc::SYS_truncate as u32,
         libc::SYS_ftruncate as u32,
-        libc::SYS_utimensat as u32,
-        libc::SYS_fchmodat as u32,
-        libc::SYS_fchownat as u32,
-        libc::SYS_setxattr as u32,
-        libc::SYS_lsetxattr as u32,
-        libc::SYS_removexattr as u32,
-        libc::SYS_lremovexattr as u32,
         libc::SYS_mknodat as u32,
         libc::SYS_socket as u32,
         libc::SYS_connect as u32,
@@ -221,6 +241,7 @@ mod imp {
             .chain([NR_IO_URING_SETUP, NR_IO_URING_ENTER])
             .chain(NAMING_SYSCALLS.iter().map(|nr| *nr as u32))
             .chain(OPAQUE_SYSCALLS.iter().map(|(nr, _)| *nr as u32))
+            .chain(EXISTENCE_SYSCALLS.iter().map(|(nr, _, _)| *nr as u32))
             .collect();
         let total_syscalls = traced.len();
         debug_assert!(total_syscalls <= usize::from(u8::MAX));
@@ -569,6 +590,7 @@ mod imp {
             RawTraceKind::NondetProbe => TAG_NONDET_PROBE,
             RawTraceKind::Vanished => TAG_VANISHED,
             RawTraceKind::Opaque => TAG_OPAQUE,
+            RawTraceKind::Content => TAG_CONTENT,
         }
     }
 
@@ -662,8 +684,14 @@ mod imp {
     struct TraceStream {
         file: File,
         bytes_written: usize,
-        /// Emitted frames, and the epoch in which each was last observed.
-        seen: HashMap<(u8, Vec<u8>), u32>,
+        /// Emitted frames.
+        seen: HashSet<(u8, Vec<u8>)>,
+        /// The epoch in which each path was last observed.
+        observed: HashMap<(u8, Vec<u8>), u32>,
+        /// Paths that were absent when named.
+        absent: HashSet<Vec<u8>>,
+        /// `(device, inode)` of earlier files this run emptied before reading.
+        emptied: HashSet<(u64, u64)>,
         /// Counts the renames and links that can change what a path resolves to.
         epoch: u32,
         known: HashMap<Vec<u8>, KnownStep>,
@@ -681,7 +709,10 @@ mod imp {
             Self {
                 file,
                 bytes_written: 0,
-                seen: HashMap::new(),
+                seen: HashSet::new(),
+                observed: HashMap::new(),
+                absent: HashSet::new(),
+                emptied: HashSet::new(),
                 epoch: 0,
                 known: HashMap::new(),
                 inputs: HashSet::new(),
@@ -725,8 +756,7 @@ mod imp {
             }
             let tag = kind_tag(kind);
             let key = (tag, abs_path);
-            if let Some(epoch) = self.seen.get_mut(&key) {
-                *epoch = self.epoch;
+            if self.seen.contains(&key) {
                 return;
             }
             if self.seen.len() >= MAX_TRACE_EVENTS_RAW {
@@ -745,33 +775,63 @@ mod imp {
                 return;
             }
             self.bytes_written += frame_len;
-            self.seen.insert(key, self.epoch);
+            self.seen.insert(key);
         }
 
         /// Record that the stopped thread `tid` is about to use `abs_path`. The
         /// call itself has not changed anything yet.
         fn observe(&mut self, tid: libc::pid_t, kind: RawTraceKind, abs_path: Vec<u8>) {
-            let tag = kind_tag(kind);
-            let key = (tag, abs_path);
-            if !self.active() || self.seen.get(&key) == Some(&self.epoch) {
+            let key = (kind_tag(kind), abs_path);
+            if !self.active() || self.observed.get(&key) == Some(&self.epoch) {
                 return;
             }
-            let abs_path = key.1;
-            self.emit(kind, abs_path.clone());
+            let abs_path = key.1.clone();
+            self.observed.insert(key, self.epoch);
             if !abs_path.starts_with(b"/") {
-                return;
+                return self.emit(kind, abs_path);
             }
-            match self.resolve(tid, &abs_path, true) {
-                Resolution::Path(now) => {
-                    // The names that led here may be gone after the run, so the
-                    // file they led to is an observation of its own.
-                    if now.ephemeral && now.path != abs_path && !is_kernel_path(&now.path) {
-                        self.emit(kind, now.path.clone());
-                    }
-                    self.note_input(&now);
+            let now = match self.resolve(tid, &abs_path, true) {
+                Resolution::Path(now) => now,
+                Resolution::NoFile => return self.emit(kind, abs_path),
+                Resolution::Denied => {
+                    self.emit(kind, abs_path);
+                    return self.emit(RawTraceKind::Opaque, b"proc_link".to_vec());
                 }
-                Resolution::NoFile => {}
-                Resolution::Denied => self.emit(RawTraceKind::Opaque, b"proc_link".to_vec()),
+            };
+            self.note_input(&now);
+            // The names that led here may be gone after the run, so the file
+            // they led to is an observation of its own.
+            let reached = (now.ephemeral && now.path != abs_path && !is_kernel_path(&now.path))
+                .then_some(now.path);
+            let (direct, kind) = match (kind, &now.meta) {
+                (RawTraceKind::Path | RawTraceKind::Content, None) => {
+                    self.absent.insert(abs_path);
+                    self.absent.extend(reached);
+                    return;
+                }
+                (RawTraceKind::Content, Some(meta))
+                    if !meta.is_file()
+                        || self.made_by_run(meta)
+                        || self.emptied.contains(&(meta.dev(), meta.ino())) =>
+                {
+                    (RawTraceKind::Path, RawTraceKind::Path)
+                }
+                // A link of this run says nothing about the state before it.
+                (RawTraceKind::Content, _) if now.ephemeral => (RawTraceKind::Path, kind),
+                _ => (kind, kind),
+            };
+            self.emit(direct, abs_path);
+            if let Some(path) = reached {
+                self.emit(kind, path);
+            }
+        }
+
+        /// What `path` holds from now on comes from this run.
+        fn note_emptied(&mut self, tid: libc::pid_t, path: &[u8]) {
+            if let Resolution::Path(now) = self.resolve(tid, path, true)
+                && let Some(meta) = now.meta
+            {
+                self.emptied.insert((meta.dev(), meta.ino()));
             }
         }
 
@@ -798,9 +858,16 @@ mod imp {
                 .is_ok_and(|born| born > self.started && born <= SystemTime::now())
         }
 
-        /// `rename` and `link` give the content of `source` another name, and
-        /// both report whether it exists.
-        fn observe_source(&mut self, tid: libc::pid_t, source: Vec<u8>, follow: bool, moved: bool) {
+        /// Record `source` as `kind` unless this run made it: for calls that
+        /// change a file, or its name, and report whether it exists.
+        fn observe_source(
+            &mut self,
+            tid: libc::pid_t,
+            kind: RawTraceKind,
+            source: Vec<u8>,
+            follow: bool,
+            moved: bool,
+        ) {
             if !self.active() {
                 return;
             }
@@ -820,7 +887,8 @@ mod imp {
                 None if source.starts_with(b"/proc/") => {}
                 _ => {
                     self.note_input(&now);
-                    self.emit(RawTraceKind::Path, now.path);
+                    let path = if now.ephemeral { now.path } else { source };
+                    self.emit(kind, path);
                 }
             }
         }
@@ -942,6 +1010,15 @@ mod imp {
                 if !self.active() || !self.executables.insert(now.path.clone()) {
                     return;
                 }
+                // The call fails, and `chmod` can change that without changing
+                // anything a patch records.
+                if now
+                    .meta
+                    .as_ref()
+                    .is_some_and(|meta| meta.is_file() && meta.mode() & 0o111 == 0)
+                {
+                    return self.emit(RawTraceKind::Opaque, b"exec_denied".to_vec());
+                }
                 let Some(next) = interpreter_of(Path::new(OsStr::from_bytes(&now.path))) else {
                     return;
                 };
@@ -952,13 +1029,20 @@ mod imp {
                         _ => return,
                     },
                 };
-                self.observe(tid, RawTraceKind::Path, next.clone());
+                self.observe(tid, RawTraceKind::Content, next.clone());
                 program = next;
             }
         }
 
-        /// Report every input that is gone now.
-        fn emit_vanished(&mut self) {
+        /// Report every input that is gone now, and which paths stayed absent.
+        fn emit_final_state(&mut self) {
+            for path in std::mem::take(&mut self.absent) {
+                let kind = match std::fs::metadata(OsStr::from_bytes(&path)) {
+                    Ok(_) => RawTraceKind::Path,
+                    Err(_) => RawTraceKind::Content,
+                };
+                self.emit(kind, path);
+            }
             let gone = |path: &Vec<u8>| std::fs::symlink_metadata(OsStr::from_bytes(path)).is_err();
             for link in std::mem::take(&mut self.input_links) {
                 if gone(&link) {
@@ -1016,7 +1100,7 @@ mod imp {
         }
 
         fn finish(mut self, root_status: Option<libc::c_int>) {
-            self.emit_vanished();
+            self.emit_final_state();
             if let Some((errno, reason)) = self.untraced_reason.take() {
                 self.write_footer_untraced(errno, &reason);
             } else if let Some(reason) = self.truncated_reason.take() {
@@ -1709,7 +1793,7 @@ mod imp {
                 // Also names an interpreter chosen by `binfmt_misc`.
                 match readlink_proc_path(&format!("/proc/{pid}/exe")) {
                     Ok(Some(exe)) if !exe.starts_with(b"/memfd:") => {
-                        stream.observe(pid, RawTraceKind::Path, exe);
+                        stream.observe(pid, RawTraceKind::Content, exe);
                     }
                     _ => {}
                 }
@@ -1958,8 +2042,13 @@ mod imp {
         AccessDenied(i32),
     }
 
+    /// The kernel appends the suffix to the name of a deleted file. A name may
+    /// also end that way by itself.
     pub(crate) fn strip_deleted_suffix(bytes: &[u8]) -> &[u8] {
-        bytes.strip_suffix(b" (deleted)").unwrap_or(bytes)
+        match bytes.strip_suffix(b" (deleted)") {
+            Some(name) if std::fs::symlink_metadata(OsStr::from_bytes(bytes)).is_err() => name,
+            _ => bytes,
+        }
     }
 
     fn readlink_proc_path(proc_path: &str) -> Result<Option<Vec<u8>>, ProcReadError> {
@@ -2044,6 +2133,13 @@ mod imp {
             && (flags & forbidden) == 0
     }
 
+    /// True when the action may see what the file held before the call. A write
+    /// without truncation keeps part of it.
+    pub(crate) fn takes_content(flags: u64) -> bool {
+        let exclusive = (libc::O_CREAT | libc::O_EXCL) as u64;
+        flags & (libc::O_TRUNC | libc::O_PATH) as u64 == 0 && flags & exclusive != exclusive
+    }
+
     pub(crate) fn is_write_mutation_open(flags: u64) -> bool {
         if (flags & (libc::O_PATH as u64)) != 0 {
             return false;
@@ -2063,6 +2159,9 @@ mod imp {
     ) {
         match resolve_at(tid, dirfd, path_addr, false) {
             Ok(Some(abs)) => {
+                if flags.is_some_and(|flags| flags & libc::O_TRUNC as u64 != 0) {
+                    stream.note_emptied(tid, &abs);
+                }
                 if sense_impurities {
                     if flags.is_some_and(is_write_mutation_open) {
                         stream.observe(tid, RawTraceKind::WriteMutation, abs);
@@ -2071,6 +2170,8 @@ mod imp {
                     }
                 } else if flags.is_some_and(is_write_only_create_trunc) {
                     stream.observe(tid, RawTraceKind::WriteCreate, abs);
+                } else if flags.is_none_or(takes_content) {
+                    stream.observe(tid, RawTraceKind::Content, abs);
                 } else {
                     stream.observe(tid, RawTraceKind::Path, abs);
                 }
@@ -2306,15 +2407,23 @@ mod imp {
         }
     }
 
-    fn record_interpreters(
+    fn record_exec(
         tid: libc::pid_t,
         dirfd: libc::c_int,
         path_addr: u64,
         allow_empty: bool,
         stream: &mut TraceStream,
     ) {
-        if let Ok(Some(abs)) = resolve_at(tid, dirfd, path_addr, allow_empty) {
-            stream.observe_interpreters(tid, abs);
+        match resolve_at(tid, dirfd, path_addr, allow_empty) {
+            Ok(Some(abs)) => {
+                stream.observe(tid, RawTraceKind::Content, abs.clone());
+                stream.observe_interpreters(tid, abs);
+            }
+            Ok(None) => {}
+            Err(ProcReadError::PathTooLong) => stream.mark_truncated("path_too_long"),
+            Err(ProcReadError::AccessDenied(err)) => {
+                stream.mark_untraced(err, "procfs_access_denied");
+            }
         }
     }
 
@@ -2323,11 +2432,20 @@ mod imp {
     fn observe_naming(tid: libc::pid_t, args: &SyscallArgs, stream: &mut TraceStream) {
         let cwd = libc::AT_FDCWD as u64;
         let a = &args.a;
+        let existence = EXISTENCE_SYSCALLS
+            .iter()
+            .find(|(nr, _, _)| *nr == args.nr as libc::c_long);
+        let kind = match existence {
+            // Truncating to a length keeps the content before it.
+            Some((libc::SYS_truncate, _, _)) if a[1] != 0 => RawTraceKind::Content,
+            Some(_) => RawTraceKind::Path,
+            None => RawTraceKind::Content,
+        };
         let mut source = |dir: u64, path: u64, flags: u64, moved: bool| {
             let empty = flags & libc::AT_EMPTY_PATH as u64 != 0;
             let follow = empty || flags & libc::AT_SYMLINK_FOLLOW as u64 != 0;
             match resolve_at(tid, dir as libc::c_int, path, empty) {
-                Ok(Some(abs)) => stream.observe_source(tid, abs, follow, moved),
+                Ok(Some(abs)) => stream.observe_source(tid, kind, abs, follow, moved),
                 Ok(None) => {}
                 Err(ProcReadError::PathTooLong) => stream.mark_truncated("path_too_long"),
                 Err(ProcReadError::AccessDenied(err)) => {
@@ -2335,6 +2453,10 @@ mod imp {
                 }
             }
         };
+        if let Some((_, dir, path)) = existence {
+            let follow = libc::AT_SYMLINK_FOLLOW as u64;
+            return source(dir.map_or(cwd, |dir| a[dir]), a[*path], follow, false);
+        }
         match args.nr as libc::c_long {
             #[cfg(target_arch = "x86_64")]
             libc::SYS_rename => source(cwd, a[0], 0, true),
@@ -2365,9 +2487,7 @@ mod imp {
         } else {
             args.nr == u64::from(NR_IO_URING_ENTER)
                 && args.a[1] != 0
-                && !stream
-                    .seen
-                    .contains_key(&(TAG_OPAQUE, b"io_uring".to_vec()))
+                && !stream.seen.contains(&(TAG_OPAQUE, b"io_uring".to_vec()))
                 && submits_path_ops(tid)
         };
         if opaque {
@@ -2454,6 +2574,17 @@ mod imp {
                     stream,
                 );
             }
+            libc::SYS_creat => {
+                let flags = libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC;
+                record_open(
+                    tid,
+                    libc::AT_FDCWD,
+                    args.a[0],
+                    Some(flags as u64),
+                    sense_impurities,
+                    stream,
+                );
+            }
             libc::SYS_openat => {
                 record_open(
                     tid,
@@ -2483,8 +2614,7 @@ mod imp {
                 record_path(tid, libc::AT_FDCWD, args.a[0], false, stream);
             }
             libc::SYS_execve => {
-                record_path(tid, libc::AT_FDCWD, args.a[0], false, stream);
-                record_interpreters(tid, libc::AT_FDCWD, args.a[0], false, stream);
+                record_exec(tid, libc::AT_FDCWD, args.a[0], false, stream);
             }
             libc::SYS_newfstatat => {
                 let empty = (args.a[3] as libc::c_int & libc::AT_EMPTY_PATH) != 0;
@@ -2502,14 +2632,12 @@ mod imp {
             }
             libc::SYS_execveat => {
                 let empty = (args.a[4] as libc::c_int & libc::AT_EMPTY_PATH) != 0;
-                record_path(tid, args.a[0] as libc::c_int, args.a[1], empty, stream);
-                record_interpreters(tid, args.a[0] as libc::c_int, args.a[1], empty, stream);
+                record_exec(tid, args.a[0] as libc::c_int, args.a[1], empty, stream);
             }
             libc::SYS_getdents | libc::SYS_getdents64 => {
                 record_fd(tid, args.a[0] as libc::c_int, RawTraceKind::Dir, stream);
             }
-            libc::SYS_creat
-            | libc::SYS_unlink
+            libc::SYS_unlink
             | libc::SYS_mkdir
             | libc::SYS_rmdir
             | libc::SYS_chmod
@@ -2560,8 +2688,7 @@ mod imp {
                 record_path(tid, libc::AT_FDCWD, args.a[0], false, stream);
             }
             libc::SYS_execve => {
-                record_path(tid, libc::AT_FDCWD, args.a[0], false, stream);
-                record_interpreters(tid, libc::AT_FDCWD, args.a[0], false, stream);
+                record_exec(tid, libc::AT_FDCWD, args.a[0], false, stream);
             }
             libc::SYS_newfstatat => {
                 let empty = (args.a[3] as libc::c_int & libc::AT_EMPTY_PATH) != 0;
@@ -2579,8 +2706,7 @@ mod imp {
             }
             libc::SYS_execveat => {
                 let empty = (args.a[4] as libc::c_int & libc::AT_EMPTY_PATH) != 0;
-                record_path(tid, args.a[0] as libc::c_int, args.a[1], empty, stream);
-                record_interpreters(tid, args.a[0] as libc::c_int, args.a[1], empty, stream);
+                record_exec(tid, args.a[0] as libc::c_int, args.a[1], empty, stream);
             }
             libc::SYS_getdents64 => {
                 record_fd(tid, args.a[0] as libc::c_int, RawTraceKind::Dir, stream);
@@ -2636,6 +2762,7 @@ mod imp {
                     .into_iter()
                     .chain(NAMING_SYSCALLS.iter().map(|nr| *nr as u32))
                     .chain(OPAQUE_SYSCALLS.iter().map(|(nr, _)| *nr as u32))
+                    .chain(EXISTENCE_SYSCALLS.iter().map(|(nr, _, _)| *nr as u32))
                 {
                     assert_eq!(insns.iter().filter(|i| i.k == nr).count(), 1, "{nr}");
                 }
@@ -2695,6 +2822,28 @@ mod imp {
         fn deleted_suffix_stripped_cleanly() {
             assert_eq!(strip_deleted_suffix(b"/work/dir (deleted)"), b"/work/dir");
             assert_eq!(strip_deleted_suffix(b"/work/dir"), b"/work/dir");
+            let named = xqua_test_support::scratch("named").join("x (deleted)");
+            std::fs::create_dir_all(&named).expect("dir");
+            let named = named.as_os_str().as_bytes();
+            assert_eq!(strip_deleted_suffix(named), named);
+        }
+
+        #[test]
+        fn only_opens_that_keep_content_take_it_in() {
+            for flags in [
+                libc::O_RDONLY,
+                libc::O_RDWR | libc::O_CREAT,
+                libc::O_WRONLY | libc::O_APPEND,
+            ] {
+                assert!(takes_content(flags as u64), "{flags:#x}");
+            }
+            for flags in [
+                libc::O_WRONLY | libc::O_TRUNC,
+                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
+                libc::O_PATH,
+            ] {
+                assert!(!takes_content(flags as u64), "{flags:#x}");
+            }
         }
 
         #[test]

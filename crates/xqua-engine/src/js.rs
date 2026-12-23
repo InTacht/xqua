@@ -311,6 +311,7 @@ impl JsPrepared {
             scratch_dir: &self.scratch_dir,
             home_root: &self.home_root,
             exclude_under_root: &exclude,
+            record_output_reads: false,
             allowed_external_ro: &self.read_patch.allowed_external_ro,
             allowed_rw_dirs: &allowed_rw,
             exempt_home_root: !self.read_patch.sense_impurities,

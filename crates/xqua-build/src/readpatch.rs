@@ -46,9 +46,11 @@ pub const CROSS_DEV_MARGIN_NS: i128 = 2_000_000_000;
 
 const SYSTEM_TREES: &[&str] = &[
     "/usr", "/lib", "/lib64", "/lib32", "/bin", "/sbin", "/etc", "/proc", "/sys", "/dev", "/run",
-    "/var/run",
+    "/var/run", "/selinux",
 ];
 const KERNEL_PSEUDO_FS: &[&str] = &["/proc", "/sys", "/dev"];
+/// Files of the user below a system tree.
+const USER_RUNTIME_DIRS: &str = "/run/user/";
 /// Ordinary files below a kernel file system: read by name, never recorded.
 const SHARED_MEMORY: &str = "/dev/shm/";
 const NONDET_HOST_PROBES: &[&str] = &[
@@ -78,6 +80,10 @@ pub struct ReadPatch {
     /// Up to `MAX_OUTSIDE_ROOT_SAMPLES` deterministic sample paths/reasons that triggered `outside_root`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outside_root_samples: Vec<String>,
+    /// True when content that a declared output held before the run is an entry
+    /// too. Captures from older binaries dropped it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub output_reads: bool,
     /// True when any observed file, directory, or symlink fell inside the
     /// pre-spawn racy modification window.
     #[serde(default)]
@@ -258,6 +264,9 @@ pub struct NormalizeConfig<'a> {
     pub home_root: &'a Path,
     /// Declared output paths (relative to `root` or absolute) excluded as self-produced.
     pub exclude_under_root: &'a [PathBuf],
+    /// Record files below `exclude_under_root` whose content from before the
+    /// run was read. Other observations there stay excluded.
+    pub record_output_reads: bool,
     /// External prefixes whose content the action key already covers. Reads
     /// below them are neither recorded nor flagged as `outside_root`.
     pub allowed_external_ro: &'a [PathBuf],
@@ -465,6 +474,10 @@ pub fn materialize_read_patch_tracked(
     let (vanished, events): (Vec<_>, Vec<_>) = events
         .into_iter()
         .partition(|event| event.kind == RawTraceKind::Vanished);
+    let excluded = |kind| match kind {
+        RawTraceKind::Content if cfg.record_output_reads => &[][..],
+        _ => &exclude_prefixes[..],
+    };
     for event in events {
         match process_raw_event(
             &event,
@@ -472,7 +485,7 @@ pub fn materialize_read_patch_tracked(
             &lexical_root,
             &scratch_prefixes,
             &home_prefixes,
-            &exclude_prefixes,
+            excluded(event.kind),
             &allowed_ro_prefixes,
             &tracked_prefixes,
             &allowed_rw_prefixes,
@@ -520,7 +533,7 @@ pub fn materialize_read_patch_tracked(
             &lexical_root,
             &scratch_prefixes,
             &home_prefixes,
-            &exclude_prefixes,
+            excluded(RawTraceKind::Content),
             &allowed_ro_prefixes,
             &tracked_prefixes,
             &allowed_rw_prefixes,
@@ -742,6 +755,7 @@ pub fn materialize_read_patch_tracked(
             entries,
             outside_root,
             outside_root_samples,
+            output_reads: cfg.record_output_reads,
             racy,
             unexpected_writes,
             unexpected_write_samples,
@@ -912,6 +926,7 @@ fn process_raw_event(
             )));
         }
         RawTraceKind::Path
+        | RawTraceKind::Content
         | RawTraceKind::Dir
         | RawTraceKind::WriteCreate
         | RawTraceKind::Vanished => {}
@@ -1107,7 +1122,9 @@ fn process_raw_event(
         }
         let entry = observed_paths.entry(rel_str).or_default();
         match event.kind {
-            RawTraceKind::Path | RawTraceKind::WriteCreate => entry.path = true,
+            RawTraceKind::Path | RawTraceKind::Content | RawTraceKind::WriteCreate => {
+                entry.path = true;
+            }
             RawTraceKind::Dir => entry.dir = true,
             RawTraceKind::WriteMutation
             | RawTraceKind::NetAttempt
@@ -1669,6 +1686,7 @@ pub fn capture_confined_manifest(
             entries: entries.into_iter().collect(),
             outside_root,
             outside_root_samples,
+            output_reads: false,
             racy,
             unexpected_writes: false,
             unexpected_write_samples: Vec::new(),
@@ -1904,6 +1922,7 @@ pub(crate) fn is_immutable_system_tree(path: &Path) -> bool {
         .iter()
         .any(|tree| path_is_inside(path, Path::new(tree)))
         && !is_shared_memory_file(path)
+        && !is_strict_ancestor(Path::new(USER_RUNTIME_DIRS), path)
 }
 
 fn is_shared_memory_file(path: &Path) -> bool {
@@ -2064,6 +2083,7 @@ mod tests {
             scratch_dir: scratch,
             home_root: home,
             exclude_under_root: excludes,
+            record_output_reads: false,
             allowed_external_ro: allowed,
             allowed_rw_dirs: &[],
             exempt_home_root: true,
@@ -2822,6 +2842,7 @@ mod tests {
             }],
             outside_root: false,
             outside_root_samples: Vec::new(),
+            output_reads: false,
             racy: false,
             unexpected_writes: false,
             unexpected_write_samples: Vec::new(),
@@ -3028,6 +3049,7 @@ mod tests {
             scratch_dir: &scratch,
             home_root: &home,
             exclude_under_root: &excludes,
+            record_output_reads: false,
             allowed_external_ro: &allowed_ro,
             allowed_rw_dirs: &rw_dirs,
             exempt_home_root: false,

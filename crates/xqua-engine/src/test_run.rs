@@ -1585,6 +1585,7 @@ fn evaluate_executed_capture(
             scratch_dir,
             home_root: home.root(),
             exclude_under_root: &exclude,
+            record_output_reads: false,
             allowed_external_ro: &exempt,
             allowed_rw_dirs: &allowed_rw,
             exempt_home_root: false,

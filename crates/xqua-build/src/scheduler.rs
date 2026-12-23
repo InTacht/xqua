@@ -351,6 +351,9 @@ struct ExternalReads {
     /// Can change without changing the action key: every read is recorded and
     /// revalidated before a replay.
     tracked: Vec<PathBuf>,
+    /// The action has declared outputs in the caller's tree, which may hold
+    /// files the action did not make.
+    outputs: bool,
 }
 
 impl ExternalReads {
@@ -391,6 +394,7 @@ impl ExternalReads {
             return Self {
                 exempt,
                 tracked: Vec::new(),
+                outputs: false,
             };
         }
 
@@ -419,13 +423,18 @@ impl ExternalReads {
         tracked.retain(|path| {
             !is_immutable_system_tree(path) && !exempt.iter().any(|root| path.starts_with(root))
         });
-        Self { exempt, tracked }
+        Self {
+            exempt,
+            tracked,
+            outputs: !spec.outputs.is_empty(),
+        }
     }
 
-    /// False for a capture from a binary that dropped reads under `tracked`.
-    /// Actions without such roots keep replaying their old records.
+    /// False for a capture from a binary that dropped reads under `tracked` or
+    /// in declared outputs. Actions with neither keep replaying old records.
     fn recorded_by(&self, patch: &ReadPatch) -> bool {
-        self.tracked.is_empty() || patch.v >= READ_PATCH_TRACKED_VERSION
+        (self.tracked.is_empty() || patch.v >= READ_PATCH_TRACKED_VERSION)
+            && (!self.outputs || patch.output_reads)
     }
 }
 
@@ -838,6 +847,7 @@ impl<'a> Scheduler<'a> {
                         scratch_dir: &canonical_scratch,
                         home_root: home.root(),
                         exclude_under_root: &exclude_under_root,
+                        record_output_reads: external.outputs,
                         allowed_external_ro: &external.exempt,
                         allowed_rw_dirs: &[],
                         exempt_home_root: true,
@@ -1970,15 +1980,16 @@ fn parse_and_validate_tree_blobs(manifest: &[u8]) -> Result<Vec<BlobKey>> {
     Ok(blobs)
 }
 
-/// True when another home can replay `record` where a version 1 one is refused.
-fn replays_with_tracked_reads(cas: &Cas<'_>, record: &ResultRecord) -> Result<bool> {
+/// True when another home can replay `record` where an older one is refused.
+fn replaces_refused(cas: &Cas<'_>, record: &ResultRecord) -> Result<bool> {
     if record.read_patch_blob.is_empty() {
         return Ok(false);
     }
     let blob = cas.get_blob(&BlobKey::parse(record.read_patch_blob.clone())?)?;
     let patch: ReadPatch = serde_json::from_slice(&blob)
         .map_err(|e| Error::invariant("result.corrupt", format!("read patch JSON: {e}")))?;
-    Ok(patch.v >= READ_PATCH_TRACKED_VERSION && !patch.racy && !patch.outside_root)
+    let complete = patch.v >= READ_PATCH_TRACKED_VERSION || patch.output_reads;
+    Ok(complete && !patch.racy && !patch.outside_root)
 }
 
 fn try_remote_push(
@@ -2058,7 +2069,7 @@ fn try_remote_push(
         let payload = canonical_json(record)?;
         remote.put_record(&record.key, &payload)?;
         bytes_up = bytes_up.saturating_add(payload.len() as u64);
-    } else if refused && replays_with_tracked_reads(cas, record)? {
+    } else if refused && replaces_refused(cas, record)? {
         let payload = canonical_json(record)?;
         if remote.replace_record(&record.key, &payload)? {
             bytes_up = bytes_up.saturating_add(payload.len() as u64);
@@ -2244,6 +2255,7 @@ mod tests {
     const NO_EXTERNAL: ExternalReads = ExternalReads {
         exempt: Vec::new(),
         tracked: Vec::new(),
+        outputs: false,
     };
     use crate::action::ToolId;
 
@@ -2655,6 +2667,7 @@ mod tests {
             entries: Vec::new(),
             outside_root: false,
             outside_root_samples: Vec::new(),
+            output_reads: false,
             racy: false,
             unexpected_writes: false,
             unexpected_write_samples: Vec::new(),
@@ -2920,6 +2933,7 @@ mod tests {
             entries: Vec::new(),
             outside_root: false,
             outside_root_samples: Vec::new(),
+            output_reads: false,
             racy,
             unexpected_writes: false,
             unexpected_write_samples: Vec::new(),

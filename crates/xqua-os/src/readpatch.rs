@@ -13,9 +13,9 @@ use std::{
 /// Maximum path byte length accepted in one `XQT1` trace frame.
 pub const MAX_TRACE_PATH_BYTES: usize = 4_096;
 /// Maximum unique `(kind, abs_path)` raw events accepted per trace.
-pub const MAX_TRACE_EVENTS_RAW: usize = 65_536;
+pub const MAX_TRACE_EVENTS_RAW: usize = 131_072;
 /// Maximum total bytes accepted on the `XQT1` trace pipe per run.
-pub const MAX_TRACE_PIPE_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_TRACE_PIPE_BYTES: usize = 32 * 1024 * 1024;
 
 pub(crate) const TRACE_MAGIC: &[u8; 4] = b"XQT1";
 pub(crate) const TAG_PATH: u8 = 0x01;
@@ -26,6 +26,7 @@ pub(crate) const TAG_NET_ATTEMPT: u8 = 0x05;
 pub(crate) const TAG_NONDET_PROBE: u8 = 0x06;
 pub(crate) const TAG_VANISHED: u8 = 0x07;
 pub(crate) const TAG_OPAQUE: u8 = 0x08;
+pub(crate) const TAG_CONTENT: u8 = 0x09;
 pub(crate) const FOOTER_OK: u8 = 0x80;
 pub(crate) const FOOTER_TRUNCATED: u8 = 0x81;
 pub(crate) const FOOTER_UNTRACED: u8 = 0x82;
@@ -175,6 +176,10 @@ pub enum RawTraceKind {
     /// A call that lets content reach the action unseen (`"mount"`,
     /// `"io_uring"`), so the run is never replayed.
     Opaque,
+    /// A [`Path`](Self::Path) whose content from before the run the action took
+    /// in: opened without truncation, executed, renamed, or linked. Also a path
+    /// that was absent when named and at the end.
+    Content,
 }
 
 /// One deduplicated raw filesystem event from the syscall tracer.
@@ -431,7 +436,7 @@ pub(crate) fn decode_trace_reader<R: Read>(mut reader: R) -> TraceOutcome {
         let tag = tag_buf[0];
         match tag {
             TAG_PATH | TAG_DIR | TAG_WRITE_CREATE | TAG_WRITE_MUTATION | TAG_NET_ATTEMPT
-            | TAG_NONDET_PROBE | TAG_VANISHED | TAG_OPAQUE => {
+            | TAG_NONDET_PROBE | TAG_VANISHED | TAG_OPAQUE | TAG_CONTENT => {
                 let len = match read_u32_le(&mut reader, &mut total_bytes) {
                     Ok(len) => len as usize,
                     Err(_) => {
@@ -473,6 +478,7 @@ pub(crate) fn decode_trace_reader<R: Read>(mut reader: R) -> TraceOutcome {
                             TAG_NET_ATTEMPT => RawTraceKind::NetAttempt,
                             TAG_VANISHED => RawTraceKind::Vanished,
                             TAG_OPAQUE => RawTraceKind::Opaque,
+                            TAG_CONTENT => RawTraceKind::Content,
                             _ => RawTraceKind::NondetProbe,
                         };
                         events.push(RawTraceEvent { kind, abs_path });
@@ -629,6 +635,7 @@ mod tests {
         push_event(&mut stream, TAG_NONDET_PROBE, b"io_uring");
         push_event(&mut stream, TAG_VANISHED, b"/work/gone.txt");
         push_event(&mut stream, TAG_OPAQUE, b"mount");
+        push_event(&mut stream, TAG_CONTENT, b"/work/out/old.txt");
         stream.push(FOOTER_OK);
         assert_eq!(
             decode_trace_reader(Cursor::new(stream)),
@@ -666,6 +673,10 @@ mod tests {
                     RawTraceEvent {
                         kind: RawTraceKind::Opaque,
                         abs_path: b"mount".to_vec(),
+                    },
+                    RawTraceEvent {
+                        kind: RawTraceKind::Content,
+                        abs_path: b"/work/out/old.txt".to_vec(),
                     },
                 ],
             }
