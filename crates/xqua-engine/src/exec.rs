@@ -539,17 +539,24 @@ struct RunProduced {
     directives_blob: String,
     out_dir: String,
     bs_key: String,
+    /// `Coordinator::upstream` of the run.
+    upstream: String,
 }
 
 impl RunProduced {
     /// What a dependent keys of this run. An `OUT_DIR` digest does not cover
     /// what is behind a link to a directory, so such a run adds its own key:
     /// as in cargo, dependents then rebuild whenever an input of the script
-    /// changed.
+    /// changed. The script may also pass on a path to an output it read, so
+    /// `upstream` is always part of it.
     fn digest(&self) -> String {
         let mut fields = vec![self.directives_blob.as_bytes(), self.out_dir.as_bytes()];
         if linked_out_dir(&self.out_dir) {
             fields.push(self.bs_key.as_bytes());
+        }
+        if !self.upstream.is_empty() {
+            fields.push(b"upstream");
+            fields.push(self.upstream.as_bytes());
         }
         keys::key(SCRIPT_OUT, &fields)
     }
@@ -740,6 +747,9 @@ struct Coordinator<'r> {
     states: Vec<State>,
     produced: Vec<Option<Produced>>,
     runs: Vec<Option<RunProduced>>,
+    /// Per run: the digest of the dependency outputs its script can read,
+    /// empty without any.
+    upstream: Vec<String>,
     directives: Vec<Option<Directives>>,
     pre: Vec<String>,
     pre_parts: Vec<PreParts>,
@@ -993,6 +1003,7 @@ impl PreparedEngine {
             states: vec![State::Waiting; n],
             produced: vec![None; n],
             runs: vec![None; n],
+            upstream: vec![String::new(); n],
             directives: vec![None; n],
             pre: vec![String::new(); n],
             pre_parts: vec![PreParts::default(); n],
@@ -3635,6 +3646,7 @@ impl Coordinator<'_> {
             directives_blob: entry.directives.blob.clone(),
             out_dir: entry.out_dir.clone(),
             bs_key: key.clone(),
+            upstream: self.upstream[unit].clone(),
         });
         self.store.touch_used(Kind::Run, &entry.bs_pre, &key);
         self.key[unit] = key.clone();
@@ -3895,19 +3907,32 @@ impl Coordinator<'_> {
                 &checkout_out,
                 self.plan.jobs,
             );
-            // `DEP_*` values may name files below a dependency's `OUT_DIR`, so
-            // the script reruns when that output changed. The name cannot be a
+            // The script can read below the `OUT_DIR` of a dependency that
+            // gave it `DEP_*` values and of every crate linked into it, so it
+            // reruns when such an output changed. The name cannot be a
             // variable's.
-            let dep_outputs: BTreeMap<String, String> = u
+            let links = u
                 .deps
                 .iter()
-                .filter(|dep| graph.units[dep.unit].key.pkg != u.key.pkg)
-                .filter_map(|dep| {
-                    let out = self.runs[dep.unit].as_ref()?;
-                    let name = format!("DEP={}", graph.units[dep.unit].metadata);
+                .map(|dep| dep.unit)
+                .filter(|&dep| graph.units[dep].key.pkg != u.key.pkg);
+            let linked = self
+                .closure(compile)
+                .into_iter()
+                .filter_map(|dep| graph.own_run(dep));
+            let dep_outputs: BTreeMap<String, String> = links
+                .chain(linked)
+                .filter_map(|run| {
+                    let out = self.runs[run].as_ref()?;
+                    let name = format!("DEP={}", graph.units[run].metadata);
                     Some((name, out.digest()))
                 })
                 .collect();
+            self.upstream[unit] = if dep_outputs.is_empty() {
+                String::new()
+            } else {
+                keys::key(SCRIPT_OUT, &[&keys::canon(&dep_outputs)])
+            };
             let keyed_norm = |env: &rustc_args::ScriptEnv, tokens: &Tokens| {
                 let mut norm = env.keyed_norm(tokens);
                 norm.extend(dep_outputs.clone());
@@ -4906,6 +4931,7 @@ impl Coordinator<'_> {
                 directives_blob: slot.outputs.get("directives").cloned().unwrap_or_default(),
                 out_dir: slot.outputs.get("out_dir").cloned().unwrap_or_default(),
                 bs_key: slot.key.clone(),
+                upstream: self.upstream[unit].clone(),
             });
         } else {
             self.produced[unit] = Some(Produced {
@@ -5535,6 +5561,7 @@ impl Coordinator<'_> {
                 directives_blob,
                 out_dir: out_tree,
                 bs_key: key.clone(),
+                upstream: self.upstream[unit].clone(),
             });
             self.key[unit] = key;
         } else {

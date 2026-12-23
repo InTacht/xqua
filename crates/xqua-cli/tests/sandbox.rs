@@ -781,12 +781,20 @@ fn test_link_to_the_package_in_out_dir_stays_fresh() {
 }
 
 /// A dependency links `prebuilt/` into its `OUT_DIR` and declares it. Every way
-/// a dependent can read through that link has to notice a change. Read patches
-/// are off, as on systems without a tracer, so only the keys can notice it.
+/// a dependent can read through that link, or a regular file beside it, has to
+/// notice a change. Both read patch modes run: a patch leaves out the engine
+/// directories, so the keys have to notice a regular file in either mode.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn test_change_behind_a_link_in_out_dir_reaches_dependents() {
-    let dir = unique("out-dir-dependents");
+    for read_patch in ["off", "auto"] {
+        check_out_dir_dependents(read_patch);
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn check_out_dir_dependents(read_patch: &str) {
+    let dir = unique(&format!("out-dir-dependents-{read_patch}"));
     let _ = fs::remove_dir_all(&dir);
     let (home, ws) = script_package(&dir, "fn main() {}\n");
     fs::remove_dir_all(ws.join("src")).expect("src");
@@ -805,15 +813,17 @@ fn main() {{
     let files = [
         (
             "Cargo.toml",
-            "[workspace]\nmembers = [\"foo-sys\", \"mid-sys\", \"direct\", \"app\"]\nresolver = \"2\"\n"
+            "[workspace]\nmembers = [\"foo-sys\", \"mid-sys\", \"direct\", \"helper\", \"relay\", \"app\"]\nresolver = \"2\"\n"
                 .to_string(),
         ),
         (
             "Cargo.lock",
-            "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\n \"direct\",\n \"foo-sys\",\n \"mid-sys\",\n]\n\n\
+            "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\n \"direct\",\n \"foo-sys\",\n \"mid-sys\",\n \"relay\",\n]\n\n\
              [[package]]\nname = \"direct\"\nversion = \"0.1.0\"\n\n\
              [[package]]\nname = \"foo-sys\"\nversion = \"0.1.0\"\n\n\
-             [[package]]\nname = \"mid-sys\"\nversion = \"0.1.0\"\ndependencies = [\n \"foo-sys\",\n]\n"
+             [[package]]\nname = \"helper\"\nversion = \"0.1.0\"\n\n\
+             [[package]]\nname = \"mid-sys\"\nversion = \"0.1.0\"\ndependencies = [\n \"foo-sys\",\n]\n\n\
+             [[package]]\nname = \"relay\"\nversion = \"0.1.0\"\ndependencies = [\n \"helper\",\n]\n"
                 .to_string(),
         ),
         (
@@ -880,10 +890,54 @@ fn main() {{
             "extern \"C\" { fn bar() -> i32; }\npub fn native() -> i32 { unsafe { bar() } }\n"
                 .to_string(),
         ),
+        // A build-dependency that hands out its `OUT_DIR` as a path.
+        (
+            "helper/Cargo.toml",
+            "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2021\"\n".to_string(),
+        ),
+        (
+            "helper/build.rs",
+            link_and(
+                r#"println!("cargo:rerun-if-changed=prebuilt");
+    let _ = fs::remove_file(format!("{out}/libs"));
+    symlink(format!("{dir}/prebuilt"), format!("{out}/libs")).unwrap();
+    for name in ["file", "passed"] {
+        fs::copy(format!("{dir}/prebuilt/{name}"), format!("{out}/{name}")).unwrap();
+    }"#,
+            ),
+        ),
+        (
+            "helper/src/lib.rs",
+            "pub fn dir() -> &'static str { env!(\"OUT_DIR\") }\n".to_string(),
+        ),
+        // Passes that path on without an output of its own.
+        (
+            "relay/Cargo.toml",
+            "[package]\nname = \"relay\"\nversion = \"0.1.0\"\nedition = \"2021\"\nlinks = \"relay\"\n\
+             [build-dependencies]\nhelper = { path = \"../helper\" }\n"
+                .to_string(),
+        ),
+        (
+            "relay/build.rs",
+            r#"fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:out={}", helper::dir());
+    for (name, file) in [("BEHIND", "libs/behind"), ("FILE", "file")] {
+        let value = std::fs::read_to_string(format!("{}/{file}", helper::dir())).unwrap();
+        println!("cargo:rustc-env={name}={value}");
+    }
+}
+"#
+            .to_string(),
+        ),
+        (
+            "relay/src/lib.rs",
+            "pub const READ: [&str; 2] = [env!(\"BEHIND\"), env!(\"FILE\")];\n".to_string(),
+        ),
         (
             "app/Cargo.toml",
             "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\n\
-             foo-sys = { path = \"../foo-sys\" }\nmid-sys = { path = \"../mid-sys\" }\ndirect = { path = \"../direct\" }\n"
+             foo-sys = { path = \"../foo-sys\" }\nmid-sys = { path = \"../mid-sys\" }\ndirect = { path = \"../direct\" }\nrelay = { path = \"../relay\" }\n"
                 .to_string(),
         ),
         (
@@ -892,10 +946,13 @@ fn main() {{
     println!("cargo:rerun-if-changed=build.rs");
     let foo = std::env::var("DEP_FOO_OUT").unwrap();
     let mid = std::env::var("DEP_MID_OUT").unwrap();
+    let helper = std::env::var("DEP_RELAY_OUT").unwrap();
     for (name, path) in [
         ("LINKED", format!("{foo}/libs/linked")),
         ("COPIED", format!("{foo}/copied")),
         ("NESTED", format!("{mid}/foo/libs/nested")),
+        ("PASSED", format!("{helper}/passed")),
+        ("ONWARD", format!("{helper}/libs/onward")),
     ] {
         let value = std::fs::read_to_string(path).unwrap();
         println!("cargo:rustc-env={name}={value}");
@@ -910,10 +967,12 @@ fn main() {{
             r#"extern "C" { fn arg() -> i32; }
 fn main() {
     let arg = unsafe { arg() };
+    let [behind, file] = relay::READ;
     print!(
-        "lib={} arg={arg} include={} linked={} copied={} nested={} direct={}",
+        "lib={} arg={arg} include={} linked={} copied={} nested={} direct={} \
+         behind={behind} file={file} passed={} onward={}",
         foo_sys::native(), foo_sys::INCLUDED, env!("LINKED"), env!("COPIED"), env!("NESTED"),
-        direct::native(),
+        direct::native(), env!("PASSED"), env!("ONWARD"),
     );
 }
 "#
@@ -929,12 +988,12 @@ fn main() {
         let status = Command::new(program).args(args).current_dir(cwd).status();
         assert!(status.expect(program).success(), "{program} {args:?}");
     };
-    // One input: a file of `foo-sys`, or `libbar.a` of `direct`.
+    // One input: a file of `foo-sys` or `helper`, or `libbar.a` of `direct`.
     let write = |name: &str, value: u32| {
-        let package = if name == "direct" {
-            "direct"
-        } else {
-            "foo-sys"
+        let package = match name {
+            "direct" => "direct",
+            "behind" | "file" | "passed" | "onward" => "helper",
+            _ => "foo-sys",
         };
         let sub = if name == "arg" { "objects" } else { "prebuilt" };
         let dir = ws.join(package).join(sub);
@@ -964,10 +1023,11 @@ fn main() {
     };
     let build = || {
         std::thread::sleep(std::time::Duration::from_millis(1200));
-        xqua(&home, &ws, &["build", "--read-patch", "off", "--json"])
+        xqua(&home, &ws, &["build", "--read-patch", read_patch, "--json"])
     };
     let mut want = [
-        "lib", "arg", "include", "linked", "copied", "nested", "direct",
+        "lib", "arg", "include", "linked", "copied", "nested", "direct", "behind", "file",
+        "passed", "onward",
     ]
     .map(|name| (name, 1));
     let check = |want: &[(&str, u32)], what: &str| {
@@ -996,7 +1056,10 @@ fn main() {
             stale.push(*name);
         }
     }
-    assert!(stale.is_empty(), "stale after a change: {stale:?}");
+    assert!(
+        stale.is_empty(),
+        "stale after a change (read patch {read_patch}): {stale:?}"
+    );
     // Units restored from the shared store are keyed the same way.
     want[1].1 = 1;
     write("arg", 1);
