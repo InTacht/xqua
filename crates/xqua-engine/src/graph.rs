@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use xqua_cas::hash::{hash, hex_trunc};
 use xqua_eco_rust::{
-    build_manifest::{BuildDepKind, BuildManifest, BuildScript, Profiles},
+    build_manifest::{BuildDepKind, BuildManifest, BuildScript, Profiles, TestTarget},
     cfg::Cfg,
 };
 use xqua_os::{Error, Result};
@@ -395,7 +395,9 @@ impl UnitGraph {
             Target::Run => "build-script run".to_string(),
             Target::LibTest => "lib test".to_string(),
             Target::BinTest(index) => format!("bin {} test", pkg.bins[index].name),
-            Target::Test(index) => format!("test {}", pkg.tests[index].name),
+            Target::Test(index) => {
+                format!("{} {}", pkg.tests[index].kind(), pkg.tests[index].name)
+            }
         };
         format!("{} {} ({target})", pkg.name, pkg.version)
     }
@@ -414,6 +416,13 @@ impl UnitGraph {
             Target::Test(index) => pkg.tests[index].name.replace('-', "_"),
             Target::BuildScript | Target::Run => "build_script_build".to_string(),
         }
+    }
+
+    /// True for an integration test, not for an example that runs as a test.
+    pub(crate) fn is_integration_test(&self, unit: usize) -> bool {
+        let key = &self.units[unit].key;
+        matches!(key.target, Target::Test(index)
+            if !self.packages[key.pkg].manifest.tests[index].example)
     }
 
     /// True for a proc-macro lib or a build-script compile or run.
@@ -566,6 +575,11 @@ struct Builder<'a> {
     index: HashMap<(UnitKey, bool), usize>,
     test_bin_deps: BTreeSet<usize>,
     clippy_scripts: Vec<usize>,
+    /// Units added now belong to a test target. cargo ignores the profile's
+    /// `panic` for test targets and their dependencies, except for the bins of
+    /// an integration test. With `panic = "abort"`, a dependency of both a test
+    /// and a normal target is two units.
+    unwind: bool,
 }
 
 pub(crate) fn dep_extern_name(pkgs: &[Package], pkg: usize, dep: usize, target: usize) -> String {
@@ -610,13 +624,14 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
         }
     }
     for name in &inputs.args.test {
-        let found =
-            inputs.selected.iter().any(|&pkg| {
-                let active = &active_map[&pkg];
-                packages[pkg].manifest.tests.iter().any(|t| {
-                    t.name == *name && t.required_features.iter().all(|f| active.contains(f))
-                })
-            });
+        let found = inputs.selected.iter().any(|&pkg| {
+            let active = &active_map[&pkg];
+            packages[pkg].manifest.tests.iter().any(|t| {
+                !t.example
+                    && t.name == *name
+                    && t.required_features.iter().all(|f| active.contains(f))
+            })
+        });
         if !found {
             return Err(Error::operational(
                 "build.target_not_found",
@@ -648,6 +663,9 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
         index: HashMap::new(),
         test_bin_deps: BTreeSet::new(),
         clippy_scripts: Vec::new(),
+        // The lib that `--tests` adds serves only tests.
+        unwind: inputs.mode == Mode::Test
+            || (inputs.args.tests && !inputs.args.lib && !inputs.args.all_targets),
     };
     let mode = match inputs.mode {
         Mode::Check => UnitMode::Check,
@@ -669,6 +687,7 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
         && !args.no_run
         && !args.no_test_prune
         && !args.pruned_targets.is_empty();
+    let names_test = |test: &TestTarget| !test.example && args.test.contains(&test.name);
     let is_pruned = |pkg_name: &str, kind: AffectedTargetKind, name: &str| -> bool {
         filter_prune_targets
             && args.pruned_targets.contains(&AffectedTarget {
@@ -676,6 +695,10 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
                 kind,
                 name: name.to_string(),
             })
+    };
+    // Examples are not pruned: a test of the same name may be.
+    let test_pruned = |pkg: &BuildManifest, test: &TestTarget| {
+        !test.example && is_pruned(&pkg.name, AffectedTargetKind::Test, &test.name)
     };
     if inputs.mode == Mode::Rustc {
         let mut candidates = Vec::new();
@@ -724,9 +747,8 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
                     }
                 }
                 for index in active_tests {
-                    if args.tests
-                        || args.all_targets
-                        || args.test.contains(&manifest.tests[index].name)
+                    if (args.tests || args.all_targets) && manifest.tests[index].test
+                        || names_test(&manifest.tests[index])
                     {
                         candidates.push(RustcCandidate::Test { pkg, index });
                     }
@@ -887,16 +909,14 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
                             }
                         }
                         for &index in &active_tests {
-                            if filter.contains_test(
-                                &manifest.name,
-                                AffectedTargetKind::Test,
-                                &manifest.tests[index].name,
-                            ) {
-                                if is_pruned(
+                            if manifest.tests[index].test
+                                && filter.contains_test(
                                     &manifest.name,
                                     AffectedTargetKind::Test,
                                     &manifest.tests[index].name,
-                                ) {
+                                )
+                            {
+                                if test_pruned(manifest, &manifest.tests[index]) {
                                     pruned_suite_ids.push(format!(
                                         "{}::test:{}",
                                         manifest.name, manifest.tests[index].name
@@ -925,9 +945,8 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
                             pre_doctests.push(builder.doctest_plan(pkg)?);
                         }
                     } else {
-                        if (args.lib || args.tests || args.all_targets)
-                            && let Some(lib) = &manifest.lib
-                            && lib.test
+                        if let Some(lib) = &manifest.lib
+                            && (args.lib || args.all_targets || (args.tests && lib.test))
                             && filter.contains_test(
                                 &manifest.name,
                                 AffectedTargetKind::Lib,
@@ -944,8 +963,7 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
                             let bin_selected = args.bins
                                 || args.all_targets
                                 || args.bin.contains(&manifest.bins[index].name);
-                            if (bin_selected || args.tests)
-                                && manifest.bins[index].test
+                            if (bin_selected || (args.tests && manifest.bins[index].test))
                                 && filter.contains_test(
                                     &manifest.name,
                                     AffectedTargetKind::Bin,
@@ -967,20 +985,15 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
                             }
                         }
                         for &index in &active_tests {
-                            if (args.tests
-                                || args.all_targets
-                                || args.test.contains(&manifest.tests[index].name))
+                            if ((args.tests || args.all_targets) && manifest.tests[index].test
+                                || names_test(&manifest.tests[index]))
                                 && filter.contains_test(
                                     &manifest.name,
                                     AffectedTargetKind::Test,
                                     &manifest.tests[index].name,
                                 )
                             {
-                                if is_pruned(
-                                    &manifest.name,
-                                    AffectedTargetKind::Test,
-                                    &manifest.tests[index].name,
-                                ) {
+                                if test_pruned(manifest, &manifest.tests[index]) {
                                     pruned_suite_ids.push(format!(
                                         "{}::test:{}",
                                         manifest.name, manifest.tests[index].name
@@ -1028,11 +1041,10 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
                         }
                     }
                     for &index in &active_tests {
-                        if is_pruned(
-                            &manifest.name,
-                            AffectedTargetKind::Test,
-                            &manifest.tests[index].name,
-                        ) {
+                        if !manifest.tests[index].test {
+                            continue;
+                        }
+                        if test_pruned(manifest, &manifest.tests[index]) {
                             pruned_suite_ids.push(format!(
                                 "{}::test:{}",
                                 manifest.name, manifest.tests[index].name
@@ -1050,15 +1062,11 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
                         pre_doctests.push(builder.doctest_plan(pkg)?);
                     }
                 } else {
-                    let want_lib = args.tests
-                        || args.all_targets
-                        || (args.lib && manifest.lib.as_ref().is_some_and(|l| !l.test));
-                    if want_lib && manifest.lib.is_some() {
+                    if (args.tests || args.all_targets) && manifest.lib.is_some() {
                         pre_roots.push(builder.lib_unit_in(pkg, host, mode, false)?);
                     }
-                    if (args.lib || args.tests || args.all_targets)
-                        && let Some(lib) = &manifest.lib
-                        && lib.test
+                    if let Some(lib) = &manifest.lib
+                        && (args.lib || args.all_targets || (args.tests && lib.test))
                     {
                         if is_pruned(&manifest.name, AffectedTargetKind::Lib, &lib.name) {
                             pruned_suite_ids.push(format!("{}::lib", manifest.name));
@@ -1073,7 +1081,7 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
                         if bin_selected {
                             pre_roots.push(builder.bin_unit(pkg, index, mode)?);
                         }
-                        if (bin_selected || args.tests) && manifest.bins[index].test {
+                        if bin_selected || (args.tests && manifest.bins[index].test) {
                             if is_pruned(
                                 &manifest.name,
                                 AffectedTargetKind::Bin,
@@ -1089,15 +1097,10 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
                         }
                     }
                     for &index in &active_tests {
-                        if args.tests
-                            || args.all_targets
-                            || args.test.contains(&manifest.tests[index].name)
+                        if (args.tests || args.all_targets) && manifest.tests[index].test
+                            || names_test(&manifest.tests[index])
                         {
-                            if is_pruned(
-                                &manifest.name,
-                                AffectedTargetKind::Test,
-                                &manifest.tests[index].name,
-                            ) {
+                            if test_pruned(manifest, &manifest.tests[index]) {
                                 pruned_suite_ids.push(format!(
                                     "{}::test:{}",
                                     manifest.name, manifest.tests[index].name
@@ -1136,9 +1139,8 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
                     {
                         pre_roots.push(builder.lib_unit_in(pkg, host, mode, false)?);
                     }
-                    if (args.tests || args.all_targets)
-                        && let Some(lib) = &manifest.lib
-                        && lib.test
+                    if let Some(lib) = &manifest.lib
+                        && (args.all_targets || (args.tests && lib.test))
                         && filter.contains_check(
                             &manifest.name,
                             CheckTargetKind::LibTest,
@@ -1160,8 +1162,7 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
                         {
                             pre_roots.push(builder.bin_unit(pkg, index, mode)?);
                         }
-                        if (args.tests || args.all_targets)
-                            && manifest.bins[index].test
+                        if (args.all_targets || (args.tests && manifest.bins[index].test))
                             && filter.contains_check(
                                 &manifest.name,
                                 CheckTargetKind::BinTest,
@@ -1172,9 +1173,8 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
                         }
                     }
                     for &index in &active_tests {
-                        if (args.tests
-                            || args.all_targets
-                            || args.test.contains(&manifest.tests[index].name))
+                        if ((args.tests || args.all_targets) && manifest.tests[index].test
+                            || names_test(&manifest.tests[index]))
                             && filter.contains_check(
                                 &manifest.name,
                                 CheckTargetKind::Test,
@@ -1199,7 +1199,10 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
                 if (args.lib || args.tests || args.all_targets) && manifest.lib.is_some() {
                     pre_roots.push(builder.lib_unit_in(pkg, host, mode, false)?);
                 }
-                if (args.tests || args.all_targets) && manifest.lib.as_ref().is_some_and(|l| l.test)
+                if manifest
+                    .lib
+                    .as_ref()
+                    .is_some_and(|lib| args.all_targets || (args.tests && lib.test))
                 {
                     pre_roots.push(builder.lib_test_unit(pkg, mode)?);
                 }
@@ -1210,14 +1213,13 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
                     {
                         pre_roots.push(builder.bin_unit(pkg, index, mode)?);
                     }
-                    if (args.tests || args.all_targets) && manifest.bins[index].test {
+                    if args.all_targets || (args.tests && manifest.bins[index].test) {
                         pre_roots.push(builder.bin_test_unit(pkg, index, mode)?);
                     }
                 }
                 for &index in &active_tests {
-                    if args.tests
-                        || args.all_targets
-                        || args.test.contains(&manifest.tests[index].name)
+                    if (args.tests || args.all_targets) && manifest.tests[index].test
+                        || names_test(&manifest.tests[index])
                     {
                         pre_roots.push(builder.test_unit(pkg, index, mode, &active_bins)?);
                     }
@@ -1264,7 +1266,12 @@ impl RustcCandidate {
             }
             RustcCandidate::Test { pkg, index } => {
                 let m = &packages[pkg].manifest;
-                format!("{} (test {})", m.name, m.tests[index].name)
+                format!(
+                    "{} ({} {})",
+                    m.name,
+                    m.tests[index].kind(),
+                    m.tests[index].name
+                )
             }
         }
     }
@@ -1294,13 +1301,17 @@ impl Builder<'_> {
     }
 
     fn profile(&self, pkg: usize, for_host: bool) -> Profile {
-        profile::resolve(
+        let mut profile = profile::resolve(
             self.inputs.profiles,
             &self.inputs.profile,
             &self.pkgs[pkg].manifest.name,
             self.pkgs[pkg].member,
             for_host,
-        )
+        );
+        if self.unwind {
+            profile.panic = "unwind".to_string();
+        }
+        profile
     }
 
     fn extern_name(&self, pkg: usize, dep: usize, target: usize) -> String {
@@ -1437,6 +1448,7 @@ impl Builder<'_> {
         mode: UnitMode,
         extra_rustc_args: Vec<String>,
     ) -> Result<usize> {
+        let outer = std::mem::replace(&mut self.unwind, false);
         let profile = self.profile(pkg, false);
         let key = UnitKey {
             pkg,
@@ -1450,6 +1462,7 @@ impl Builder<'_> {
         };
         let (id, new) = self.intern(key.clone(), false);
         if !new {
+            self.unwind = outer;
             return Ok(id);
         }
         let mut deps = Vec::new();
@@ -1475,6 +1488,7 @@ impl Builder<'_> {
             }
         }
         self.pre[id].deps = deps;
+        self.unwind = outer;
         Ok(id)
     }
 
@@ -1488,6 +1502,7 @@ impl Builder<'_> {
         mode: UnitMode,
         extra_rustc_args: Vec<String>,
     ) -> Result<usize> {
+        let outer = std::mem::replace(&mut self.unwind, true);
         let profile = self.profile(pkg, false);
         let key = UnitKey {
             pkg,
@@ -1501,6 +1516,7 @@ impl Builder<'_> {
         };
         let (id, new) = self.intern(key.clone(), false);
         if !new {
+            self.unwind = outer;
             return Ok(id);
         }
         let mut deps = self.normal_deps(pkg, false, mode)?;
@@ -1516,6 +1532,7 @@ impl Builder<'_> {
             }
         }
         self.pre[id].deps = deps;
+        self.unwind = outer;
         Ok(id)
     }
 
@@ -1530,6 +1547,7 @@ impl Builder<'_> {
         mode: UnitMode,
         extra_rustc_args: Vec<String>,
     ) -> Result<usize> {
+        let outer = std::mem::replace(&mut self.unwind, true);
         let profile = self.profile(pkg, false);
         let key = UnitKey {
             pkg,
@@ -1543,6 +1561,7 @@ impl Builder<'_> {
         };
         let (id, new) = self.intern(key.clone(), false);
         if !new {
+            self.unwind = outer;
             return Ok(id);
         }
         let mut deps = Vec::new();
@@ -1569,6 +1588,7 @@ impl Builder<'_> {
             }
         }
         self.pre[id].deps = deps;
+        self.unwind = outer;
         Ok(id)
     }
 
@@ -1590,6 +1610,7 @@ impl Builder<'_> {
         active_bins: &[usize],
         extra_rustc_args: Vec<String>,
     ) -> Result<usize> {
+        let outer = std::mem::replace(&mut self.unwind, true);
         let profile = self.profile(pkg, false);
         let key = UnitKey {
             pkg,
@@ -1603,6 +1624,7 @@ impl Builder<'_> {
         };
         let (id, new) = self.intern(key.clone(), false);
         if !new {
+            self.unwind = outer;
             return Ok(id);
         }
         let mut deps = Vec::new();
@@ -1628,7 +1650,7 @@ impl Builder<'_> {
                 self.record_clippy_script(pkg, false, &key.features)?;
             }
         }
-        if mode == UnitMode::Build {
+        if mode == UnitMode::Build && !self.pkgs[pkg].manifest.tests[test].example {
             for &bin in active_bins {
                 let bin_unit = self.bin_unit(pkg, bin, UnitMode::Build)?;
                 self.test_bin_deps.insert(bin_unit);
@@ -1639,6 +1661,7 @@ impl Builder<'_> {
             }
         }
         self.pre[id].deps = deps;
+        self.unwind = outer;
         Ok(id)
     }
 
@@ -2319,7 +2342,10 @@ fn metadata(graph: &mut UnitGraph, toolchain_id: &str, target_triple: &str) -> R
             Target::Run => "run".to_string(),
             Target::LibTest => "lib-test".to_string(),
             Target::BinTest(index) => format!("bin-test:{}", pkg.manifest.bins[index].name),
-            Target::Test(index) => format!("test:{}", pkg.manifest.tests[index].name),
+            Target::Test(index) => {
+                let test = &pkg.manifest.tests[index];
+                format!("{}:{}", test.kind(), test.name)
+            }
         };
         let effective_triple = match key.kind {
             CompileKind::Host => xqua_eco_rust::HOST_TRIPLE,
@@ -2667,6 +2693,196 @@ mod tests {
         assert_ne!(
             shared_meta(&fat, Release, Mode::Build),
             shared_meta(&fat, Bench, Mode::Test)
+        );
+    }
+
+    /// `panic = "abort"` as in cargo 1.100.1 (`--unit-graph`): test targets and
+    /// what they link unwind, the bins of an integration test do not, and a
+    /// dependency of both is two units.
+    #[test]
+    fn test_panic_abort_is_ignored_for_tests() {
+        let mut kit = Kit::new("panic-abort");
+        kit.pkg(
+            "app",
+            true,
+            "[dependencies]\ndep = { path = \"../dep\" }\n",
+            &[
+                ("src/lib.rs", ""),
+                ("src/main.rs", "fn main() {}\n"),
+                ("tests/it.rs", ""),
+            ],
+        )
+        .pkg("dep", false, "", &[]);
+        let abort = Profiles {
+            dev: xqua_eco_rust::build_manifest::ProfileToml {
+                panic: Some("abort".into()),
+                ..Default::default()
+            },
+            ..Profiles::default()
+        };
+        let units = |text: &str, profiles: &Profiles| {
+            let argv: Vec<String> = text.split_whitespace().map(str::to_string).collect();
+            let args = crate::parse_engine_argv(&argv).unwrap().unwrap();
+            let name = if args.mode == Mode::Test {
+                ProfileName::Test
+            } else {
+                ProfileName::Dev
+            };
+            let (g, _) = testkit::graph_args(kit.load(), &["app"], profiles, name, &args).unwrap();
+            let mut out: Vec<String> = g
+                .units
+                .iter()
+                .enumerate()
+                .map(|(id, unit)| format!("{} {}", g.label(id), unit.key.profile.panic))
+                .collect();
+            out.sort();
+            out
+        };
+        let both = [
+            "app 0.1.0 (bin app test) unwind",
+            "app 0.1.0 (bin app) abort",
+            "app 0.1.0 (lib test) unwind",
+            "app 0.1.0 (lib) abort",
+            "app 0.1.0 (lib) unwind",
+            "app 0.1.0 (test it) unwind",
+            "dep 0.1.0 (lib) abort",
+            "dep 0.1.0 (lib) unwind",
+        ];
+        assert_eq!(units("xqua test", &abort), both);
+        assert_eq!(units("xqua build --all-targets", &abort), both);
+        assert_eq!(
+            units("xqua test --lib", &abort),
+            ["app 0.1.0 (lib test) unwind", "dep 0.1.0 (lib) unwind"]
+        );
+        assert_eq!(
+            units("xqua check --tests", &abort),
+            [
+                "app 0.1.0 (bin app test) unwind",
+                "app 0.1.0 (lib test) unwind",
+                "app 0.1.0 (lib) unwind",
+                "app 0.1.0 (test it) unwind",
+                "dep 0.1.0 (lib) unwind",
+            ]
+        );
+        assert_eq!(
+            units("xqua build", &abort),
+            [
+                "app 0.1.0 (bin app) abort",
+                "app 0.1.0 (lib) abort",
+                "dep 0.1.0 (lib) abort",
+            ]
+        );
+        // Without the setting every lib stays one unit.
+        assert_eq!(units("xqua test", &Profiles::default()).len(), 6);
+    }
+
+    /// `test = false` as in cargo 1.100.1 (`--unit-graph`): the target is left
+    /// out of a plain `test` and of `--tests`, but runs when it is named.
+    /// `--all-targets` leaves out only integration tests.
+    #[test]
+    fn test_disabled_test_targets_run_only_when_named() {
+        let mut kit = Kit::new("test-false");
+        kit.pkg(
+            "app",
+            true,
+            "[lib]\ntest = false\n[[bin]]\nname = \"b\"\npath = \"src/main.rs\"\ntest = false\n\
+             [[test]]\nname = \"gui\"\ntest = false\n",
+            &[
+                ("src/lib.rs", ""),
+                ("src/main.rs", "fn main() {}\n"),
+                ("tests/gui.rs", ""),
+                ("tests/it.rs", ""),
+            ],
+        );
+        for (argv, want) in [
+            ("test", &["test it"][..]),
+            ("test --tests", &["test it"]),
+            ("test --lib", &["lib test"]),
+            ("test --bins", &["bin b test"]),
+            ("test --bin b", &["bin b test"]),
+            ("test --test gui", &["test gui"]),
+            ("test --all-targets", &["bin b test", "lib test", "test it"]),
+            ("check --tests", &["test it"]),
+            ("check --test gui", &["test gui"]),
+            (
+                "build --all-targets",
+                &["bin b test", "lib test", "test it"],
+            ),
+        ] {
+            let args: Vec<String> = format!("xqua {argv}")
+                .split_whitespace()
+                .map(str::to_string)
+                .collect();
+            let args = crate::parse_engine_argv(&args).unwrap().unwrap();
+            let (g, _) = testkit::graph_args(
+                kit.load(),
+                &["app"],
+                &Profiles::default(),
+                ProfileName::Dev,
+                &args,
+            )
+            .unwrap();
+            let mut tests: Vec<String> = (0..g.units.len())
+                .map(|id| g.label(id))
+                .filter(|label| label.contains("test"))
+                .map(|label| label.replace("app 0.1.0 (", "").replace(')', ""))
+                .collect();
+            tests.sort();
+            assert_eq!(tests, want, "{argv}");
+        }
+    }
+
+    /// Examples with `test = true` are tests, also of `--tests`, but not of
+    /// `--test <name>`, and they get no bins. Others stay out.
+    #[test]
+    fn test_tested_examples_are_tests() {
+        let mut kit = Kit::new("test-examples");
+        kit.pkg(
+            "app",
+            true,
+            "[[example]]\nname = \"it\"\ntest = true\n\
+             [[example]]\nname = \"lib-like\"\npath = \"examples/x/test.rs\"\ncrate-type = [\"lib\"]\ntest = true\n\
+             [[example]]\nname = \"plain\"\n",
+            &[
+                ("src/main.rs", "fn main() {}\n"),
+                ("tests/it.rs", ""),
+                ("examples/it.rs", ""),
+                ("examples/x/test.rs", ""),
+                ("examples/plain.rs", ""),
+            ],
+        );
+        let tests = |argv: &str| -> Result<Vec<(String, bool)>> {
+            let args: Vec<String> = argv.split_whitespace().map(str::to_string).collect();
+            let args = crate::parse_engine_argv(&args).unwrap().unwrap();
+            let (g, _) = testkit::graph_args(
+                kit.load(),
+                &["app"],
+                &Profiles::default(),
+                ProfileName::Test,
+                &args,
+            )?;
+            let mut out: Vec<(String, bool)> = (0..g.units.len())
+                .filter(|&id| matches!(g.units[id].key.target, Target::Test(_)))
+                .map(|id| (g.label(id), !g.units[id].deps.is_empty()))
+                .collect();
+            out.sort();
+            Ok(out)
+        };
+        let row = |name: &str, bins: bool| (format!("app 0.1.0 ({name})"), bins);
+        let all = [
+            row("example it", false),
+            row("example lib-like", false),
+            row("test it", true),
+        ];
+        assert_eq!(tests("xqua test").unwrap(), all);
+        assert_eq!(tests("xqua test --tests").unwrap(), all);
+        assert_eq!(
+            tests("xqua test --test it").unwrap(),
+            [row("test it", true)]
+        );
+        assert_eq!(
+            tests("xqua test --test lib-like").unwrap_err().code,
+            "build.target_not_found"
         );
     }
 

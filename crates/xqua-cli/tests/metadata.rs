@@ -602,6 +602,87 @@ fn test_metadata_targets_default_members_and_oracle_parity() {
     }
 }
 
+/// Members and default members of workspaces with a root package, against
+/// `cargo metadata` when cargo is on the host.
+#[test]
+fn test_metadata_root_package_members_and_oracle_parity() {
+    let dir = unique("meta-root-package");
+    let home = dir.join("home");
+    let clean_cargo = dir.join("clean-cargo");
+    std::fs::create_dir_all(&clean_cargo).unwrap();
+    let args = [
+        "metadata",
+        "--no-deps",
+        "--format-version",
+        "1",
+        "--offline",
+    ];
+    let cases: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "unlisted",
+            "members = [\"a\"]\n",
+            &["a", "b", "root"],
+            &["root"],
+        ),
+        (
+            "defaults",
+            "members = [\".\", \"a\", \"b\"]\ndefault-members = [\"[ab]\"]\n",
+            &["a", "b", "root"],
+            &["a", "b"],
+        ),
+        ("excluded", "exclude = [\"a\"]\n", &["root"], &["root"]),
+    ];
+    for (tag, workspace, members, defaults) in cases {
+        let ws = dir.join(tag);
+        let package = |name: &str, dep: &str| {
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{dep}")
+        };
+        write_file(
+            &ws.join("Cargo.toml"),
+            &format!(
+                "{}[workspace]\n{workspace}",
+                package("root", "[dependencies]\na = { path = \"a\" }\n")
+            ),
+        );
+        write_file(
+            &ws.join("a/Cargo.toml"),
+            &package("a", "[dev-dependencies]\nb = { path = \"../b\" }\n"),
+        );
+        // No version: cargo reports 0.0.0 and `publish = []`.
+        write_file(
+            &ws.join("b/Cargo.toml"),
+            "[package]\nname = \"b\"\nedition = \"2021\"\n",
+        );
+        for lib in ["src/lib.rs", "a/src/lib.rs", "b/src/lib.rs"] {
+            write_file(&ws.join(lib), "");
+        }
+        let out = xqua(&home, &ws, &clean_cargo, &args);
+        assert!(
+            out.status.success(),
+            "{tag}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let meta: Value = serde_json::from_slice(&out.stdout).expect("metadata");
+        let names = |key: &str| -> Vec<&str> {
+            let ids = meta[key].as_array().unwrap();
+            meta["packages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|pkg| ids.contains(&pkg["id"]))
+                .map(|pkg| pkg["name"].as_str().unwrap())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect()
+        };
+        assert_eq!(&names("workspace_members"), members, "{tag}");
+        assert_eq!(&names("workspace_default_members"), defaults, "{tag}");
+        if let Some(oracle) = cargo_oracle(&ws, &clean_cargo, &args) {
+            assert_cargo_metadata_parity(&meta, &oracle, false);
+        }
+    }
+}
+
 #[test]
 fn test_metadata_resolved_vendored_platform_filter_and_v1_features() {
     let dir = unique("meta-resolved");

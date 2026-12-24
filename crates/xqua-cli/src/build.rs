@@ -1386,8 +1386,8 @@ fn run_polyglot_bridge(home: &Home, host: &Host<'_>, cli: &BridgeCli) -> Result<
     let has_js = detected.js_manifest.is_some()
         || detected.js_lock.is_some()
         || !detected.tsconfigs.is_empty();
-    let has_py = workspace_has_python(&detected);
-    let has_go = workspace_has_go(&detected);
+    let has_py = detected.auto_py && workspace_has_python(&detected);
+    let has_go = detected.auto_go && workspace_has_go(&detected);
     let mut exit = 0i32;
     let mut rust_data = Value::Null;
     let mut rust_exit = 0i32;
@@ -2798,7 +2798,7 @@ fn compute_filter_prune(
                 });
             }
         }
-        for test in &manifest.tests {
+        for test in manifest.tests.iter().filter(|test| !test.example) {
             candidates.push(xqua_intel::PruneCandidateTarget {
                 pkg: manifest.name.clone(),
                 kind: xqua_intel::PruneTargetKind::Test,
@@ -4574,12 +4574,20 @@ fn rewrite_cargo_args_for_affected(
         .filter(|m| norm_cwd.starts_with(xqua_intel::normalize_fs_path(&m.dir)))
         .max_by_key(|m| m.dir.components().count())
         .map(|m| m.name.clone());
+    let norm_root = xqua_intel::normalize_fs_path(&ws.root);
+    let root_package = ws
+        .members
+        .iter()
+        .find(|m| xqua_intel::normalize_fs_path(&m.dir) == norm_root)
+        .map(|m| m.name.clone());
 
     let base_scope: BTreeSet<String> = if !user_pkgs.is_empty() {
         user_pkgs.into_iter().collect()
     } else if user_workspace {
         all_members.into_iter().collect()
-    } else if let Some(member) = cwd_member {
+    } else if let Some(member) = cwd_member
+        && Some(&member) != root_package.as_ref()
+    {
         BTreeSet::from([member])
     } else if let Some(defaults) = default_members {
         let norm_defaults: BTreeSet<PathBuf> = defaults
@@ -4591,6 +4599,8 @@ fn rewrite_cargo_args_for_affected(
             .filter(|m| norm_defaults.contains(&xqua_intel::normalize_fs_path(&m.dir)))
             .map(|m| m.name.clone())
             .collect()
+    } else if let Some(root) = root_package {
+        BTreeSet::from([root])
     } else {
         all_members.into_iter().collect()
     };
@@ -5265,6 +5275,34 @@ mod tests {
         .expect("surviving packages");
         assert_eq!(surviving, vec!["c"]);
         assert_eq!(rewritten, vec!["-p", "c"]);
+
+        // A root package is selected alone at the root, unless there are
+        // default-members; --workspace still selects all.
+        std::fs::write(
+            ws_dir.join("Cargo.toml"),
+            "[package]\nname = \"root\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\nmembers = [\"a\", \"b\", \"c\"]\n",
+        )
+        .unwrap();
+        let rooted = xqua_eco_rust::manifest::load_workspace(&host, &root_manifest).unwrap();
+        let all = ["a", "b", "c", "root"].map(String::from);
+        let defaults = [ws_canon.join("b")];
+        for (argv, defaults, cwd, want) in [
+            (vec![], None, ws_canon.clone(), vec!["root"]),
+            (vec![], Some(&defaults[..]), ws_canon.clone(), vec!["b"]),
+            (vec![], None, ws_canon.join("c"), vec!["c"]),
+            (
+                vec!["--workspace".to_string()],
+                None,
+                ws_canon.clone(),
+                vec!["a", "b", "c", "root"],
+            ),
+        ] {
+            let (_, surviving) =
+                super::rewrite_cargo_args_for_affected(&argv, &rooted, defaults, &cwd, &all)
+                    .unwrap()
+                    .expect("surviving packages");
+            assert_eq!(surviving, want);
+        }
 
         // 5. Symlinked cwd canonicalized via host.fs preserves cwd-member Subset Law.
         #[cfg(unix)]

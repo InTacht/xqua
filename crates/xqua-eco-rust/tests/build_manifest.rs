@@ -575,6 +575,7 @@ harness = false
 
 [[test]]
 name = "alpha_explicit"
+test = false
 "#,
     );
     write(&dir, "src/lib.rs", "");
@@ -603,6 +604,14 @@ name = "alpha_explicit"
     assert_eq!(built.bins[1].name, "auto_bin");
     assert!(built.bins[1].test);
     assert!(built.bins[1].harness);
+
+    let disabled: Vec<&str> = built
+        .tests
+        .iter()
+        .filter(|t| !t.test)
+        .map(|t| t.name.as_str())
+        .collect();
+    assert_eq!(disabled, ["alpha_explicit"]);
 
     // Explicit targets come first in file order (`zeta`, `alpha_explicit`),
     // followed by discovered targets sorted by name (`beta`, `gamma`).

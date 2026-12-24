@@ -310,6 +310,9 @@ fn go_lock_prelude(
         return Ok(None);
     };
     xqua_eco_js::detect::check_go_lock_supported(&detected)?;
+    if !detected.auto_go {
+        return Ok(None);
+    }
     let go_only = detected.kind == xqua_eco_js::EcosystemKind::Go
         && detected.cargo_manifest.is_none()
         && detected.js_manifest.is_none()
@@ -367,6 +370,9 @@ fn py_lock_prelude(
         return Ok(None);
     };
     xqua_eco_js::detect::check_py_lock_supported(&detected)?;
+    if !detected.auto_py {
+        return Ok(None);
+    }
     let python_only = detected.kind == xqua_eco_js::EcosystemKind::Python
         && detected.cargo_manifest.is_none()
         && detected.js_manifest.is_none();

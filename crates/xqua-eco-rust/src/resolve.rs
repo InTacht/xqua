@@ -475,7 +475,13 @@ fn scan_cargo_env_overrides() -> Result<()> {
     Ok(())
 }
 
-/// Select Cargo resolver version (`V1` / `V2` / `V3`) from root config and member editions.
+/// Select the Cargo resolver version (`V1` / `V2` / `V3`) from the root config,
+/// else from the edition of the root package.
+///
+/// ceiling: a virtual workspace without `resolver` gets the default of its
+/// highest member edition, where cargo uses `V1`, so that `xqua lock` keeps the
+/// result of earlier releases, revisit: when the native engine supports
+/// resolver 1.
 pub fn select_resolver_version(
     workspace: &Workspace,
     root_info: &RootInfo,
@@ -492,27 +498,25 @@ pub fn select_resolver_version(
             )),
         };
     }
-    let member_dirs: BTreeSet<PathBuf> = workspace
-        .members
-        .iter()
-        .map(|m| normalize(&m.dir))
-        .collect();
-    let mut max_edition: u32 = 2015;
-    for pkg in path_packages {
-        if !member_dirs.contains(&normalize(&pkg.dir)) {
-            continue;
-        }
-        if let Ok(ed) = pkg.edition.parse::<u32>() {
-            max_edition = max_edition.max(ed);
-        }
-    }
-    if max_edition >= 2024 {
-        Ok(ResolverVersion::V3)
-    } else if max_edition >= 2021 {
-        Ok(ResolverVersion::V2)
-    } else {
-        Ok(ResolverVersion::V1)
-    }
+    let edition_in = |dir: &Path| {
+        let dir = normalize(dir);
+        path_packages
+            .iter()
+            .find(|pkg| normalize(&pkg.dir) == dir)
+            .map(|pkg| pkg.edition.parse::<u32>().unwrap_or(2015))
+    };
+    let edition = edition_in(&workspace.root).or_else(|| {
+        workspace
+            .members
+            .iter()
+            .filter_map(|member| edition_in(&member.dir))
+            .max()
+    });
+    Ok(match edition.unwrap_or(2015) {
+        2024.. => ResolverVersion::V3,
+        2021.. => ResolverVersion::V2,
+        _ => ResolverVersion::V1,
+    })
 }
 
 /// Parse an MSRV string such as `"1.85"` or `"1.85.0"` into a `semver::Version`.
@@ -3045,6 +3049,40 @@ mod tests {
             })
             .collect();
         (ws, root_info, path_packages)
+    }
+
+    #[test]
+    fn test_resolver_default_follows_root_package_or_members() {
+        let member = |edition: &str| {
+            format!("[package]\nname = \"m\"\nversion = \"0.1.0\"\nedition = \"{edition}\"\n")
+        };
+        for (tag, root, member_edition, want) in [
+            ("2018", "edition = \"2018\"\n", "2024", ResolverVersion::V1),
+            ("2021", "edition = \"2021\"\n", "2024", ResolverVersion::V2),
+            ("2024", "edition = \"2024\"\n", "2018", ResolverVersion::V3),
+            (
+                "package-resolver",
+                "edition = \"2018\"\nresolver = \"2\"\n",
+                "2018",
+                ResolverVersion::V2,
+            ),
+            ("virtual-2024", "", "2024", ResolverVersion::V3),
+            ("virtual-2018", "", "2018", ResolverVersion::V1),
+        ] {
+            let dir = xqua_test_support::scratch(&format!("resolver-default-{tag}"));
+            let package = if root.is_empty() {
+                String::new()
+            } else {
+                format!("[package]\nname = \"root\"\nversion = \"0.1.0\"\n{root}")
+            };
+            let (ws, root_info, path_packages) = load_test_ws(
+                &dir,
+                &format!("{package}[workspace]\nmembers = [\"m\"]\n"),
+                &[("m/Cargo.toml", &member(member_edition))],
+            );
+            let got = select_resolver_version(&ws, &root_info, &path_packages).expect("resolver");
+            assert_eq!(got, want, "{tag}");
+        }
     }
 
     #[test]

@@ -864,7 +864,10 @@ pub(crate) fn compile(
                         Target::Bin(i) | Target::BinTest(i) if &m.bins[i].name == name
                     )
                 }
-                LinkArgTarget::Tests => matches!(u.key.target, Target::Test(_)),
+                LinkArgTarget::Tests => graph.is_integration_test(unit),
+                LinkArgTarget::Examples => {
+                    matches!(u.key.target, Target::Test(_)) && !graph.is_integration_test(unit)
+                }
                 LinkArgTarget::Cdylib => {
                     u.root && u.key.target == Target::Lib && graph.has_cdylib(unit)
                 }
@@ -931,7 +934,7 @@ pub(crate) fn compile(
     if let Target::Bin(index) | Target::BinTest(index) = u.key.target {
         xqua_os::env_upsert(&mut env, "CARGO_BIN_NAME", m.bins[index].name.clone());
     }
-    if matches!(u.key.target, Target::Test(_)) {
+    if graph.is_integration_test(unit) {
         insert_bin_exes(plan, m, &u.key.features, &mut env);
         xqua_os::env_upsert(
             &mut env,

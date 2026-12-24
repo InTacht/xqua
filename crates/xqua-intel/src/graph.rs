@@ -222,7 +222,7 @@ fn build_packages_and_externals(
                     kind: TargetKind::Test,
                     name: test.name.clone(),
                     root_path,
-                    test: true,
+                    test: test.test,
                     doctest: false,
                     rust_linkable: false,
                     owned_files: walk.owned_files,
@@ -898,14 +898,14 @@ pub fn add_all_pkg_test_targets(pkg: &IndexedPackage, out: &mut BTreeSet<Affecte
                     });
                 }
             }
-            TargetKind::Test => {
+            TargetKind::Test if target.test => {
                 out.insert(AffectedTarget {
                     package: pkg.name.clone(),
                     kind: AffectedTargetKind::Test,
                     name: target.name.clone(),
                 });
             }
-            TargetKind::BuildScript => {}
+            TargetKind::Test | TargetKind::BuildScript => {}
         }
     }
 }
@@ -924,7 +924,7 @@ fn add_bin_and_integration_tests(
                     name: target.name.clone(),
                 });
             }
-            TargetKind::Test => {
+            TargetKind::Test if target.test => {
                 out.insert(AffectedTarget {
                     package: pkg.name.clone(),
                     kind: AffectedTargetKind::Test,
@@ -968,14 +968,14 @@ pub fn add_all_pkg_check_targets(pkg: &IndexedPackage, out: &mut BTreeSet<Affect
                     });
                 }
             }
-            TargetKind::Test => {
+            TargetKind::Test if target.test => {
                 out.insert(AffectedCheckTarget {
                     package: pkg.name.clone(),
                     kind: CheckTargetKind::Test,
                     name: target.name.clone(),
                 });
             }
-            TargetKind::BuildScript => {}
+            TargetKind::Test | TargetKind::BuildScript => {}
         }
     }
 }
@@ -998,7 +998,7 @@ pub fn add_pkg_test_check_targets(pkg: &IndexedPackage, out: &mut BTreeSet<Affec
                     name: target.name.clone(),
                 });
             }
-            TargetKind::Test => {
+            TargetKind::Test if target.test => {
                 out.insert(AffectedCheckTarget {
                     package: pkg.name.clone(),
                     kind: CheckTargetKind::Test,
@@ -1031,7 +1031,7 @@ fn add_bin_and_integration_check_targets(
                     });
                 }
             }
-            TargetKind::Test => {
+            TargetKind::Test if target.test => {
                 out.insert(AffectedCheckTarget {
                     package: pkg.name.clone(),
                     kind: CheckTargetKind::Test,
@@ -1068,7 +1068,7 @@ fn add_single_check_target_test(
                     name: target.name.clone(),
                 });
             }
-            TargetKind::Test => {
+            TargetKind::Test if target.test => {
                 out.insert(AffectedCheckTarget {
                     package: pkg.name.clone(),
                     kind: CheckTargetKind::Test,
@@ -1105,7 +1105,7 @@ fn add_single_target_test(
                     name: target.name.clone(),
                 });
             }
-            TargetKind::Test => {
+            TargetKind::Test if target.test => {
                 out.insert(AffectedTarget {
                     package: pkg.name.clone(),
                     kind: AffectedTargetKind::Test,

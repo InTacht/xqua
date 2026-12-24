@@ -2,7 +2,7 @@
 //! inheritance, targets, dependencies, and the refusals the spec names.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     ffi::OsStr,
     path::{Component, Path, PathBuf},
 };
@@ -99,8 +99,9 @@ pub struct Manifest {
     pub is_workspace: bool,
     /// The package name when present.
     pub package_name: Option<String>,
-    /// The package version after inheritance, when present.
-    pub package_version: Option<Version>,
+    /// The package version after inheritance. As in cargo, `0.0.0` when the
+    /// manifest has none.
+    pub package_version: Version,
     /// Explicit `package.workspace` directory.
     pub package_workspace: Option<PathBuf>,
     /// `[workspace.package]`.
@@ -330,7 +331,8 @@ pub fn parse_manifest(
             })
             .transpose()?,
         None => None,
-    };
+    }
+    .unwrap_or(Version::new(0, 0, 0));
     let package_workspace = package_table
         .and_then(|package| package.get("workspace"))
         .and_then(text)
@@ -742,7 +744,7 @@ pub fn discover_root_bounded(
                     return Ok((current.clone(), manifest_path));
                 }
                 let check_target = closest.as_ref().map(|(d, _)| d.as_path()).unwrap_or(&start);
-                if is_excluded_ancestor(&current, check_target, &light.exclude) {
+                if is_excluded(&current, check_target, &light.members, &light.exclude) {
                     break;
                 }
                 return Ok((current.clone(), manifest_path));
@@ -775,6 +777,10 @@ pub fn discover_root_bounded(
 struct ManifestLight {
     is_workspace: bool,
     package_workspace: Option<PathBuf>,
+    /// Member patterns, without those that name the root itself: such an entry
+    /// covers every path, and would claim an excluded package that cargo
+    /// refuses to build from its own directory.
+    members: Vec<String>,
     exclude: Vec<String>,
 }
 
@@ -788,27 +794,35 @@ impl ManifestLight {
             .and_then(|package| package.get("workspace"))
             .and_then(text)
             .map(PathBuf::from);
-        let exclude = document
-            .get("workspace")
-            .and_then(Item::as_table)
-            .and_then(|ws| ws.get("exclude"))
-            .and_then(Item::as_array)
-            .map(|array| {
-                array
-                    .iter()
-                    .filter_map(|item| item.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let strings = |key: &str| -> Vec<String> {
+            document
+                .get("workspace")
+                .and_then(Item::as_table)
+                .and_then(|ws| ws.get(key))
+                .and_then(Item::as_array)
+                .map(|array| {
+                    array
+                        .iter()
+                        .filter_map(|item| item.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let mut members = strings("members");
+        members.retain(|member| normalize(Path::new(member)) != Path::new(""));
+        let exclude = strings("exclude");
         Ok(ManifestLight {
             is_workspace,
             package_workspace,
+            members,
             exclude,
         })
     }
 }
 
-/// Load a workspace from its root manifest.
+/// Load a workspace from its root manifest. As in cargo, the members are the
+/// packages that match `members`, the root package, and every path dependency
+/// of a member that lies inside the workspace directory and is not excluded.
 pub fn load_workspace(host: &Host<'_>, root_manifest: &Path) -> Result<Workspace> {
     load_workspace_bounded(host, root_manifest, false)
 }
@@ -884,9 +898,31 @@ pub fn load_workspace_bounded(
         &root.exclude,
         check_member_containment,
     )?;
+    let mut queue: VecDeque<(PathBuf, bool)> = dirs.into_iter().map(|dir| (dir, true)).collect();
+    if root.document.contains_key("package") {
+        queue.push_back((root_dir.clone(), true));
+    }
+    let canon_or_norm = |dir: &Path| canon_simplified(host, dir).unwrap_or_else(|_| normalize(dir));
+    let norm_root = normalize(&root_dir);
+    let canon_root = canon_or_norm(&root_dir);
     let mut members = Vec::new();
+    let mut seen_dirs = BTreeSet::new();
     let mut seen_names = BTreeSet::new();
-    for dir in dirs {
+    while let Some((dir, listed)) = queue.pop_front() {
+        let canon = canon_or_norm(&dir);
+        // A link that leads out of the workspace stays an external path
+        // dependency, and a missing package is reported by the path closure.
+        if !listed
+            && (!dir.starts_with(&norm_root)
+                || !canon.starts_with(&canon_root)
+                || is_excluded(&norm_root, &dir, &root.members, &root.exclude)
+                || host.fs.metadata(&dir.join("Cargo.toml")).is_err())
+        {
+            continue;
+        }
+        if !seen_dirs.insert(canon.clone()) {
+            continue;
+        }
         let manifest_path = dir.join("Cargo.toml");
         if let Some(ws_canon) = canon_ws_root.as_deref() {
             let canon_dir = canon_simplified(host, &dir).map_err(|e| {
@@ -919,7 +955,12 @@ pub fn load_workspace_bounded(
             Some(&root_dir),
             Some(&root.workspace_dependencies),
         )?;
-        if manifest.is_workspace && dir != root_dir {
+        if manifest.is_workspace && canon != canon_root {
+            // Cargo refuses this path dependency. It keeps working here as an
+            // external package with its own workspace.
+            if !listed {
+                continue;
+            }
             return Err(Error::operational(
                 "manifest.nested_workspace",
                 format!(
@@ -936,6 +977,12 @@ pub fn load_workspace_bounded(
                 format!("two workspace members are named {}", member.name),
             ));
         }
+        queue.extend(
+            member
+                .dependencies
+                .iter()
+                .filter_map(|dep| Some((dep.path.clone()?, false))),
+        );
         members.push(member);
     }
     members.sort_by(|a, b| a.name.cmp(&b.name));
@@ -961,15 +1008,9 @@ fn member_from_manifest(
             format!("{} has no [package] name", manifest_path.display()),
         )
     })?;
-    let version = manifest.package_version.clone().ok_or_else(|| {
-        Error::operational(
-            "manifest.parse",
-            format!("{} has no package version", manifest_path.display()),
-        )
-    })?;
     Ok(Member {
         name,
-        version,
+        version: manifest.package_version.clone(),
         dir: manifest_path
             .parent()
             .unwrap_or(Path::new("."))
@@ -1013,7 +1054,7 @@ fn expand_members(
             ));
         }
         for dir in matches {
-            if is_excluded(root, &dir, excludes) {
+            if is_excluded(root, &dir, patterns, excludes) {
                 continue;
             }
             if seen.insert(dir.clone()) {
@@ -1025,7 +1066,7 @@ fn expand_members(
     Ok(out)
 }
 
-fn is_excluded(root: &Path, dir: &Path, excludes: &[String]) -> bool {
+fn matches_exclude(root: &Path, dir: &Path, excludes: &[String]) -> bool {
     let relative = match dir.strip_prefix(root) {
         Ok(relative) => relative,
         Err(_) => return false,
@@ -1050,10 +1091,23 @@ fn is_excluded(root: &Path, dir: &Path, excludes: &[String]) -> bool {
     false
 }
 
-fn is_excluded_ancestor(workspace_root: &Path, target: &Path, excludes: &[String]) -> bool {
+/// Whether `target` or a directory above it is excluded. As in cargo, a path
+/// at or below a literal `members` entry is never excluded.
+fn is_excluded(
+    workspace_root: &Path,
+    target: &Path,
+    members: &[String],
+    excludes: &[String],
+) -> bool {
+    if members
+        .iter()
+        .any(|member| target.starts_with(workspace_root.join(member)))
+    {
+        return false;
+    }
     let mut probe = target.to_path_buf();
     while probe != workspace_root && probe.starts_with(workspace_root) {
-        if is_excluded(workspace_root, &probe, excludes) {
+        if matches_exclude(workspace_root, &probe, excludes) {
             return true;
         }
         if !probe.pop() {
@@ -1082,7 +1136,7 @@ fn component_glob_path(pattern: &[&str], parts: &[&str]) -> bool {
     }
 }
 
-fn walk_glob(
+pub(crate) fn walk_glob(
     host: &Host<'_>,
     current: &Path,
     components: &[&str],
@@ -1254,13 +1308,7 @@ pub fn path_closure(host: &Host<'_>, workspace: &Workspace) -> Result<BTreeSet<(
                 format!("{} has no package name", manifest.path.display()),
             )
         })?;
-        let version = manifest.package_version.ok_or_else(|| {
-            Error::operational(
-                "manifest.parse",
-                format!("{} has no package version", manifest.path.display()),
-            )
-        })?;
-        out.insert((name, version.to_string()));
+        out.insert((name, manifest.package_version.to_string()));
     }
     Ok(out)
 }
@@ -1318,12 +1366,6 @@ fn walk_path_dependency(
         return Err(Error::operational(
             "manifest.path_missing",
             format!("{} has no package name", manifest_path.display()),
-        ));
-    }
-    if manifest.package_version.is_none() {
-        return Err(Error::operational(
-            "manifest.parse",
-            format!("{} has no package version", manifest_path.display()),
         ));
     }
     let deps = manifest.dependencies.clone();

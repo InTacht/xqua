@@ -876,7 +876,7 @@ fn suite_id_for_unit(graph: &UnitGraph, unit: usize) -> String {
     match key.target {
         Target::LibTest => format!("{}::lib", m.name),
         Target::BinTest(i) => format!("{}::bin:{}", m.name, m.bins[i].name),
-        Target::Test(i) => format!("{}::test:{}", m.name, m.tests[i].name),
+        Target::Test(i) => format!("{}::{}:{}", m.name, m.tests[i].kind(), m.tests[i].name),
         _ => format!("{}::other", m.name),
     }
 }
@@ -887,7 +887,7 @@ fn target_label_for_unit(graph: &UnitGraph, unit: usize) -> String {
     match key.target {
         Target::LibTest => "lib".to_string(),
         Target::BinTest(i) => format!("bin:{}", m.bins[i].name),
-        Target::Test(i) => format!("test:{}", m.tests[i].name),
+        Target::Test(i) => format!("{}:{}", m.tests[i].kind(), m.tests[i].name),
         _ => "other".to_string(),
     }
 }
@@ -2146,10 +2146,8 @@ pub(crate) fn run(
     let mut ledger_dirty = ledger.expire_ttl(now_ms);
     let mut ledger_ops: Vec<LedgerOp> = Vec::new();
 
-    let needs_tmp = !graph.doctests.is_empty()
-        || test_units
-            .iter()
-            .any(|&u| matches!(graph.units[u].key.target, Target::Test(_)));
+    let needs_tmp =
+        !graph.doctests.is_empty() || test_units.iter().any(|&u| graph.is_integration_test(u));
     let tmp = plan.target_dir().join("tmp");
     if needs_tmp {
         xqua_bridge::validate_target_dir_chain(
@@ -2214,7 +2212,7 @@ pub(crate) fn run(
         let suspected = ledger.is_suspected(&suite_id);
         let u = &graph.units[unit];
         let pkg_manifest = &graph.packages[u.key.pkg].manifest;
-        let is_it = matches!(u.key.target, Target::Test(_));
+        let is_it = graph.is_integration_test(unit);
         let own_run = graph.own_run(unit);
         let out_dir = own_run.and_then(|r| outs.get(r).map(PathBuf::as_path));
         let own_directive_envs = own_run

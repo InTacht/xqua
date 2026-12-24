@@ -89,6 +89,208 @@ fn test_member_globs() {
     assert_eq!(names, vec!["a", "b", "deep", "one", "tool-ax", "tool-bz"]);
 }
 
+/// The member sets below are those of `cargo metadata` (cargo 1.100.1).
+#[test]
+fn test_members_match_cargo() {
+    let base = scratch("members-cargo");
+    let host = Host::real();
+    let dep_a = "[dependencies]\na = { path = \"a\" }\n";
+    let cases: &[(&str, &str, &str, &[&str])] = &[
+        // The root package, listed or not, and never twice.
+        ("absent", "[workspace]\n", "", &["root"]),
+        ("empty", "[workspace]\nmembers = []\n", "", &["root"]),
+        (
+            "dot",
+            "[workspace]\nmembers = [\".\", \"a\"]\n",
+            "",
+            &["a", "root"],
+        ),
+        (
+            "dot-slash",
+            "[workspace]\nmembers = [\"./\", \"./a\", \"a\"]\n",
+            "",
+            &["a", "root"],
+        ),
+        (
+            "pattern",
+            "[workspace]\nmembers = [\"**\"]\n",
+            "",
+            &["a", "b", "c", "root"],
+        ),
+        (
+            "unlisted",
+            "[workspace]\nmembers = [\"a\"]\n",
+            "",
+            &["a", "root"],
+        ),
+        // Path dependencies of members, transitive and of every kind.
+        ("path-dep", "[workspace]\n", dep_a, &["a", "b", "root"]),
+        (
+            "optional-target-dep",
+            "[workspace]\n",
+            "[target.'cfg(windows)'.dependencies]\na = { path = \"a\", optional = true }\n",
+            &["a", "b", "root"],
+        ),
+        (
+            "workspace-dep-unused",
+            "[workspace]\n[workspace.dependencies]\na = { path = \"a\" }\n",
+            "",
+            &["root"],
+        ),
+        (
+            "outside",
+            "[workspace]\n",
+            "[dependencies]\nx = { path = \"../x\" }\n",
+            &["root"],
+        ),
+        // `exclude`, also through a directory above, and its exception for a
+        // listed member.
+        (
+            "excluded-dep",
+            "[workspace]\nexclude = [\"a\"]\n",
+            dep_a,
+            &["root"],
+        ),
+        (
+            "excluded-above",
+            "[workspace]\nmembers = [\"c/*\"]\nexclude = [\"c\"]\n",
+            "",
+            &["root"],
+        ),
+        (
+            "listed-below-excluded",
+            "[workspace]\nmembers = [\"c/c\"]\nexclude = [\"c\"]\n",
+            "",
+            &["c", "root"],
+        ),
+        (
+            "listed-and-excluded",
+            "[workspace]\nmembers = [\"a\"]\nexclude = [\"a\", \"b\"]\n",
+            "",
+            &["a", "root"],
+        ),
+    ];
+    write(
+        &base,
+        "x/Cargo.toml",
+        "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    );
+    for (tag, workspace, deps, want) in cases {
+        let ws = base.join(tag);
+        write(
+            &ws,
+            "Cargo.toml",
+            &format!("[package]\nname = \"root\"\nversion = \"0.1.0\"\n{workspace}{deps}"),
+        );
+        for (dir, name, deps) in [
+            ("a", "a", "[dev-dependencies]\nb = { path = \"../b\" }\n"),
+            ("b", "b", ""),
+            ("c/c", "c", ""),
+        ] {
+            write(
+                &ws,
+                &format!("{dir}/Cargo.toml"),
+                &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n{deps}"),
+            );
+        }
+        // Only the path dependency cases follow `a` to `b`.
+        if !tag.ends_with("-dep") {
+            write(
+                &ws,
+                "a/Cargo.toml",
+                "[package]\nname = \"a\"\nversion = \"0.1.0\"\n",
+            );
+        }
+        let (_, manifest_path) = manifest::discover_root(&host, Some(&ws)).expect("discover");
+        let loaded = manifest::load_workspace(&host, &manifest_path).expect("load");
+        let names: Vec<&str> = loaded.members.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(&names, want, "{tag}");
+        // A lock with every member is accepted: the ripgrep case.
+        let mut packages: Vec<LockPackage> = names
+            .iter()
+            .map(|name| path_package(name, "0.1.0"))
+            .collect();
+        match *tag {
+            "outside" => packages.push(path_package("x", "0.1.0")),
+            "excluded-dep" => packages.push(path_package("a", "0.1.0")),
+            _ => {}
+        }
+        loaded
+            .validate_lock(&host, &lock(packages))
+            .unwrap_or_else(|e| panic!("{tag}: {}", e.message));
+    }
+    // A listed member below an excluded directory finds its workspace from its
+    // own directory; an excluded package next to a listed root does not.
+    let listed = base.join("listed-below-excluded");
+    let (root, _) = manifest::discover_root(&host, Some(&listed.join("c/c"))).expect("listed");
+    assert_eq!(root, listed);
+    let ws = base.join("dot-excluded");
+    write(
+        &ws,
+        "Cargo.toml",
+        "[package]\nname = \"root\"\nversion = \"0.1.0\"\n[workspace]\nmembers = [\".\"]\nexclude = [\"a\"]\n",
+    );
+    write(
+        &ws,
+        "a/Cargo.toml",
+        "[package]\nname = \"a\"\nversion = \"0.1.0\"\n",
+    );
+    let (root, _) = manifest::discover_root(&host, Some(&ws.join("a"))).expect("excluded");
+    assert_eq!(root, ws.join("a"));
+}
+
+/// Cargo reads a package without `version` as 0.0.0, also in `Cargo.lock`.
+#[test]
+fn test_package_without_version() {
+    let ws = scratch("no-version");
+    write(
+        &ws,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"a\"]\nexclude = [\"b\"]\n",
+    );
+    write(
+        &ws,
+        "a/Cargo.toml",
+        "[package]\nname = \"a\"\n[dependencies]\nb = { path = \"../b\" }\n",
+    );
+    write(&ws, "b/Cargo.toml", "[package]\nname = \"b\"\n");
+    let host = Host::real();
+    let workspace = manifest::load_workspace(&host, &ws.join("Cargo.toml")).expect("load");
+    assert_eq!(workspace.members[0].version, Version::new(0, 0, 0));
+    workspace
+        .validate_lock(
+            &host,
+            &lock(vec![path_package("a", "0.0.0"), path_package("b", "0.0.0")]),
+        )
+        .expect("lock");
+}
+
+/// Cargo refuses a path dependency with its own `[workspace]`; it stays an
+/// external package here, as before.
+#[test]
+fn test_nested_workspace_path_dependency_stays_external() {
+    let ws = scratch("nested-path-dep");
+    write(
+        &ws,
+        "Cargo.toml",
+        "[package]\nname = \"root\"\nversion = \"0.1.0\"\n[workspace]\n[dependencies]\na = { path = \"a\" }\n",
+    );
+    write(
+        &ws,
+        "a/Cargo.toml",
+        "[package]\nname = \"a\"\nversion = \"0.1.0\"\n[workspace]\n",
+    );
+    let host = Host::real();
+    let workspace = manifest::load_workspace(&host, &ws.join("Cargo.toml")).expect("load");
+    assert_eq!(workspace.members.len(), 1);
+    assert_eq!(
+        manifest::path_closure(&host, &workspace)
+            .expect("closure")
+            .len(),
+        2
+    );
+}
+
 #[test]
 fn test_manifest_glob_unsupported() {
     let base = scratch("glob-bad");

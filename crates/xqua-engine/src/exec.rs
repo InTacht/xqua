@@ -832,7 +832,9 @@ fn unit_target_kind(graph: &UnitGraph, unit: usize) -> String {
         Target::Run => "build-script run".to_string(),
         Target::LibTest => "lib-test".to_string(),
         Target::BinTest(index) => format!("bin-test {}", pkg.bins[index].name),
-        Target::Test(index) => format!("test {}", pkg.tests[index].name),
+        Target::Test(index) => {
+            format!("{} {}", pkg.tests[index].kind(), pkg.tests[index].name)
+        }
     }
 }
 
@@ -852,7 +854,7 @@ fn unit_kind(graph: &UnitGraph, unit: usize) -> &'static str {
         Target::Run => "run",
         Target::LibTest => "lib-test",
         Target::BinTest(_) => "bin-test",
-        Target::Test(_) => "test",
+        Target::Test(index) => graph.pkg(unit).manifest.tests[index].kind(),
     }
 }
 
@@ -2961,7 +2963,7 @@ impl Coordinator<'_> {
             allowed.push(self.run_out[unit].clone());
         } else {
             allowed.push(rustc_args::artifacts(self.graph(), &self.layout, unit).out_dir);
-            if matches!(self.graph().units[unit].key.target, Target::Test(_)) {
+            if self.graph().is_integration_test(unit) {
                 let tmp = self.plan.target_dir().join("tmp");
                 if !tmp.starts_with(&self.plan.inputs.workspace_root) {
                     allowed.push(tmp);
@@ -5198,7 +5200,7 @@ impl Coordinator<'_> {
             })?;
             tool_at(&invocation.argv[0], &invocation.program, String::new())?
         } else {
-            if matches!(graph.units[unit].key.target, Target::Test(_)) {
+            if graph.is_integration_test(unit) {
                 let tmp = self.plan.target_dir().join("tmp");
                 xqua_bridge::validate_target_dir_chain(
                     self.plan.containment_root(),
@@ -5288,9 +5290,7 @@ impl Coordinator<'_> {
             rw.push(self.run_out[unit].clone());
         } else {
             rw.push(rustc_args::artifacts(self.graph(), &self.layout, unit).out_dir);
-            if matches!(self.graph().units[unit].key.target, Target::Test(_))
-                && self.plan.withheld_target_dir().is_none()
-            {
+            if self.graph().is_integration_test(unit) && self.plan.withheld_target_dir().is_none() {
                 rw.push(self.plan.target_dir().join("tmp"));
             }
         }

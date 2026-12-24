@@ -324,7 +324,7 @@ fn test_intel_impact_revdep_dev_nontransitivity_external_dep_and_files_mode() {
 
     write(
         &ws.join("Cargo.toml"),
-        "[workspace]\nresolver = \"2\"\nmembers = [\"a\", \"b\", \"c\", \"d\", \"e\", \"f\", \"g\"]\n",
+        "[workspace]\nresolver = \"2\"\nmembers = [\"a\", \"b\", \"c\", \"d\", \"e\", \"f\", \"g\"]\nexclude = [\"ext_mid\"]\n",
     );
     write(
         &ws.join("a/Cargo.toml"),
