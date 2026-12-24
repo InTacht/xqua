@@ -1,9 +1,10 @@
 //! Path grants for sandboxed commands: what they are checked against, and whether
 //! the user allowed what a repository asks for.
 //!
-//! A path in the `xqua.toml` of a repository is a request. It counts only when the
-//! user listed it for that workspace in the `config.toml` of the active xqua home.
-//! A path that the user typed on `xqua exec` needs no entry.
+//! A path in the `xqua.toml` of a repository is a request, and so are
+//! `sandbox = "off"` and `network = true` of a task or gate. They count only when the
+//! user listed them for that workspace under `[[grants]]` in the `config.toml` of the
+//! active xqua home. What the user typed on the command line needs no entry.
 
 use std::{
     ffi::{OsStr, OsString},
@@ -12,12 +13,12 @@ use std::{
 
 use serde_json::{Value, json};
 use xqua_git::Git;
-use xqua_home::{Home, home_locations};
+use xqua_home::{Consent, Home, home_locations};
 use xqua_os::{
     ConsentedPaths, EXIT_OPERATIONAL, EXIT_USAGE, Error, GrantAccess, GrantContext, GrantSpec,
-    Host, PathGrants, Result, UserHomes, path_lies_inside, user_homes,
+    Host, PathGrants, Result, SandboxMode, UserHomes, path_lies_inside, user_homes,
 };
-use xqua_workspace::{CheckoutStore, Registry, TaskSpec, Workspaces};
+use xqua_workspace::{CheckoutStore, GateSpec, Registry, TaskSpec, Workspaces};
 
 use crate::{
     build::canon_simplified,
@@ -30,37 +31,62 @@ pub(crate) struct Roots {
     git: Vec<PathBuf>,
 }
 
+/// `dirs` and the workspaces around them. In a session these are also every worktree
+/// of it, the registered workspace, and every checkout of its repositories.
+fn workspace_dirs(
+    home: &Home,
+    host: &Host<'_>,
+    context: &Context,
+    dirs: &[PathBuf],
+) -> Result<Vec<PathBuf>> {
+    let mut found = dirs.to_vec();
+    if let Some(session) = &context.session {
+        let mut repos = Vec::new();
+        for repo in &session.repos {
+            found.push(PathBuf::from(&repo.worktree));
+            repos.push(repo.repo_id.clone());
+        }
+        if !session.workspace.is_empty() {
+            let registered = Workspaces::new(home, host).load(&session.workspace)?;
+            found.push(registered.root);
+            repos.extend(registered.members.into_iter().map(|member| member.repo));
+        }
+        for checkout in CheckoutStore::new(home, host).list()? {
+            if repos.contains(&checkout.repo_id) {
+                found.push(checkout.path);
+            }
+        }
+    } else {
+        for dir in dirs {
+            found.extend(config_dirs(host, dir)?.into_iter().next());
+        }
+    }
+    Ok(found)
+}
+
+/// The nearest directory at or above `dir` with a `.git`. This does not ask git, which
+/// may be missing or refuse the repository of another user.
+fn enclosing_repository(host: &Host<'_>, dir: &Path) -> Result<Option<PathBuf>> {
+    for dir in canon_simplified(host, dir).ancestors() {
+        let mark = dir.join(".git");
+        match host.fs.metadata(&mark) {
+            Ok(_) => return Ok(Some(dir.to_path_buf())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(cannot_check(&mark, &error)),
+        }
+    }
+    Ok(None)
+}
+
 impl Roots {
-    /// The roots around `dirs`. In a session these are also every worktree of it, the
-    /// registered workspace, and every checkout of its repositories.
+    /// The roots around `dirs`, with their repositories.
     pub(crate) fn find(
         home: &Home,
         host: &Host<'_>,
         context: &Context,
         dirs: &[PathBuf],
     ) -> Result<Self> {
-        let mut workspace = dirs.to_vec();
-        if let Some(session) = &context.session {
-            let mut repos = Vec::new();
-            for repo in &session.repos {
-                workspace.push(PathBuf::from(&repo.worktree));
-                repos.push(repo.repo_id.clone());
-            }
-            if !session.workspace.is_empty() {
-                let registered = Workspaces::new(home, host).load(&session.workspace)?;
-                workspace.push(registered.root);
-                repos.extend(registered.members.into_iter().map(|member| member.repo));
-            }
-            for checkout in CheckoutStore::new(home, host).list()? {
-                if repos.contains(&checkout.repo_id) {
-                    workspace.push(checkout.path);
-                }
-            }
-        } else {
-            for dir in dirs {
-                workspace.extend(config_dirs(host, dir)?.into_iter().next());
-            }
-        }
+        let mut workspace = workspace_dirs(home, host, context, dirs)?;
         let git_client = Git::new(home, host);
         let mut git = Vec::new();
         for dir in workspace.clone() {
@@ -93,18 +119,17 @@ fn config_dirs(host: &Host<'_>, dir: &Path) -> Result<Vec<PathBuf>> {
         match host.fs.file_stat(&file) {
             Ok(None) => {}
             Ok(Some(_)) => found.push(dir.to_path_buf()),
-            Err(error) => {
-                return Err(Error::operational(
-                    "grant.unverifiable",
-                    format!(
-                        "cannot check path grants against {}: {error}",
-                        file.display()
-                    ),
-                ));
-            }
+            Err(error) => return Err(cannot_check(&file, &error)),
         }
     }
     Ok(found)
+}
+
+fn cannot_check(file: &Path, error: &std::io::Error) -> Error {
+    Error::operational(
+        "grant.unverifiable",
+        format!("cannot check whether {} exists: {error}", file.display()),
+    )
 }
 
 fn read_env(name: &str) -> Option<OsString> {
@@ -208,19 +233,13 @@ pub(crate) fn resolve_requested(
     let Some(grants) = PathGrants::resolve(host.fs, specs, &context)? else {
         return Ok(None);
     };
-    check_consent_file(home, host, roots)?;
-    let asked_by = host
-        .fs
-        .canonicalize(asked_by)
-        .map(xqua_os::simplify_windows_verbatim)
-        .map_err(|error| Error::from_io("grant.unverifiable", error))?;
-    let listed = home.path_grant_consent(host, &asked_by)?;
-    let consent = ConsentedPaths::resolve(host.fs, &listed, &context).map_err(|error| {
+    let (asked_by, listed) = read_consent(home, host, &roots.workspace, asked_by)?;
+    let consent = ConsentedPaths::resolve(host.fs, &listed.paths, &context).map_err(|error| {
         Error::operational(
             "grant.consent_invalid",
             format!(
-                "[[path_grants]] for {} in {}: {} ({})",
-                asked_by.display(),
+                "[[grants]] for {:?} in {}: {} ({})",
+                asked_by,
                 home.path("config.toml").display(),
                 error.message,
                 error.code
@@ -232,45 +251,243 @@ pub(crate) fn resolve_requested(
         return Ok(Some(grants));
     }
     let mut asks = Vec::new();
-    let mut entry = format!(
-        "[[path_grants]]\nworkspace = {}",
-        json!(asked_by.to_string_lossy())
-    );
+    let mut lists = Vec::new();
     for access in [GrantAccess::ReadOnly, GrantAccess::ReadWrite] {
         let name = access.as_str();
         let (declared, paths): (Vec<_>, Vec<_>) = missing
             .iter()
             .filter(|(wanted, ..)| *wanted == access)
-            .map(|(_, declared, path)| (format!("{declared:?}"), json!(path).to_string()))
+            .map(|(_, declared, path)| (format!("{declared:?}"), path.as_str()))
             .unzip();
         if !paths.is_empty() {
             asks.push(format!("{name} access to {}", declared.join(", ")));
-            entry.push_str(&format!("\n{name}_paths = [{}]", paths.join(", ")));
+            lists.push((format!("{name}_paths"), paths));
         }
     }
     Err(Error::operational(
         "grant.not_allowed",
         format!(
-            "the xqua.toml in {} asks for {}, which you have not allowed. To allow it, add this to {}:\n\n{entry}",
-            asked_by.display(),
+            "the xqua.toml in {:?} asks for {}, which you have not allowed. To allow it, add this to {}:\n\n{}",
+            asked_by,
             asks.join(" and "),
             home.path("config.toml").display(),
+            entry(&asked_by, &lists),
+        ),
+    ))
+}
+
+/// What the user allowed the `xqua.toml` in `asked_by`, and that directory as an
+/// entry has to name it.
+fn read_consent(
+    home: &Home,
+    host: &Host<'_>,
+    workspaces: &[PathBuf],
+    asked_by: &Path,
+) -> Result<(PathBuf, Consent)> {
+    check_consent_file(home, host, workspaces)?;
+    let resolved = host
+        .fs
+        .canonicalize(asked_by)
+        .map(xqua_os::simplify_windows_verbatim)
+        .map_err(|error| Error::from_io("grant.unverifiable", error))?;
+    // The `xqua.toml` was read from `asked_by`, which was canonical then. If a link
+    // took its place, the entry for its target must not count.
+    if resolved != xqua_os::simplify_windows_verbatim(asked_by.to_path_buf()) {
+        return Err(Error::operational(
+            "grant.unverifiable",
+            format!(
+                "the workspace {asked_by:?} now leads to {resolved:?}, so xqua cannot tell which entry applies. Run the command again, or register the workspace at its new path"
+            ),
+        ));
+    }
+    if resolved.to_str().is_none() {
+        return Err(Error::operational(
+            "grant.not_allowed",
+            format!(
+                "the xqua.toml in {resolved:?} asks for something that you have to allow, but no entry can name this directory, because its path is not UTF-8. Rename the directory"
+            ),
+        ));
+    }
+    let consent = home.consent(host, &resolved)?;
+    Ok((resolved, consent))
+}
+
+/// The text of a `[[grants]]` entry for `workspace`.
+fn entry(workspace: &Path, lists: &[(String, Vec<&str>)]) -> String {
+    let mut text = format!(
+        "[[grants]]\nworkspace = {}",
+        toml_string(&workspace.to_string_lossy())
+    );
+    for (key, items) in lists {
+        let items: Vec<String> = items.iter().map(|item| toml_string(item)).collect();
+        text.push_str(&format!("\n{key} = [{}]", items.join(", ")));
+    }
+    text
+}
+
+/// A TOML string that also shows characters a terminal would hide or act on.
+fn toml_string(text: &str) -> String {
+    let mut quoted = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '\'' => quoted.push(c),
+            '"' | '\\' => quoted.extend(['\\', c]),
+            // Rust escapes exactly the characters that are not printable.
+            _ if c.escape_debug().len() == 1 => quoted.push(c),
+            _ => quoted.push_str(&format!("\\U{:08X}", u32::from(c))),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
+/// What a task or gate can ask for besides paths.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Need {
+    SandboxOff,
+    Network,
+}
+
+/// A task or gate that needs the user's consent. The item is its name as an entry
+/// lists it.
+pub(crate) struct Ask {
+    item: String,
+    need: Need,
+}
+
+impl Ask {
+    pub(crate) fn of_task(task: &TaskSpec) -> Option<Self> {
+        Self::of(task.name.clone(), task.sandbox, task.network)
+    }
+
+    /// The name of a task cannot contain the colon.
+    pub(crate) fn of_gate(gate: &GateSpec) -> Option<Self> {
+        Self::of(format!("gate:{}", gate.name), gate.sandbox, gate.network)
+    }
+
+    /// Nothing limits the network without a sandbox, so that needs only one item.
+    fn of(item: String, sandbox: SandboxMode, network: bool) -> Option<Self> {
+        let need = match sandbox {
+            SandboxMode::Off => Need::SandboxOff,
+            SandboxMode::Auto | SandboxMode::Require if network => Need::Network,
+            SandboxMode::Auto | SandboxMode::Require => return None,
+        };
+        Some(Self { item, need })
+    }
+
+    fn allowed_by(&self, consent: &Consent) -> bool {
+        consent.sandbox_off.contains(&self.item)
+            || (self.need == Need::Network && consent.network.contains(&self.item))
+    }
+
+    /// The name for a sentence.
+    fn describe(&self) -> String {
+        match self.item.strip_prefix("gate:") {
+            Some(gate) => format!("gate {gate:?}"),
+            None => format!("task {:?}", self.item),
+        }
+    }
+}
+
+/// The items of `asks` with `need`, in order.
+fn with_need<'a>(asks: &[&'a Ask], need: Need) -> Vec<&'a Ask> {
+    asks.iter()
+        .copied()
+        .filter(|ask| ask.need == need)
+        .collect()
+}
+
+/// The entry that allows all of `asks`.
+pub(crate) fn entry_for(workspace: &Path, asks: &[&Ask]) -> String {
+    let mut lists = Vec::new();
+    for (key, need) in [
+        ("sandbox_off", Need::SandboxOff),
+        ("network", Need::Network),
+    ] {
+        let found = with_need(asks, need);
+        if !found.is_empty() {
+            let items = found.iter().map(|ask| ask.item.as_str()).collect();
+            lists.push((key.to_string(), items));
+        }
+    }
+    entry(workspace, &lists)
+}
+
+/// What everyone has to know who allows `sandbox = "off"`.
+pub(crate) const NO_SANDBOX_WARNING: &str =
+    "Without a sandbox a command can read and change all your files.";
+
+/// What everyone has to know who allows a task or gate by name.
+pub(crate) const LATER_VERSIONS_WARNING: &str =
+    "This also allows whatever these names run in later versions of this repository.";
+
+/// Check that the user allowed the `xqua.toml` in `asked_by` each of `asks`. `dirs`
+/// are the directories that the command works in.
+pub(crate) fn require_consent(
+    home: &Home,
+    host: &Host<'_>,
+    context: &Context,
+    dirs: &[PathBuf],
+    asked_by: &Path,
+    asks: &[Ask],
+) -> Result<()> {
+    if asks.is_empty() {
+        return Ok(());
+    }
+    let mut workspaces = workspace_dirs(home, host, context, dirs)?;
+    for dir in workspaces.clone() {
+        if host.fs.metadata(&dir).is_ok() {
+            workspaces.extend(enclosing_repository(host, &dir)?);
+        }
+    }
+    let (asked_by, consent) = read_consent(home, host, &workspaces, asked_by)?;
+    let missing: Vec<&Ask> = asks
+        .iter()
+        .filter(|ask| !ask.allowed_by(&consent))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let mut wants = Vec::new();
+    let mut danger = String::new();
+    for (need, how) in [
+        (Need::SandboxOff, "without a sandbox"),
+        (Need::Network, "with network access"),
+    ] {
+        let found = with_need(&missing, need);
+        if found.is_empty() {
+            continue;
+        }
+        if need == Need::SandboxOff {
+            danger = format!(" {NO_SANDBOX_WARNING}");
+        }
+        let names: Vec<String> = found.iter().map(|ask| ask.describe()).collect();
+        wants.push(format!("{} {how}", names.join(" and ")));
+    }
+    Err(Error::operational(
+        "grant.not_allowed",
+        format!(
+            "the xqua.toml in {:?} asks to run {}, which you have not allowed.{danger} If you trust this repository, add the entry below to {}. {LATER_VERSIONS_WARNING}\n\n{}",
+            asked_by,
+            wants.join(", and "),
+            home.path("config.toml").display(),
+            entry_for(&asked_by, &missing),
         ),
     ))
 }
 
 /// Refuse to read consent from a file that a repository could have written.
-fn check_consent_file(home: &Home, host: &Host<'_>, roots: &Roots) -> Result<()> {
+fn check_consent_file(home: &Home, host: &Host<'_>, workspaces: &[PathBuf]) -> Result<()> {
     let refuse = |why: String| {
         Err(Error::operational(
             "grant.consent_untrusted",
             format!(
-                "{} cannot allow path grants: {why}",
+                "{} cannot allow what an xqua.toml asks for: {why}",
                 home.path("config.toml").display()
             ),
         ))
     };
-    let mut workspaces = roots.workspace.clone();
+    let mut workspaces = workspaces.to_vec();
     for registered in Registry::new(home, host).list()? {
         workspaces.push(registered.root);
     }
@@ -449,16 +666,24 @@ pub(crate) fn declared_json(specs: &[GrantSpec]) -> Value {
     specs.iter().map(|spec| json!(spec.declared())).collect()
 }
 
-/// The tag of a task in `xqua task ls`, empty without grants.
+/// The tags in `xqua task ls` for what a task asks for, empty without any.
 pub(crate) fn ls_tag(task: &TaskSpec) -> String {
-    [("ro", &task.ro_paths), ("rw", &task.rw_paths)]
+    let mut tags = String::new();
+    if task.sandbox == SandboxMode::Off {
+        tags.push_str("\tsandbox=off");
+    }
+    if task.network {
+        tags.push_str("\tnetwork=true");
+    }
+    let paths = [("ro", &task.ro_paths), ("rw", &task.rw_paths)]
         .into_iter()
         .filter(|(_, specs)| !specs.is_empty())
         .map(|(access, specs)| {
             let paths: Vec<&str> = specs.iter().map(GrantSpec::declared).collect();
             format!("\t{access}=[{}]", paths.join(","))
-        })
-        .collect()
+        });
+    tags.extend(paths);
+    tags
 }
 
 /// Say on stderr what `command` may use, before it starts.

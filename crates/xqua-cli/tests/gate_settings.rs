@@ -12,7 +12,9 @@ use serde_json::Value;
 
 mod common;
 
-use common::{commit_all, git, git_out, json_out, ok_json, write};
+use common::{
+    allow, append_config, commit_all, git, git_out, json_out, ok_json, printed_entry, write,
+};
 
 const TRUE_GATE: &str = "argv = [\"true\"]\n";
 
@@ -57,6 +59,11 @@ impl World {
             .expect("repo id")
             .to_string();
         world.configure(config);
+        allow(
+            &world.home,
+            &world.workspace,
+            "sandbox_off = [\"verify\", \"gate:check\"]\nnetwork = [\"gate:check\"]",
+        );
         let created = world.session("work", "s", None);
         world.id = created["data"]["id"].as_str().expect("id").to_string();
         world.worktree = PathBuf::from(
@@ -556,4 +563,68 @@ fn rerun_and_approval_on_the_same_commit_land() {
     assert_eq!(world.session_code("land"), "land.gates_changed");
     world.pass(&["true"], "r2");
     assert_eq!(world.session_code("land"), "ok");
+}
+
+/// An entry for a task does not serve a gate with the same name.
+#[test]
+fn gate_needs_gate_item() {
+    let world = World::new("gs-consent", TRUE_GATE);
+    let forget = || {
+        write(
+            &world.home.join("config.toml"),
+            "[daemon]\nenabled = false\n",
+        )
+    };
+    for (setting, list, others) in [
+        ("sandbox = \"off\"", "sandbox_off", &["network"][..]),
+        ("network = true", "network", &[]),
+    ] {
+        world.configure(&format!("{TRUE_GATE}{setting}\n"));
+        forget();
+        allow(
+            &world.home,
+            &world.workspace,
+            "sandbox_off = [\"check\"]\nnetwork = [\"check\"]",
+        );
+        for other in others {
+            let lists = format!("{other} = [\"gate:check\"]");
+            allow(&world.home, &world.workspace, &lists);
+        }
+        let sealed = world.gate_ids().len();
+        let output = world.run_gate(&["true"]);
+        assert_eq!(output.status.code(), Some(2), "{setting}");
+        assert_eq!(code(&output), "grant.not_allowed", "{setting}");
+        assert_eq!(world.gate_ids().len(), sealed, "{setting}");
+        let entry = printed_entry(&json_out(&output));
+        assert!(
+            entry.ends_with(&format!("\n{list} = [\"gate:check\"]")),
+            "{entry}"
+        );
+        append_config(&world.home, &entry);
+        ok_json(&world.run_gate(&["true"]), setting);
+        assert_eq!(world.gate_ids().len(), sealed + 1, "{setting}");
+    }
+}
+
+/// A gate can have any name. The message shows no character that a terminal hides
+/// or acts on, and its entry still names exactly this gate.
+#[test]
+fn printed_entry_names_a_gate_with_control_characters() {
+    let world = World::new("gs-names", TRUE_GATE);
+    let name = "a\u{202e}b\u{7f}\u{85}\u{1b}\"\\\n'c";
+    world.configure(&format!(
+        "{TRUE_GATE}\n[[gates.checks]]\nname = \"a\\u202Eb\\u007F\\u0085\\u001B\\\"\\\\\\n'c\"\n{TRUE_GATE}network = true\n"
+    ));
+    let args = [
+        "run", "--in", &world.id, "--gate", name, "--json", "--", "true",
+    ];
+    let refused = json_out(&world.xqua(&world.worktree, &args));
+    assert_eq!(refused["error"]["code"], "grant.not_allowed", "{refused}");
+    let message = refused["error"]["message"].as_str().expect("message");
+    assert!(
+        !message.contains(['\u{202e}', '\u{7f}', '\u{85}', '\u{1b}']),
+        "{message:?}"
+    );
+    append_config(&world.home, &printed_entry(&refused));
+    ok_json(&world.xqua(&world.worktree, &args), "approved gate");
 }

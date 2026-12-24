@@ -953,6 +953,17 @@ fn test_gate_head_changed_during_run() {
     let toml = fixture.dir.join("ws/xqua.toml");
     let text = fs::read_to_string(&toml).expect("workspace toml");
     fs::write(&toml, format!("{text}sandbox = \"off\"\n")).expect("write workspace toml");
+    let config = fixture.home.join("config.toml");
+    let text = fs::read_to_string(&config).expect("home config");
+    let root = fs::canonicalize(fixture.dir.join("ws")).expect("workspace root");
+    fs::write(
+        &config,
+        format!(
+            "{text}\n[[grants]]\nworkspace = {}\nsandbox_off = [\"gate:racy\"]\n",
+            Value::from(root.to_str().expect("UTF-8 path"))
+        ),
+    )
+    .expect("write home config");
     let output = try_run(
         &fixture,
         &[

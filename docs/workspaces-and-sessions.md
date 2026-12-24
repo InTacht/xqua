@@ -82,7 +82,7 @@ side_effect = true
 - **Fields on `[[tasks]]`**:
   - `name`: required unique ASCII identifier matching `[A-Za-z0-9][A-Za-z0-9_.-]{0,63}` (`workspace.task_duplicate` on duplicate).
   - `argv`: required non-empty array of strings (`!argv[0].is_empty()`); executes directly with zero shell interpolation.
-  - `description` (optional string), `depends_on` (optional list of declared task names, deduplicated preserving order; `workspace.task_unknown_dep`, `workspace.task_cycle`), `cwd` (optional repo-relative path without leading `/`, `\`, `..`, or ASCII control characters), `env` (optional string map), `network` (bool, default `false`), and `sandbox` (`"auto"`, `"require"`, or `"off"`, default `"auto"`).
+  - `description` (optional string), `depends_on` (optional list of declared task names, deduplicated preserving order; `workspace.task_unknown_dep`, `workspace.task_cycle`), `cwd` (optional repo-relative path without leading `/`, `\`, `..`, or ASCII control characters), `env` (optional string map), `network` (bool, default `false`), and `sandbox` (`"auto"`, `"require"`, or `"off"`, default `"auto"`). `network = true` and `sandbox = "off"` need [your approval](#approval-for-sandbox-off-and-network-access).
   - `inputs`: optional array of repo-relative globs (`workspace.invalid_glob`).
   - `outputs`: optional array of concrete `RelPath`-safe file or directory paths (trailing `/` allowed; `*`, `?`, and `**` are refused at parse time with `workspace.invalid_schema` so `build_key` can hash declared outputs pre-execution). Overlapping segment-prefix `outputs` across DAG-unordered tasks are rejected statically (`workspace.task_output_conflict`).
   - `secrets` and `cache`: `secrets` lists environment variable names (unique, disjoint from `env`, and disallowed from colliding with `default_env` keys `HOME`, `PATH`, `TERM`, `LANG`, `LC_ALL`, `TZ`, `CARGO_HOME`, `RUSTUP_HOME`). When `cache` is omitted, it defaults to `secrets.is_empty() && !side_effect`. Explicit `cache = true` fails statically with `workspace.task_secret_cache_forbidden` when `secrets` is non-empty or `workspace.task_side_effect_cache_forbidden` when `side_effect = true`.
@@ -115,7 +115,7 @@ rw_paths = ["~/.cache/tool"]
 - **Consent**: a path in `xqua.toml` is only a request. It counts when you list it in the `config.toml` of your xqua home (`~/.xqua`, or `XQUA_HOME`) for the directory that holds that `xqua.toml`:
 
   ```toml
-  [[path_grants]]
+  [[grants]]
   workspace = "/home/me/src/app"
   ro_paths = ["~/Android/Sdk"]
   rw_paths = ["~/.cache/tool"]
@@ -137,6 +137,40 @@ rw_paths = ["~/.cache/tool"]
 - `xqua` 0.10.3 and earlier refuse an `xqua.toml` with these keys. Upgrade everyone who uses the workspace before you commit them.
 - `ceiling: grants are refused only one action level deep, revisit: nested-xqua slice`. A cached task cannot use a grant through an `xqua` that it starts (`grant.nested_action`), but an uncached task in between hides that. This needs an outer task without an enforced sandbox, which can read those files anyway.
 - `ceiling: tasks with path grants are never cached, revisit: when ReadPatch can record external entries by content`.
+
+### Approval for sandbox off and network access
+
+A repository can ask to run a task or gate with `sandbox = "off"` or `network = true`. It runs only when you list it by name in the `config.toml` of your xqua home, in the same table as path grants:
+
+```toml
+[[grants]]
+workspace = "/home/me/src/app"
+sandbox_off = ["build-cli", "gate:fmt"]
+network = ["site-deploy"]
+```
+
+- **Names**: a plain item is a task, and `gate:<name>` is a gate from `[[gates.checks]]`. Every task that `depends_on` reaches needs its own item. There is no wildcard: `"*"` is refused, because a repository could add a task later. Names that do not exist are ignored, so one entry can serve several branches.
+- **Two lists**: `sandbox_off` also covers `network`, because nothing limits the network without a sandbox. `network` never covers `sandbox = "off"`.
+- **Workspace**: the rules for `workspace`, sessions, nested workspaces, other worktrees, and untrusted files are those of [path grants](#path-grants). Several entries for one workspace add up.
+- **Errors**: without the approval, the command exits `2` with `grant.not_allowed` before any task or gate starts and before a stored result is looked up. The message contains the entry to add for everything that is missing. A dry run needs the approval too, so `xqua task run <name> --dry-run` tests it. A bad entry is `grant.consent_invalid`.
+- **What you approve**: the name, not the command. The approval also covers whatever that name runs in later versions of the repository. See [SECURITY.md](../SECURITY.md) for the limits.
+- **No entry needed**: for flags that you type yourself, such as `xqua run --sandbox off --network`. `xqua task run` has no such flags.
+- **Where it applies**: `xqua task run`, `xqua run --gate`, the merge queue, and the MCP operations `task_run` and `run`. A gate that runs `xqua task run` needs the approval of its tasks too. A queue step that has to run an unapproved gate again returns the error and keeps the queue entry; run the step again after you added the approval. Landing itself runs nothing and needs none.
+- **Output**: `xqua task ls` marks such tasks with `sandbox=off` and `network=true`. `xqua init` prints the entry for the tasks it creates in a Rust project (`grants_entry` with `--json`); it never edits `config.toml`.
+- `ceiling: with a custom XQUA_HOME, an xqua task run inside a task or gate reads ~/.xqua instead, revisit: nested-xqua slice`. Tasks and gates forward `HOME`, not `XQUA_HOME`. The inner `xqua` then finds no session in `~/.xqua` and uses the nearest `xqua.toml`, so its workspace is the session worktree, and one entry no longer serves all sessions. Use the default home for such gates.
+
+**In CI**, write the entry after the first `xqua` command of the job and before the task. There is no flag or variable for this, because a repository could set it.
+
+```sh
+cat >> "${XQUA_HOME:-$HOME/.xqua}/config.toml" <<EOF
+
+[[grants]]
+workspace = "$(pwd -P)"
+sandbox_off = ["build-cli"]
+EOF
+```
+
+On Windows, take the `workspace` line from the error message. If the job caches its xqua home, write the entry only when it is not there yet. The workflow file is part of the repository, so in CI the entry only records the intent; the runner is the boundary.
 
 ### `WAIT` Wave Barriers, CAS Outputs, and Ephemeral Secrets
 

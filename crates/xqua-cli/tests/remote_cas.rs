@@ -19,6 +19,8 @@ use std::{
 use serde_json::Value;
 use xqua_remote::RemoteCas;
 
+mod common;
+
 const BIN: &str = env!("CARGO_BIN_EXE_xqua");
 
 fn command(home: &Path, cwd: &Path) -> Command {
@@ -564,6 +566,9 @@ fn test_remote_action_task_rbac_file_http_s3_ssh_and_doctor() {
         &ws.join("xqua.toml"),
         "[workspace]\nschema = 1\nname = \"ws\"\nmembers = []\n\n[[tasks]]\nname = \"gen\"\nargv = [\"sh\", \"-c\", \"echo task-out && echo task-err >&2 && mkdir -p out && cd out && echo artifact > res.txt\"]\noutputs = [\"out/res.txt\"]\nsandbox = \"off\"\n",
     );
+    for home in [&home_a, &home_b] {
+        common::allow(home, &ws, "sandbox_off = [\"gen\"]");
+    }
 
     let read_tok = "pr-read-token-xyz-111";
     let write_tok = "main-write-token-xyz-222";

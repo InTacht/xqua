@@ -12,7 +12,9 @@ use serde_json::{Value, json};
 
 mod common;
 
-use common::{command, commit_all, fresh_home, git, json_out, ok, write, xqua};
+use common::{
+    allow, command, commit_all, fresh_home, git, json_out, ok, printed_entry, write, xqua,
+};
 
 fn make_cargo_git_repo(root: &Path, name: &str) -> PathBuf {
     let ws = root.join(name);
@@ -1495,6 +1497,7 @@ fn test_mcp_task_run_for_a_gate_executes_once() {
             runs.display()
         ),
     );
+    common::allow(&home, &ws, "sandbox_off = [\"t\"]");
     let count = || std::fs::read_to_string(&runs).unwrap().lines().count();
     for _ in 0..2 {
         ok(&xqua(&home, &ws, &["task", "run", "t"]), "task run");
@@ -3321,4 +3324,47 @@ fn mcp_queue_pin_denies_foreign_and_help_land_respects_namespace() {
     );
     let (code, _, _) = open.close_and_wait();
     assert_eq!(code, 0);
+}
+
+#[test]
+fn mcp_task_run_and_gate_need_approval() {
+    let world = pin_world("mcp-consent");
+    let toml = world.wsdir.join("xqua.toml");
+    let text = std::fs::read_to_string(&toml).unwrap();
+    write(
+        &toml,
+        &format!(
+            "{text}\n[gates]\nrequired = []\n\n\
+             [[gates.checks]]\nname = \"g\"\nargv = [\"true\"]\nsandbox = \"off\"\n\n\
+             [[tasks]]\nname = \"t\"\nargv = [\"true\"]\nnetwork = true\ncache = false\n"
+        ),
+    );
+    let (id, worktree) = pin_session(&world, "s", "default");
+    ok(
+        &xqua(&world.home, &worktree, &["session", "open", &id]),
+        "session open",
+    );
+    let mut client = McpClient::spawn(&world.home, &world.dir, &[]);
+    client.initialize();
+    for (tool, call, list) in [
+        (
+            "xqua_workspace",
+            json!({"op": "task_run", "task": "t", "session": id}),
+            "network = [\"t\"]",
+        ),
+        (
+            "xqua_gate",
+            json!({"op": "run", "gate": "g", "session": id}),
+            "sandbox_off = [\"gate:g\"]",
+        ),
+    ] {
+        let refused = client.call_tool(tool, call.clone());
+        assert_eq!(refused["result"]["isError"], true, "{refused}");
+        assert_eq!(tool_error_code(&refused), "grant.not_allowed", "{refused}");
+        let entry = printed_entry(&refused["result"]["structuredContent"]);
+        assert!(entry.ends_with(list), "{entry}");
+        allow(&world.home, &world.wsdir, list);
+        let allowed = client.call_tool(tool, call);
+        assert_eq!(allowed["result"]["isError"], false, "{allowed}");
+    }
 }

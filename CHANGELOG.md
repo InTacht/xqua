@@ -20,12 +20,18 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
   - **Mitigation / Migration**: land or reconcile sessions in flight before you upgrade or edit gate settings. Otherwise run the named gate again on the same commit, approve the new record, and land, reconcile, or enter the queue again. No new commit is needed. Upgrade everyone who uses the home, and restart the daemon: an older `xqua` that lands compares only the `argv`.
   - **Rollback**: run `xqua daemon stop && xqua upgrade --version 0.10.3`. Records written by this version stay valid there, and landing compares only the `argv` again. 0.10.3 counts approvals only on the first pass of a gate with the same `argv` and tree: if it reports `record.approval_missing` or `record.approvals_insufficient`, approve the oldest matching pass again.
 
+- `xqua-cli` and `xqua-home`: tasks and gates with `sandbox = "off"` or `network = true` in `xqua.toml` run only when the user allowed them by name. See [Approval for sandbox off and network access](docs/workspaces-and-sessions.md#approval-for-sandbox-off-and-network-access).
+  - **Impact**: `xqua task run`, `xqua run --gate`, the merge queue, and MCP refuse them with `grant.not_allowed` (exit `2`) until every such task (`"name"`) and gate (`"gate:name"`) is listed under `[[grants]]` in the `config.toml` of the xqua home. This includes the tasks `check-affected`, `lint-affected`, and `test-affected` that `xqua init` wrote into Rust projects, and CI jobs. An xqua home inside a workspace cannot approve any. Flags that you type, such as `xqua run --sandbox off`, need no entry.
+  - **Mitigation / Migration**: paste the entry that the error prints. In CI, write it before the run. Move a home that lies inside a workspace. Where they are enough, use `ro_paths`, `rw_paths`, or `sandbox = "auto"` instead, which need less or no trust.
+  - **Rollback**: run `xqua daemon stop && xqua upgrade --version 0.10.3`. It ignores the entries with the warning `unknown config key [grants]` and runs such tasks and gates without asking again.
+
 ### Added
 
 - `xqua-cli`: `xqua workspace ls --json` prints the `gate_digest` of every gate, and gate records list their settings as `gate:<setting>=<value>`.
+- `xqua-cli`: `xqua task ls` marks tasks with `sandbox=off` and `network=true`, and `xqua init` prints the `[[grants]]` entry for the tasks it creates (`grants_entry` with `--json`).
 - `xqua-cli`: `xqua exec --ro-path <PATH>` and `--rw-path <PATH>` open a path outside the workspace to the sandboxed run of the binary. Both can be repeated. The build never sees them.
-- `xqua-workspace`: `ro_paths` and `rw_paths` on `[[tasks]]` ask for such paths. They count only when the user lists them for that workspace under `[[path_grants]]` in the `config.toml` of the xqua home; the error `grant.not_allowed` prints the entry to add. Tasks with these keys are never cached. See [Path grants](docs/workspaces-and-sessions.md#path-grants).
-  - `xqua` 0.10.3 and earlier refuse an `xqua.toml` with these keys, so upgrade everyone who uses the workspace before you commit them. They ignore `[[path_grants]]` with a warning.
+- `xqua-workspace`: `ro_paths` and `rw_paths` on `[[tasks]]` ask for such paths. They count only when the user lists them for that workspace under `[[grants]]` in the `config.toml` of the xqua home; the error `grant.not_allowed` prints the entry to add. Tasks with these keys are never cached. See [Path grants](docs/workspaces-and-sessions.md#path-grants).
+  - `xqua` 0.10.3 and earlier refuse an `xqua.toml` with these keys, so upgrade everyone who uses the workspace before you commit them. They ignore `[[grants]]` with a warning.
 
 ### Fixed
 
@@ -44,6 +50,7 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 - `xqua-session` and `xqua-cli`: evidence made while a gate, its tasks, or its `[prove]` table was weaker no longer satisfies the gate after the settings are restored, also not through a replayed run. A gate whose settings change during the run seals nothing (`gate.settings_changed`).
 - `xqua-os`: a granted path is checked before the command starts. Credentials, the xqua home, the workspace, git directories, system locations, symbolic links, and bind mounts that lead to any of them are refused. On Linux the sandbox rules are made from the checked file descriptors.
 - `xqua-cli`: a repository cannot widen its own access. Requests in `xqua.toml`, and `--ro-path` or `--rw-path` in the `argv` of a task that runs `xqua exec`, need the user's entry; `config.toml` is not trusted for this when a workspace could have written it. [SECURITY.md](SECURITY.md) lists the limits.
+- `xqua-cli`: a repository can no longer turn off the sandbox of its own tasks and gates, or give them network access, without the user's approval.
 - `xqua-cli`: gates refuse `--ro-path` and `--rw-path` in the `argv` of `xqua exec` with `gate.override_forbidden`.
 
 ### Release Compatibility & Home Adoption

@@ -24,6 +24,8 @@ use sha2::{Digest, Sha256};
 use xqua_eco_rust::lock::CargoLock;
 use xqua_test_support::registry::{RegistryEntry, RegistryServer};
 
+mod common;
+
 const BIN: &str = env!("CARGO_BIN_EXE_xqua");
 const TOOLCHAIN: &str = "1.97.1-x86_64-unknown-linux-gnu";
 const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
@@ -3293,6 +3295,8 @@ fn test_gate_engine_tree_changed() {
         "name = \"build\"\nargv = [\"xqua\", \"build\"]\nsandbox = \"off\"\n",
     );
     std::fs::write(&g.ws_toml, toml).expect("toml");
+    let workspace = g.ws_toml.parent().expect("workspace");
+    common::allow(&g.fx.home, workspace, "sandbox_off = [\"gate:build\"]");
     let gate = g.gate("build", &ENGINE_GATE, &[]);
     assert!(!gate.status.success());
     assert_eq!(error_code(&gate), "gate.tree_changed", "{}", stderr(&gate));

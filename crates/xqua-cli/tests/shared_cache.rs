@@ -23,6 +23,8 @@ use sha2::{Digest, Sha256};
 use xqua_eco_rust::lock::CargoLock;
 use xqua_test_support::registry::{RegistryEntry, RegistryServer};
 
+mod common;
+
 const BIN: &str = env!("CARGO_BIN_EXE_xqua");
 const TOOLCHAIN: &str = "1.97.1-x86_64-unknown-linux-gnu";
 const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
@@ -2418,6 +2420,7 @@ fn test_shared_gate_sandbox_off_on_one_side_only() {
             }
         }
         std::fs::write(xws.join("xqua.toml"), toml).expect("xqua.toml");
+        common::allow(&fx.home, &xws, "sandbox_off = [\"gate:goff\"]");
         let created = xqua(
             &fx.home,
             &xws,

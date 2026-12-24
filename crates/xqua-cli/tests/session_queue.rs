@@ -510,6 +510,44 @@ fn cli_queue_step_with_a_rebase_and_a_gate_needs_few_git_calls() {
     assert!((1..=62).contains(&count), "{count} git calls:\n{calls}");
 }
 
+/// An entry whose gate the user has not allowed stays in the queue.
+#[test]
+fn cli_queue_step_waits_for_consent_to_run_a_gate() {
+    let world = init_world(
+        "queue-consent",
+        TEXT_FILES,
+        &["true"],
+        "network = true\n",
+        false,
+    );
+    let config = world.home.join("config.toml");
+    let plain = fs::read_to_string(&config).expect("config");
+    common::allow(&world.home, &world.workspace, "network = [\"gate:check\"]");
+    let (a, _, _) = gated_work(&world, "a", "default", &[("a.txt", "A\n")]);
+    let (b, b_wt, _) = gated_work(&world, "b", "default", &[("b.txt", "B\n")]);
+    queue(&world, &["enter", &a]);
+    queue(&world, &["enter", &b]);
+    fs::write(&config, plain).expect("config");
+    // Landing runs nothing, so it needs no consent.
+    assert_eq!(queue(&world, &["step", &a])["step"], "landed");
+
+    // The queue rebases b, which then needs its gate again.
+    let step = ["session", "queue", "step", &b, "--json"];
+    let mut refused = Value::Null;
+    for _ in 0..2 {
+        refused = err_json(&world.home, &world.workspace, &step, 2, "grant.not_allowed");
+        let entries = queue_entries(&world, &[]);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0]["session"], b.as_str());
+        assert_ne!(entries[0]["phase"], "ejected", "{entries:?}");
+    }
+    common::append_config(&world.home, &common::printed_entry(&refused));
+    let parked = queue(&world, &["step", &b]);
+    assert_eq!(parked["step"], "awaiting_approval", "{parked}");
+    approve_latest(&world, &b, &b_wt, "b-rev2");
+    assert_eq!(queue(&world, &["step", &b])["step"], "landed");
+}
+
 #[test]
 fn cli_queue_step_wait_timeout_exit_2() {
     let world = init_world("queue-wait", TEXT_FILES, &["true"], "", false);

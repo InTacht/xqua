@@ -29,7 +29,7 @@ pub use config::{
     default_gc_budget, invalid_test_env_allowlist_reason,
 };
 pub use env::{Env, MapEnv, RealEnv};
-pub use path_grants::home_locations;
+pub use path_grants::{Consent, home_locations};
 
 /// The layout version this binary writes and understands.
 pub const HOME_VERSION: u32 = 2;

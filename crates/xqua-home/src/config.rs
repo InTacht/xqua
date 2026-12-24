@@ -842,8 +842,8 @@ impl Config {
                     | "python"
                     | "go"
                     | "watch"
-                    // Read by `Home::path_grant_consent`.
-                    | "path_grants"
+                    // Read by `Home::consent`.
+                    | "grants"
             ) {
                 warnings.push(format!("unknown config key [{key}]"));
             }

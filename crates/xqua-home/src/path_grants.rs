@@ -1,5 +1,5 @@
-//! `[[path_grants]]` in `config.toml`: the paths that the user lets the
-//! `xqua.toml` of a workspace ask for.
+//! `[[grants]]` in `config.toml`: what the user lets the `xqua.toml` of a workspace
+//! ask for.
 
 use std::path::{Path, PathBuf};
 
@@ -11,18 +11,32 @@ use crate::{HOME_DIRS, Home};
 fn invalid(message: impl std::fmt::Display) -> Error {
     Error::operational(
         "grant.consent_invalid",
-        format!("[[path_grants]] in the config.toml of the xqua home: {message}"),
+        format!("[[grants]] in the config.toml of the xqua home: {message}"),
     )
 }
 
+/// What the user allowed one workspace. A plain item is the name of a task, and
+/// `gate:<name>` is a gate.
+#[derive(Debug, Default)]
+pub struct Consent {
+    /// Paths outside the workspace.
+    pub paths: Vec<GrantSpec>,
+    /// Items that may run without a sandbox, and so also with network access.
+    pub sandbox_off: Vec<String>,
+    /// Items that may use the network inside their sandbox.
+    pub network: Vec<String>,
+}
+
 impl Home {
-    /// The paths listed for the workspace whose `xqua.toml` lies in `workspace`, a
+    /// What is listed for the workspace whose `xqua.toml` lies in `workspace`, a
     /// canonical directory. An entry must name exactly that directory. Paths of
     /// other workspaces are not checked.
-    pub fn path_grant_consent(&self, host: &Host<'_>, workspace: &Path) -> Result<Vec<GrantSpec>> {
+    pub fn consent(&self, host: &Host<'_>, workspace: &Path) -> Result<Consent> {
         let bytes = match host.fs.read(&self.path("config.toml")) {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Consent::default());
+            }
             Err(error) => return Err(Error::from_io("home.config_read", error)),
         };
         parse(&bytes, workspace)
@@ -52,13 +66,16 @@ pub fn home_locations(fs: &dyn Fs, root: &Path) -> Result<Vec<PathBuf>> {
     Ok(found)
 }
 
-fn parse(bytes: &[u8], workspace: &Path) -> Result<Vec<GrantSpec>> {
+fn parse(bytes: &[u8], workspace: &Path) -> Result<Consent> {
     let text = std::str::from_utf8(bytes).map_err(invalid)?;
     let doc: DocumentMut = text.parse().map_err(invalid)?;
-    let mut specs = Vec::new();
-    for entry in entries(doc.get("path_grants"))? {
+    let mut consent = Consent::default();
+    for entry in entries(doc.get("grants"))? {
         for (key, _) in entry.iter() {
-            if !matches!(key, "workspace" | "ro_paths" | "rw_paths") {
+            if !matches!(
+                key,
+                "workspace" | "ro_paths" | "rw_paths" | "sandbox_off" | "network"
+            ) {
                 return Err(invalid(format!("unknown key {key}")));
             }
         }
@@ -70,6 +87,8 @@ fn parse(bytes: &[u8], workspace: &Path) -> Result<Vec<GrantSpec>> {
             .ok_or_else(|| invalid("workspace must be an absolute path"))?;
         let ro = strings(entry, "ro_paths")?;
         let rw = strings(entry, "rw_paths")?;
+        let sandbox_off = names(entry, "sandbox_off")?;
+        let network = names(entry, "network")?;
         // Links are not resolved. Whoever controls one could make this entry count
         // for another workspace.
         if root != workspace {
@@ -80,11 +99,15 @@ fn parse(bytes: &[u8], workspace: &Path) -> Result<Vec<GrantSpec>> {
                 if path.starts_with('$') {
                     return Err(invalid(format!("{path:?} must not use a variable")));
                 }
-                specs.push(GrantSpec::parse(access, path).map_err(|e| invalid(e.message))?);
+                consent
+                    .paths
+                    .push(GrantSpec::parse(access, path).map_err(|e| invalid(e.message))?);
             }
         }
+        consent.sandbox_off.extend(sandbox_off);
+        consent.network.extend(network);
     }
-    Ok(specs)
+    Ok(consent)
 }
 
 fn entries(item: Option<&Item>) -> Result<Vec<&dyn TableLike>> {
@@ -115,6 +138,18 @@ fn strings<'a>(entry: &'a dyn TableLike, key: &str) -> Result<Vec<&'a str>> {
         .ok_or_else(|| invalid(format!("{key} must be an array of strings")))
 }
 
+/// Names of tasks and gates. There is no wildcard: a repository could add a task
+/// later.
+fn names(entry: &dyn TableLike, key: &str) -> Result<Vec<String>> {
+    let names = strings(entry, key)?;
+    if let Some(bad) = names.iter().find(|name| matches!(**name, "" | "*")) {
+        return Err(invalid(format!(
+            "{key} must name every task or gate:<name>, not {bad:?}"
+        )));
+    }
+    Ok(names.into_iter().map(str::to_string).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -123,8 +158,9 @@ mod tests {
 
     fn listed(text: &str) -> std::result::Result<Vec<String>, String> {
         parse(text.replace("ROOT", ROOT).as_bytes(), Path::new(ROOT))
-            .map(|specs| {
-                specs
+            .map(|consent| {
+                consent
+                    .paths
                     .iter()
                     .map(|spec| format!("{} {}", spec.access().as_str(), spec.declared()))
                     .collect()
@@ -134,48 +170,68 @@ mod tests {
 
     #[test]
     fn consent_is_read_for_exactly_one_workspace() {
-        let text = "[[path_grants]]\nworkspace = \"ROOT\"\nro_paths = [\"~/a\"]\nrw_paths = [\"/b/c\"]\n\
-                    [[path_grants]]\nworkspace = \"ROOT/sub\"\nro_paths = [\"/sub/x\"]\n\
-                    [[path_grants]]\nworkspace = \"ROOT\"\nro_paths = [\"/d/e\"]\n";
+        let text = "[[grants]]\nworkspace = \"ROOT\"\nro_paths = [\"~/a\"]\nrw_paths = [\"/b/c\"]\n\
+                    [[grants]]\nworkspace = \"ROOT/sub\"\nro_paths = [\"/sub/x\"]\n\
+                    [[grants]]\nworkspace = \"ROOT\"\nro_paths = [\"/d/e\"]\n";
         assert_eq!(listed(text).unwrap(), ["ro ~/a", "rw /b/c", "ro /d/e"]);
-        let inline = "path_grants = [{ workspace = \"ROOT\", ro_paths = [\"/d/e\"] }]";
+        let inline = "grants = [{ workspace = \"ROOT\", ro_paths = [\"/d/e\"] }]";
         assert_eq!(listed(inline).unwrap(), ["ro /d/e"]);
         assert!(listed("").unwrap().is_empty());
-        let parent = "[[path_grants]]\nworkspace = \"ROOT/..\"\nro_paths = [\"/d/e\"]\n";
+        let parent = "[[grants]]\nworkspace = \"ROOT/..\"\nro_paths = [\"/d/e\"]\n";
         assert!(listed(parent).unwrap().is_empty());
         let nested = parse(
             text.replace("ROOT", ROOT).as_bytes(),
             &Path::new(ROOT).join("other"),
         );
-        assert!(nested.unwrap().is_empty());
+        assert!(nested.unwrap().paths.is_empty());
+        // The table had this name only in unreleased versions.
+        let old = "[[path_grants]]\nworkspace = \"ROOT\"\nro_paths = [\"/d/e\"]\n";
+        assert!(listed(old).unwrap().is_empty());
+    }
+
+    #[test]
+    fn names_of_all_entries_for_the_workspace_add_up() {
+        let text = "[[grants]]\nworkspace = \"ROOT\"\nsandbox_off = [\"a\", \"gate:b c\"]\n\
+                    [[grants]]\nworkspace = \"ROOT/sub\"\nsandbox_off = [\"x\"]\nnetwork = [\"x\"]\n\
+                    [[grants]]\nworkspace = \"ROOT\"\nsandbox_off = [\"d\"]\nnetwork = [\"e\"]\n";
+        let consent = parse(text.replace("ROOT", ROOT).as_bytes(), Path::new(ROOT)).unwrap();
+        assert_eq!(consent.sandbox_off, ["a", "gate:b c", "d"]);
+        assert_eq!(consent.network, ["e"]);
+        assert!(consent.paths.is_empty());
     }
 
     #[test]
     fn bad_consent_is_refused() {
         for text in [
-            "path_grants = 1",
-            "path_grants = [1]",
-            "[path_grants]\nworkspace = \"ROOT\"",
-            "[[path_grants]]\nro_paths = [\"/a/b\"]",
-            "[[path_grants]]\nworkspace = \"relative\"",
-            "[[path_grants]]\nworkspace = \"~/ws\"",
-            "[[path_grants]]\nworkspace = \"ROOT\"\nread = [\"/a/b\"]",
-            "[[path_grants]]\nworkspace = \"ROOT/other\"\nread = []",
-            "[[path_grants]]\nworkspace = \"ROOT\"\nro_paths = \"/a/b\"",
-            "[[path_grants]]\nworkspace = \"ROOT\"\nro_paths = [1]",
-            "[[path_grants]]\nworkspace = \"ROOT\"\nro_paths = [\"$DATA/b\"]",
-            "[[path_grants]]\nworkspace = \"ROOT\"\nrw_paths = [\"a/../b\"]",
+            "grants = 1",
+            "grants = [1]",
+            "[grants]\nworkspace = \"ROOT\"",
+            "[[grants]]\nro_paths = [\"/a/b\"]",
+            "[[grants]]\nworkspace = \"relative\"",
+            "[[grants]]\nworkspace = \"~/ws\"",
+            "[[grants]]\nworkspace = \"ROOT\"\nread = [\"/a/b\"]",
+            "[[grants]]\nworkspace = \"ROOT/other\"\nread = []",
+            "[[grants]]\nworkspace = \"ROOT\"\nro_paths = \"/a/b\"",
+            "[[grants]]\nworkspace = \"ROOT\"\nro_paths = [1]",
+            "[[grants]]\nworkspace = \"ROOT\"\nro_paths = [\"$DATA/b\"]",
+            "[[grants]]\nworkspace = \"ROOT\"\nrw_paths = [\"a/../b\"]",
+            "[[grants]]\nworkspace = \"ROOT\"\nsandbox_off = [\"*\"]",
+            "[[grants]]\nworkspace = \"ROOT\"\nnetwork = [\"a\", \"*\"]",
+            "[[grants]]\nworkspace = \"ROOT\"\nsandbox_off = [\"\"]",
+            "[[grants]]\nworkspace = \"ROOT\"\nsandbox_off = [true]",
+            "[[grants]]\nworkspace = \"ROOT\"\nsandbox_off = true",
+            "[[grants]]\nworkspace = \"ROOT\"\nnetwork = true",
         ] {
             assert_eq!(listed(text).unwrap_err(), "grant.consent_invalid", "{text}");
         }
         // The paths of another workspace do not matter here.
-        let other = "[[path_grants]]\nworkspace = \"ROOT/other\"\nro_paths = [\"$DATA\"]";
+        let other = "[[grants]]\nworkspace = \"ROOT/other\"\nro_paths = [\"$DATA\"]";
         assert!(listed(other).unwrap().is_empty());
     }
 
     #[test]
     fn config_accepts_the_table_without_reading_it() {
-        let text = "[[path_grants]]\nworkspace = 1\n";
+        let text = "[[grants]]\nworkspace = 1\n";
         let (_, warnings) = crate::Config::parse(text.as_bytes()).unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
     }

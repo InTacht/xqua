@@ -34,7 +34,7 @@ use xqua_workspace::{
 use crate::{
     build::sandbox_enforced,
     fmt::TempDirGuard,
-    grants::{self, TaskGrants},
+    grants::{self, Ask, TaskGrants},
     output::Output,
     run::{
         Context, action_sandbox, actor_for, list_files, resolve_action_tool, resolve_context,
@@ -948,6 +948,13 @@ pub fn run_task_in(
     let closure: Vec<&TaskSpec> = waves.iter().flat_map(|w| w.iter().copied()).collect();
     let rendered = resolve_closure_params(&closure, &req.params)?;
     check_declared_protected_outputs(&closure, &tc.protected_globs)?;
+    // The tasks stay in memory, so this check holds for the whole run.
+    let asks: Vec<Ask> = closure
+        .iter()
+        .filter_map(|task| Ask::of_task(task))
+        .collect();
+    let dirs = [tc.ws_root.clone(), tc.config_root.clone()];
+    grants::require_consent(home, host, &tc.context, &dirs, &tc.config_root, &asks)?;
     // Every request in the closure is checked before the first task starts. A task
     // that has one is checked again just before it starts.
     let mut requested = Vec::new();
