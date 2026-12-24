@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Offline integration tests for .github/actions/setup/{setup.sh,setup.ps1}.
 
-Exercises all 7 required test groups against an ephemeral 127.0.0.1 HTTP
+Exercises these test groups against an ephemeral 127.0.0.1 HTTP
 fixture server:
   1. latest resolution with Authorization: Bearer sent to API and absent on
      asset download requests (and stripped across redirects).
@@ -17,6 +17,8 @@ fixture server:
      cache-hit=true with zero HTTP requests.
   7. CACHE_HIT=true with missing, 0-byte, or symlinked binary falls back to
      verified download and sets cache-hit=false.
+  8-12. PATH gets one directory that is the same for every version. Its binary
+     is a fresh copy on every call, and a failed install leaves it untouched.
 
 Runs against setup.sh on Unix, and also against setup.ps1 whenever `pwsh` is
 installed on PATH.
@@ -240,7 +242,7 @@ class SetupTestMixin:
             res2, out2, paths = self.run_phase("install", install_env, wd)
             self.assertEqual(res2.returncode, 0, res2.stderr)
             self.assertEqual(out2["cache-hit"], "false")
-            self.assertIn(out["install-dir"], paths)
+            self.assertEqual(paths, [self.path_dir(wd)])
 
         api_reqs = [h for p, h in self.server.requests if p.startswith("/api/")]
         dl_reqs = [h for p, h in self.server.requests if p.startswith("/releases/")]
@@ -460,7 +462,7 @@ class SetupTestMixin:
             res2, out2, paths1 = self.run_phase("install", install_env1, wd)
             self.assertEqual(res2.returncode, 0, res2.stderr)
             self.assertEqual(out2["cache-hit"], "false")
-            self.assertEqual(paths1, [out1["install-dir"]])
+            self.assertEqual(paths1, [self.path_dir(wd)])
             installed = Path(out1["bin-path"])
             self.assertTrue(installed.is_file())
             self.assertFalse(installed.is_symlink())
@@ -489,7 +491,7 @@ class SetupTestMixin:
             res4, out4, paths2 = self.run_phase("install", install_env2, wd)
             self.assertEqual(res4.returncode, 0, res4.stderr)
             self.assertEqual(out4["cache-hit"], "true")
-            self.assertEqual(paths2, [out3["install-dir"]])
+            self.assertEqual(paths2, [self.path_dir(wd)])
             self.assertEqual(len(self.server.requests), 0)
 
     def test_7_cache_hit_corrupt_or_missing_falls_back_to_verified_download(self) -> None:
@@ -536,12 +538,152 @@ class SetupTestMixin:
                     res2, out2, paths = self.run_phase("install", install_env, wd)
                     self.assertEqual(res2.returncode, 0, res2.stderr)
                     self.assertEqual(out2["cache-hit"], "false")
-                    self.assertEqual(paths, [out["install-dir"]])
+                    self.assertEqual(paths, [self.path_dir(wd)])
                     self.assertFalse(bin_path.is_symlink())
                     self.assertEqual(bin_path.read_bytes(), payload)
                     if mode == "symlink":
                         self.assertEqual((wd / "decoy").read_bytes(), b"decoy")
                     self.assertEqual(len(self.server.requests), 2)
+
+    def path_dir(self, workdir: Path) -> str:
+        """The one PATH entry, the same for every version."""
+        return str(workdir / "tmp" / "xqua-bin")
+
+    def setup(self, workdir: Path, version: str) -> Tuple[subprocess.CompletedProcess[str], Dict[str, str], List[str]]:
+        """Both phases for `version`, like one use of the action."""
+        env = self.make_env(workdir, INPUT_VERSION=version)
+        res, out, _ = self.run_phase("resolve", env, workdir)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        env.update(
+            {
+                "RESOLVED_VERSION": out["version"],
+                "TARGET_TRIPLE": out["triple"],
+                "BIN_NAME": out["bin-name"],
+                "INSTALL_DIR": out["install-dir"],
+                "BIN_PATH": out["bin-path"],
+                "LOCAL_HIT": out["local-hit"],
+                "CACHE_HIT": "",
+            }
+        )
+        res, _, paths = self.run_phase("install", env, workdir)
+        return res, out, paths
+
+    def register(self, version: str, payload: Optional[bytes] = None) -> bytes:
+        payload = self.sample_payload(version) if payload is None else payload
+        self.server.register_release(version, self.triple, make_tar_gz([(self.bin_name, payload, None)]))
+        return payload
+
+    def test_8_versions_share_one_path_entry_and_the_last_setup_wins(self) -> None:
+        self.server.clear()
+        payloads = {v: self.register(v) for v in ("0.1.4", "0.2.0")}
+        with tempfile.TemporaryDirectory() as td:
+            wd = Path(td).resolve()
+            on_path = Path(self.path_dir(wd)) / self.bin_name
+            # The third call finds its version in the tool cache and another
+            # version on PATH.
+            for version in ("0.1.4", "0.2.0", "0.1.4"):
+                res, out, paths = self.setup(wd, version)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(paths, [self.path_dir(wd)])
+                self.assertEqual(out["version"], version)
+                self.assertEqual(on_path.read_bytes(), payloads[version])
+                self.assertEqual(os.listdir(on_path.parent), [self.bin_name])
+                if self.runner_os != "Windows":
+                    self.assertTrue(os.access(on_path, os.X_OK))
+                self.assertIn(version, Path(out["bin-path"]).parts)
+                self.assertEqual(Path(out["bin-path"]).read_bytes(), payloads[version])
+            # The bin-path of the other version is still valid.
+            other = Path(out["bin-path"].replace("0.1.4", "0.2.0"))
+            self.assertEqual(other.read_bytes(), payloads["0.2.0"])
+
+    def test_9_corrupt_or_symlinked_path_copy_is_replaced(self) -> None:
+        self.server.clear()
+        payload = self.register("0.1.4")
+        for mode in ("zero_byte", "garbage", "symlink", "dangling_symlink"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as td:
+                wd = Path(td).resolve()
+                on_path = Path(self.path_dir(wd)) / self.bin_name
+                on_path.parent.mkdir(parents=True)
+                decoy = wd / "decoy"
+                if mode == "zero_byte":
+                    on_path.write_bytes(b"")
+                elif mode == "garbage":
+                    on_path.write_bytes(b"garbage")
+                else:
+                    if mode == "symlink":
+                        decoy.write_bytes(b"decoy")
+                    try:
+                        os.symlink(decoy, on_path)
+                    except OSError as exc:
+                        self.skipTest(f"cannot create symlink in this environment: {exc}")
+                res, _, paths = self.setup(wd, "0.1.4")
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(paths, [self.path_dir(wd)])
+                self.assertFalse(on_path.is_symlink())
+                self.assertEqual(on_path.read_bytes(), payload)
+                if mode == "symlink":
+                    self.assertEqual(decoy.read_bytes(), b"decoy")
+                else:
+                    self.assertFalse(decoy.exists())
+
+    def test_10_path_copy_is_a_rename(self) -> None:
+        """A file opened before the second setup keeps its whole content."""
+        if platform.system() == "Windows":
+            self.skipTest("test_12 covers a file in use on Windows")
+        self.server.clear()
+        old = self.register("0.1.4")
+        new = self.register("0.2.0")
+        with tempfile.TemporaryDirectory() as td:
+            wd = Path(td).resolve()
+            on_path = Path(self.path_dir(wd)) / self.bin_name
+            self.assertEqual(self.setup(wd, "0.1.4")[0].returncode, 0)
+            with on_path.open("rb") as held:
+                self.assertEqual(self.setup(wd, "0.2.0")[0].returncode, 0)
+                self.assertEqual(held.read(), old)
+            self.assertEqual(on_path.read_bytes(), new)
+
+    def test_11_failed_setup_leaves_path_dir_untouched(self) -> None:
+        self.server.clear()
+        old = self.register("0.1.4")
+        archive = make_tar_gz([(self.bin_name, self.sample_payload("0.2.0"), None)])
+        sums = f"{'0' * 64}  xqua-{self.triple}.tar.gz\n".encode("utf-8")
+        self.server.register_release("0.2.0", self.triple, archive, sums)
+        with tempfile.TemporaryDirectory() as td:
+            wd = Path(td).resolve()
+            on_path = Path(self.path_dir(wd)) / self.bin_name
+            self.assertEqual(self.setup(wd, "0.1.4")[0].returncode, 0)
+            before = on_path.stat()
+            res, _, paths = self.setup(wd, "0.2.0")
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("checksum mismatch", res.stderr)
+            self.assertEqual(paths, [])
+            self.assertEqual(on_path.read_bytes(), old)
+            after = on_path.stat()
+            self.assertEqual((after.st_ino, after.st_mtime_ns), (before.st_ino, before.st_mtime_ns))
+            self.assertEqual(os.listdir(on_path.parent), [self.bin_name])
+
+    def test_11b_unusable_path_dir_fails_without_a_path_entry(self) -> None:
+        self.server.clear()
+        self.register("0.1.4")
+        for mode in ("binary_is_directory", "symlinked_dir"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as td:
+                wd = Path(td).resolve()
+                path_dir = Path(self.path_dir(wd))
+                elsewhere = wd / "elsewhere"
+                elsewhere.mkdir()
+                if mode == "binary_is_directory":
+                    (path_dir / self.bin_name).mkdir(parents=True)
+                else:
+                    path_dir.parent.mkdir()
+                    try:
+                        os.symlink(elsewhere, path_dir, target_is_directory=True)
+                    except OSError as exc:
+                        self.skipTest(f"cannot create symlink in this environment: {exc}")
+                res, _, paths = self.setup(wd, "0.1.4")
+                self.assertEqual(res.returncode, 1)
+                self.assertIn("directory", res.stderr)
+                self.assertEqual(paths, [])
+                self.assertEqual(os.listdir(elsewhere), [])
 
 
 class TestSetupUnix(SetupTestMixin, unittest.TestCase):
@@ -666,6 +808,29 @@ class TestSetupPowerShell(SetupTestMixin, unittest.TestCase):
         outputs = parse_kv_file(out_file)
         paths = [p for p in path_file.read_text(encoding="utf-8").splitlines() if p]
         return proc, outputs, paths
+
+    @unittest.skipUnless(platform.system() == "Windows", "needs a running Windows executable")
+    def test_12_windows_replaces_a_running_binary(self) -> None:
+        self.server.clear()
+        # `curl --config -` runs until its stdin closes.
+        curl = Path(os.environ["SystemRoot"]) / "System32" / "curl.exe"
+        self.register("0.1.4", curl.read_bytes())
+        new = self.register("0.2.0")
+        with tempfile.TemporaryDirectory() as td:
+            wd = Path(td).resolve()
+            on_path = Path(self.path_dir(wd)) / self.bin_name
+            res, _, _ = self.setup(wd, "0.1.4")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            running = subprocess.Popen([str(on_path), "--config", "-"], stdin=subprocess.PIPE)
+            try:
+                res, _, paths = self.setup(wd, "0.2.0")
+                self.assertIsNone(running.poll(), "the old binary must still run")
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(paths, [self.path_dir(wd)])
+                self.assertEqual(on_path.read_bytes(), new)
+            finally:
+                running.kill()
+                running.communicate()
 
 
 if __name__ == "__main__":

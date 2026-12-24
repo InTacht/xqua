@@ -163,6 +163,85 @@ function Add-GitHubPath {
     [System.IO.File]::AppendAllText($env:GITHUB_PATH, "$Dir`n", $utf8NoBom)
 }
 
+# Copies $Source to $Dir\$Name through a rename, so a reader sees the old file
+# or the new one, never a part of it.
+function Install-Binary {
+    param(
+        [Parameter(Mandatory = $true)][string]$Label,
+        [Parameter(Mandatory = $true)][string]$Source,
+        [Parameter(Mandatory = $true)][string]$Dir,
+        [Parameter(Mandatory = $true)][string]$Name
+    )
+    $dest = Join-Path $Dir $Name
+
+    New-Item -ItemType Directory -Path $Dir -Force | Out-Null
+    $dirItem = Get-Item -LiteralPath $Dir -Force
+    if (-not $dirItem.PSIsContainer -or (($dirItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
+        Fail-Setup "$Label is not a real directory: '$Dir'"
+    }
+    $existing = Get-Item -LiteralPath $dest -Force -ErrorAction SilentlyContinue
+    if ($null -ne $existing) {
+        $isReparse = (($existing.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+        if ($existing.PSIsContainer -and -not $isReparse) {
+            Fail-Setup "refusing to overwrite directory at '$dest'"
+        }
+        if ($isReparse) {
+            # Remove the symlink/reparse point entry itself without touching its target.
+            Remove-Item -LiteralPath $dest -Force
+        }
+    }
+
+    $staged = Join-Path $Dir (".$Name.tmp.$PID")
+    try {
+        Copy-Item -LiteralPath $Source -Destination $staged -Force
+        try {
+            [System.IO.File]::Move($staged, $dest, $true)
+        } catch {
+            # Windows refuses to overwrite a running executable, but it can be
+            # renamed: the running process keeps the old file.
+            $aside = Join-Path $Dir (".$Name.old." + [System.Guid]::NewGuid().ToString('N'))
+            try {
+                [System.IO.File]::Move($dest, $aside)
+            } catch {
+                Fail-Setup "cannot replace '$dest'; stop the process that uses it (for example 'xqua daemon stop'): $($_.Exception.Message)"
+            }
+            try {
+                [System.IO.File]::Move($staged, $dest)
+            } catch {
+                [System.IO.File]::Move($aside, $dest)
+                throw
+            }
+        }
+    } finally {
+        if (Test-Path -LiteralPath $staged) {
+            Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    if (-not (Test-ValidBinary -Path $dest)) {
+        Fail-Setup "installed binary failed post-install validation at '$dest'"
+    }
+}
+
+# PATH is part of xqua's linker key, so the PATH entry must not contain the
+# version. RUNNER_TEMP belongs to one runner and is emptied for every job; a
+# tool cache can be shared by runners that need different versions.
+# The copy is made on every call: a file already there is never trusted.
+function Add-BinaryToPath {
+    param(
+        [Parameter(Mandatory = $true)][string]$BinPath,
+        [Parameter(Mandatory = $true)][string]$BinName
+    )
+    $parent = if (-not [string]::IsNullOrEmpty($env:RUNNER_TEMP)) { $env:RUNNER_TEMP } else { $env:RUNNER_TOOL_CACHE }
+    if ([string]::IsNullOrEmpty($parent) -or -not [System.IO.Path]::IsPathRooted($parent)) {
+        Fail-Setup "RUNNER_TEMP must be an absolute path: '$parent'"
+    }
+
+    $pathDir = Join-Path $parent.TrimEnd('\', '/') 'xqua-bin'
+    Install-Binary -Label 'PATH directory' -Source $BinPath -Dir $pathDir -Name $BinName
+    Add-GitHubPath -Dir $pathDir
+}
+
 function Invoke-BoundedHttpGet {
     param(
         [Parameter(Mandatory = $true)][string]$Url,
@@ -391,7 +470,7 @@ function Invoke-InstallPhase {
 
     if ($localHit -ceq 'true' -or $cacheHit -ceq 'true') {
         if (Test-ValidBinary -Path $binPath) {
-            Add-GitHubPath -Dir $installDir
+            Add-BinaryToPath -BinPath $binPath -BinName $binName
             Write-GitHubOutput -Key 'cache-hit' -Value 'true'
             return
         }
@@ -403,7 +482,6 @@ function Invoke-InstallPhase {
         Fail-Setup "temp directory does not exist: '$tempParent'"
     }
     $tmpDir = Join-Path $tempParent ("xqua-setup-" + [System.Guid]::NewGuid().ToString('N'))
-    $stagedBin = $null
 
     New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
     try {
@@ -466,38 +544,10 @@ function Invoke-InstallPhase {
         }
 
         Assert-NoReparsePointChain -TargetDir $installDir
-        New-Item -ItemType Directory -Path $installDir -Force | Out-Null
-        $dirItem = Get-Item -LiteralPath $installDir -Force
-        if (-not $dirItem.PSIsContainer -or (($dirItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
-            Fail-Setup "install-dir is not a real directory: '$installDir'"
-        }
-        $existing = Get-Item -LiteralPath $binPath -Force -ErrorAction SilentlyContinue
-        if ($null -ne $existing) {
-            $isReparse = (($existing.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
-            if ($existing.PSIsContainer -and -not $isReparse) {
-                Fail-Setup "refusing to overwrite directory at '$binPath'"
-            }
-            if ($isReparse) {
-                # Remove the symlink/reparse point entry itself without touching its target.
-                Remove-Item -LiteralPath $binPath -Force
-            }
-        }
-
-        $stagedBin = Join-Path $installDir (".$binName.tmp.$PID")
-        Copy-Item -LiteralPath $extracted -Destination $stagedBin -Force
-        [System.IO.File]::Move($stagedBin, $binPath, $true)
-        $stagedBin = $null
-
-        if (-not (Test-ValidBinary -Path $binPath)) {
-            Fail-Setup "installed binary failed post-install validation at '$binPath'"
-        }
-
-        Add-GitHubPath -Dir $installDir
+        Install-Binary -Label 'install-dir' -Source $extracted -Dir $installDir -Name $binName
+        Add-BinaryToPath -BinPath $binPath -BinName $binName
         Write-GitHubOutput -Key 'cache-hit' -Value 'false'
     } finally {
-        if (-not [string]::IsNullOrEmpty($stagedBin) -and (Test-Path -LiteralPath $stagedBin)) {
-            Remove-Item -LiteralPath $stagedBin -Force -ErrorAction SilentlyContinue
-        }
         if (Test-Path -LiteralPath $tmpDir) {
             Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
         }

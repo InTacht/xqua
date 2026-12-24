@@ -52,6 +52,8 @@ Install a SHA-256 verified `xqua` binary on Linux (`x86_64`, `arm64`), macOS (`a
 
 `@v0` floats to the latest `v0.x` release; pin an exact tag (`InTacht/xqua@v0.10.3`) or a 40-character commit SHA when you need an immutable action ref. Set `cache: 'false'` in security-sensitive workflows to verify the archive against `SHA256SUMS` on every run instead of restoring from `actions/cache`.
 
+The action puts one directory on `PATH`, `$RUNNER_TEMP/xqua-bin`. It is the same for every `xqua` version, because `PATH` is part of the build cache keys. When a job runs the action twice with different versions, `xqua` is the last one; the `bin-path` output is the path of each version's own binary.
+
 ### Build from source
 
 With a stable Rust toolchain (1.97 or newer) installed through rustup:
