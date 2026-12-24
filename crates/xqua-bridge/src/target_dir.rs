@@ -61,6 +61,161 @@ pub struct ResolvedTargetDir {
     path: PathBuf,
     source: TargetDirSource,
     config_file: Option<PathBuf>,
+    withheld: Option<WithheldTargetDir>,
+}
+
+/// A target directory that sandboxed programs get no access to, because it lies
+/// outside the workspace and only a config file chose it that a repository may
+/// have written.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WithheldTargetDir {
+    /// The target directory.
+    pub dir: PathBuf,
+    /// The config file that names it.
+    pub config_file: PathBuf,
+    /// The repository that holds the user's cargo home, so that the config
+    /// there does not count as the user's.
+    pub cargo_home_repo: Option<PathBuf>,
+    /// Whether the setting would count in the user's cargo home and is not there
+    /// already.
+    pub movable: bool,
+}
+
+impl std::fmt::Display for WithheldTargetDir {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let remedies = if self.movable {
+            "pass --target-dir, set CARGO_TARGET_DIR, or move the setting to your cargo home (CARGO_HOME, else ~/.cargo)"
+        } else {
+            "pass --target-dir or set CARGO_TARGET_DIR"
+        };
+        write!(
+            f,
+            "target directory {} is outside the workspace and was chosen by {}, so sandboxed programs cannot read or write there, except the binaries they start; to allow it, {remedies}",
+            self.dir.display(),
+            self.config_file.display()
+        )?;
+        if let Some(repo) = &self.cargo_home_repo {
+            write!(
+                f,
+                " (the config in your cargo home does not count, because the repository {} contains it)",
+                repo.display()
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// The cargo home of the user who runs `xqua`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CargoHome {
+    dir: PathBuf,
+    default: Option<PathBuf>,
+}
+
+impl CargoHome {
+    /// `CARGO_HOME`, or `.cargo` in the user's home directory.
+    pub fn from_env(env: &BTreeMap<String, String>) -> Option<Self> {
+        let var = |name: &str| xqua_os::env_get(env, name).filter(|value| !value.is_empty());
+        let default = var("HOME")
+            .or_else(|| cfg!(windows).then(|| var("USERPROFILE")).flatten())
+            .map(|home| Path::new(home).join(".cargo"));
+        let dir = var("CARGO_HOME")
+            .map(PathBuf::from)
+            .or_else(|| default.clone())?;
+        Some(Self { dir, default })
+    }
+
+    /// The directory, as the environment names it.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Whether `config` is the user's config file and no repository can have
+    /// written it. `roots` are the canonical workspace roots. When that is
+    /// unclear, the answer is `false`.
+    fn wrote(&self, host: &Host<'_>, config: &Path, roots: [&Path; 2]) -> bool {
+        let canon = |dir: &Path| canon_simplified(host, dir).ok();
+        let usual = self.default.as_deref().and_then(canon);
+        // Cargo reads the usual cargo home too when it lies above the workspace,
+        // also while `CARGO_HOME` names another one.
+        [canon(&self.dir), usual.clone()]
+            .into_iter()
+            .flatten()
+            .any(|dir| {
+                is_config_of(host, &dir, config)
+                    && !found_above(&dir, usual.as_deref(), roots)
+                    && repository_with(&dir, roots).is_none()
+                    && repository_with(config, roots).is_none()
+            })
+    }
+}
+
+/// Whether `config` is the config file of the cargo home `dir`.
+fn is_config_of(host: &Host<'_>, dir: &Path, config: &Path) -> bool {
+    ["config", "config.toml"]
+        .iter()
+        .any(|name| canon_simplified(host, &dir.join(name)).is_ok_and(|path| path == config))
+}
+
+/// Whether cargo finds the cargo home `dir` above the workspace on its own.
+/// Unless it is the `usual` one, it can be part of an unpacked repository.
+fn found_above(dir: &Path, usual: Option<&Path>, roots: [&Path; 2]) -> bool {
+    usual != Some(dir)
+        && dir.file_name().is_some_and(|name| name == ".cargo")
+        && dir
+            .parent()
+            .is_some_and(|parent| roots.iter().any(|root| root.starts_with(parent)))
+}
+
+/// The workspace root, or the closest repository around it, that holds `path`.
+fn repository_with<'a>(path: &Path, roots: [&'a Path; 2]) -> Option<&'a Path> {
+    roots.into_iter().find_map(|root| {
+        root.ancestors()
+            .filter(|dir| *dir == root || is_repository(dir))
+            .find(|repo| path.starts_with(repo))
+    })
+}
+
+/// Whether `dir` is the top of a version-controlled tree, or may be one.
+fn is_repository(dir: &Path) -> bool {
+    [".git", ".hg", ".jj", ".svn"]
+        .iter()
+        .any(|name| !matches!(xqua_os::file_stat(&dir.join(name)), Ok(None)))
+}
+
+/// Every place where a program could replace or fill the directory `path`: the
+/// directory it leads to, and each symbolic link on the way there, also when the
+/// directory does not exist yet.
+fn protected_locations(host: &Host<'_>, path: &Path) -> Result<Vec<PathBuf>> {
+    let mut found = vec![canon_or_deepest(host, path)?];
+    let mut link = path.to_path_buf();
+    // As many links as the system itself follows.
+    for _ in 0..40 {
+        let (Some(parent), Some(name)) = (link.parent(), link.file_name()) else {
+            break;
+        };
+        let parent = canon_or_deepest(host, parent)?;
+        link = parent.join(name);
+        found.push(link.clone());
+        if !host.fs.is_symlink(&link).unwrap_or(false) {
+            break;
+        }
+        let Ok(next) = host.fs.read_link(&link) else {
+            break;
+        };
+        link = normalize(&parent.join(next));
+    }
+    Ok(found)
+}
+
+/// `path` as the file system compares names. A name that does not exist yet has
+/// no canonical spelling, and macOS and Windows usually ignore case.
+fn comparable(path: &Path) -> PathBuf {
+    if cfg!(any(target_os = "macos", windows)) {
+        PathBuf::from(path.to_string_lossy().to_lowercase())
+    } else {
+        path.to_path_buf()
+    }
 }
 
 impl ResolvedTargetDir {
@@ -78,6 +233,11 @@ impl ResolvedTargetDir {
     pub fn config_file(&self) -> Option<&Path> {
         self.config_file.as_deref()
     }
+
+    /// Set when a sandbox must not open this directory to the programs it runs.
+    pub fn withheld(&self) -> Option<WithheldTargetDir> {
+        self.withheld.clone()
+    }
 }
 
 /// Inputs to [`resolve_target_dir`].
@@ -93,6 +253,10 @@ pub struct TargetDirRequest<'a> {
     pub workspace_root: &'a Path,
     pub ctx_root: &'a Path,
     pub home_root: &'a Path,
+    /// The user's usual home `~/.xqua`, which can differ from `home_root`.
+    pub default_home: Option<&'a Path>,
+    /// The user's cargo home; `None` in a gate, which never reads it.
+    pub cargo_home: Option<&'a CargoHome>,
     pub policy: PathPolicy,
     pub in_session_or_gate: bool,
 }
@@ -363,10 +527,75 @@ pub fn resolve_target_dir(
         ));
     }
 
+    // 4. The same for the user's usual home when another one is in use. Its
+    //    session worktrees may hold their own target directory here too.
+    if let Some(default_home) = req.default_home {
+        let target = comparable(&resolved);
+        let in_worktree = |home: &Path| {
+            resolved.starts_with(&canon_ctx_root)
+                && canon_ctx_root
+                    .strip_prefix(home.join("sessions"))
+                    .is_ok_and(|rest| rest.components().count() >= 2)
+        };
+        for home in protected_locations(host, default_home)? {
+            let place = comparable(&home);
+            if place.starts_with(&target) || (target.starts_with(&place) && !in_worktree(&home)) {
+                return Err(Error::operational(
+                    "target_dir.unsafe_root",
+                    format!(
+                        "{} is unsafe as target-dir (overlaps the default xqua home {})",
+                        resolved.display(),
+                        home.display()
+                    ),
+                ));
+            }
+        }
+    }
+
+    // A repository's own metadata is not part of its workspace files.
+    let holds_target = |root: &Path| {
+        resolved.strip_prefix(root).is_ok_and(|rest| {
+            !rest
+                .components()
+                .any(|part| part.as_os_str().eq_ignore_ascii_case(".git"))
+        })
+    };
+    let roots = [canon_ws_root.as_path(), canon_ctx_root.as_path()];
+    let withheld = match &config_file {
+        Some(config)
+            if !roots.into_iter().any(holds_target)
+                && !req
+                    .cargo_home
+                    .is_some_and(|home| home.wrote(host, config, roots)) =>
+        {
+            let resolve = |dir: Option<&Path>| dir.map(|dir| canon_or_deepest(host, dir));
+            let active = resolve(req.cargo_home.map(CargoHome::dir)).transpose()?;
+            let usual =
+                resolve(req.cargo_home.and_then(|home| home.default.as_deref())).transpose()?;
+            let cargo_home_repo = active
+                .iter()
+                .chain(usual.iter().filter(|dir| config.starts_with(dir)))
+                .find_map(|dir| repository_with(dir, roots))
+                .map(Path::to_path_buf);
+            let movable = cargo_home_repo.is_none()
+                && active.is_some_and(|dir| {
+                    !is_config_of(host, &dir, config) && !found_above(&dir, usual.as_deref(), roots)
+                });
+            Some(WithheldTargetDir {
+                dir: resolved.clone(),
+                config_file: config.clone(),
+                cargo_home_repo,
+                movable,
+            })
+        }
+        _ => None,
+    };
+
     Ok(ResolvedTargetDir {
         path: resolved,
         source,
         config_file,
+        withheld,
     })
 }
 

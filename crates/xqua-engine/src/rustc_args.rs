@@ -1615,6 +1615,8 @@ mod tests {
                 workspace_root: &root,
                 ctx_root: &root,
                 home_root: &home_root,
+                default_home: None,
+                cargo_home: None,
                 policy: xqua_bridge::PathPolicy::for_native(&ctx),
                 in_session_or_gate: purpose == Purpose::Gate,
             },

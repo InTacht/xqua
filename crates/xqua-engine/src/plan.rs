@@ -11,8 +11,9 @@ use std::{
 };
 
 use xqua_bridge::{
-    BridgeContext, ConfigFile, PathPolicy, PlanInputs, PlanOptions, Purpose, ResolvedTargetDir,
-    TargetDirEnv, TargetDirRequest, TargetDirSource, resolve_target_dir,
+    BridgeContext, CargoHome, ConfigFile, PathPolicy, PlanInputs, PlanOptions, Purpose,
+    ResolvedTargetDir, TargetDirEnv, TargetDirRequest, TargetDirSource, WithheldTargetDir,
+    resolve_target_dir,
 };
 use xqua_build::{Budget, IN_ACTION_ENV, default_env};
 use xqua_cas::{
@@ -239,6 +240,11 @@ impl EnginePlan {
     /// Resolved test policy configuration.
     pub fn test_policy(&self) -> &TestPolicyConfig {
         &self.test_policy
+    }
+
+    /// Set when no sandbox may open the target directory to the programs it runs.
+    pub fn withheld_target_dir(&self) -> Option<WithheldTargetDir> {
+        self.target_dir.withheld()
     }
 
     /// How `target_dir` was resolved.
@@ -533,30 +539,16 @@ pub fn plan_with_cwd(
     // The cargo home config cargo itself would load for this
     // environment, under the same deny rules as the repository's.
     // Gates never load caller $CARGO_HOME configs.
-    let home_configs = if ctx.purpose == Purpose::Gate {
-        Vec::new()
-    } else {
-        let cargo_home = xqua_os::env_get(&caller_env, "CARGO_HOME")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                xqua_os::env_get(&default_env, "HOME")
-                    .filter(|home| !home.is_empty())
-                    .or_else(|| {
-                        cfg!(windows)
-                            .then(|| xqua_os::env_get(&default_env, "USERPROFILE"))
-                            .flatten()
-                            .filter(|home| !home.is_empty())
-                    })
-                    .map(|home| Path::new(home).join(".cargo"))
-            });
-        match cargo_home {
-            Some(dir) => xqua_bridge::scan_cargo_home(host, &dir)?
-                .into_iter()
-                .filter(|config| !inputs.configs.iter().any(|seen| seen.path == config.path))
-                .collect(),
-            None => Vec::new(),
-        }
+    let cargo_home = match ctx.purpose {
+        Purpose::Gate => None,
+        Purpose::Dev => CargoHome::from_env(&caller_env),
+    };
+    let home_configs = match &cargo_home {
+        Some(cargo_home) => xqua_bridge::scan_cargo_home(host, cargo_home.dir())?
+            .into_iter()
+            .filter(|config| !inputs.configs.iter().any(|seen| seen.path == config.path))
+            .collect(),
+        None => Vec::new(),
     };
     if !home_configs.is_empty() {
         inputs.configs.extend(home_configs.iter().cloned());
@@ -589,6 +581,8 @@ pub fn plan_with_cwd(
             workspace_root: &inputs.workspace_root,
             ctx_root: &ctx.root,
             home_root: home.root(),
+            default_home: home.default_root(),
+            cargo_home: cargo_home.as_ref(),
             policy: path_policy,
             in_session_or_gate,
         },

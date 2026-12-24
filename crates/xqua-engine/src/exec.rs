@@ -1480,6 +1480,15 @@ impl PreparedEngine {
         drop(lock);
         drop(hold);
         notes.extend(written.notes);
+        if predicted.is_enforced()
+            && let Some(withheld) = plan.withheld_target_dir()
+            && (0..n).any(|unit| {
+                reports[unit].state == state_name(State::Failed)
+                    && matches!(plan.graph.units[unit].key.target, Target::Test(_))
+            })
+        {
+            eprintln!("note: {withheld}");
+        }
         let uplifted_bins = if exit == 0 {
             plan.root_bins()
         } else {
@@ -5279,7 +5288,9 @@ impl Coordinator<'_> {
             rw.push(self.run_out[unit].clone());
         } else {
             rw.push(rustc_args::artifacts(self.graph(), &self.layout, unit).out_dir);
-            if matches!(self.graph().units[unit].key.target, Target::Test(_)) {
+            if matches!(self.graph().units[unit].key.target, Target::Test(_))
+                && self.plan.withheld_target_dir().is_none()
+            {
                 rw.push(self.plan.target_dir().join("tmp"));
             }
         }

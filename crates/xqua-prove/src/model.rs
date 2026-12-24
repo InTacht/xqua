@@ -163,6 +163,8 @@ pub struct ProveEnv {
     pub rust_toolchain: Option<String>,
     pub affected_assumption: Option<String>,
     pub extra_env: BTreeMap<String, String>,
+    /// A target directory of which a proof may read only its own binary.
+    pub withheld_target_dir: Option<PathBuf>,
 }
 
 /// Options passed to `formal::run_lean_formal`.
@@ -686,6 +688,30 @@ pub struct NullSink;
 
 impl Sink for NullSink {
     fn data(&mut self, _stream: Stream, _bytes: &[u8]) {}
+}
+
+/// What a proof run reads: the workspace and the directory of `binary`, or only
+/// `binary` itself in a target directory that stays closed to it.
+pub(crate) fn binary_ro_paths(env: &ProveEnv, binary: &Path) -> Vec<PathBuf> {
+    let mut ro = vec![env.ws_root.clone()];
+    for path in [
+        Some(binary.to_path_buf()),
+        std::fs::canonicalize(binary).ok(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let closed = env
+            .withheld_target_dir
+            .as_ref()
+            .is_some_and(|dir| path.starts_with(dir));
+        if closed {
+            ro.push(path);
+        } else if let Some(parent) = path.parent() {
+            ro.push(parent.to_path_buf());
+        }
+    }
+    ro
 }
 
 /// Build a network-free [`SandboxPolicy`] for `xqua prove` child executions.

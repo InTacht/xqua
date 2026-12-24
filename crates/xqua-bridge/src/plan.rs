@@ -24,7 +24,10 @@ use crate::{
     BridgeArgs, BridgeContext, Purpose, Sub,
     argv::check_cargo_args_for,
     config::ConfigFile,
-    target_dir::{TargetDirEnv, TargetDirRequest, TargetDirSource, resolve_target_dir},
+    target_dir::{
+        CargoHome, TargetDirEnv, TargetDirRequest, TargetDirSource, WithheldTargetDir,
+        resolve_target_dir,
+    },
 };
 
 /// Everything a bridge run needs, resolved and refused before any lock.
@@ -70,6 +73,8 @@ pub struct Plan {
     pub target_dir: PathBuf,
     /// How `target_dir` was resolved.
     pub target_dir_source: TargetDirSource,
+    /// Set when no sandbox may open `target_dir` to the programs it runs.
+    pub withheld_target_dir: Option<WithheldTargetDir>,
     /// `CARGO_BUILD_JOBS`.
     pub jobs: u32,
     /// True when `xqua.lock` has no pin for this host.
@@ -171,6 +176,8 @@ pub fn plan_with_cwd(
             }
         }
     }
+    // Empty in a gate, which never reads the user's cargo home.
+    let user_cargo_home = CargoHome::from_env(&caller_env);
     let resolved_target = resolve_target_dir(
         host,
         &TargetDirRequest {
@@ -181,12 +188,15 @@ pub fn plan_with_cwd(
             workspace_root: &workspace_root,
             ctx_root: &ctx.root,
             home_root: home.root(),
+            default_home: home.default_root(),
+            cargo_home: user_cargo_home.as_ref(),
             policy: PathPolicy::strict_bridge(),
             in_session_or_gate: ctx.session.is_some() || ctx.purpose == Purpose::Gate,
         },
     )?;
     let target_dir = resolved_target.path().to_path_buf();
     let target_dir_source = resolved_target.source();
+    let withheld_target_dir = resolved_target.withheld();
 
     let cargo_bin = toolchain.cargo.as_ref().ok_or_else(|| {
         Error::operational(
@@ -326,6 +336,7 @@ pub fn plan_with_cwd(
         vendor_dir,
         target_dir,
         target_dir_source,
+        withheld_target_dir,
         jobs,
         unpinned,
         clippy,

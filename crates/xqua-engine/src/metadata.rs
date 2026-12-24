@@ -10,10 +10,10 @@ use std::{
 };
 
 use xqua_bridge::{
-    BridgeContext, ConfigFile, PathPolicy, PlanInputs, PlanOptions, Purpose, TargetDirEnv,
-    TargetDirRequest, resolve_target_dir, scan_bounded, scan_cargo_home,
+    BridgeContext, CargoHome, ConfigFile, PathPolicy, PlanInputs, PlanOptions, Purpose,
+    TargetDirEnv, TargetDirRequest, resolve_target_dir, scan_bounded, scan_cargo_home,
 };
-use xqua_build::{IN_ACTION_ENV, default_env};
+use xqua_build::IN_ACTION_ENV;
 use xqua_cas::Cas;
 use xqua_eco_rust::{
     HOST_TRIPLE, LockSource,
@@ -202,7 +202,7 @@ fn run_no_deps(
         host,
         config_scan_dir,
         containment_ceiling,
-        cargo_home.as_deref(),
+        cargo_home.as_ref().map(CargoHome::dir),
     )?;
     let target_directory = resolve_target_directory_string(
         host,
@@ -287,7 +287,7 @@ fn run_resolved(
     if ctx.purpose == Purpose::Dev
         && let Some(cargo_home) = resolve_cargo_home(ctx.purpose, caller_env)
     {
-        let home_configs: Vec<ConfigFile> = scan_cargo_home(host, &cargo_home)?
+        let home_configs: Vec<ConfigFile> = scan_cargo_home(host, cargo_home.dir())?
             .into_iter()
             .filter(|cfg| !inputs.configs.iter().any(|seen| seen.path == cfg.path))
             .collect();
@@ -489,25 +489,14 @@ fn collect_caller_env(purpose: Purpose) -> BTreeMap<String, String> {
     caller_env
 }
 
-fn resolve_cargo_home(purpose: Purpose, caller_env: &BTreeMap<String, String>) -> Option<PathBuf> {
-    if purpose == Purpose::Gate {
-        return None;
+fn resolve_cargo_home(
+    purpose: Purpose,
+    caller_env: &BTreeMap<String, String>,
+) -> Option<CargoHome> {
+    match purpose {
+        Purpose::Gate => None,
+        Purpose::Dev => CargoHome::from_env(caller_env),
     }
-    let defaults = default_env(&BTreeMap::new());
-    xqua_os::env_get(caller_env, "CARGO_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            xqua_os::env_get(&defaults, "HOME")
-                .filter(|h| !h.is_empty())
-                .or_else(|| {
-                    cfg!(windows)
-                        .then(|| xqua_os::env_get(&defaults, "USERPROFILE"))
-                        .flatten()
-                        .filter(|h| !h.is_empty())
-                })
-                .map(|h| Path::new(h).join(".cargo"))
-        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -522,6 +511,7 @@ fn resolve_target_directory_string(
     configs: &[ConfigFile],
     caller_env: &BTreeMap<String, String>,
 ) -> Result<String> {
+    let cargo_home = resolve_cargo_home(ctx.purpose, caller_env);
     let resolved = resolve_target_dir(
         host,
         &TargetDirRequest {
@@ -532,6 +522,8 @@ fn resolve_target_directory_string(
             workspace_root,
             ctx_root: &ctx.root,
             home_root: home.root(),
+            default_home: home.default_root(),
+            cargo_home: cargo_home.as_ref(),
             policy: path_policy,
             in_session_or_gate,
         },

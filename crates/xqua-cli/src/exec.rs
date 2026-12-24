@@ -314,7 +314,16 @@ pub fn run(home: &Home, host: &Host<'_>, args: &ExecArgs) -> Result<(Value, i32)
         },
     )?;
     let exit = outcome.outcome.exit_code();
-    let data = json!({
+    let note = built
+        .done
+        .withheld_target_dir
+        .as_ref()
+        .filter(|_| exit != 0 && xqua_os::is_enforced_sandbox_label(&outcome.sandbox))
+        .map(ToString::to_string);
+    if let Some(note) = &note {
+        eprintln!("note: {note}");
+    }
+    let mut data = json!({
         "exit": exit,
         "phase": "exec",
         "package": root_bin.package,
@@ -329,6 +338,9 @@ pub fn run(home: &Home, host: &Host<'_>, args: &ExecArgs) -> Result<(Value, i32)
         "stderr_truncated": outcome.stderr_truncated,
         "build": built.data,
     });
+    if let Some(note) = note {
+        data["note"] = json!(note);
+    }
     Ok((data, exit))
 }
 
@@ -408,7 +420,10 @@ pub(crate) fn run_bin(
         let policy = exec_sandbox(
             &done.root,
             &done.workspace_root,
-            &done.target_dir,
+            match done.withheld_target_dir {
+                Some(_) => TargetGrant::Program(&bin.path),
+                None => TargetGrant::Dir(&done.target_dir),
+            },
             &build::canon_simplified(host, &run.cwd),
             guard.path(),
             &done.run.rustc,
@@ -467,6 +482,17 @@ pub(crate) fn run_bin(
     outcome
 }
 
+/// What Phase 2 may use of a target directory outside the workspace.
+#[derive(Clone, Copy)]
+enum TargetGrant<'a> {
+    /// The directory, with write access: the user chose it.
+    Dir(&'a Path),
+    /// Only the built binary, read-only. The engine refuses `dylib` crates, so a
+    /// binary needs no Rust library beside it. One that links another library
+    /// there, through an `$ORIGIN` run path, does not start.
+    Program(&'a Path),
+}
+
 /// Phase 2 OS sandbox policy for `xqua exec` and `xqua xtask`.
 ///
 /// `ceiling: default sandbox keeps $XQUA_HOME and $HOME outside rw_paths; xtasks invoking nested xqua pass --sandbox off, revisit: scoped nested-xqua RPC`.
@@ -474,7 +500,7 @@ pub(crate) fn run_bin(
 fn exec_sandbox(
     root: &Path,
     workspace_root: &Path,
-    target_dir: &Path,
+    target: TargetGrant<'_>,
     cwd: &Path,
     scratch_tmp: &Path,
     rustc: &Path,
@@ -495,8 +521,11 @@ fn exec_sandbox(
     if workspace_root != root {
         rw_paths.push(workspace_root.to_path_buf());
     }
-    if !target_dir.starts_with(root) && !target_dir.starts_with(workspace_root) {
-        rw_paths.push(target_dir.to_path_buf());
+    let outside = |path: &Path| !path.starts_with(root) && !path.starts_with(workspace_root);
+    match target {
+        TargetGrant::Dir(dir) if outside(dir) => rw_paths.push(dir.to_path_buf()),
+        TargetGrant::Program(bin) if outside(bin) => ro_paths.push(bin.to_path_buf()),
+        _ => {}
     }
     rw_paths.push(scratch_tmp.to_path_buf());
     SandboxPolicy {
@@ -562,7 +591,7 @@ mod tests {
         let pol = exec_sandbox(
             &ws,
             &ws,
-            &ws.join("target"),
+            TargetGrant::Dir(&ws.join("target")),
             &ws,
             &tmp,
             &rustc,
@@ -581,7 +610,7 @@ mod tests {
         let sub_pol = exec_sandbox(
             &ws,
             &sub_ws,
-            &ext_target,
+            TargetGrant::Dir(&ext_target),
             &outside_cwd,
             &tmp,
             &rustc,
@@ -590,7 +619,24 @@ mod tests {
         );
         assert!(sub_pol.network);
         assert_eq!(sub_pol.mode, SandboxMode::Auto);
-        assert_eq!(sub_pol.rw_paths, [ws, sub_ws, ext_target, tmp]);
+        assert_eq!(
+            sub_pol.rw_paths,
+            [ws.clone(), sub_ws, ext_target.clone(), tmp.clone()]
+        );
         assert_eq!(sub_pol.ro_paths, [outside_cwd]);
+
+        let bin = ext_target.join("debug/app");
+        let closed = exec_sandbox(
+            &ws,
+            &ws,
+            TargetGrant::Program(&bin),
+            &ws,
+            &tmp,
+            &rustc,
+            SandboxMode::Require,
+            false,
+        );
+        assert_eq!(closed.rw_paths, [ws, tmp]);
+        assert_eq!(closed.ro_paths, [bin]);
     }
 }
