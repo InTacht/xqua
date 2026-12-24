@@ -862,6 +862,255 @@ fn test_non_linux_honest_degradation_and_no_test_replay() {
     );
 }
 
+/// The `.crate` archive of a crate that is one empty library.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn empty_crate(name: &str) -> Vec<u8> {
+    let manifest =
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    let mut builder = tar::Builder::new(encoder);
+    for (path, body) in [("Cargo.toml", manifest.as_str()), ("src/lib.rs", "")] {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(body.len() as u64);
+        header.set_mode(0o644);
+        builder
+            .append_data(&mut header, format!("{name}-0.1.0/{path}"), body.as_bytes())
+            .expect("append");
+    }
+    builder
+        .into_inner()
+        .expect("tar")
+        .finish()
+        .expect("crate file")
+}
+
+/// A test that keeps a copy of `Cargo.lock` in its temp directory reads the
+/// real file again in the next run. With the copy still there, it passed
+/// wrongly, and that pass was stored and replayed.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn a_copy_in_the_temp_dir_does_not_outlive_the_run() {
+    use sha2::Digest;
+    use xqua_test_support::registry::{RegistryEntry, RegistryServer};
+    let root = unique("tc-temp-copy");
+    let home = root.join("home");
+    let ws = root.join("ws");
+    write_home_config(&home, "");
+
+    let mut entries = Vec::new();
+    let mut locked = BTreeMap::new();
+    for name in ["leaf", "extra"] {
+        let krate = empty_crate(name);
+        let sum = xqua_cas::hash::hex_encode(&sha2::Sha256::digest(&krate));
+        entries.push(RegistryEntry::new(
+            format!("/{}", xqua_fetch::index::index_path(name)),
+            format!(
+                "{{\"name\":\"{name}\",\"vers\":\"0.1.0\",\"deps\":[],\"cksum\":\"{sum}\",\"features\":{{}},\"yanked\":false}}\n"
+            ),
+        ));
+        entries.push(RegistryEntry::new(
+            format!("/crates/{name}/0.1.0/download"),
+            krate,
+        ));
+        locked.insert(
+            name,
+            format!(
+                "\n[[package]]\nname = \"{name}\"\nversion = \"0.1.0\"\n\
+                 source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
+                 checksum = \"{sum}\"\n"
+            ),
+        );
+    }
+    let server = RegistryServer::start(entries).expect("registry");
+    server.set_entry(RegistryEntry::new(
+        "/config.json",
+        format!("{{\"dl\":\"{}crates\"}}", server.url()),
+    ));
+
+    let member = |name: &str, dependency: &str| {
+        write_file(
+            &ws.join(name).join("Cargo.toml"),
+            &format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+                 [dependencies]\n{dependency}"
+            ),
+        );
+        write_file(&ws.join(name).join("src/lib.rs"), "");
+    };
+    let package = |name: &str, dependencies: &str| {
+        format!("\n[[package]]\nname = \"{name}\"\nversion = \"0.1.0\"\n{dependencies}")
+    };
+    write_file(
+        &ws.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"app\", \"other\"]\n",
+    );
+    write_file(&ws.join(".gitignore"), "/target\n/xqua.lock\n");
+    member("app", "leaf = \"0.1.0\"\n");
+    member("other", "");
+    let app = package("app", "dependencies = [\n \"leaf\",\n]\n");
+    write_file(
+        &ws.join("Cargo.lock"),
+        &format!(
+            "version = 4\n{app}{}{}",
+            locked["leaf"],
+            package("other", "")
+        ),
+    );
+    write_file(
+        &ws.join("app/tests/lock.rs"),
+        r#"#[test]
+fn lock_has_no_extra() {
+    let copy = std::env::temp_dir().join("Cargo.lock");
+    if !copy.exists() {
+        std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/../Cargo.lock"), &copy).unwrap();
+    }
+    assert!(!std::fs::read_to_string(&copy).unwrap().contains("extra"));
+}
+"#,
+    );
+    git(&ws, &["init", "-q", "-b", "main"]);
+    commit_all(&ws, "init");
+    adopt_toolchain(&home, &ws);
+    let fetch = ["fetch", "--registry", &server.url()];
+    ok(&xqua(&home, &ws, &fetch), "fetch");
+    settle();
+    let args = ["test", "-p", "app", "--test", "lock", "--json"];
+    let first = ok_json(&home, &ws, &args);
+    assert_eq!(
+        first["data"]["tests"]["suite_reports"][0]["cache_status"], "cached",
+        "{first}"
+    );
+
+    member("other", "extra = \"0.1.0\"\n");
+    write_file(
+        &ws.join("Cargo.lock"),
+        &format!(
+            "version = 4\n{app}{}{}{}",
+            locked["extra"],
+            locked["leaf"],
+            package("other", "dependencies = [\n \"extra\",\n]\n")
+        ),
+    );
+    ok(&xqua(&home, &ws, &fetch), "fetch extra");
+    settle();
+    for _ in 0..2 {
+        let run = xqua(&home, &ws, &args);
+        assert_eq!(run.status.code(), Some(101), "{}", stdout_str(&run));
+    }
+}
+
+/// A link from the temp directory into the workspace withholds the result. That
+/// is found after the run, so the directory has to stay until then.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn a_link_out_of_the_temp_dir_withholds_the_result() {
+    let root = unique("tc-temp-link");
+    let home = root.join("home");
+    let ws = root.join("ws");
+    write_home_config(&home, "");
+    create_simple_ws(&ws);
+    write_file(&ws.join("a/data.txt"), "v1");
+    write_file(
+        &ws.join("a/tests/link.rs"),
+        r#"#[test]
+fn links_out() {
+    let link = std::env::temp_dir().join("link");
+    std::os::unix::fs::symlink(concat!(env!("CARGO_MANIFEST_DIR"), "/data.txt"), &link).unwrap();
+}
+"#,
+    );
+    git(&ws, &["init", "-q", "-b", "main"]);
+    commit_all(&ws, "init");
+    adopt_toolchain(&home, &ws);
+    settle();
+    let run = ok_json(&home, &ws, &["test", "-p", "a", "--test", "link", "--json"]);
+    let report = &run["data"]["tests"]["suite_reports"][0];
+    assert_eq!(report["cache_status"], "withheld", "{report}");
+}
+
+/// Suites, doctests, and retries, in parallel or not, each start with an empty
+/// temp directory of their own, and none of them is left.
+#[test]
+fn every_execution_gets_its_own_empty_temp_dir() {
+    let root = unique("tc-temp-fresh");
+    let home = root.join("home");
+    let ws = root.join("ws");
+    write_home_config(&home, "[test]\nflake_detect = \"on\"\nflake_retries = 2\n");
+    create_simple_ws(&ws);
+    write_file(
+        &ws.join("a/src/lib.rs"),
+        "/// ```\n\
+         /// let left = std::env::temp_dir().join(\"left\");\n\
+         /// assert!(!left.exists());\n\
+         /// std::fs::write(left, \"\").unwrap();\n\
+         /// ```\n\
+         pub fn a() {}\n\
+         #[test]\n\
+         fn starts_empty() {\n    \
+             let temp = std::env::temp_dir();\n    \
+             assert_eq!(std::fs::read_dir(&temp).unwrap().count(), 0);\n    \
+             std::fs::write(temp.join(\"left\"), \"\").unwrap();\n\
+         }\n",
+    );
+    write_file(
+        &ws.join("b/tests/fails.rs"),
+        r#"use std::io::Write;
+#[test]
+fn fails() {
+    let temp = std::env::temp_dir();
+    assert_eq!(std::fs::read_dir(&temp).unwrap().count(), 0);
+    std::fs::write(temp.join("left"), "").unwrap();
+    let log = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("log");
+    let mut log = std::fs::OpenOptions::new().create(true).append(true).open(log).unwrap();
+    writeln!(log, "{}", temp.display()).unwrap();
+    panic!("retry");
+}
+"#,
+    );
+    git(&ws, &["init", "-q", "-b", "main"]);
+    commit_all(&ws, "init");
+    adopt_toolchain(&home, &ws);
+    let args = [
+        "test",
+        "--workspace",
+        "--no-test-cache",
+        "--no-fail-fast",
+        "--json",
+    ];
+    for extra in [&[][..], &["--sequential"]] {
+        let run = xqua(&home, &ws, &[&args[..], extra].concat());
+        assert_eq!(run.status.code(), Some(101), "{}", stderr_str(&run));
+        let run = json_stdout(&run);
+        for report in run["data"]["tests"]["suite_reports"].as_array().unwrap() {
+            let fails = report["suite"] == "b::test:fails";
+            assert_eq!(report["failed"], u64::from(fails), "{run}");
+        }
+    }
+    let log = fs::read_to_string(ws.join("target/tmp/log")).expect("log");
+    let mut dirs: Vec<&str> = log.lines().collect();
+    assert_eq!(dirs.len(), 6, "{log}");
+    // A Unix socket in there needs a short path: at most that of 0.10.
+    let longest = home.join("build/scratch").join("0".repeat(64)).join("tmp");
+    assert!(
+        dirs.iter()
+            .all(|dir| dir.len() <= longest.as_os_str().len())
+    );
+    dirs.sort_unstable();
+    dirs.dedup();
+    assert_eq!(dirs.len(), 6, "{log}");
+    let left = fs::read_dir(home.join("build/scratch")).expect("scratch");
+    assert_eq!(left.count(), 0);
+}
+
 #[test]
 fn test_flake_quarantine_list_rerun_and_clear() {
     let root = unique("tc-quarantine");

@@ -267,6 +267,10 @@ impl JsPrepared {
     /// Run the prepared tool. Locks stay held until `self` drops.
     pub fn execute(&self, host: &Host<'_>) -> Result<JsUnitReport> {
         host.barrier()?;
+        // Reads in the temp directory are not recorded. The build lock keeps
+        // other runs out of it.
+        xqua_build::renew_dir(host.fs, &self.scratch_dir)
+            .map_err(|e| Error::from_io("js.materialize", e))?;
         let t0 = capture_clock(&self.scratch_dir, host.clock);
         if self.read_patch_mode == ReadPatchMode::Require && self.supervisor.is_none() {
             return Err(Error::operational(

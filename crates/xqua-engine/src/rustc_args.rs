@@ -1248,6 +1248,17 @@ fn strip_volatile_env(env: &mut BTreeMap<String, String>) {
     }
 }
 
+/// Make `dir` the temp directory of a program that runs with `env`.
+pub(crate) fn set_temp_dir(env: &mut BTreeMap<String, String>, dir: &Path) {
+    let dir = dir.to_string_lossy().into_owned();
+    if cfg!(windows) {
+        xqua_os::env_upsert(env, "TEMP", dir.clone());
+        xqua_os::env_upsert(env, "TMP", dir);
+    } else {
+        xqua_os::env_upsert(env, "TMPDIR", dir);
+    }
+}
+
 fn is_reserved_allowlist_key(key: &str) -> bool {
     RESERVED_ALLOWLIST_ENV_VARS
         .iter()
@@ -1343,13 +1354,7 @@ pub(crate) fn resolve_test_env(
     if let Some(scratch) = scratch_dir
         && isolation_mode != TestEnvIsolation::Inherit
     {
-        let scratch_str = scratch.to_string_lossy().into_owned();
-        if cfg!(windows) {
-            xqua_os::env_upsert(&mut env, "TEMP", scratch_str.clone());
-            xqua_os::env_upsert(&mut env, "TMP", scratch_str);
-        } else {
-            xqua_os::env_upsert(&mut env, "TMPDIR", scratch_str);
-        }
+        set_temp_dir(&mut env, scratch);
     }
     let dylib_var = dylib_path_envvar();
     let mut search = plugin_search_paths(plan, layout, plugins, runs, false);

@@ -627,6 +627,20 @@ fn commands_replay_clean_and_affected() {
         String::from_utf8_lossy(&second.stderr)
     );
     assert_eq!(json_out(&second)["data"]["replayed"], true);
+    // The stamp of 0.10.3, whose passes may be wrong, is not replayed.
+    let stamps = home
+        .join("build/py/dirs")
+        .join(json_out(&second)["data"]["buildkey"].as_str().unwrap());
+    fs::rename(
+        stamps.join(xqua_engine::REPLAY_STAMP_FILE),
+        stamps.join("cli-replay.json"),
+    )
+    .unwrap();
+    let mut args = vec!["check"];
+    args.extend_from_slice(&flags);
+    let upgraded = json_out(&xqua(&home, &ws, &args));
+    assert_eq!(upgraded["data"]["exit"], 0, "{upgraded}");
+    assert_eq!(upgraded["data"]["replayed"], false, "{upgraded}");
     let digest = json_out(&second)["data"]["source_digest"]
         .as_str()
         .unwrap()
@@ -657,7 +671,7 @@ fn commands_replay_clean_and_affected() {
     let stamp = home
         .join("build/py/dirs")
         .join(&buildkey)
-        .join("cli-replay.json");
+        .join(xqua_engine::REPLAY_STAMP_FILE);
     let mut stamp_body: serde_json::Value =
         serde_json::from_slice(&fs::read(&stamp).expect("stamp")).unwrap();
     stamp_body["read_patch_status"] = serde_json::json!("verified");
@@ -785,6 +799,43 @@ fn test_affected_runs_tests_after_source_edit() {
     let body = json_out(&edited);
     assert!(body["data"].get("skipped").is_none(), "{body}");
     assert!(!edited.status.success(), "{body}");
+}
+
+/// Tests never see what an earlier run left in `TMPDIR`, and are not blocked by it
+/// when it cannot be removed.
+#[cfg(unix)]
+#[test]
+fn test_runs_start_with_an_empty_temp_dir() {
+    let dir = unique("py-temp");
+    let home = init_home(&dir);
+    let ws = dir.join("ws");
+    project(&ws, "");
+    uv_lock(&ws, "");
+    let shim = install_shim(&dir);
+    for tool in ["python", "ruff", "pyright"] {
+        adopt(&home, &ws, &shim, tool);
+    }
+    let pytest = install_shim(&dir.join("pytest"));
+    write(
+        &pytest,
+        &format!(
+            "#!/bin/sh\ncase \"$1\" in --version|-V) echo tool 1.0.0; exit 0 ;; esac\n\
+             [ -z \"$(ls \"$TMPDIR\")\" ] || exit 1\n{} || exit 1\n",
+            xqua_test_support::deep_tree("555")
+        ),
+    );
+    adopt(&home, &ws, &pytest, "pytest");
+    git(&ws, &["init"]);
+    git(&ws, &["add", "-A"]);
+    git(&ws, &["commit", "-m", "init"]);
+    for body in ["A = 1\n", "A = 2\n"] {
+        write(&ws.join("app.py"), body);
+        let run = xqua(&home, &ws, &["test", "--eco", "python", "--json"]);
+        let out = json_out(&run);
+        assert!(run.status.success(), "{out}");
+        assert_eq!(out["data"]["replayed"], false, "{out}");
+    }
+    xqua_test_support::unlock(&home.join("build"));
 }
 
 #[test]

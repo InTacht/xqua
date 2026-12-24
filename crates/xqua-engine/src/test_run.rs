@@ -368,7 +368,6 @@ struct SuiteSpec {
     argv: Vec<String>,
     env: ResolvedTestEnv,
     suite_key: TestSuiteKey,
-    scratch_dir: PathBuf,
     allowed_external_ro: Vec<PathBuf>,
     sandbox_policy: Option<SandboxPolicy>,
     confined: Option<ConfinedManifestConfig>,
@@ -389,7 +388,6 @@ struct DoctestSpec {
     workdir: PathBuf,
     env: ResolvedTestEnv,
     suite_key: TestSuiteKey,
-    scratch_dir: PathBuf,
     allowed_external_ro: Vec<PathBuf>,
     sandbox_policy: Option<SandboxPolicy>,
     confined: Option<ConfinedManifestConfig>,
@@ -400,6 +398,8 @@ struct DoctestSpec {
 }
 
 struct ExecutedCapture {
+    /// Kept until the trace is evaluated, which follows links in there.
+    temp: RunTempDir,
     outcome: EphemeralOutcome,
     sandbox_status: SandboxStatus,
     trace: TraceOutcome,
@@ -995,13 +995,30 @@ fn ensure_tmp_and_barrier(
     Ok(())
 }
 
-pub(crate) fn ensure_scratch_dir(scratch_dir: &Path) -> Result<()> {
-    if let Some(parent) = scratch_dir.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| Error::invariant("engine.test_io", e.to_string()))?;
+/// The temp directory of one execution of a test suite,
+/// `<home>/build/scratch/<random>/tmp`, removed on drop. Reads in there are not
+/// recorded, so it has to be empty and out of reach of every other run. What a
+/// killed run leaves goes with `xqua clean --all`.
+struct RunTempDir(PathBuf);
+
+impl RunTempDir {
+    fn new(home: &Home) -> Result<Self> {
+        let io = |e: std::io::Error| Error::invariant("engine.test_io", e.to_string());
+        let run = home
+            .path("build/scratch")
+            .join(xqua_os::random_16_hex().map_err(io)?);
+        let temp = Self(run.join("tmp"));
+        std::fs::create_dir_all(&temp.0).map_err(io)?;
+        Ok(temp)
     }
-    std::fs::create_dir_all(scratch_dir)
-        .map_err(|e| Error::invariant("engine.test_io", e.to_string()))
+}
+
+impl Drop for RunTempDir {
+    fn drop(&mut self) {
+        if let Some(run) = self.0.parent() {
+            xqua_bridge::remove_tree(run);
+        }
+    }
 }
 
 /// Path dependencies outside the workspace root. A test may read them, but the
@@ -1128,7 +1145,6 @@ pub(crate) fn build_test_sandbox_policy(
     test_network: bool,
     strict_ro_workspace: bool,
     allowed_external_ro: &[PathBuf],
-    scratch_dir: &Path,
     tmp: &Path,
 ) -> Option<SandboxPolicy> {
     let mode = match test_sandbox_mode {
@@ -1151,7 +1167,7 @@ pub(crate) fn build_test_sandbox_policy(
         })
         .cloned()
         .collect();
-    let mut rw_paths = vec![scratch_dir.to_path_buf()];
+    let mut rw_paths = Vec::new();
     if strict_ro_workspace {
         ro_paths.push(workspace_root.to_path_buf());
     } else {
@@ -1440,7 +1456,6 @@ fn build_confined_sandbox_policy(
     allowed_external_ro: &[PathBuf],
     engine_target_overrides: &[PathBuf],
     expanded_inputs: &[PathBuf],
-    scratch_dir: &Path,
     tmp: &Path,
 ) -> Result<SandboxPolicy> {
     let mode = match test_sandbox_mode {
@@ -1510,7 +1525,7 @@ fn build_confined_sandbox_policy(
     let policy = SandboxPolicy {
         mode,
         ro_paths,
-        rw_paths: vec![scratch_dir.to_path_buf()],
+        rw_paths: Vec::new(),
         optional_ro_paths: optional_ro,
         deny_ro_paths,
         ro_override_paths,
@@ -1548,7 +1563,6 @@ fn evaluate_executed_capture(
     suite_kind: &str,
     unit_label: &str,
     suite_key: &TestSuiteKey,
-    scratch_dir: &Path,
     allowed_external_ro: &[PathBuf],
     tmp: &Path,
     confined: Option<&ConfinedManifestConfig>,
@@ -1588,6 +1602,7 @@ fn evaluate_executed_capture(
     } else {
         let empty_parent_stats = BTreeMap::new();
         let exclude = [tmp.to_path_buf()];
+        let scratch_dir = capture.temp.0.as_path();
         let allowed_rw = [scratch_dir, tmp];
         let tracked = external_pkg_dirs(plan);
         // ceiling: toolchain, vendor, and build output directories stay exempt
@@ -1877,6 +1892,7 @@ fn build_bounded_cache_roots(
 #[allow(clippy::too_many_arguments)]
 fn execute_suite_traced(
     host: &Host<'_>,
+    home: &Home,
     plan: &EnginePlan,
     sched: &Scheduler<'_>,
     cancel: &CancelToken,
@@ -1886,15 +1902,21 @@ fn execute_suite_traced(
     program: &Path,
     argv: &[String],
     workdir: &Path,
-    env: &BTreeMap<String, String>,
-    scratch_dir: &Path,
+    env: &ResolvedTestEnv,
     mut sandbox_policy: Option<SandboxPolicy>,
     effective_rp_mode: ReadPatchMode,
     confined_mode: bool,
     sink: Box<dyn Sink>,
 ) -> Result<ExecutedCapture> {
     ensure_tmp_and_barrier(host, plan, tmp, needs_tmp, tmp_ready)?;
-    ensure_scratch_dir(scratch_dir)?;
+    let temp = RunTempDir::new(home)?;
+    let mut child_env = env.exec.clone();
+    if env.isolation_mode != xqua_home::TestEnvIsolation::Inherit {
+        rustc_args::set_temp_dir(&mut child_env, &temp.0);
+    }
+    if let Some(policy) = sandbox_policy.as_mut() {
+        policy.rw_paths.push(temp.0.clone());
+    }
     if needs_tmp
         && plan.withheld_target_dir().is_none()
         && tmp.exists()
@@ -1903,7 +1925,7 @@ fn execute_suite_traced(
     {
         policy.rw_paths.push(tmp.to_path_buf());
     }
-    let t0 = capture_clock(scratch_dir, host.clock);
+    let t0 = capture_clock(&temp.0, host.clock);
     let trace = if confined_mode || effective_rp_mode == ReadPatchMode::Off {
         None
     } else {
@@ -1916,7 +1938,7 @@ fn execute_suite_traced(
         program: program.to_path_buf(),
         argv: argv.to_vec(),
         workdir: workdir.to_path_buf(),
-        env: env.clone(),
+        env: child_env,
         cancel: Some(cancel.clone()),
         sink,
         sandbox: sandbox_policy,
@@ -1924,6 +1946,7 @@ fn execute_suite_traced(
         trace,
     })?;
     Ok(ExecutedCapture {
+        temp,
         outcome: traced.outcome,
         sandbox_status: traced.sandbox_status,
         trace: traced.trace,
@@ -2231,6 +2254,7 @@ pub(crate) fn run(
                 .into_iter()
                 .map(PathBuf::from)
                 .collect();
+        // Stands for the temp directory, which every execution makes anew.
         let placeholder_scratch = home.path("build/scratch");
         let base_env = rustc_args::resolve_test_env(
             plan,
@@ -2283,21 +2307,6 @@ pub(crate) fn run(
             stat,
         )?;
         separate_untracked_records(&mut suite_key, &external_pkgs);
-        let scratch_dir = home.path("build/scratch").join(&suite_key.key).join("tmp");
-        let final_env = rustc_args::resolve_test_env(
-            plan,
-            layout,
-            u.key.pkg,
-            &graph.crate_name(unit),
-            own_run,
-            &map.plugins[unit],
-            runs,
-            outs,
-            &u.key.features,
-            is_it,
-            Some(&scratch_dir),
-        );
-
         let allowed_external_ro = build_allowed_external_ro(
             plan,
             layout,
@@ -2332,7 +2341,6 @@ pub(crate) fn run(
                 &allowed_external_ro,
                 &engine_overrides,
                 &expanded_test_inputs,
-                &scratch_dir,
                 &tmp,
             )?;
             (
@@ -2356,7 +2364,6 @@ pub(crate) fn run(
                     test_network,
                     test_cfg.strict_ro_workspace,
                     &allowed_external_ro,
-                    &scratch_dir,
                     &tmp,
                 ),
                 None,
@@ -2374,7 +2381,7 @@ pub(crate) fn run(
                 Some(("test_quarantined", "quarantined".to_string()))
             } else if suspected {
                 Some(("test_flaky", "suspected_flaky".to_string()))
-            } else if !final_env.env_isolated {
+            } else if !base_env.env_isolated {
                 Some(("test_env_unisolated", "env_unisolated".to_string()))
             } else {
                 None
@@ -2388,9 +2395,8 @@ pub(crate) fn run(
             header,
             workdir,
             argv,
-            env: final_env,
+            env: base_env,
             suite_key,
-            scratch_dir,
             allowed_external_ro,
             sandbox_policy,
             confined,
@@ -2442,8 +2448,9 @@ pub(crate) fn run(
                 .into_iter()
                 .map(PathBuf::from)
                 .collect();
+        // Stands for the temp directory, which every execution makes anew.
         let placeholder_scratch = home.path("build/scratch");
-        let (base_inv, base_env, rustdoc_flags) = rustc_args::rustdoc_invocation_with_env(
+        let (inv, base_env, rustdoc_flags) = rustc_args::rustdoc_invocation_with_env(
             plan,
             layout,
             dt,
@@ -2487,7 +2494,7 @@ pub(crate) fn run(
                 test_name: plan.args.test_name.as_deref(),
                 test_args: &plan.args.test_args,
                 workers: 1,
-                env_exec: &base_inv.env,
+                env_exec: &inv.env,
                 tokens,
                 pkg_dir: &pkg_manifest.dir,
                 scratch_dir: &placeholder_scratch,
@@ -2501,15 +2508,6 @@ pub(crate) fn run(
             stat,
         )?;
         separate_untracked_records(&mut suite_key, &external_pkgs);
-        let scratch_dir = home.path("build/scratch").join(&suite_key.key).join("tmp");
-        let (inv, final_env, _) = rustc_args::rustdoc_invocation_with_env(
-            plan,
-            layout,
-            dt,
-            runs,
-            outs,
-            Some(&scratch_dir),
-        );
         let allowed_external_ro = build_allowed_external_ro(
             plan,
             layout,
@@ -2536,7 +2534,6 @@ pub(crate) fn run(
                 &allowed_external_ro,
                 &engine_overrides,
                 &expanded_test_inputs,
-                &scratch_dir,
                 &tmp,
             )?;
             (
@@ -2560,7 +2557,6 @@ pub(crate) fn run(
                     test_network,
                     test_cfg.strict_ro_workspace,
                     &allowed_external_ro,
-                    &scratch_dir,
                     &tmp,
                 ),
                 None,
@@ -2571,7 +2567,7 @@ pub(crate) fn run(
                 Some(("test_quarantined", "quarantined".to_string()))
             } else if suspected {
                 Some(("test_flaky", "suspected_flaky".to_string()))
-            } else if !final_env.env_isolated {
+            } else if !base_env.env_isolated {
                 Some(("test_env_unisolated", "env_unisolated".to_string()))
             } else {
                 None
@@ -2587,9 +2583,8 @@ pub(crate) fn run(
             program: inv.program,
             argv: inv.argv,
             workdir: inv.cwd,
-            env: final_env,
+            env: base_env,
             suite_key,
-            scratch_dir,
             allowed_external_ro,
             sandbox_policy,
             confined,
@@ -2692,6 +2687,7 @@ pub(crate) fn run(
                         }
                         let mut cap = execute_suite_traced(
                             host,
+                            home,
                             plan,
                             sched,
                             cancel,
@@ -2701,8 +2697,7 @@ pub(crate) fn run(
                             &spec.exe,
                             &spec.argv,
                             &spec.workdir,
-                            &spec.env.exec,
-                            &spec.scratch_dir,
+                            &spec.env,
                             spec.sandbox_policy.clone(),
                             effective_rp_mode,
                             spec.confined.is_some(),
@@ -2747,6 +2742,7 @@ pub(crate) fn run(
         } else {
             let (user_term, cancelled, par_stopped) = run_parallel_suites(
                 host,
+                home,
                 plan,
                 cas,
                 remote,
@@ -2922,6 +2918,7 @@ pub(crate) fn run(
                                 }
                                 let retry_cap = execute_suite_traced(
                                     host,
+                                    home,
                                     plan,
                                     sched,
                                     cancel,
@@ -2931,8 +2928,7 @@ pub(crate) fn run(
                                     &spec.exe,
                                     &spec.argv,
                                     &spec.workdir,
-                                    &spec.env.exec,
-                                    &spec.scratch_dir,
+                                    &spec.env,
                                     spec.sandbox_policy.clone(),
                                     effective_rp_mode,
                                     spec.confined.is_some(),
@@ -2990,7 +2986,6 @@ pub(crate) fn run(
                         "bin_test",
                         &spec.unit_label,
                         &spec.suite_key,
-                        &spec.scratch_dir,
                         &spec.allowed_external_ro,
                         &tmp,
                         spec.confined.as_ref(),
@@ -3286,6 +3281,7 @@ pub(crate) fn run(
                     eprintln!("   Doc-tests {}", spec.crate_name);
                     let mut cap = execute_suite_traced(
                         host,
+                        home,
                         plan,
                         sched,
                         cancel,
@@ -3295,8 +3291,7 @@ pub(crate) fn run(
                         &spec.program,
                         &spec.argv,
                         &spec.workdir,
-                        &spec.env.exec,
-                        &spec.scratch_dir,
+                        &spec.env,
                         spec.sandbox_policy.clone(),
                         effective_rp_mode,
                         spec.confined.is_some(),
@@ -3327,6 +3322,7 @@ pub(crate) fn run(
                                 }
                                 let retry_cap = execute_suite_traced(
                                     host,
+                                    home,
                                     plan,
                                     sched,
                                     cancel,
@@ -3336,8 +3332,7 @@ pub(crate) fn run(
                                     &spec.program,
                                     &spec.argv,
                                     &spec.workdir,
-                                    &spec.env.exec,
-                                    &spec.scratch_dir,
+                                    &spec.env,
                                     spec.sandbox_policy.clone(),
                                     effective_rp_mode,
                                     spec.confined.is_some(),
@@ -3395,7 +3390,6 @@ pub(crate) fn run(
                         "doctest",
                         &spec.unit_label,
                         &spec.suite_key,
-                        &spec.scratch_dir,
                         &spec.allowed_external_ro,
                         &tmp,
                         spec.confined.as_ref(),
@@ -3624,6 +3618,7 @@ enum LedgerOp {
 #[allow(clippy::too_many_arguments)]
 fn run_parallel_suites(
     host: &Host<'_>,
+    home: &Home,
     plan: &EnginePlan,
     cas: &Cas<'_>,
     remote: Option<&dyn RemoteActionStore>,
@@ -3743,14 +3738,15 @@ fn run_parallel_suites(
                                 // Claimed threads are execution-only. TestSuiteKey is
                                 // computed before this assignment, so a different token
                                 // count does not bust TestResultRecord.
-                                let mut exec_env = spec.env.exec.clone();
+                                let mut exec_env = spec.env.clone();
                                 apply_test_threads_env(
-                                    &mut exec_env,
+                                    &mut exec_env.exec,
                                     grant.claimed(),
                                     &plan.args.test_args,
                                 );
                                 execute_suite_traced(
                                     host,
+                                    home,
                                     plan,
                                     sched,
                                     cancel,
@@ -3761,7 +3757,6 @@ fn run_parallel_suites(
                                     &spec.argv,
                                     &spec.workdir,
                                     &exec_env,
-                                    &spec.scratch_dir,
                                     spec.sandbox_policy.clone(),
                                     effective_rp_mode,
                                     spec.confined.is_some(),
@@ -4424,7 +4419,6 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
         let dir = xqua_test_support::scratch("sandbox-policy-filter");
         let existing_ro = dir.join("existing_ro");
         let missing_ro = dir.join("missing_ro");
-        let scratch = dir.join("scratch/tmp");
         let tmp = dir.join("target/tmp");
         let ws = dir.join("ws");
         std::fs::create_dir_all(&existing_ro).unwrap();
@@ -4439,23 +4433,15 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
         ];
         allowed.extend(xqua_os::system_optional_ro(false));
 
-        let pol = build_test_sandbox_policy(
-            &ws,
-            TestSandboxMode::Auto,
-            false,
-            false,
-            &allowed,
-            &scratch,
-            &tmp,
-        )
-        .expect("Auto returns Some");
+        let pol =
+            build_test_sandbox_policy(&ws, TestSandboxMode::Auto, false, false, &allowed, &tmp)
+                .expect("Auto returns Some");
         assert!(pol.ro_paths.contains(&existing_ro));
         assert!(!pol.ro_paths.contains(&missing_ro));
         assert!(!pol.ro_paths.contains(&PathBuf::from("/rustc")));
         assert!(!pol.ro_paths.contains(&PathBuf::from("/xq")));
         assert!(!pol.ro_paths.contains(&tmp));
         assert!(!pol.rw_paths.contains(&tmp));
-        assert!(pol.rw_paths.contains(&scratch));
         for opt in xqua_os::system_optional_ro(false) {
             assert!(!pol.ro_paths.contains(&opt));
         }
@@ -4622,7 +4608,6 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
         let deps = target_dir.join("debug/deps");
         let exe = deps.join("app-123");
         let fixture = ws.join("fixtures/data.txt");
-        let scratch = dir.join("scratch/tmp");
         let tmp = target_dir.join("tmp");
         for d in [
             pkg.clone(),
@@ -4646,7 +4631,6 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
             &allowed,
             &overrides,
             std::slice::from_ref(&fixture),
-            &scratch,
             &tmp,
         )
         .unwrap();
