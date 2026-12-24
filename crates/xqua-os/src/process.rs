@@ -33,9 +33,11 @@ pub struct SupervisedCommand<'a> {
     pub tool_path: &'a Path,
     /// Working directory for the command.
     pub cwd: &'a Path,
-    /// Exact environment; the supervisor inherits it for the command.
+    /// Exact environment of the command. The supervisor itself runs with an
+    /// empty one, because it starts before the command is confined.
     pub env: &'a BTreeMap<String, String>,
-    /// The binary re-executed in supervisor mode (`xqua` or `xquad`).
+    /// The binary re-executed in supervisor mode (`xqua` or `xquad`). Those two
+    /// always re-execute themselves, whatever this path names by now.
     pub supervisor: &'a Path,
     /// Descriptors the supervisor and the command inherit (the action lock,
     /// and a shared-store claim), made inheritable in the child only.
@@ -151,8 +153,12 @@ impl ProcessTree {
             Some(policy) => crate::sys::prepare_sandbox(policy, tool_path, None)?,
             None => crate::sys::PreparedSandbox::inactive(),
         };
-        prepared.install(cmd);
         let status = prepared.status();
+        #[cfg(target_os = "linux")]
+        if status.is_enforced() {
+            crate::sys::close_unpassed(cmd);
+        }
+        prepared.install(cmd);
         let inner = crate::sys::SysChild::spawn_with_inherit(
             cmd,
             inherit,

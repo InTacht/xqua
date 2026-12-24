@@ -215,16 +215,13 @@ impl Home {
     /// paths. A path that does not exist is resolved from its deepest existing
     /// ancestor.
     pub fn resolve(env: &dyn Env, host: &Host<'_>) -> Result<Self> {
+        let default = env
+            .var("HOME")
+            .or_else(|| env.var("USERPROFILE"))
+            .map(|home| format!("{}/.xqua", home.trim_end_matches(['/', '\\'])));
         let raw = env
             .var("XQUA_HOME")
-            .or_else(|| {
-                env.var("HOME")
-                    .map(|home| format!("{}/.xqua", home.trim_end_matches(['/', '\\'])))
-            })
-            .or_else(|| {
-                env.var("USERPROFILE")
-                    .map(|home| format!("{}/.xqua", home.trim_end_matches(['/', '\\'])))
-            })
+            .or_else(|| default.clone())
             .ok_or_else(|| {
                 Error::home(
                     "home.unresolved",
@@ -262,6 +259,12 @@ impl Home {
                     resolved.display()
                 ),
             ));
+        }
+        xqua_os::protect_home(&resolved);
+        // The daemons of the user's usual home can run at the same time.
+        if let Some(default) = default.map(PathBuf::from).filter(|dir| dir.is_absolute()) {
+            let default = normalize_absolute(&default);
+            xqua_os::protect_home(&canonicalize_lenient(host.fs, &default));
         }
         Ok(Self {
             root: resolved,

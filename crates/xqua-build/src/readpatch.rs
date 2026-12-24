@@ -16,7 +16,7 @@ use xqua_os::{
     Result, TraceOutcome, TraceSetupErrorKind, file_stat,
 };
 
-use crate::action::RelPath;
+use crate::{action::RelPath, result::ResultRecord};
 
 /// Current canonical `ReadPatch` schema version.
 pub const READ_PATCH_VERSION: u32 = 1;
@@ -1730,6 +1730,32 @@ pub fn read_patch_status_allows_replay(
         },
         _ => ReplayPolicy::MustReexecute,
     }
+}
+
+/// Whether `record` can replay for a request in `mode`. `tracer` names the
+/// tracer of this host and is asked only when it matters.
+///
+/// The key of a tool from an untrusted toolchain leaves out the other files of
+/// that toolchain, so without a verified ReadPatch such a record never replays.
+pub fn record_replay_policy(
+    record: &ResultRecord,
+    mode: ReadPatchMode,
+    tracer: impl FnOnce() -> ReadPatchBackend,
+) -> ReplayPolicy {
+    let status = record.read_patch_status.as_str();
+    if record.tool.is_untrusted() {
+        return if status == "verified" {
+            ReplayPolicy::VerifyBlob
+        } else {
+            ReplayPolicy::MustReexecute
+        };
+    }
+    let backend = if mode == ReadPatchMode::Auto && matches!(status, "untraced" | "") {
+        tracer()
+    } else {
+        ReadPatchBackend::Unsupported
+    };
+    read_patch_status_allows_replay(status, mode, backend, false)
 }
 
 fn map_setup_error(kind: TraceSetupErrorKind, errno: i32, reason: &str) -> Error {

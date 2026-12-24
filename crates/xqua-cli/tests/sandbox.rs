@@ -213,6 +213,7 @@ fn test_run_tcp_policy() {
             "--network",
             "--",
             "python3",
+            "-S",
             "-c",
             &script,
         ],
@@ -227,7 +228,7 @@ fn test_run_tcp_policy() {
     assert_eq!(allowed_json["data"]["replayed"], false);
     let (denied, denied_json) = run_json(
         &fx,
-        &["--sandbox", "require", "--", "python3", "-c", &script],
+        &["--sandbox", "require", "--", "python3", "-S", "-c", &script],
     );
     assert!(
         !denied.status.success(),
@@ -240,6 +241,524 @@ fn test_run_tcp_policy() {
         &denied_json,
     );
     drop(listener);
+}
+
+/// Runs in the task that `run_daemon_client` starts, and does nothing in a
+/// normal test run. Its working directory then holds `daemon-home`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn helper_daemon_client() {
+    use std::collections::BTreeMap;
+
+    let Ok(home) = fs::read_to_string("daemon-home") else {
+        return;
+    };
+    let env = xqua_home::MapEnv::new().with_var("XQUA_HOME", home);
+    let home = xqua_home::Home::resolve(&env, &xqua_os::Host::real()).expect("home");
+    // Same-user processes can lower each other's limits. That must not matter.
+    if cfg!(target_os = "linux") {
+        let pid = fs::read_to_string("daemon-pid").expect("daemon-pid");
+        let _ = Command::new("prlimit")
+            .args(["--pid", &pid, "--locks=0", "--nice=0", "--rtprio=0"])
+            .output();
+    }
+    let workdir = std::env::current_dir().expect("cwd");
+    let env = xqua_build::default_env(&BTreeMap::new());
+    let spec = xqua_build::ActionSpec {
+        tool: xqua_build::resolve_tool("touch", &env["PATH"]).expect("touch"),
+        argv: vec!["touch".into(), "ran-by-daemon".into()],
+        cwd: xqua_build::RelPath::parse(".").expect("cwd"),
+        inputs: BTreeMap::new(),
+        env,
+        host: "test-host".into(),
+        target: "test-target".into(),
+        outputs: Vec::new(),
+    };
+    let result = xqua_daemon::submit_outcome(
+        &home,
+        &spec,
+        &xqua_daemon::SubmitOptions {
+            workdir: &workdir,
+            session: "s",
+            checkout: "c",
+            no_cache: true,
+            sandbox: None,
+            read_patch: None,
+            cancel: None,
+        },
+        &mut |_, _| {},
+    );
+    let submit = match result {
+        Ok(_) => "accepted".to_string(),
+        Err(error) => error.code.to_string(),
+    };
+    let auto = xqua_daemon::ensure_auto(&home, &xqua_home::Config::default());
+    let secret = match fs::read_to_string(home.run_dir().join("xquad.secret")) {
+        Ok(secret) => {
+            for (name, value) in std::env::vars() {
+                assert!(!value.contains(&secret), "{name} holds the secret");
+            }
+            assert!(!std::env::args().any(|arg| arg.contains(&secret)));
+            "readable".to_string()
+        }
+        Err(error) => format!("{:?}", error.kind()),
+    };
+    fs::write("daemon-reply", format!("{submit}\n{secret}\n{auto:?}\n")).expect("reply");
+}
+
+/// A daemon process that a test started for `home`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct Daemon(std::process::Child);
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Daemon {
+    fn start(home: &Path) -> Self {
+        // An unusual limit from the start, for the same reason as above.
+        let mut command = Command::new("sh");
+        command
+            .args([
+                "-c",
+                "ulimit -x 0 2>/dev/null; exec \"$0\" --xqua-internal-daemon",
+            ])
+            .arg(BIN)
+            .env("XQUA_HOME", home)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let daemon = Self(command.spawn().expect("daemon"));
+        let home = resolve_home(home);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !xqua_daemon::status(&home).is_ok_and(|status| status.running) {
+            assert!(std::time::Instant::now() < deadline, "daemon not ready");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        daemon
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn resolve_home(home: &Path) -> xqua_home::Home {
+    let env = xqua_home::MapEnv::new().with_var("XQUA_HOME", home.to_string_lossy());
+    xqua_home::Home::resolve(&env, &xqua_os::Host::real()).expect("home")
+}
+
+/// Assert that no file below `dir` but the secret itself contains `secret`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn assert_secret_absent(dir: &Path, secret: &[u8]) {
+    for entry in fs::read_dir(dir).expect("dir").flatten() {
+        let (path, kind) = (entry.path(), entry.file_type().expect("type"));
+        if kind.is_dir() {
+            assert_secret_absent(&path, secret);
+        } else if kind.is_file() && !path.ends_with("run/xquad.secret") {
+            let bytes = fs::read(&path).unwrap_or_default();
+            let found = bytes.windows(secret.len()).any(|part| part == secret);
+            assert!(!found, "{} holds the secret", path.display());
+        }
+    }
+}
+
+/// Submit an action to the daemon of the fixture home from inside a task that
+/// runs with `flags`. Returns what the client saw and whether the daemon ran it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn run_daemon_client(tag: &str, flags: &[&str]) -> (String, bool) {
+    let fx = fixture(tag);
+    let daemon = Daemon::start(&fx.home);
+    let write = |name: &str, text: &str| fs::write(fx.worktree.join(name), text).expect(name);
+    write("daemon-home", fx.home.to_str().expect("utf-8 home"));
+    write("daemon-pid", &daemon.0.id().to_string());
+    fs::copy(
+        std::env::current_exe().expect("current exe"),
+        fx.worktree.join("client"),
+    )
+    .expect("copy client");
+    let mut args = flags.to_vec();
+    args.extend(["--", "./client", "--exact", "helper_daemon_client"]);
+    let (output, value) = run_json(&fx, &args);
+    assert!(
+        output.status.success(),
+        "{value} {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let secret = fs::read_to_string(fx.home.join("run/xquad.secret")).expect("secret");
+    let printed = [output.stdout, output.stderr].concat();
+    assert!(!String::from_utf8_lossy(&printed).contains(&secret));
+    fs::remove_file(fx.worktree.join("client")).expect("client");
+    assert_secret_absent(&fx.home, secret.as_bytes());
+    assert_secret_absent(&fx.worktree, secret.as_bytes());
+    let reply = fs::read_to_string(fx.worktree.join("daemon-reply")).expect("reply");
+    (reply, fx.worktree.join("ran-by-daemon").exists())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn test_daemon_refuses_sandboxed_clients() {
+    let (reply, ran) = run_daemon_client("daemon-free", &["--sandbox", "off"]);
+    assert!(
+        ran && reply.starts_with("accepted\nreadable\nReady"),
+        "a client outside a sandbox is served: {reply}"
+    );
+    // The two modes apply the Linux sandbox in different places.
+    for (tag, read_patch) in [("daemon-plain", "off"), ("daemon-traced", "auto")] {
+        for network in [&[][..], &["--network"][..]] {
+            let mut flags = vec!["--sandbox", "require", "--read-patch", read_patch];
+            flags.extend(network);
+            let (reply, ran) = run_daemon_client(tag, &flags);
+            assert!(!ran, "{flags:?}: {reply}");
+            // The caller of each client then works without the daemon.
+            assert!(
+                reply.starts_with("daemon.connection\nPermissionDenied\n"),
+                "{flags:?}: {reply}"
+            );
+            assert!(!reply.contains("Ready"), "{flags:?}: {reply}");
+            if cfg!(target_os = "linux") {
+                assert!(
+                    reply.contains("SpawnFallback(\"daemon.peer_mismatch"),
+                    "{flags:?}: {reply}"
+                );
+            }
+        }
+    }
+}
+
+/// Landlock cannot exclude a file below a granted directory. When a grant covers
+/// the xqua home, the daemon goes away before the task starts.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn test_grant_over_the_home_turns_the_daemon_off() {
+    let dir = unique("daemon-covered");
+    let ws = dir.join("ws");
+    let home = ws.join(".xq");
+    fs::create_dir_all(home.join("state")).expect("home");
+    fs::write(home.join("config.toml"), "[daemon]\nenabled = true\n").expect("config");
+    fs::write(ws.join(".gitignore"), ".xq\n").expect("ignore");
+    let task = |name: &str, sandbox: &str| {
+        format!(
+            "[[tasks]]\nname = \"{name}\"\nargv = [\"sh\", \"-c\", \"cat .xq/run/xquad.secret .xq/run/bridge.state.json .xq/state/bridge-*.json > {name}.txt 2>/dev/null; true\"]\noutputs = [\"{name}.txt\"]\nsandbox = \"{sandbox}\"\n\n"
+        )
+    };
+    fs::write(
+        ws.join("xqua.toml"),
+        format!(
+            "[workspace]\nschema = 1\nname = \"d\"\nmembers = []\n\n{}{}",
+            task("closed", "require"),
+            task("again", "require")
+        ),
+    )
+    .expect("toml");
+    git(&ws, &["init", "-q", "-b", "main"]);
+    let daemon = Daemon::start(&home);
+    let secrets = [
+        home.join("run/xquad.secret"),
+        home.join("run/bridge.state.json"),
+        home.join("state/bridge-windows.json"),
+    ];
+    for path in &secrets[1..] {
+        fs::write(path, "bridge nonce").expect("nonce");
+    }
+    let run = |name: &str| {
+        let mut command = command(&home, &ws);
+        for name in ["CI", "GITHUB_ACTIONS", "XQUA_NO_DAEMON", "XQUA_IN_ACTION"] {
+            command.env_remove(name);
+        }
+        let out = command.args(["task", "run", name]).output().expect("xqua");
+        assert!(out.status.success(), "{out:?}");
+        let got = fs::read_to_string(ws.join(format!("{name}.txt"))).expect("output");
+        assert_eq!(got, "", "{name} read a secret");
+    };
+    run("closed");
+    assert!(xqua_os::home_exposed(&home));
+    for path in &secrets {
+        assert!(!path.exists(), "{}", path.display());
+    }
+    // The running daemon ends, and no later command starts one there.
+    let resolved = resolve_home(&home);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while xqua_daemon::is_running(&resolved) {
+        assert!(std::time::Instant::now() < deadline, "daemon still runs");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    drop(daemon);
+    run("again");
+    assert!(!xqua_daemon::is_running(&resolved));
+    let start = output(&home, &ws, &["daemon", "start"]);
+    assert!(!start.status.success());
+    assert!(String::from_utf8_lossy(&start.stderr).contains("daemon.home_exposed"));
+    let bridge = output(&home, &ws, &["server", "--bridge", "--bootstrap"]);
+    assert!(!bridge.status.success(), "{bridge:?}");
+    for path in &secrets {
+        assert!(!path.exists(), "{}", path.display());
+    }
+}
+
+/// No policy says where a second hard link of a secret file is, so such a home
+/// is closed and the link loses the secret before the tool starts.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn test_linked_secret_is_erased_and_turns_the_daemon_off() {
+    for name in [
+        "run/xquad.secret",
+        "run/bridge.state.json",
+        "state/bridge-windows.json",
+    ] {
+        let fx = fixture("linked-secret");
+        let daemon = Daemon::start(&fx.home);
+        let path = fx.home.join(name);
+        let secret = if name == "run/xquad.secret" {
+            fs::read_to_string(&path).expect("secret")
+        } else {
+            let nonce = "0123456789abcdef".repeat(4);
+            let client = if name.starts_with("state/") {
+                r#""target":"windows","distro":null,"vm_id":"0","#
+            } else {
+                ""
+            };
+            let record = format!(
+                "{{\"v\":1,{client}\"port\":1,\"pid\":2,\"daemon_version\":\"0.1.0\",\"nonce\":\"{nonce}\"}}\n"
+            );
+            xqua_os::create_private_file(&path, record.as_bytes()).expect("nonce");
+            nonce
+        };
+        let link = fx.worktree.join("linked");
+        fs::hard_link(&path, &link).expect("link");
+
+        let args = ["--no-cache", "--sandbox", "require", "--", "cat", "linked"];
+        let (out, value) = run_json(&fx, &args);
+        assert!(out.status.success(), "{name}: {value} {out:?}");
+        let printed = [out.stdout, out.stderr].concat();
+        let printed = String::from_utf8_lossy(&printed);
+        assert!(!printed.contains(&secret), "{name}: the tool read it");
+        assert_eq!(fs::read(&link).expect("link"), b"", "{name}");
+        assert!(!path.exists(), "{name}");
+        assert_secret_absent(&fx.home, secret.as_bytes());
+        assert!(xqua_os::home_exposed(&fx.home), "{name}");
+
+        let home = resolve_home(&fx.home);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while xqua_daemon::is_running(&home) {
+            assert!(std::time::Instant::now() < deadline, "daemon still runs");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        drop(daemon);
+        let start = output(&fx.home, &fx.worktree, &["daemon", "start"]);
+        assert!(!start.status.success(), "{name}: {start:?}");
+        assert!(String::from_utf8_lossy(&start.stderr).contains("daemon.home_exposed"));
+
+        // A daemon that the user allows again does not write into the old link.
+        fs::remove_file(fx.home.join("run/sandbox-readable")).expect("note");
+        let _daemon = Daemon::start(&fx.home);
+        let fresh = fs::read_to_string(fx.home.join("run/xquad.secret")).expect("secret");
+        assert_ne!(fresh, secret, "{name}");
+        assert_eq!(fs::read(&link).expect("link"), b"", "{name}");
+    }
+}
+
+/// A user's own file that is linked to the name of a secret file keeps its
+/// content. Only the name in the home goes away, and the daemon is turned off.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn test_foreign_file_linked_as_a_secret_keeps_its_content() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for mode in [0o600, 0o644, 0o400] {
+        let mut lost = Vec::new();
+        for name in [
+            "run/xquad.secret",
+            "run/bridge.state.json",
+            "state/bridge-windows.json",
+        ] {
+            let fx = fixture("linked-foreign");
+            let path = fx.home.join(name);
+            let own = fx.worktree.join("notes");
+            fs::write(&own, "my notes\n").expect("notes");
+            fs::set_permissions(&own, fs::Permissions::from_mode(mode)).expect("mode");
+            fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+            fs::hard_link(&own, &path).expect("link");
+
+            let args = ["--no-cache", "--sandbox", "require", "--", "cat", "notes"];
+            let (out, value) = run_json(&fx, &args);
+            assert!(out.status.success(), "{name} {mode:o}: {value} {out:?}");
+            if fs::read(&own).expect("notes") != b"my notes\n" {
+                lost.push(name);
+            }
+            assert!(fs::symlink_metadata(&path).is_err(), "{name} {mode:o}");
+            assert!(xqua_os::home_exposed(&fx.home), "{name} {mode:o}");
+            let start = output(&fx.home, &fx.worktree, &["daemon", "start"]);
+            assert!(!start.status.success(), "{name}: {start:?}");
+            assert!(String::from_utf8_lossy(&start.stderr).contains("daemon.home_exposed"));
+        }
+        assert!(lost.is_empty(), "{mode:o}: lost the content of {lost:?}");
+    }
+}
+
+/// The daemon of the usual home can run while a command uses another one.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn test_grant_over_the_default_home_closes_it() {
+    let dir = unique("default-covered");
+    let user = dir.join("user");
+    let usual = user.join(".xqua");
+    let secrets = [
+        usual.join("run/xquad.secret"),
+        usual.join("run/bridge.state.json"),
+        usual.join("state/bridge-windows.json"),
+    ];
+    for path in &secrets {
+        fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+        fs::write(path, "secret").expect("secret");
+    }
+    fs::write(
+        user.join("xqua.toml"),
+        "[workspace]\nschema = 1\nname = \"d\"\nmembers = []\n\n[[tasks]]\nname = \"t\"\nargv = [\"sh\", \"-c\", \"cat .xqua/*/*secret .xqua/*/bridge*; true\"]\nsandbox = \"require\"\n",
+    )
+    .expect("toml");
+    fs::write(user.join(".gitignore"), ".xqua\n").expect("ignore");
+    git(&user, &["init", "-q", "-b", "main"]);
+    let home = dir.join("other");
+    let out = command(&home, &user)
+        .env("HOME", &user)
+        .args(["task", "run", "t"])
+        .output()
+        .expect("xqua");
+    assert!(out.status.success(), "{out:?}");
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("secret"));
+    for path in &secrets {
+        assert!(!path.exists(), "{}", path.display());
+    }
+    assert!(xqua_os::home_exposed(&usual));
+    assert!(!xqua_os::home_exposed(&home), "the home in use is outside");
+    // A usual home that does not exist is not created.
+    fs::remove_dir_all(&usual).expect("remove");
+    let out = command(&home, &user)
+        .env("HOME", &user)
+        .args(["task", "run", "t", "--no-cache"])
+        .output()
+        .expect("xqua");
+    assert!(out.status.success(), "{out:?}");
+    assert!(!usual.exists());
+}
+
+/// A confined tool must not get at the daemon under any name, and an ordinary
+/// file and socket next to it must keep working.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn test_confined_tool_reaches_neither_secrets_nor_the_daemon() {
+    const SCRIPT: &str = "import os, socket, sys
+home = sys.argv[1]
+secrets = ['run/xquad.secret', 'run/bridge.state.json', 'state/bridge-windows.json']
+def names(path):
+    yield path
+    for link in (os.symlink, os.link):
+        try:
+            link(path, 'other-name')
+        except OSError:
+            continue
+        yield 'other-name'
+        os.unlink('other-name')
+for secret in secrets:
+    for name in names(os.path.join(home, secret)):
+        try:
+            open(name).read()
+            print('read', secret, name)
+        except OSError:
+            pass
+if sys.platform == 'darwin':
+    for name in names(os.path.join(home, 'run/xquad.sock')):
+        try:
+            socket.socket(socket.AF_UNIX).connect(name)
+            print('connected', name)
+        except OSError:
+            pass
+open('made', 'w').write(open('README.md').read())
+";
+    let fx = fixture("no-daemon-access");
+    let _daemon = Daemon::start(&fx.home);
+    for name in ["run/bridge.state.json", "state/bridge-windows.json"] {
+        fs::write(fx.home.join(name), "nonce").expect("nonce");
+    }
+    let home = fx.home.to_str().expect("utf-8");
+    for network in [false, true] {
+        let mut args = vec!["run", "--no-cache", "--in", &fx.session];
+        args.extend(["--sandbox", "require"]);
+        if network {
+            args.push("--network");
+        }
+        args.extend(["--", "python3", "-S", "-c", SCRIPT, home]);
+        let out = output(&fx.home, &fx.worktree, &args);
+        assert!(out.status.success(), "network {network}: {out:?}");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(!text.contains("read "), "network {network}: {text}");
+        assert!(!text.contains("connected"), "network {network}: {text}");
+        let made = fx.worktree.join("made");
+        assert_eq!(fs::read_to_string(&made).expect("made"), "fixture\n");
+        fs::remove_file(made).expect("remove");
+    }
+    // The socket works outside, so a refusal above came from the sandbox.
+    std::os::unix::net::UnixStream::connect(fx.home.join("run/xquad.sock")).expect("connect");
+}
+
+/// An action's tool keeps only the action lock, on purpose: it stays held until
+/// the last process of the action is gone, even if `xqua` is killed. Shared
+/// build units keep the claim of their store entry in the same way. A file that
+/// the caller of `xqua` left open reaches only a tool without a sandbox.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn test_confined_tool_gets_no_descriptor_of_the_caller() {
+    use std::os::unix::fs::MetadataExt;
+
+    const SCRIPT: &str = "import os
+found = []
+for fd in range(3, 1024):
+    try:
+        found.append('%d:%d' % (os.fstat(fd).st_dev, os.fstat(fd).st_ino))
+    except OSError:
+        pass
+open('fds', 'w').write('\\n'.join(found))
+";
+    let id = |path: &Path| {
+        let meta = fs::metadata(path).expect("metadata");
+        format!("{}:{}", meta.dev(), meta.ino())
+    };
+    for (sandbox, read_patch) in [("require", "off"), ("require", "auto"), ("off", "off")] {
+        let fx = fixture("descriptors");
+        let left_open: Vec<PathBuf> = (0..3)
+            .map(|n| fx.home.with_file_name(format!("caller-{n}")))
+            .collect();
+        let files: Vec<fs::File> = left_open
+            .iter()
+            .map(|path| fs::File::create(path).expect("caller file"))
+            .collect();
+        let mut command = command(&fx.home, &fx.worktree);
+        command.args(["run", "--json", "--in", &fx.session]);
+        command.args(["--sandbox", sandbox, "--read-patch", read_patch]);
+        command.args(["--", "python3", "-S", "-c", SCRIPT]);
+        for file in &files {
+            xqua_os::inherit_in_child(&mut command, file);
+        }
+        let output = command.output().expect("run xqua");
+        let case = format!("{sandbox} {read_patch}");
+        assert!(output.status.success(), "{case}: {output:?}");
+        let text = fs::read_to_string(fx.worktree.join("fds")).expect("fds");
+        let found: Vec<&str> = text.lines().collect();
+        let locks: Vec<String> = fs::read_dir(fx.home.join("build/actions"))
+            .expect("actions")
+            .map(|entry| id(&entry.expect("entry").path().join("lock")))
+            .collect();
+        if sandbox == "off" {
+            for path in &left_open {
+                assert!(found.contains(&id(path).as_str()), "{case}: {text}");
+            }
+        } else {
+            assert_eq!(found, locks, "{case}: only the action lock");
+        }
+    }
 }
 
 #[test]
@@ -530,6 +1049,231 @@ fn script_package(dir: &Path, build_rs: &str) -> (PathBuf, PathBuf) {
     .expect("Cargo.lock");
     adopt_toolchain(&home, &ws);
     (home, ws)
+}
+
+/// [`script_package`] with `[build] sandbox = <setting>` and a build script
+/// that tries to create the returned file outside its folder.
+/// Tracing is off: it runs a script again that touched an outside path, and
+/// these tests watch which results the keys alone reuse.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn leaking_package(tag: &str, setting: &str) -> (PathBuf, PathBuf, PathBuf) {
+    let dir = unique(tag);
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("scratch");
+    let leak = dir.join("leak");
+    let (home, ws) = script_package(
+        &dir,
+        &format!(
+            "fn main() {{ println!(\"cargo:rerun-if-changed=build.rs\"); \
+             let _ = std::fs::write({:?}, b\"out\"); }}\n",
+            leak.display().to_string()
+        ),
+    );
+    let config = home.join("config.toml");
+    let text = fs::read_to_string(&config).expect("config");
+    let text = text.replace(
+        "sandbox = \"require\"",
+        &format!("sandbox = \"{setting}\"\nread_patch = \"off\""),
+    );
+    fs::write(&config, text).expect("config");
+    // A binary for `exec` and `prove`.
+    fs::write(ws.join("src/main.rs"), "fn main() {}\n").expect("main");
+    fs::write(ws.join("xqua.toml"), PROVE_TARGET).expect("xqua.toml");
+    // Results of files written in the last moment are not reused.
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    (home, ws, leak)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const PROVE_TARGET: &str = "[workspace]\nschema = 1\nname = \"scripted\"\nmembers = []\n\n\
+     [[prove.sim]]\nname = \"empty\"\nkind = \"workspace\"\npackage = \"scripted\"\n\
+     target_kind = \"bin\"\ntarget = \"scripted\"\nseeds = 1\nticks = 1\nnodes = 1\n\
+     check_determinism = false\n";
+
+/// Run `args`; returns the payload and whether the script left its folder.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn run_leaking(home: &Path, ws: &Path, leak: &Path, args: &[&str]) -> (Value, bool) {
+    let _ = fs::remove_file(leak);
+    let mut argv = args.to_vec();
+    argv.push("--json");
+    let data = json_stdout(&xqua(home, ws, &argv))["data"].clone();
+    (data, leak.exists())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn unit_keys(data: &Value) -> Vec<String> {
+    let units = data["receipt"]["units"].as_array().expect("units");
+    units
+        .iter()
+        .map(|unit| unit["key"].as_str().expect("key").to_string())
+        .collect()
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn test_sandbox_require_confines_the_build_over_the_setting() {
+    for sub in ["build", "check"] {
+        let (home, ws, leak) = leaking_package(&format!("flag-require-{sub}"), "off");
+        let (open, leaked) = run_leaking(&home, &ws, &leak, &[sub]);
+        assert_eq!(open["receipt"]["sandbox"], "off", "{sub}: {open}");
+        assert!(leaked, "{sub}: the setting leaves the script unconfined");
+
+        // The unconfined results above are current, and still not reused.
+        let require = [sub, "--sandbox", "require"];
+        let (confined, leaked) = run_leaking(&home, &ws, &leak, &require);
+        assert!(!leaked, "{sub}: the script wrote outside its folder");
+        let label = confined["receipt"]["sandbox"].as_str().unwrap_or("");
+        assert_enforced_sandbox(label, &confined);
+        assert_eq!(confined["executed"], confined["units"], "{sub}: {confined}");
+
+        let (again, _) = run_leaking(&home, &ws, &leak, &require);
+        assert_eq!(again["executed"], 0, "{sub}: {again}");
+    }
+}
+
+/// `exec`, `fix`, and `prove` report no units, so a build or check with the
+/// same option shows which keys their results went under.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn test_sandbox_require_of_exec_fix_and_prove_keeps_its_own_results() {
+    for (args, twin) in [
+        (&["exec"][..], "build"),
+        (&["fix", "--machine-applicable"][..], "check"),
+        (&["prove", "sim"][..], "build"),
+    ] {
+        let sub = args[0];
+        let (home, ws, leak) = leaking_package(&format!("flag-own-{sub}"), "off");
+        let (_, leaked) = run_leaking(&home, &ws, &leak, &[twin]);
+        assert!(leaked, "{sub}: the setting leaves the script unconfined");
+
+        let require = [args, &["--sandbox", "require"]].concat();
+        let (_, leaked) = run_leaking(&home, &ws, &leak, &require);
+        assert!(!leaked, "{sub}: the script wrote outside its folder");
+
+        let (same, _) = run_leaking(&home, &ws, &leak, &[twin, "--sandbox", "require"]);
+        assert_eq!(same["executed"], 0, "{sub}: {same}");
+    }
+}
+
+/// Set `[prove] sandbox` in the home config, or in the workspace's
+/// `xqua.toml`, which wins over it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn set_prove_sandbox(file: &Path, mode: &str) {
+    let text = fs::read_to_string(file).expect("config");
+    fs::write(file, format!("{text}\n[prove]\nsandbox = \"{mode}\"\n")).expect("config");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn test_prove_sandbox_setting_keeps_its_own_results() {
+    for in_workspace in [false, true] {
+        let place = if in_workspace { "ws" } else { "home" };
+        let file = |home: &Path, ws: &Path| {
+            if in_workspace {
+                ws.join("xqua.toml")
+            } else {
+                home.join("config.toml")
+            }
+        };
+
+        // A build under `require` takes nothing from an open `prove`.
+        let (home, ws, leak) = leaking_package(&format!("prove-off-{place}"), "require");
+        set_prove_sandbox(&file(&home, &ws), "off");
+        let (_, leaked) = run_leaking(&home, &ws, &leak, &["prove", "sim"]);
+        assert!(leaked, "{place}: the setting leaves the script unconfined");
+        let (built, leaked) = run_leaking(&home, &ws, &leak, &["build"]);
+        assert!(!leaked, "{place}: the build is confined");
+        assert_eq!(built["executed"], built["units"], "{place}: {built}");
+
+        // A `prove` under `require` takes nothing from an open build.
+        let (home, ws, leak) = leaking_package(&format!("prove-require-{place}"), "off");
+        set_prove_sandbox(&file(&home, &ws), "require");
+        let (_, leaked) = run_leaking(&home, &ws, &leak, &["build"]);
+        assert!(leaked, "{place}: the setting leaves the script unconfined");
+        let (_, leaked) = run_leaking(&home, &ws, &leak, &["prove", "sim"]);
+        assert!(!leaked, "{place}: prove confines the script");
+        let require = ["build", "--sandbox", "require"];
+        let (same, _) = run_leaking(&home, &ws, &leak, &require);
+        assert_eq!(same["executed"], 0, "{place}: {same}");
+    }
+}
+
+/// Equal settings, by default or by name, leave the keys of `prove` as they
+/// were: it shares the results of a plain build.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn test_prove_shares_build_results_when_the_settings_are_equal() {
+    for (build, prove) in [("auto", None), ("require", Some("require"))] {
+        let (home, ws, leak) = leaking_package(&format!("prove-same-{build}"), build);
+        if let Some(mode) = prove {
+            set_prove_sandbox(&home.join("config.toml"), mode);
+        }
+        run_leaking(&home, &ws, &leak, &["prove", "sim"]);
+        let (built, _) = run_leaking(&home, &ws, &leak, &["build"]);
+        assert_eq!(built["executed"], 0, "{build}: {built}");
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn test_sandbox_off_opens_only_its_own_build() {
+    for sub in ["build", "check"] {
+        let (home, ws, leak) = leaking_package(&format!("flag-off-{sub}"), "auto");
+        let (first, leaked) = run_leaking(&home, &ws, &leak, &[sub]);
+        assert!(!leaked, "{sub}: the default confines the script");
+        let label = first["receipt"]["sandbox"].as_str().unwrap_or("");
+        assert_enforced_sandbox(label, &first);
+        // Naming the configured mode changes no key.
+        let (same, _) = run_leaking(&home, &ws, &leak, &[sub, "--sandbox", "auto"]);
+        assert_eq!(same["executed"], 0, "{sub}: {same}");
+
+        let (open, leaked) = run_leaking(&home, &ws, &leak, &[sub, "--sandbox=off"]);
+        assert!(leaked, "{sub}: --sandbox off does not confine");
+        assert_eq!(open["receipt"]["sandbox"], "off", "{sub}: {open}");
+
+        // A later run without the option takes nothing from the open one.
+        let (last, leaked) = run_leaking(&home, &ws, &leak, &[sub]);
+        assert!(!leaked, "{sub}: confined again");
+        assert_eq!(unit_keys(&last), unit_keys(&first), "{sub}");
+        let open_keys = unit_keys(&open);
+        assert!(
+            unit_keys(&last).iter().all(|key| !open_keys.contains(key)),
+            "{sub}: {open}"
+        );
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn test_sandbox_of_a_test_run_never_weakens_its_build() {
+    let (home, ws, leak) = leaking_package("flag-test-off", "auto");
+    let (data, leaked) = run_leaking(&home, &ws, &leak, &["test", "--sandbox", "off"]);
+    assert!(!leaked, "the build stays confined");
+    let label = data["receipt"]["sandbox"].as_str().unwrap_or("");
+    assert_enforced_sandbox(label, &data);
+    assert_eq!(data["tests"]["sandbox"], "off", "{data}");
+
+    let (home, ws, leak) = leaking_package("flag-test-require", "off");
+    let (data, leaked) = run_leaking(&home, &ws, &leak, &["test", "--sandbox", "require"]);
+    assert!(!leaked, "require confines the build too");
+    for label in [&data["receipt"]["sandbox"], &data["tests"]["sandbox"]] {
+        assert_enforced_sandbox(label.as_str().unwrap_or(""), &data);
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn test_via_cargo_refuses_a_sandbox_other_than_the_setting() {
+    let (home, ws, leak) = leaking_package("flag-cargo", "off");
+    let refused = output(
+        &home,
+        &ws,
+        &["build", "--via", "cargo", "--sandbox", "require", "--json"],
+    );
+    assert_eq!(refused.status.code(), Some(2), "{refused:?}");
+    let body = json_stdout(&refused);
+    assert_eq!(body["error"]["code"], "conformance.unsupported", "{body}");
+    assert!(!leak.exists(), "nothing ran");
 }
 
 /// A build script formats code the way `bindgen` does: `RUSTFMT` first, then

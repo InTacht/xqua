@@ -84,8 +84,11 @@ impl Drop for Daemon {
 }
 
 fn fixture(tag: &str) -> (PathBuf, Home) {
-    let dir = xqua_test_support::scratch(tag);
-    let home_dir = dir.join("home");
+    let root = xqua_test_support::scratch(tag);
+    let home_dir = root.join("home");
+    // The daemon declines a workspace that contains its home.
+    let dir = root.join("ws");
+    fs::create_dir_all(&dir).expect("ws dir");
     fs::create_dir_all(&home_dir).expect("home dir");
     let env = MapEnv::new().with_var("XQUA_HOME", home_dir.to_string_lossy().into_owned());
     let host = Host::real();
@@ -260,12 +263,20 @@ fn append_and_sleep_action(log: &Path, line: &str, ms: u64) -> ActionSpec {
     }
 }
 
+fn secret_path(home: &Home) -> PathBuf {
+    home.run_dir().join("xquad.secret")
+}
+
+fn secret(home: &Home) -> String {
+    fs::read_to_string(secret_path(home)).expect("daemon secret")
+}
+
 fn connect(home: &Home) -> LocalIpcStream {
     let ep = xqua_daemon::endpoint(home).expect("endpoint");
     let mut stream = LocalIpcStream::connect(&ep).expect("connect");
     xqua_daemon::write_frame(
         &mut stream,
-        &json!({"type":"hello","v":1,"client_version":"test","proto":1}),
+        &json!({"type":"hello","v":1,"client_version":"test","proto":1,"access":secret(home)}),
     )
     .expect("hello");
     let welcome = xqua_daemon::read_frame(&mut stream).expect("welcome");
@@ -379,6 +390,148 @@ fn test_daemon_frame_cap() {
 }
 
 #[test]
+fn test_daemon_refuses_missing_and_wrong_secret() {
+    let (_dir, home) = fixture("secret");
+    let _daemon = Daemon::start(&home);
+    let good = secret(&home);
+    assert_eq!(good.len(), 64);
+    let flipped = format!(
+        "{}{}",
+        if good.starts_with('0') { "1" } else { "0" },
+        &good[1..]
+    );
+    let hellos = [
+        json!({"type":"hello","v":1,"client_version":"test","proto":1}),
+        json!({"type":"hello","v":1,"client_version":"test","proto":1,"access":null}),
+        json!({"type":"hello","v":1,"client_version":"test","proto":1,"access":""}),
+        json!({"type":"hello","v":1,"client_version":"test","proto":1,"access":[good]}),
+        json!({"type":"hello","v":1,"client_version":"test","proto":1,"access":good[..63]}),
+        json!({"type":"hello","v":1,"client_version":"test","proto":1,"access":format!("{good}0")}),
+        json!({"type":"hello","v":1,"client_version":"test","proto":1,"access":flipped}),
+    ];
+    let requests = [
+        json!({"type":"status"}),
+        json!({"type":"shutdown"}),
+        json!({"type":"submit_action"}),
+        json!({"type":"watch_status"}),
+    ];
+    for hello in &hellos {
+        for request in &requests {
+            let ep = xqua_daemon::endpoint(&home).expect("endpoint");
+            let mut stream = LocalIpcStream::connect(&ep).expect("connect");
+            xqua_daemon::write_frame(&mut stream, hello).expect("hello");
+            let reply = xqua_daemon::read_frame(&mut stream).expect("reply");
+            assert_eq!(reply["code"], "daemon.peer_mismatch", "{hello}: {reply}");
+            assert!(!reply.to_string().contains(&good), "{reply}");
+            // The connection is over, so no request is read after a refusal.
+            let _ = xqua_daemon::write_frame(&mut stream, request);
+            assert!(xqua_daemon::read_frame(&mut stream).is_err(), "{request}");
+        }
+    }
+    // The first frame cannot be anything else.
+    let ep = xqua_daemon::endpoint(&home).expect("endpoint");
+    let mut stream = LocalIpcStream::connect(&ep).expect("connect");
+    xqua_daemon::write_frame(&mut stream, &requests[1]).expect("request");
+    let reply = xqua_daemon::read_frame(&mut stream).expect("reply");
+    assert_eq!(reply["code"], "daemon.bad_handshake", "{reply}");
+    assert!(xqua_daemon::status(&home).expect("status").running);
+}
+
+/// The client of such an action must run it itself, whatever its version.
+#[test]
+fn test_daemon_declines_workspace_that_contains_its_home() {
+    let (dir, home) = fixture("covers");
+    let _daemon = Daemon::start(&home);
+    let submit = |workdir: &Path| {
+        xqua_daemon::submit(
+            &home,
+            &sleep_action(1, "covers"),
+            workdir,
+            "s",
+            "c",
+            true,
+            &mut |_, _| {},
+            None,
+        )
+    };
+    let error = submit(dir.parent().expect("root")).expect_err("declined");
+    assert!(xqua_daemon::is_connection_error(&error), "{error:?}");
+    let served = submit(&dir).expect("served");
+    assert_eq!(served.outcome, ProcessOutcome::Exited { exit: 0 });
+}
+
+#[test]
+fn test_daemon_secret_file_lifecycle() {
+    let (dir, home) = fixture("secret-file");
+    fs::create_dir_all(home.run_dir()).expect("run");
+    let bystander = dir.join("bystander");
+    fs::write(&bystander, "untouched").expect("bystander");
+    // What a crash or somebody else left behind is replaced, not followed.
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&bystander, secret_path(&home)).expect("link");
+    #[cfg(windows)]
+    fs::write(secret_path(&home), "stale").expect("stale");
+    let first = Daemon::start(&home);
+    let old = secret(&home);
+    assert_eq!(fs::read_to_string(&bystander).expect("read"), "untouched");
+    assert!(
+        fs::symlink_metadata(secret_path(&home))
+            .expect("meta")
+            .is_file()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| fs::metadata(path).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode(&secret_path(&home)), 0o600);
+        assert_eq!(mode(&home.run_dir()), 0o700);
+    }
+    drop(first);
+    assert!(!secret_path(&home).exists(), "removed on shutdown");
+
+    let mut killed = Daemon::start(&home);
+    let stale = secret(&home);
+    assert_ne!(stale, old, "each start has its own secret");
+    killed.child.kill().expect("kill");
+    killed.child.wait().expect("wait");
+    assert_eq!(secret(&home), stale, "a killed daemon leaves its file");
+    // Nobody answers for the stale file, so clients must not wait for it.
+    let started = Instant::now();
+    assert!(!xqua_daemon::status(&home).expect("status").running);
+    let submitted = xqua_daemon::submit(
+        &home,
+        &sleep_action(1, "stale"),
+        &dir,
+        "s",
+        "c",
+        true,
+        &mut |_, _| {},
+        None,
+    );
+    assert!(xqua_daemon::is_connection_error(
+        &submitted.expect_err("no daemon")
+    ));
+    assert!(started.elapsed() < Duration::from_secs(1), "clients waited");
+
+    let second = Daemon::start(&home);
+    assert_ne!(secret(&home), stale, "a restart replaces the stale file");
+    // Without the file nobody can connect: clients work alone, the daemon ends.
+    fs::remove_file(secret_path(&home)).expect("remove");
+    let config = Config::default();
+    let started = Instant::now();
+    let refused = xqua_daemon::ensure_auto(&home, &config);
+    assert!(!matches!(refused, DaemonAvailability::Ready), "{refused:?}");
+    assert!(started.elapsed() < Duration::from_secs(1), "clients waited");
+    while xqua_daemon::is_running(&home) {
+        assert!(started.elapsed() < Duration::from_secs(10), "daemon hangs");
+        thread::sleep(Duration::from_millis(20));
+    }
+    drop(second);
+    let _third = Daemon::start(&home);
+    assert!(xqua_daemon::status(&home).expect("status").running);
+}
+
+#[test]
 fn test_daemon_incompatible_protocol() {
     let (_dir, home) = fixture("incompatible");
     let _daemon = Daemon::start(&home);
@@ -386,7 +539,7 @@ fn test_daemon_incompatible_protocol() {
     let mut stream = LocalIpcStream::connect(&ep).expect("connect");
     xqua_daemon::write_frame(
         &mut stream,
-        &json!({"type":"hello","v":1,"client_version":"test","proto":99}),
+        &json!({"type":"hello","v":1,"client_version":"test","proto":99,"access":secret(&home)}),
     )
     .expect("hello");
     let reply = xqua_daemon::read_frame(&mut stream).expect("error frame");
@@ -446,7 +599,7 @@ fn test_warm_daemon_failure_context_rpc_and_v1_fallback() {
     let mut stream = LocalIpcStream::connect(&ep).expect("connect");
     xqua_daemon::write_frame(
         &mut stream,
-        &json!({"type":"hello","v":1,"client_version":"test","proto":1}),
+        &json!({"type":"hello","v":1,"client_version":"test","proto":1,"access":secret(&home)}),
     )
     .expect("hello");
     let welcome = xqua_daemon::read_frame(&mut stream).expect("welcome");

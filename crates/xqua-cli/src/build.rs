@@ -60,6 +60,11 @@ pub struct BridgeCliArgs {
     /// Input verification mode: auto, require, or off.
     #[arg(long = "read-patch", value_name = "MODE")]
     pub read_patch: Option<String>,
+    /// OS sandbox of this run in place of `[build] sandbox`: auto, require, or
+    /// off. For `test` it names the sandbox of the test binaries; there it can
+    /// strengthen the build but never weaken it.
+    #[arg(long, value_name = "MODE")]
+    pub sandbox: Option<String>,
     /// Explain why each rebuilt unit was stale and re-executed.
     #[arg(long = "why-rerun")]
     pub why_rerun: bool,
@@ -935,12 +940,26 @@ fn run_rust_bridge(
             "unsupported build invocation; use --via cargo or drop --via for the native engine",
         )
     })?;
+    // A cargo build dir does not record how its contents were confined, and
+    // cargo builds and tests in one process, so one run cannot differ.
+    let configured = home.config(host)?.build_sandbox;
+    if let Some(mode) = cli.sandbox
+        && mode != configured
+    {
+        return Err(Error::operational(
+            "conformance.unsupported",
+            format!(
+                "--via cargo runs under `[build] sandbox` (now {}) and does not accept --sandbox {}; change that setting or drop --via cargo",
+                configured.as_str(),
+                mode.as_str()
+            ),
+        ));
+    }
     if cli.affected {
         return run_bridge_affected(home, host, cli, &args);
     }
     let cwd = effective_cwd(cli)?;
     let context = resolve_context(home, host, cli.input.as_deref(), &cwd)?;
-    let sandbox_mode = home.config(host)?.build_sandbox;
     let done = execute_bridge(
         home,
         host,
@@ -949,7 +968,7 @@ fn run_rust_bridge(
         Purpose::Dev,
         None,
         cli.json,
-        sandbox_mode,
+        configured,
         false,
         &cwd,
     )?;
@@ -3254,6 +3273,11 @@ pub(crate) fn engine_proof_summary(argv: &[String], done: &EngineDone) -> Verifi
                 assumptions.push(entry);
             }
         }
+    }
+    if let Some(tests) = &run.tests
+        && !tests.sandbox.is_empty()
+    {
+        assumptions.push(format!("tests:sandbox={}", tests.sandbox));
     }
     if let Some(remote) = &run.remote {
         assumptions.push(format!("remote:{}", remote.url));

@@ -35,7 +35,15 @@ pub struct ToolId {
 impl ToolId {
     /// True when the tool reported a version that is part of the action key.
     pub(crate) fn has_version(&self) -> bool {
-        !self.version_hash.is_empty() && self.version_hash != unprobed_version_hash()
+        !self.version_hash.is_empty()
+            && self.version_hash != unprobed_version_hash()
+            && !self.is_untrusted()
+    }
+
+    /// True for a tool of a rustup toolchain that only the repository vouches
+    /// for. Its other files are not in the action key.
+    pub fn is_untrusted(&self) -> bool {
+        self.version_hash == untrusted_version_hash()
     }
 }
 
@@ -344,6 +352,10 @@ pub fn resolve_tool(invoked: &str, path: &str) -> Result<ToolId> {
 
 /// Resolve a tool through `PATH`, honoring a declared `RUSTUP_TOOLCHAIN` in
 /// `declared_env` when following a rustup proxy.
+///
+/// Resolution runs outside the sandbox and `declared_env` can come from a
+/// repository, so a declared `PATH` never chooses which `rustup` runs, and a
+/// toolchain only the repository vouches for is hashed but not executed.
 pub fn resolve_tool_in_env(
     invoked: &str,
     path: &str,
@@ -359,8 +371,10 @@ pub fn resolve_tool_in_env(
         // `rustup which` runs without a shell and honors declared or ambient
         // RUSTUP_TOOLCHAIN. A proxy that cannot be resolved is refused instead
         // of keying the proxy binary with an empty version, which would hide a
-        // toolchain switch. rustup itself is resolved through the action PATH.
-        let rustup = which("rustup", path).ok_or_else(|| {
+        // toolchain switch.
+        let own_path = xqua_os::env_get(declared_env, "PATH")
+            .map(|_| std::env::var("PATH").unwrap_or_default());
+        let rustup = which("rustup", own_path.as_deref().unwrap_or(path)).ok_or_else(|| {
             Error::operational(
                 "tool.unresolved",
                 format!("{invoked} is a rustup proxy but rustup is not on PATH"),
@@ -398,11 +412,24 @@ pub fn resolve_tool_in_env(
             ));
         }
         let file_hash = hash_file(&tool_path)?;
-        let (stdout, stderr) = version_output(invoked, &tool_path)?;
-        let version_hash = hex_encode(&hash(
-            "xqua/tool-version/v1",
-            &[stdout.as_slice(), stderr.as_slice()],
-        ));
+        // An untrusted toolchain is keyed by its binary only. A ReadPatch tracks
+        // the other files its tools read, and a result without one never
+        // replays.
+        // `ceiling: without a tracer these actions run every time, revisit: when
+        // version probes run in the sandbox`.
+        let trusted = tool_path
+            .ancestors()
+            .nth(2)
+            .is_some_and(|dir| xqua_os::trusted_toolchain_dir(dir).is_some());
+        let version_hash = if trusted {
+            let (stdout, stderr) = version_output(invoked, &tool_path)?;
+            hex_encode(&hash(
+                "xqua/tool-version/v1",
+                &[stdout.as_slice(), stderr.as_slice()],
+            ))
+        } else {
+            untrusted_version_hash()
+        };
         return Ok(ToolId {
             invoked: invoked.to_string(),
             tool_path,
@@ -437,6 +464,12 @@ pub fn tool_at(invoked: &str, tool_path: &Path, version_hash: String) -> Result<
 /// The version hash of a tool whose version was never probed.
 fn unprobed_version_hash() -> String {
     hex_encode(&hash("xqua/tool-version/v1", &[b""]))
+}
+
+/// The version hash of a tool that was not probed because its toolchain is not
+/// trusted.
+fn untrusted_version_hash() -> String {
+    hex_encode(&hash("xqua/tool-untrusted/v1", &[]))
 }
 
 fn hash_file(path: &Path) -> Result<String> {

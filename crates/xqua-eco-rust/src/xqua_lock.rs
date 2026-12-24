@@ -690,16 +690,38 @@ fn parse_js_pin(table: &Table) -> Result<JsToolchainPin> {
             format!("js toolchain source must be path or npm, found {source:?}"),
         ));
     }
+    let binary_hash = field("binary_hash")?;
+    if !is_hex64(&binary_hash) {
+        return Err(Error::operational(
+            "xqua_lock.invalid",
+            "toolchain.js binary_hash must be 64 hex characters",
+        ));
+    }
     Ok(JsToolchainPin {
-        tool: field("tool")?,
-        host: field("host")?,
-        version: field("version")?,
+        tool: path_part("toolchain.js", field("tool")?)?,
+        host: path_part("toolchain.js", field("host")?)?,
+        version: path_part("toolchain.js", field("version")?)?,
         source,
-        binary_hash: field("binary_hash")?,
+        binary_hash,
         npm_package: opt_field("npm_package")?,
         integrity: opt_field("integrity")?,
         registry: opt_field("registry")?,
     })
+}
+
+/// A pin field that names the pinned tool's directory under the home. A
+/// separator or a parent directory would let the repository point it elsewhere.
+fn path_part(table: &str, value: String) -> Result<String> {
+    if matches!(value.as_str(), "." | "..")
+        || value.contains(['/', '\\', ':'])
+        || value.chars().any(char::is_control)
+    {
+        return Err(Error::operational(
+            "xqua_lock.invalid",
+            format!("{table} value {value:?} must be a directory name without a path separator"),
+        ));
+    }
+    Ok(value)
 }
 
 fn is_hex64(text: &str) -> bool {
@@ -806,9 +828,9 @@ fn parse_python_pin(table: &Table) -> Result<PythonToolchainPin> {
         }
     }
     Ok(PythonToolchainPin {
-        tool: field("tool")?,
-        host: field("host")?,
-        version: field("version")?,
+        tool: path_part("toolchain.python", field("tool")?)?,
+        host: path_part("toolchain.python", field("host")?)?,
+        version: path_part("toolchain.python", field("version")?)?,
         source,
         binary_hash,
         abi_tag: opt_field("abi_tag")?,
@@ -846,7 +868,7 @@ fn parse_go_pin(table: &Table) -> Result<GoToolchainPin> {
         }
         Ok(value)
     };
-    let tool = field("tool")?;
+    let tool = path_part("toolchain.go", field("tool")?)?;
     if !matches!(
         tool.as_str(),
         "go" | "gofmt" | "golangci-lint" | "staticcheck"
@@ -872,8 +894,8 @@ fn parse_go_pin(table: &Table) -> Result<GoToolchainPin> {
     }
     Ok(GoToolchainPin {
         tool,
-        host: field("host")?,
-        version: field("version")?,
+        host: path_part("toolchain.go", field("host")?)?,
+        version: path_part("toolchain.go", field("version")?)?,
         source,
         binary_hash,
     })
@@ -1207,5 +1229,51 @@ mod tests {
             reparsed.go_pin_for("go", "h").expect("go pin").version,
             "1.22.5"
         );
+    }
+
+    #[test]
+    fn test_go_pin_parts_cannot_leave_the_toolchain_directory() {
+        let pin = |tool: &str, host: &str, version: &str| {
+            let text = format!(
+                "version = 1\n\n[[toolchain.go]]\ntool = {tool:?}\nhost = {host:?}\nversion = {version:?}\nsource = \"path\"\nbinary_hash = \"{}\"\n",
+                "c".repeat(64)
+            );
+            XquaLock::parse(text.as_bytes(), Path::new("xqua.lock"))
+        };
+        pin("go", "h", "1.22.5").expect("plain names");
+        for (tool, host, version) in [
+            ("../go", "h", "1.22.5"),
+            ("go", "../h", "1.22.5"),
+            ("go", "h", "/tmp/1"),
+        ] {
+            let err = pin(tool, host, version).expect_err("a path separator");
+            assert_eq!(err.code, "xqua_lock.invalid");
+            assert!(err.message.contains("path separator"), "{}", err.message);
+        }
+    }
+
+    #[test]
+    fn toolchain_pins_name_plain_directories() {
+        let hash = "ab".repeat(32);
+        let lock = |table: &str, tool: &str, host: &str, version: &str, hash: &str| {
+            let text = format!(
+                "version = 1\n[[toolchain.{table}]]\ntool = {tool:?}\nhost = {host:?}\nversion = {version:?}\nsource = \"path\"\nbinary_hash = {hash:?}\n"
+            );
+            XquaLock::parse(text.as_bytes(), Path::new("xqua.lock"))
+        };
+        for (table, tool) in [("js", "node"), ("python", "python"), ("go", "go")] {
+            lock(table, tool, "h", "1.2.3", &hash).expect(table);
+            for bad in [".", "..", "../x", "a/b", "a\\b", "c:"] {
+                for (tool, host, version) in
+                    [(bad, "h", "1.2.3"), (tool, bad, "1.2.3"), (tool, "h", bad)]
+                {
+                    let error = lock(table, tool, host, version, &hash).expect_err(bad);
+                    assert_eq!(error.code, "xqua_lock.invalid", "{table} {bad}");
+                }
+            }
+            // The directory name also holds the start of the hash.
+            let error = lock(table, tool, "h", "1.2.3", "/../../../../../x").expect_err("hash");
+            assert_eq!(error.code, "xqua_lock.invalid", "{table}");
+        }
     }
 }

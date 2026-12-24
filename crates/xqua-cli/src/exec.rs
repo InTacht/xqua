@@ -244,6 +244,9 @@ pub fn run(home: &Home, host: &Host<'_>, args: &ExecArgs) -> Result<(Value, i32)
     if let Some(mode) = cli_read_patch {
         engine_args.set_read_patch(mode);
     }
+    if let Some(mode) = cli_sandbox {
+        engine_args.set_sandbox_override(mode);
+    }
 
     let cwd = std::env::current_dir().map_err(|e| Error::from_io("run.cwd", e))?;
     let (context, canon_mp) = build::resolve_context_for_manifest(

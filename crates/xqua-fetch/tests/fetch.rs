@@ -1246,7 +1246,12 @@ fn test_fetch_gc_blocks_during_in_flight_publish_and_turnstile_prevents_starvati
     let ws_a = fixture_workspace("gc-turnstile-a", &crates[0..1]);
     let ws_b = fixture_workspace("gc-turnstile-b", &crates[1..2]);
     config(&ws_a.home, "");
-    let home = ws_a.home.clone().with_lock_timeout(Some(5 * 1_000_000_000));
+    // GC's wait spans worker 2's download and worker 1's fsyncs, which can pass
+    // 5 s on a loaded disk. A real deadlock still fails, only later.
+    let home = ws_a
+        .home
+        .clone()
+        .with_lock_timeout(Some(30 * 1_000_000_000));
 
     let (fp, pause_state) = PauseAt::new("fetch.publish.after_blob.0");
     let w1_home = home.clone();

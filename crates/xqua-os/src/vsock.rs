@@ -518,8 +518,8 @@ mod tests {
         let err = client.read(&mut buf).expect_err("read should time out");
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
 
-        drop(cloned);
-        drop(client);
+        // A `Vec`, because the stream stub of other platforms has nothing to drop.
+        drop(vec![cloned, client]);
         let n = server.read(&mut buf).expect("eof");
         assert_eq!(n, 0);
         assert!(server.peer_closed().expect("peer closed"));

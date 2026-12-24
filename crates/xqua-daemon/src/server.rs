@@ -18,8 +18,8 @@ use serde_json::{Value, json};
 use xqua_build::{
     ActionSpec, Budget, CancelToken, DirDigestResult, Outcome, RUN_CANCELLED, ReadPatch,
     ReadPatchVerification, ReplayPolicy, RunRequest, Scheduler, Sink, SlotWait, Stream,
-    hash_dir_listing, inflight_ok, inflight_read_patch_ok, read_patch_status_allows_replay,
-    replay_ok, verify_read_patch,
+    hash_dir_listing, inflight_ok, inflight_read_patch_ok, record_replay_policy, replay_ok,
+    verify_read_patch,
 };
 use xqua_home::{Home, RealEnv};
 #[cfg(unix)]
@@ -31,6 +31,7 @@ use xqua_os::{
 use xqua_record::EventLog;
 
 use crate::{
+    access::AccessSecret,
     proto::{
         FrameError, MAX_HASH_BATCH, PROTO_MAX, PROTO_MIN, Request, encode_hex, parse_request,
         read_frame, write_frame,
@@ -205,6 +206,10 @@ struct JobState {
 
 struct Shared {
     home: Home,
+    access: AccessSecret,
+    /// Set when the secret was withdrawn. No client can connect any more, so
+    /// the daemon stops once it is idle.
+    withdrawn: AtomicBool,
     daemon_id: String,
     transport: &'static str,
     idle_timeout_secs: u64,
@@ -224,6 +229,15 @@ struct Shared {
 }
 
 impl Shared {
+    /// Whether a client that presented `secret` may be served.
+    fn admits(&self, secret: Option<&str>) -> bool {
+        if !self.access.is_current(&self.home) {
+            self.withdrawn.store(true, Ordering::SeqCst);
+            return false;
+        }
+        secret.is_some_and(|secret| self.access.matches(secret))
+    }
+
     fn touch_activity(&self) {
         self.last_activity_mono_ns
             .store(now_mono_ns(), Ordering::SeqCst);
@@ -234,7 +248,8 @@ impl Shared {
     }
 
     fn is_idle_expired_at(&self, now_ns: u64) -> bool {
-        if self.idle_timeout_secs == 0 {
+        let withdrawn = self.withdrawn.load(Ordering::SeqCst);
+        if self.idle_timeout_secs == 0 && !withdrawn {
             return false;
         }
         // Load all activity counters strictly before loading last_activity_mono_ns
@@ -247,6 +262,9 @@ impl Shared {
             || self.intel.is_bg_running()
         {
             return false;
+        }
+        if withdrawn {
+            return true;
         }
         let last = self.last_activity_mono_ns.load(Ordering::SeqCst);
         let idle_ns = now_ns.saturating_sub(last);
@@ -381,6 +399,8 @@ fn run(home: &Home, host: &Host<'_>, supervisor: Option<PathBuf>) -> Result<()> 
             .map_err(|e| Error::from_io("daemon.stale_socket", e))?;
     }
 
+    // Before the endpoint exists, so a client that connects finds this secret.
+    let access = AccessSecret::create(home)?;
     let mut listener = LocalIpcListener::bind(&ep).map_err(|e| {
         #[cfg(windows)]
         if e.kind() == std::io::ErrorKind::AddrInUse {
@@ -401,6 +421,8 @@ fn run(home: &Home, host: &Host<'_>, supervisor: Option<PathBuf>) -> Result<()> 
     let watch = DaemonWatchService::start(config.watch.clone());
     let shared = Arc::new(Shared {
         home: home.clone(),
+        access,
+        withdrawn: AtomicBool::new(false),
         daemon_id,
         transport: ep.transport_label(),
         idle_timeout_secs: config.daemon_idle_timeout_secs,
@@ -441,6 +463,9 @@ fn run(home: &Home, host: &Host<'_>, supervisor: Option<PathBuf>) -> Result<()> 
                 thread::spawn(move || handle(stream, shared_conn, guard));
             }
             Ok(None) => {
+                if xqua_os::home_exposed(home.root()) {
+                    shared.withdrawn.store(true, Ordering::SeqCst);
+                }
                 if shared.is_idle_expired() {
                     shared.stop.store(true, Ordering::SeqCst);
                     break;
@@ -472,6 +497,7 @@ fn run(home: &Home, host: &Host<'_>, supervisor: Option<PathBuf>) -> Result<()> 
     drain_connections(&shared);
     shared.watch.join();
     shared.intel.join_bg();
+    shared.access.retire(home);
     drop(_lock);
     drop(_instance);
     if let Some(err) = accept_err {
@@ -963,6 +989,16 @@ fn handshake(
         );
         return Err(());
     }
+    // See `access`. Clients since 0.10 take this code as "work without the
+    // daemon".
+    if !shared.admits(hello.get("access").and_then(Value::as_str)) {
+        let _ = send_error(
+            writer,
+            "daemon.peer_mismatch",
+            "the client did not prove that it runs outside an xqua sandbox",
+        );
+        return Err(());
+    }
     let proto = hello.get("proto").and_then(Value::as_u64).unwrap_or(0) as u32;
     if !(PROTO_MIN..=PROTO_MAX).contains(&proto) {
         let _ = send_error(
@@ -999,7 +1035,26 @@ fn submit(
     sandbox: Option<SandboxPolicy>,
     read_patch: Option<ReadPatchMode>,
 ) {
+    // This work would close the home to daemons while it runs, so the client does
+    // it. The code makes every client run the action locally.
     let host = Host::real();
+    let root = shared.home.root();
+    let root = host
+        .fs
+        .canonicalize(root)
+        .unwrap_or_else(|_| root.to_path_buf());
+    let covers_home = host
+        .fs
+        .canonicalize(&workdir)
+        .is_ok_and(|workdir| root.starts_with(workdir));
+    if covers_home {
+        let _ = send_error(
+            &writer,
+            "daemon.connection",
+            "the workspace contains the xqua home",
+        );
+        return;
+    }
     let read_patch = read_patch.unwrap_or_else(|| {
         shared
             .home
@@ -1175,22 +1230,14 @@ fn verify_cached_record(
     workdir: &Path,
     watch: &DaemonWatchService,
 ) -> Result<bool> {
-    if mode == ReadPatchMode::Off {
-        return Ok(true);
-    }
-    let policy = match record.read_patch_status.as_str() {
-        "verified" => ReplayPolicy::VerifyBlob,
-        "untraced" | "" if mode == ReadPatchMode::Auto => {
-            let backend = if std::env::current_exe().is_ok() {
-                host.fs.read_patch_probe().backend
-            } else {
-                ReadPatchBackend::Unsupported
-            };
-            read_patch_status_allows_replay(&record.read_patch_status, mode, backend, false)
+    let tracer = || {
+        if std::env::current_exe().is_ok() {
+            host.fs.read_patch_probe().backend
+        } else {
+            ReadPatchBackend::Unsupported
         }
-        other => read_patch_status_allows_replay(other, mode, ReadPatchBackend::Unsupported, false),
     };
-    match policy {
+    match record_replay_policy(record, mode, tracer) {
         ReplayPolicy::SkipPhase2 => Ok(true),
         ReplayPolicy::MustReexecute => Ok(false),
         ReplayPolicy::VerifyBlob => {
@@ -1374,11 +1421,17 @@ mod tests {
         let home = Home::resolve(&env, &host).expect("resolve home");
         home.ensure(&host).expect("ensure home");
         let spec = portable_noop_action();
-        (dir, home, spec)
+        // The daemon declines a workspace that contains its home.
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).expect("ws dir");
+        (ws, home, spec)
     }
 
     fn shared(home: Home) -> Arc<Shared> {
+        home.ensure(&Host::real()).expect("ensure home");
         Arc::new(Shared {
+            access: AccessSecret::create(&home).expect("secret"),
+            withdrawn: AtomicBool::new(false),
             home,
             daemon_id: "test".to_string(),
             transport: "local",
@@ -1626,6 +1679,37 @@ mod tests {
         let result = read_frame(&mut client).expect("result");
         assert_eq!(result["type"].as_str(), Some("result"));
         assert_eq!(result["replayed"].as_bool(), Some(true));
+    }
+
+    /// A link can appear on the way to the home after its path was resolved.
+    #[cfg(unix)]
+    #[test]
+    fn test_workspace_that_contains_a_linked_home_is_declined() {
+        let dir = xqua_test_support::scratch("server-unit-linked-home");
+        let env = MapEnv::new().with_var("XQUA_HOME", dir.join("link/home").to_string_lossy());
+        let home = Home::resolve(&env, &Host::real()).expect("home");
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).expect("ws");
+        std::os::unix::fs::symlink(&ws, dir.join("link")).expect("link");
+        let shared = shared(home);
+        let (server, mut client) = LocalIpcStream::pair().expect("pair");
+        // Nothing serves the queue here, so an accepted action never ends.
+        let handle = thread::spawn(move || {
+            submit(
+                portable_noop_action(),
+                ws,
+                "s".to_string(),
+                "c".to_string(),
+                false,
+                Arc::new(Mutex::new(server)),
+                shared,
+                None,
+                None,
+            )
+        });
+        let reply = read_frame(&mut client).expect("reply");
+        assert_eq!(reply["code"], "daemon.connection", "{reply}");
+        handle.join().expect("submit");
     }
 
     /// A completion stored before a request arrives is returned immediately
@@ -2000,7 +2084,13 @@ mod tests {
 
         write_frame(
             &mut client,
-            &json!({"type": "hello", "v": 1, "client_version": "0.0.0", "proto": PROTO_MIN}),
+            &json!({
+                "type": "hello",
+                "v": 1,
+                "client_version": "0.0.0",
+                "proto": PROTO_MIN,
+                "access": crate::access::read(&shared.home),
+            }),
         )
         .expect("hello");
         let welcome = read_frame(&mut client).expect("welcome");

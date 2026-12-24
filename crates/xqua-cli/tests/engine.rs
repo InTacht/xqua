@@ -35,6 +35,8 @@ fn command(home: &Path, cwd: &Path) -> Command {
     command
         .current_dir(cwd)
         .env("XQUA_HOME", home)
+        // Fixture toolchains sit in the scratch directory beside the home.
+        .env("XQUA_TRUSTED_TOOLCHAINS", home.parent().expect("scratch"))
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_OPTIONAL_LOCKS", "0")

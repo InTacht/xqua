@@ -112,7 +112,10 @@ fn run_engine(
 ) -> (EngineRun, PathBuf) {
     let host = Host::real();
     let cas = Cas::new(home, &host);
-    let config = home.config(&host).expect("config");
+    let mut config = home.config(&host).expect("config");
+    // The mode passed to `run` below, as every caller of the engine has it.
+    // A gate whose mode is `off` against a confined build has its own keys.
+    config.build_sandbox = SandboxMode::Off;
     let owned: Vec<String> = argv.iter().map(|s| (*s).to_string()).collect();
     let mut args = parse_engine_argv(&owned)
         .expect("parse argv")

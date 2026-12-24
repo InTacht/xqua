@@ -2403,6 +2403,7 @@ mod tests {
             doctests_passed: 0,
             doctests_failed: 0,
             no_run: false,
+            sandbox: String::new(),
             suites_executed: 0,
             suites_replayed,
             suites_replayed_confined,

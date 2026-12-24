@@ -1,7 +1,9 @@
 //! The git driver behind the `GitStore` trait.
 //!
 //! Every call runs the installed `git` binary with optional locks and terminal
-//! prompts off, a null global config, and an explicit `--git-dir`. Reads of a
+//! prompts off and a null global config. Repository config is untrusted: every
+//! setting in it that could start a program is overridden in [`Git::command`],
+//! the only place a git process is built. Reads of a
 //! user's clone use upload-pack only; no ref, index, or object in that clone is
 //! written.
 
@@ -105,6 +107,9 @@ pub enum RebaseOutcome {
     /// A commit did not apply; the rebase was aborted and the branch is unchanged.
     Conflict,
 }
+
+/// Keeps git from running itself inside submodules; see `dirty_submodules`.
+const IGNORE_DIRTY_SUBMODULES: &str = "--ignore-submodules=dirty";
 
 /// Committer identity and non-interactive editors for queue rebases.
 const REBASE_ENV: [(&str, &str); 4] = [
@@ -700,6 +705,7 @@ impl<'a> Git<'a> {
             "--no-ext-diff".to_string(),
             "--no-textconv".to_string(),
             "--no-renames".to_string(),
+            IGNORE_DIRTY_SUBMODULES.to_string(),
             base_oid.to_string(),
         ];
         let diff_out = self.run(&diff_args, None)?;
@@ -709,6 +715,9 @@ impl<'a> Git<'a> {
         let mut map: BTreeMap<String, DiffStatus> = BTreeMap::new();
         for entry in parse_worktree_diff_name_status(&diff_out.stdout)? {
             map.insert(entry.path, entry.status);
+        }
+        for path in self.dirty_submodules(worktree)? {
+            map.entry(path).or_insert(DiffStatus::Modified);
         }
 
         let ls_args = [
@@ -765,13 +774,11 @@ impl<'a> Git<'a> {
             "--porcelain=v1".to_string(),
             "-z".to_string(),
             "-uall".to_string(),
+            IGNORE_DIRTY_SUBMODULES.to_string(),
         ];
         let output = self.run(&args, None)?;
         if !output.status.success() {
             return Err(self.command_error(&args, &output));
-        }
-        if output.stdout.is_empty() {
-            return Ok(Vec::new());
         }
         let mut parts: Vec<&[u8]> = output.stdout.split(|byte| *byte == 0).collect();
         if parts.last().is_some_and(|part| part.is_empty()) {
@@ -944,7 +951,67 @@ impl<'a> Git<'a> {
             }
             index += 1;
         }
+        for path in self.dirty_submodules(worktree)? {
+            insert_entry(
+                &mut map,
+                PorcelainEntry {
+                    path,
+                    status: PorcelainStatus::ModifiedOrUntracked,
+                    is_nested_dir: false,
+                },
+            );
+        }
         Ok(map.into_values().collect())
+    }
+
+    /// Submodules with a checkout whose content differs from its own `HEAD`.
+    ///
+    /// Git would answer this by running itself inside each submodule, where
+    /// the submodule's own config names drivers [`Self::driver_overrides`]
+    /// never saw. Each one is checked through [`Self::command`] instead.
+    fn dirty_submodules(&self, worktree: &Path) -> Result<Vec<String>> {
+        let index = self.run_ok(
+            &[
+                "-C".to_string(),
+                safe_path_arg(worktree)?,
+                "ls-files".to_string(),
+                "-z".to_string(),
+                "--stage".to_string(),
+            ],
+            None,
+        )?;
+        let mut dirty = Vec::new();
+        for entry in index
+            .split('\0')
+            .filter(|entry| entry.starts_with("160000 "))
+        {
+            let Some((_, path)) = entry.split_once('\t') else {
+                continue;
+            };
+            let checkout = worktree.join(path);
+            let git_dir = checkout.join(".git");
+            if self.host.fs.is_symlink(&checkout).unwrap_or(false)
+                || self.host.fs.metadata(&git_dir).is_err()
+            {
+                continue;
+            }
+            // An explicit git dir keeps a broken one from resolving to the
+            // superproject.
+            let status = self.run_ok(
+                &[
+                    format!("--git-dir={}", safe_path_arg(&git_dir)?),
+                    format!("--work-tree={}", safe_path_arg(&checkout)?),
+                    "status".to_string(),
+                    "--porcelain".to_string(),
+                    IGNORE_DIRTY_SUBMODULES.to_string(),
+                ],
+                Some(&checkout),
+            )?;
+            if !status.trim().is_empty() || !self.dirty_submodules(&checkout)?.is_empty() {
+                dirty.push(path.to_string());
+            }
+        }
+        Ok(dirty)
     }
 
     /// The default input set of a worktree: every existing tracked, untracked,
@@ -993,17 +1060,15 @@ impl<'a> Git<'a> {
         for oid in oids {
             validate_oid(oid)?;
         }
-        let mut command = self.base_command();
+        let mut command = self.command(
+            &["cat-file".to_string(), "--batch".to_string()],
+            Some(worktree),
+        )?;
         command
-            .current_dir(worktree)
-            .arg("cat-file")
-            .arg("--batch")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = command.spawn().map_err(|error| {
-            Error::operational("repo.git_missing", format!("could not run git: {error}"))
-        })?;
+        let mut child = command.spawn().map_err(git_missing)?;
         let (Some(stdin), Some(stdout), Some(stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
@@ -1100,10 +1165,11 @@ impl<'a> Git<'a> {
                 "status".to_string(),
                 "--porcelain".to_string(),
                 "--untracked-files=normal".to_string(),
+                IGNORE_DIRTY_SUBMODULES.to_string(),
             ],
             Some(worktree),
         )?;
-        Ok(status.trim().is_empty())
+        Ok(status.trim().is_empty() && self.dirty_submodules(worktree)?.is_empty())
     }
 
     /// The tree id of a commit in the bare store.
@@ -1381,33 +1447,17 @@ impl<'a> Git<'a> {
         Ok(())
     }
 
-    /// `-C <worktree>` and the fixed `-c` set through `rebase`. Hooks point at
-    /// `<home>/git/.no-hooks`, which must not exist.
+    /// `-C <worktree>` and the rebase `-c` set through `rebase`. Hooks,
+    /// signing, and the file monitor are already off in [`Self::base_command`].
     fn rebase_args(&self, worktree: &Path) -> Result<Vec<String>> {
-        let no_hooks = self.git_root().join(".no-hooks");
-        match self.host.fs.metadata(&no_hooks) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            _ => {
-                return Err(Error::invariant(
-                    "repo.hooks_path_exists",
-                    format!(
-                        "{} must not exist: it disables hooks for queue rebases",
-                        no_hooks.display()
-                    ),
-                ));
-            }
-        }
         let mut args = vec!["-C".to_string(), safe_path_arg(worktree)?];
         for config in [
-            format!("core.hooksPath={}", safe_path_arg(&no_hooks)?),
-            "commit.gpgSign=false".to_string(),
-            "rerere.enabled=false".to_string(),
-            "rebase.autoStash=false".to_string(),
-            "rebase.updateRefs=false".to_string(),
-            "core.fsmonitor=false".to_string(),
+            "rerere.enabled=false",
+            "rebase.autoStash=false",
+            "rebase.updateRefs=false",
         ] {
             args.push("-c".to_string());
-            args.push(config);
+            args.push(config.to_string());
         }
         args.push("rebase".to_string());
         Ok(args)
@@ -1933,7 +1983,7 @@ impl<'a> Git<'a> {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
-    /// Run `git` in `cwd` through [`Self::base_command`].
+    /// Run `git` in `cwd` through [`Self::command`].
     ///
     /// Local fixture setup uses this so no other crate constructs
     /// `Command::new("git")`.
@@ -1942,24 +1992,100 @@ impl<'a> Git<'a> {
         self.run(&owned, Some(cwd))
     }
 
-    /// The only place a git process is built. Every call inherits the transport
-    /// allowlist, the disabled external and pack-object hooks, no system or
-    /// global config, and optional locks off, so no call site can forget.
-    fn base_command(&self) -> Command {
+    /// The only place a git process is built.
+    ///
+    /// A repository's config and attributes are untrusted input: project code
+    /// can write them, and git would run the programs they name outside any
+    /// sandbox. Every call turns off the file monitor, hooks, signing,
+    /// submodule recursion, and lazy fetches, and only `fetch` may use a
+    /// transport. Settings whose key contains a repository-chosen name are
+    /// looked up and overridden by [`Self::driver_overrides`].
+    ///
+    /// `ceiling: a process that rewrites the config between that lookup and the
+    /// command wins the race, revisit: when git can ignore repository config`.
+    fn command(&self, args: &[String], cwd: Option<&Path>) -> Result<Command> {
+        let mut command = self.base_command(git_subcommand(args) == Some("fetch"))?;
+        for setting in self.driver_overrides(args, cwd)? {
+            command.arg("-c").arg(setting);
+        }
+        command.args(args);
+        if let Some(cwd) = cwd {
+            command.current_dir(cwd);
+        }
+        Ok(command)
+    }
+
+    /// The fixed part of [`Self::command`]. Command-line `-c` settings win over
+    /// every config file, including worktree and included ones.
+    fn base_command(&self, transport: bool) -> Result<Command> {
+        // Hooks point at a path that must not exist.
+        let no_hooks = self.git_root().join(".no-hooks");
+        match self.host.fs.metadata(&no_hooks) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            _ => {
+                return Err(Error::invariant(
+                    "repo.hooks_path_exists",
+                    format!(
+                        "{} must not exist: it disables git hooks",
+                        no_hooks.display()
+                    ),
+                ));
+            }
+        }
         let mut command = Command::new("git");
+        command.arg("--no-pager");
+        for setting in [
+            "protocol.ext.allow=never",
+            "uploadpack.packObjectsHook=",
+            "core.fsmonitor=false",
+            "commit.gpgSign=false",
+            "log.showSignature=false",
+            "submodule.recurse=false",
+        ] {
+            command.arg("-c").arg(setting);
+        }
         command
             .arg("-c")
-            .arg("protocol.ext.allow=never")
-            .arg("-c")
-            .arg("uploadpack.packObjectsHook=");
-        command
+            .arg(format!("core.hooksPath={}", safe_path_arg(&no_hooks)?))
             .env("GIT_OPTIONAL_LOCKS", "0")
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_CONFIG_GLOBAL", null_config())
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_ALLOW_PROTOCOL", "https:ssh:git:file")
+            .env("GIT_NO_LAZY_FETCH", "1")
+            // `none` names no transport. Git versions without
+            // GIT_NO_LAZY_FETCH then still cannot reach a promisor remote.
+            .env(
+                "GIT_ALLOW_PROTOCOL",
+                if transport {
+                    "https:ssh:git:file"
+                } else {
+                    "none"
+                },
+            )
             .env("LC_ALL", "C");
-        command
+        Ok(command)
+    }
+
+    /// `-c` settings that disable every program the visible config attaches to
+    /// a name of its own choosing: content filters, merge drivers, and
+    /// config-defined hooks. Listing config runs nothing.
+    fn driver_overrides(&self, args: &[String], cwd: Option<&Path>) -> Result<BTreeSet<String>> {
+        let subcommand = git_subcommand(args);
+        if subcommand.is_none_or(|name| NO_DRIVER_COMMANDS.contains(&name)) {
+            return Ok(BTreeSet::new());
+        }
+        let mut command = self.base_command(false)?;
+        command.args(&args[..subcommand_index(args)]);
+        command.args(["config", "--list", "--name-only", "-z"]);
+        if let Some(cwd) = cwd {
+            command.current_dir(cwd);
+        }
+        let output = command.output().map_err(git_missing)?;
+        if !output.status.success() {
+            return Err(self.command_error(args, &output));
+        }
+        let read_only = matches!(subcommand, Some("status" | "diff"));
+        config_overrides(&output.stdout, read_only)
     }
 
     fn run(&self, args: &[String], cwd: Option<&Path>) -> Result<Output> {
@@ -1967,14 +2093,10 @@ impl<'a> Git<'a> {
     }
 
     fn run_env(&self, args: &[String], cwd: Option<&Path>, env: &[(&str, &str)]) -> Result<Output> {
-        let mut command = self.base_command();
-        command.args(args).envs(env.iter().copied());
-        if let Some(cwd) = cwd {
-            command.current_dir(cwd);
-        }
-        command.output().map_err(|error| {
-            Error::operational("repo.git_missing", format!("could not run git: {error}"))
-        })
+        self.command(args, cwd)?
+            .envs(env.iter().copied())
+            .output()
+            .map_err(git_missing)
     }
 
     fn command_error(&self, args: &[String], output: &Output) -> Error {
@@ -1984,6 +2106,87 @@ impl<'a> Git<'a> {
             format!("git {} failed: {stderr}", args.join(" ")),
         )
     }
+}
+
+/// Subcommands that never convert file content, merge, or run a worktree hook,
+/// so the config lookup is skipped. Anything not listed pays for it.
+const NO_DRIVER_COMMANDS: &[&str] = &[
+    "branch",
+    "cat-file",
+    "check-ignore",
+    "config",
+    "fetch",
+    "for-each-ref",
+    "init",
+    "log",
+    "ls-files",
+    "ls-tree",
+    "merge-base",
+    "rev-list",
+    "rev-parse",
+    "update-ref",
+];
+
+/// Index of the subcommand after git's own leading options.
+fn subcommand_index(args: &[String]) -> usize {
+    let mut index = 0;
+    while let Some(arg) = args.get(index) {
+        match arg.as_str() {
+            "-C" | "-c" => index += 2,
+            other if other.starts_with('-') => index += 1,
+            _ => break,
+        }
+    }
+    index.min(args.len())
+}
+
+fn git_subcommand(args: &[String]) -> Option<&str> {
+    args.get(subcommand_index(args)).map(String::as_str)
+}
+
+fn git_missing(error: io::Error) -> Error {
+    Error::operational("repo.git_missing", format!("could not run git: {error}"))
+}
+
+/// Map the NUL-separated key list of `git config --list --name-only -z` to the
+/// `-c` settings that disable every program those keys name.
+fn config_overrides(keys: &[u8], read_only: bool) -> Result<BTreeSet<String>> {
+    let refuse = |key: &str, why: &str| {
+        Error::operational(
+            "repo.config_unsafe",
+            format!("git config key {key:?} {why}; remove it from the repository's git config"),
+        )
+    };
+    let mut out = BTreeSet::new();
+    for raw in keys.split(|byte| *byte == 0).filter(|raw| !raw.is_empty()) {
+        let lossy = String::from_utf8_lossy(raw);
+        let Some((section, rest)) = lossy.split_once('.') else {
+            continue;
+        };
+        // A conditional include can bring in new drivers once the command
+        // switches branch, after the keys were listed.
+        if section == "includeif" && !read_only {
+            return Err(refuse(&lossy, "is a conditional include"));
+        }
+        let Some((name, variable)) = rest.rsplit_once('.') else {
+            continue;
+        };
+        let settings: &[&str] = match (section, variable) {
+            ("filter", _) => &["clean=", "smudge=", "process=", "required=false"],
+            // An empty driver would report a clean merge; `false` is a conflict.
+            ("merge", "driver") => &["driver=false"],
+            ("hook", _) => &["enabled=false"],
+            _ => continue,
+        };
+        // `git -c` splits at the first `=`, so such a name cannot be overridden.
+        if name.contains('=') || std::str::from_utf8(raw).is_err() {
+            return Err(refuse(&lossy, "names a program and cannot be disabled"));
+        }
+        for setting in settings {
+            out.insert(format!("{section}.{name}.{setting}"));
+        }
+    }
+    Ok(out)
 }
 
 enum BatchReadError {
@@ -2017,6 +2220,14 @@ fn read_batch_blobs(
                 "git cat-file emitted a non-UTF-8 header",
             ))
         })?;
+        if let Some(oid) = header.strip_suffix(" missing") {
+            return Err(BatchReadError::Protocol(Error::operational(
+                "repo.object_missing",
+                format!(
+                    "git object {oid} is not in this clone, and xqua does not fetch from a remote named by repository config; for a partial clone run `git fetch --refetch --no-filter` and retry"
+                ),
+            )));
+        }
         let mut fields = header.split(' ');
         let (Some(_oid), Some(kind), Some(size)) = (fields.next(), fields.next(), fields.next())
         else {
@@ -2510,7 +2721,7 @@ mod diff_paths_tests {
     use xqua_home::{Home, MapEnv};
     use xqua_os::Host;
 
-    use super::parse_diff_name_status;
+    use super::{config_overrides, parse_diff_name_status};
     use crate::{Git, GitStore, RepoId, RepoMeta};
 
     fn git(args: &[&str], cwd: Option<&Path>) -> String {
@@ -2535,6 +2746,34 @@ mod diff_paths_tests {
             String::from_utf8_lossy(&output.stderr)
         );
         String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn config_overrides_cover_every_named_program() {
+        let keys = b"core.bare\0filter.lfs.clean\0filter.lfs.process\0merge.m.a.driver\0merge.m.name\0hook.h.command\0includeif.onbranch:x.path\0";
+        let got: Vec<String> = config_overrides(keys, true)
+            .expect("overrides")
+            .into_iter()
+            .collect();
+        assert_eq!(
+            got,
+            [
+                "filter.lfs.clean=",
+                "filter.lfs.process=",
+                "filter.lfs.required=false",
+                "filter.lfs.smudge=",
+                "hook.h.enabled=false",
+                "merge.m.a.driver=false",
+            ]
+        );
+        for (bad, read_only) in [
+            (&keys[..], false),
+            (b"filter.a=b.clean\0", true),
+            (b"hook.\xff.command\0", true),
+        ] {
+            let error = config_overrides(bad, read_only).expect_err("refused");
+            assert_eq!(error.code, "repo.config_unsafe");
+        }
     }
 
     #[test]

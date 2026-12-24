@@ -227,7 +227,8 @@ pub fn prepare_sandbox(
             } => abi,
             _ => 0,
         };
-        let ruleset = build_ruleset(policy, tool_path, supervisor, abi)?;
+        let (ruleset, granted) = build_ruleset(policy, tool_path, supervisor, abi)?;
+        close_covered_homes(&granted)?;
         Ok(PreparedSandbox {
             status,
             ruleset: Some(ruleset),
@@ -309,7 +310,7 @@ fn build_ruleset(
     tool_path: &Path,
     supervisor: Option<&Path>,
     abi: u32,
-) -> io::Result<std::os::fd::OwnedFd> {
+) -> io::Result<(std::os::fd::OwnedFd, Granted)> {
     use std::os::{
         fd::{FromRawFd, OwnedFd},
         unix::io::AsRawFd,
@@ -344,6 +345,7 @@ fn build_ruleset(
     }
     let ruleset = unsafe { OwnedFd::from_raw_fd(rc as std::os::fd::RawFd) };
     set_cloexec(ruleset.as_raw_fd())?;
+    let mut granted = Granted::new();
 
     for path in &policy.ro_paths {
         add_path(
@@ -353,6 +355,7 @@ fn build_ruleset(
             false,
             handled_fs,
             LANDLOCK_RULE_PATH_BENEATH,
+            &mut granted,
         )?;
     }
     for path in &policy.optional_ro_paths {
@@ -363,6 +366,7 @@ fn build_ruleset(
             true,
             handled_fs,
             LANDLOCK_RULE_PATH_BENEATH,
+            &mut granted,
         )?;
     }
     for path in &policy.rw_paths {
@@ -373,6 +377,7 @@ fn build_ruleset(
             false,
             handled_fs,
             LANDLOCK_RULE_PATH_BENEATH,
+            &mut granted,
         )?;
     }
     for path in &policy.rw_files {
@@ -382,6 +387,7 @@ fn build_ruleset(
             true,
             handled_fs,
             LANDLOCK_RULE_PATH_BENEATH,
+            &mut granted,
         )?;
     }
     add_file(
@@ -390,6 +396,7 @@ fn build_ruleset(
         false,
         handled_fs,
         LANDLOCK_RULE_PATH_BENEATH,
+        &mut granted,
     )?;
     if let Some(supervisor) = supervisor {
         add_file(
@@ -398,9 +405,30 @@ fn build_ruleset(
             false,
             handled_fs,
             LANDLOCK_RULE_PATH_BENEATH,
+            &mut granted,
         )?;
     }
-    Ok(ruleset)
+    Ok((ruleset, granted))
+}
+
+/// Device and inode of every path in a ruleset, taken from the descriptors the
+/// rules were made from.
+#[cfg(target_os = "linux")]
+type Granted = std::collections::HashSet<(u64, u64)>;
+
+/// Close homes whose secrets lie at or below a granted path.
+#[cfg(target_os = "linux")]
+fn close_covered_homes(granted: &Granted) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    crate::exposure::close_covered_homes(|secret| {
+        secret
+            .ancestors()
+            .any(|path| match std::fs::metadata(path) {
+                Ok(meta) => granted.contains(&(meta.dev(), meta.ino())),
+                Err(error) => !is_missing(&error),
+            })
+    })
+    .map_err(setup)
 }
 
 #[cfg(target_os = "linux")]
@@ -420,9 +448,10 @@ fn add_path(
     optional: bool,
     handled_fs: u64,
     rule_type: u32,
+    granted: &mut Granted,
 ) -> io::Result<()> {
     match open_path(path) {
-        Ok(fd) => add_fd(ruleset, fd, write, handled_fs, rule_type),
+        Ok(fd) => add_fd(ruleset, fd, write, handled_fs, rule_type, granted),
         Err(error) if optional && is_missing(&error) => Ok(()),
         Err(error) => Err(setup(error)),
     }
@@ -435,9 +464,10 @@ fn add_file(
     write: bool,
     handled_fs: u64,
     rule_type: u32,
+    granted: &mut Granted,
 ) -> io::Result<()> {
     let fd = open_path(path).map_err(setup)?;
-    add_fd(ruleset, fd, write, handled_fs, rule_type)
+    add_fd(ruleset, fd, write, handled_fs, rule_type, granted)
 }
 
 #[cfg(target_os = "linux")]
@@ -447,6 +477,7 @@ fn add_fd(
     write: bool,
     handled_fs: u64,
     rule_type: u32,
+    granted: &mut Granted,
 ) -> io::Result<()> {
     use std::os::unix::io::AsRawFd;
     let raw = fd.as_raw_fd();
@@ -472,6 +503,7 @@ fn add_fd(
     if rc != 0 {
         return Err(setup(io::Error::last_os_error()));
     }
+    granted.insert((stat.st_dev, stat.st_ino));
     Ok(())
 }
 
@@ -683,6 +715,54 @@ mod tests {
         let allowed = spawn_status(&python, &policy(true), &["-c", script, &port]);
         assert_eq!(allowed, 0, "TCP connect with network=true");
         drop(listener);
+    }
+
+    /// The path without a supervisor, which `xqua exec` and `xqua test` use.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn live_direct_tool_gets_only_passed_descriptors() {
+        use std::io::Read;
+
+        let dir = xqua_test_support::scratch("landlock-fds");
+        let open = |name: &str| {
+            let file = std::fs::File::create(dir.join(name)).unwrap();
+            crate::sys::set_inheritable(&file, true).unwrap();
+            file
+        };
+        let left_open = [open("a"), open("b")];
+        let passed = std::fs::File::create(dir.join("passed")).unwrap();
+        let script = "for fd in /proc/$$/fd/*; do readlink $fd; done; true";
+        let argv = ["sh", "-c", script].map(String::from);
+        let run = |mode| {
+            let policy = SandboxPolicy {
+                mode,
+                optional_ro_paths: crate::sandbox::system_optional_ro(false),
+                rw_files: vec![crate::sandbox::dev_null()],
+                ..SandboxPolicy::default()
+            };
+            let mut tree = crate::ProcessTree::spawn_direct(&crate::DirectCommand {
+                argv: &argv,
+                tool_path: Path::new("/bin/sh"),
+                invoked: "sh",
+                cwd: &dir,
+                env: &std::collections::BTreeMap::new(),
+                inherit: &[&passed],
+                sandbox: Some(&policy),
+                stdio: crate::SupervisedStdio::PipedNullStdin,
+            })
+            .unwrap();
+            let mut text = String::new();
+            let mut stdout = tree.take_stdout().unwrap();
+            stdout.read_to_string(&mut text).unwrap();
+            assert!(tree.wait().unwrap().success());
+            ["a", "b", "passed"].map(|name| {
+                let path = dir.join(name);
+                text.lines().any(|line| Path::new(line) == path)
+            })
+        };
+        assert_eq!(run(SandboxMode::Require), [false, false, true]);
+        assert_eq!(run(SandboxMode::Off), [true; 3], "unconfined");
+        drop(left_open);
     }
 
     #[cfg(target_os = "linux")]

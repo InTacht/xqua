@@ -27,6 +27,8 @@ fn xqua_restricted(home: &Path, cwd: &Path, args: &[&str]) -> Output {
     let mut cmd = Command::new(BIN);
     cmd.current_dir(cwd)
         .env("XQUA_HOME", home)
+        // Fixture toolchains sit in the scratch directory beside the home.
+        .env("XQUA_TRUSTED_TOOLCHAINS", home.parent().expect("scratch"))
         .env("PATH", "/usr/bin:/bin")
         .env("CARGO", "/nonexistent/ambient")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")

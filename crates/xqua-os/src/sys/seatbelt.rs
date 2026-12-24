@@ -456,10 +456,51 @@ pub(crate) fn render_sbpl(spec: &SbplSpec) -> io::Result<String> {
              (global-name \"com.apple.trustd\") \
              (global-name \"com.apple.trustd.agent\"))\n",
         );
+        // Without network rights every socket is denied already. The last
+        // matching rule wins. The daemon would run work outside this sandbox.
+        out.push_str(
+            "(deny network-outbound (remote unix-socket (path-regex #\"/xquad\\.sock$\")))\n",
+        );
+    }
+
+    // A second layer behind `exposure`: these names stay closed below any path.
+    // A name that also fits files of a project is closed only in its directory.
+    for (dir, name) in crate::exposure::SECRET_FILES {
+        let regex = name.replace('.', "\\.").replace('*', "[^/]*");
+        let dir = if name.contains('*') {
+            format!("/{dir}")
+        } else {
+            String::new()
+        };
+        let _ = writeln!(
+            out,
+            "(deny file-read* file-write* (regex #\"{dir}/{regex}$\"))"
+        );
     }
 
     check_sbpl_len(&out)?;
     Ok(out)
+}
+
+/// Whether a rule of `spec` lets the process read `path`, going by the same path
+/// strings that the profile contains.
+fn spec_covers(spec: &SbplSpec, path: &Path) -> bool {
+    let Ok(raw) = absolutize_and_validate(path) else {
+        return true;
+    };
+    let canonical = std::fs::canonicalize(path)
+        .ok()
+        .and_then(|path| validate_path_str(&path).ok());
+    let names = expand_macos_variants(&raw, canonical.as_deref());
+    let rules = spec.ro.iter().chain(&spec.ro_override).chain(&spec.rw);
+    let files = spec.rw_files.iter().chain(&spec.exec_files);
+    rules
+        .map(|rule| (&rule.path, rule.kind))
+        .chain(files.map(|file| (file, RuleKind::File)))
+        .any(|(rule, kind)| {
+            names.contains(rule)
+                || kind == RuleKind::Dir && names.iter().any(|name| is_strict_ancestor(rule, name))
+        })
 }
 
 pub(crate) fn prepare_sbpl(
@@ -468,6 +509,7 @@ pub(crate) fn prepare_sbpl(
     supervisor: Option<&Path>,
 ) -> io::Result<String> {
     let spec = collect_sbpl_spec(policy, tool_path, supervisor)?;
+    crate::exposure::close_covered_homes(|secret| spec_covers(&spec, secret)).map_err(setup)?;
     render_sbpl(&spec)
 }
 
@@ -602,7 +644,11 @@ mod tests {
         let mut net_spec = spec;
         net_spec.network = true;
         let net_rendered = render_sbpl(&net_spec).unwrap();
-        assert!(net_rendered.contains("(allow network*)"));
+        let allow = net_rendered.find("(allow network*)").expect("network");
+        let deny = net_rendered
+            .find("(deny network-outbound (remote unix-socket (path-regex #\"/xquad\\.sock$\")))")
+            .expect("daemon socket");
+        assert!(allow < deny, "the last matching rule wins");
         assert!(net_rendered.contains("(allow system-socket)"));
         assert!(net_rendered.contains("com.apple.dnssd.service"));
     }
@@ -788,5 +834,116 @@ mod tests {
         };
         let err = render_sbpl(&spec).unwrap_err();
         assert!(err.to_string().starts_with("sandbox.setup_failed:"));
+    }
+
+    // Uses Unix paths; only macOS applies these rules.
+    #[cfg(unix)]
+    #[test]
+    fn test_spec_covers_home_secrets() {
+        let secret = Path::new("/h/u/.xqua/run/xquad.secret");
+        let rule = |path: &str, kind| PathRule {
+            path: path.to_string(),
+            kind,
+        };
+        let covers = |ro: Vec<PathRule>, rw: Vec<PathRule>| {
+            let spec = SbplSpec {
+                ro,
+                rw,
+                ..SbplSpec::default()
+            };
+            spec_covers(&spec, secret)
+        };
+        for path in ["/", "/h/u", "/h/u/.xqua", "/h/u/.xqua/run"] {
+            assert!(covers(vec![rule(path, RuleKind::Dir)], vec![]), "{path}");
+            assert!(covers(vec![], vec![rule(path, RuleKind::Dir)]), "{path}");
+        }
+        assert!(covers(
+            vec![rule("/h/u/.xqua/run/xquad.secret", RuleKind::File)],
+            vec![]
+        ));
+        for path in ["/h/u/.xqua/build", "/h/u/.xq", "/h/u/ws"] {
+            assert!(!covers(vec![rule(path, RuleKind::Dir)], vec![]), "{path}");
+        }
+        let text = render_sbpl(&SbplSpec::default()).expect("render");
+        for name in [
+            r"/xquad\.secret",
+            r"/bridge\.state\.json",
+            r"/state/bridge-[^/]*\.json",
+        ] {
+            let deny = format!("(deny file-read* file-write* (regex #\"{name}$\"))");
+            assert!(text.contains(&deny), "{text}");
+            assert!(text.rfind(&deny) > text.rfind("(allow "), "{text}");
+        }
+    }
+
+    /// Loads the generated profile, so a rule that macOS refuses fails here.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn live_profile_loads_and_closes_secret_names() {
+        use std::{os::unix::net::UnixListener, process::Command};
+
+        let dir = xqua_test_support::scratch("sb-live");
+        for sub in ["run", "state"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        let closed = [
+            "run/xquad.secret",
+            "run/bridge.state.json",
+            "state/bridge-a.json",
+        ];
+        let open = ["run/notes.txt", "run/bridge-a.json"];
+        for name in closed.iter().chain(&open) {
+            std::fs::write(dir.join(name), "x").unwrap();
+        }
+        for name in closed {
+            let link = dir.join(name.replace('/', "-")).with_extension("link");
+            std::os::unix::fs::symlink(dir.join(name), link).unwrap();
+        }
+        let sockets = ["xquad.sock", "plain.sock"].map(|name| dir.join("run").join(name));
+        for socket in &sockets {
+            let listener = UnixListener::bind(socket).unwrap();
+            std::thread::spawn(move || listener.incoming().for_each(drop));
+        }
+        std::os::unix::fs::symlink(&sockets[0], dir.join("other.sock")).unwrap();
+        for network in [false, true] {
+            let run = |tool: &str, args: &[&str]| {
+                let policy = SandboxPolicy {
+                    mode: crate::SandboxMode::Require,
+                    ro_paths: vec![dir.clone()],
+                    optional_ro_paths: crate::sandbox::system_optional_ro(network),
+                    rw_files: vec![crate::sandbox::dev_null()],
+                    network,
+                    ..SandboxPolicy::default()
+                };
+                let profile = prepare_sbpl(&policy, Path::new(tool), None).unwrap();
+                let out = Command::new("/usr/bin/sandbox-exec")
+                    .args(["-p", &profile, tool])
+                    .args(args)
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                    .unwrap();
+                let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+                // What sandbox-exec prints when it cannot use a profile.
+                assert!(!stderr.contains("sandbox-exec:"), "{network}: {stderr}");
+                (out.status.success(), stderr)
+            };
+            let cat = |path: &Path| run("/bin/cat", &[path.to_str().unwrap()]);
+            for name in open {
+                let (ok, stderr) = cat(&dir.join(name));
+                assert!(ok, "{network} {name}: {stderr}");
+            }
+            for name in closed {
+                assert!(!cat(&dir.join(name)).0, "{network} {name}");
+                let link = dir.join(name.replace('/', "-")).with_extension("link");
+                assert!(!cat(&link).0, "{network} {}", link.display());
+            }
+            let connect =
+                |path: &Path| run("/usr/bin/nc", &["-w", "5", "-U", path.to_str().unwrap()]);
+            for path in [&sockets[0], &dir.join("other.sock")] {
+                assert!(!connect(path).0, "{network} {}", path.display());
+            }
+            let (ok, stderr) = connect(&sockets[1]);
+            assert_eq!(ok, network, "{stderr}");
+        }
     }
 }

@@ -33,6 +33,8 @@ fn command(home: &Path, cwd: &Path) -> Command {
     command
         .current_dir(cwd)
         .env("XQUA_HOME", home)
+        // Fixture toolchains sit in the scratch directory beside the home.
+        .env("XQUA_TRUSTED_TOOLCHAINS", home.parent().expect("scratch"))
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_OPTIONAL_LOCKS", "0")
@@ -687,6 +689,10 @@ fn test_bridge_env_hygiene() {
     command
         .env_clear()
         .env("XQUA_HOME", &fx.home)
+        .env(
+            "XQUA_TRUSTED_TOOLCHAINS",
+            fx.home.parent().expect("scratch"),
+        )
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env("HOME", fx.dir.join("fake-home"))
         .env("RUSTUP_HOME", rustup_home())
@@ -837,6 +843,10 @@ fn test_bridge_offline() {
             .args(["-n", "-r", BIN, "build", "--json", "--via", "cargo"])
             .current_dir(&fx.ws)
             .env("XQUA_HOME", &fx.home)
+            .env(
+                "XQUA_TRUSTED_TOOLCHAINS",
+                fx.home.parent().expect("scratch"),
+            )
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env_remove("RUSTC_WRAPPER")

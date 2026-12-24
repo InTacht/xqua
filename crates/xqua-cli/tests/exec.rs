@@ -612,6 +612,7 @@ fn main() {
             println!("IN_ACTION={}", std::env::var("XQUA_IN_ACTION").unwrap_or_default());
             println!("CALLER={}", std::env::var("GATE_CALLER_VAR").is_ok());
         }
+        "read" => println!("READ={:?}", std::fs::read(arg(1)).map_err(|e| e.kind()).err()),
         "exit" => std::process::exit(arg(1).parse().unwrap()),
         "abort" => std::process::abort(),
         "write" => {
@@ -993,6 +994,28 @@ fn main() {
             assert_eq!(action["body"]["network"], network);
             assert_eq!(fx.stdout_of(&action), format!("BOUND={network}\n"));
         }
+    }
+
+    #[test]
+    fn test_gates_cannot_read_the_daemon_secret() {
+        let fx = ExecGateFx::new("exec-gate-secret");
+        let secret = fx.home.join("run/xquad.secret");
+        write_file(&secret, "secret");
+        let path = secret.to_str().unwrap();
+        for (mode, want) in [
+            ("off", "READ=None\n"),
+            ("require", "READ=Some(PermissionDenied)\n"),
+        ] {
+            let name = format!("exec-{mode}");
+            let sandbox = format!("sandbox = \"{mode}\"\n");
+            fx.gate_ok(&name, &exec_argv(&["read", path]), &sandbox);
+            let gate = fx.gate_body(&name);
+            let action = fx.show(gate["body"]["action_evidence"].as_str().unwrap());
+            assert_eq!(fx.stdout_of(&action), want, "{mode}");
+            let plain = fx.gate(&format!("plain-{mode}"), &["cat", path], &sandbox);
+            assert_eq!(plain.status.success(), mode == "off", "{plain:?}");
+        }
+        assert!(secret.exists());
     }
 
     #[test]

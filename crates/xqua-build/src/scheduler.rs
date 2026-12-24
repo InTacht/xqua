@@ -42,7 +42,7 @@ use crate::{
         CaptureClock, DirDigestResult, NormalizeConfig, READ_PATCH_TRACKED_VERSION, ReadPatch,
         ReadPatchVerification, ReplayPolicy, StagedSnapshot, collect_output_parent_stats,
         hash_dir_listing, hash_regular_file_blob, is_immutable_system_tree,
-        materialize_read_patch_tracked, read_patch_status_allows_replay, verify_read_patch,
+        materialize_read_patch_tracked, record_replay_policy, verify_read_patch,
     },
     remote::{RemoteActionStore, RemoteObjKind, RemoteObjRef},
     result::{ResultRecord, load_result, store_result},
@@ -1116,24 +1116,7 @@ impl<'a> Scheduler<'a> {
         rp_root: &Path,
         external: &ExternalReads,
     ) -> Result<bool> {
-        if mode == ReadPatchMode::Off {
-            return Ok(true);
-        }
-        let policy = match record.read_patch_status.as_str() {
-            "verified" => ReplayPolicy::VerifyBlob,
-            "untraced" | "" if mode == ReadPatchMode::Auto => {
-                let backend = if self.supervisor.is_some() {
-                    self.host.fs.read_patch_probe().backend
-                } else {
-                    ReadPatchBackend::Unsupported
-                };
-                read_patch_status_allows_replay(&record.read_patch_status, mode, backend, false)
-            }
-            other => {
-                read_patch_status_allows_replay(other, mode, ReadPatchBackend::Unsupported, false)
-            }
-        };
-        match policy {
+        match record_replay_policy(record, mode, || self.tracer()) {
             ReplayPolicy::SkipPhase2 => Ok(true),
             ReplayPolicy::MustReexecute => Ok(false),
             ReplayPolicy::VerifyBlob => {
@@ -1173,31 +1156,12 @@ impl<'a> Scheduler<'a> {
         }
     }
 
-    fn remote_read_patch_policy_ok(&self, record: &ResultRecord, mode: ReadPatchMode) -> bool {
-        if mode == ReadPatchMode::Off {
-            return true;
-        }
-        if mode == ReadPatchMode::Require {
-            return record.read_patch_status == "verified" && !record.read_patch_blob.is_empty();
-        }
-        let policy = match record.read_patch_status.as_str() {
-            "verified" => ReplayPolicy::VerifyBlob,
-            "untraced" | "" => {
-                let backend = if self.supervisor.is_some() {
-                    self.host.fs.read_patch_probe().backend
-                } else {
-                    ReadPatchBackend::Unsupported
-                };
-                read_patch_status_allows_replay(&record.read_patch_status, mode, backend, false)
-            }
-            other => {
-                read_patch_status_allows_replay(other, mode, ReadPatchBackend::Unsupported, false)
-            }
-        };
-        match policy {
-            ReplayPolicy::SkipPhase2 => true,
-            ReplayPolicy::MustReexecute => false,
-            ReplayPolicy::VerifyBlob => !record.read_patch_blob.is_empty(),
+    /// The tracer that a new run of this scheduler would use.
+    fn tracer(&self) -> ReadPatchBackend {
+        if self.supervisor.is_some() {
+            self.host.fs.read_patch_probe().backend
+        } else {
+            ReadPatchBackend::Unsupported
         }
     }
 
@@ -1225,6 +1189,7 @@ impl<'a> Scheduler<'a> {
         if record.key != key.key
             || record.platform_key != key.platform_key
             || record.task_key != key.task_key
+            || record.tool.version_hash != spec.tool.version_hash
             || actual_outputs != expected_outputs
         {
             return Err(Error::invariant(
@@ -1235,7 +1200,10 @@ impl<'a> Scheduler<'a> {
         if !record.outcome.is_replayable() || !crate::policy::replay_ok(&record, sandbox) {
             return Ok(None);
         }
-        if !self.remote_read_patch_policy_ok(&record, read_patch) {
+        let policy = record_replay_policy(&record, read_patch, || self.tracer());
+        if policy == ReplayPolicy::MustReexecute
+            || policy == ReplayPolicy::VerifyBlob && record.read_patch_blob.is_empty()
+        {
             return Ok(None);
         }
         let cas = Cas::new(home, self.host);
@@ -1268,7 +1236,7 @@ impl<'a> Scheduler<'a> {
                     format!("corrupt remote read_patch_blob {rp_key}: {e}"),
                 )
             })?;
-            if read_patch != ReadPatchMode::Off {
+            if policy == ReplayPolicy::VerifyBlob {
                 if !external.recorded_by(&patch) {
                     self.refused_remote
                         .lock()
