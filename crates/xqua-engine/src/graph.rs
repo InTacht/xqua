@@ -525,6 +525,19 @@ impl UnitGraph {
         self.has_rlib(unit) && !self.has_cdylib(unit) && !self.has_staticlib(unit)
     }
 
+    /// The runs of other packages that give `DEP_*` values to a run.
+    pub(crate) fn links_providers(&self, run: usize) -> Vec<usize> {
+        let pkg = self.units[run].key.pkg;
+        self.units[run]
+            .deps
+            .iter()
+            .map(|dep| dep.unit)
+            .filter(|&dep| {
+                self.units[dep].key.pkg != pkg && self.units[dep].key.target == Target::Run
+            })
+            .collect()
+    }
+
     /// The `CompileScript` unit a `RunScript` executes.
     pub(crate) fn script_compile(&self, run: usize) -> usize {
         self.units[run]

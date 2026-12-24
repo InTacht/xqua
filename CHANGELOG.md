@@ -41,7 +41,7 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
   - Without a read trace (macOS, Windows, `--read-patch off`), registry units that run a build script or use a macro still run again after a lock edit. `--read-patch off` and `auto` now have different keys for them, so on Linux switching between the two builds them again.
   - `--via cargo` is unchanged.
 - `xqua-engine`: a debugger needs one source mapping per registry crate, from `/xq/vendor/<name>-<version>` to its directory below `<home>/build/vendor/c`. One mapping for all crates no longer works. Panic messages and backtraces are unchanged.
-- `xqua-engine`: a registry build script or macro that reads another crate or other files of the xqua home without depending on them now runs on every build on Linux. Before, such a read was not noticed.
+- `xqua-engine`: a registry build script or macro that reads another crate or other files of the xqua home without depending on them, or lists the `deps` directory, now runs on every build on Linux. Before, such a read was not noticed.
 
 ### Fixed
 

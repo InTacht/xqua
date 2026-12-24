@@ -367,9 +367,12 @@ pub struct CrateReads {
 /// What only a registry unit needs.
 #[derive(Clone, Debug, Default)]
 pub struct RegistryUnitReads {
-    /// Library search directories. A name that is missing there is not a fact
-    /// about the unit; an existing file needs an allowed path.
+    /// Library search directories. A library that is missing there is not a
+    /// fact about the unit; an existing file needs an allowed path.
     pub search_dirs: Vec<PathBuf>,
+    /// The directory a compiler writes to, shared with other units, and the
+    /// text that is in the name of everything this unit writes there.
+    pub outputs: Option<(PathBuf, String)>,
 }
 
 /// [`CrateReads`] with resolved prefixes.
@@ -378,7 +381,41 @@ struct CrateRule<'a> {
     ids: &'a BTreeSet<String>,
     unit: bool,
     search: Vec<PathBuf>,
+    outputs: Vec<PathBuf>,
+    output_stem: &'a str,
 }
+
+/// What tools look for in every directory above the one they start in: cargo,
+/// rustc, git, and the like. xqua gives nothing in its home such a name, so in
+/// a directory above a crate it stays missing.
+const LOOKED_UP: [&str; 23] = [
+    "Cargo.toml",
+    "Cargo.lock",
+    ".cargo",
+    "rust-toolchain",
+    "rust-toolchain.toml",
+    "rustfmt.toml",
+    ".rustfmt.toml",
+    "clippy.toml",
+    ".clippy.toml",
+    ".git",
+    ".gitignore",
+    ".gitattributes",
+    ".gitmodules",
+    "HEAD",
+    "commondir",
+    "objects",
+    "refs",
+    ".hg",
+    ".jj",
+    ".svn",
+    ".ignore",
+    ".editorconfig",
+    ".env",
+];
+
+/// Subdirectories in which the loader looks for a library variant.
+const LOADER_DIRS: [&str; 5] = ["glibc-hwcaps", "tls", "haswell", "avx512_1", "x86_64"];
 
 /// What the rule says about one resolved path outside the root.
 enum CrateVerdict {
@@ -394,13 +431,50 @@ impl<'a> CrateRule<'a> {
             .unit
             .as_ref()
             .map_or(&[][..], |unit| &unit.search_dirs);
+        let outputs = reads.unit.as_ref().and_then(|unit| unit.outputs.as_ref());
         let search: Vec<&Path> = search.iter().map(PathBuf::as_path).collect();
         CrateRule {
             roots: expand_prefixes(&[&reads.root]),
             ids: &reads.ids,
             unit: reads.unit.is_some(),
             search: expand_prefixes(&search),
+            outputs: outputs.map_or_else(Vec::new, |(dir, _)| expand_prefixes(&[dir])),
+            output_stem: outputs.map_or("", |(_, stem)| stem),
         }
+    }
+
+    /// True for a file the unit writes itself, also in a temporary directory
+    /// that rustc makes next to its outputs.
+    fn is_output(&self, path: &Path) -> bool {
+        let first = self.outputs.iter().find_map(|dir| {
+            let name = path.strip_prefix(dir).ok()?.components().next()?;
+            name.as_os_str().to_str()
+        });
+        first.is_some_and(|name| {
+            // `rmetaAbCd12`, `.tmpAbCd12.temp-archive`.
+            let is_temp = ["rmeta", "rustc", ".tmp"].iter().any(|prefix| {
+                let rest = name.strip_prefix(prefix).unwrap_or_default();
+                let random = rest.split('.').next().unwrap_or_default();
+                random.len() == 6 && is_alphanumeric(random)
+            });
+            name.contains(self.output_stem) || is_temp
+        })
+    }
+
+    /// True for a missing name in a search directory that no artifact of
+    /// another unit can take later: those have a hash. A library with a hash
+    /// is looked for in every search directory before the one that has it.
+    fn is_loader_miss(&self, name: &str) -> bool {
+        if LOADER_DIRS.contains(&name) {
+            return true;
+        }
+        let Some((stem, _)) = name.split_once(".so") else {
+            return false;
+        };
+        let hashed = stem
+            .rsplit_once('-')
+            .is_some_and(|(_, hash)| hash.len() >= 8 && is_hex(hash));
+        !hashed || self.search.iter().any(|dir| dir.join(name).is_file())
     }
 
     fn verdict(
@@ -440,25 +514,35 @@ impl<'a> CrateRule<'a> {
         // A path that contains the home would allow all of it.
         let below_home = |root: &&PathBuf| matches_any_prefix(root, home);
         let covers = |root: &PathBuf| path.starts_with(root);
-        if !in_crates && allowed.iter().filter(below_home).any(covers) {
+        let is_allowed = || self.is_output(path) || allowed.iter().filter(below_home).any(covers);
+        if !in_crates && is_allowed() {
             return CrateVerdict::Allowed;
         }
         if kind == RawTraceKind::Dir {
             return CrateVerdict::Outside;
         }
         // Tools stat the directories on the way to a file and look for
-        // `Cargo.toml` and the like in each of them. In the home only xqua
-        // writes there, so such a name stays missing, unless it can be an id.
+        // `Cargo.toml` and the like in each of them. Any other missing name
+        // can be there later, as a crate or as an artifact of another unit.
+        //
+        // `ceiling: the times and link count of such a directory are not a
+        // fact, revisit: when the trace tells a stat for them apart`.
         let on_the_way = |dir: &Path| {
             matches_any_prefix(dir, home)
                 && (self.roots.iter().any(|root| root.starts_with(dir))
+                    || self.outputs.iter().any(|out| out.starts_with(dir))
                     || is_strict_ancestor_of_any(dir, allowed)
                     || is_strict_ancestor_of_any(dir, scratch))
         };
         match first_missing(path) {
-            None if path.is_dir() && on_the_way(path) => CrateVerdict::Allowed,
+            None if path.is_dir()
+                && (on_the_way(path) || self.search.iter().any(|dir| dir == path)) =>
+            {
+                CrateVerdict::Allowed
+            }
             Some((dir, name))
-                if (on_the_way(&dir) && !is_hex(&name)) || self.search.contains(&dir) =>
+                if (on_the_way(&dir) && LOOKED_UP.contains(&name.as_str()))
+                    || (self.search.contains(&dir) && self.is_loader_miss(&name)) =>
             {
                 CrateVerdict::Allowed
             }
@@ -482,9 +566,12 @@ fn first_missing(path: &Path) -> Option<(PathBuf, String)> {
     None
 }
 
-/// True for a name that xqua could give a directory later: ids are hex.
-fn is_hex(name: &str) -> bool {
-    name.bytes().all(|b| b.is_ascii_hexdigit())
+fn is_hex(text: &str) -> bool {
+    text.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_alphanumeric(text: &str) -> bool {
+    text.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
 /// Configuration for normalizing raw trace events into a canonical [`ReadPatch`].
@@ -2643,8 +2730,9 @@ mod tests {
             fs::write(root.join(id).join("pkg/lib.rs"), "").expect("lib");
         }
         let (out, deps) = (home.join("engine/out"), home.join("engine/deps"));
+        let writes = home.join("writes/w1");
         fs::create_dir_all(home.join("shared/scratch/s1")).expect("scratch");
-        for path in [&out, &deps, &home.join("engine/other")] {
+        for path in [&out, &deps, &writes, &home.join("engine/other")] {
             fs::create_dir_all(path).expect("dir");
             fs::write(path.join("f"), "").expect("file");
         }
@@ -2652,7 +2740,8 @@ mod tests {
             root: root.clone(),
             ids: BTreeSet::from([own.clone()]),
             unit: Some(RegistryUnitReads {
-                search_dirs: vec![deps],
+                search_dirs: vec![deps.clone()],
+                outputs: Some((writes.clone(), "own-0123456789abcdef".into())),
             }),
         };
         let verdict = |reads: &CrateReads, path: PathBuf, kind: RawTraceKind| {
@@ -2687,10 +2776,41 @@ mod tests {
             (home.join("shared/scratch"), list, "outside"),
             (home.join("shared/scratch/.git"), file, "allowed"),
             (home.join("shared/scratch/0a"), file, "outside"),
+            // Names that something in the home can get later.
+            (home.join("config.toml"), file, "outside"),
+            (home.join("engine/new-0123456789abcdef"), file, "outside"),
             // The rest of the home.
             (out.join("f"), file, "allowed"),
-            (home.join("engine/deps/missing.so"), file, "allowed"),
-            (home.join("engine/deps/f"), file, "outside"),
+            // The loader looks for libraries. An artifact has a hash.
+            (deps.clone(), file, "allowed"),
+            (deps.clone(), list, "outside"),
+            (deps.join("libc.so.6"), file, "allowed"),
+            (
+                deps.join("glibc-hwcaps/x86-64-v3/libc.so.6"),
+                file,
+                "allowed",
+            ),
+            (deps.join("libz-0123456789abcdef.so"), file, "outside"),
+            (deps.join("libz-0123456789abcdef.rmeta"), file, "outside"),
+            (deps.join("missing"), file, "outside"),
+            (deps.join("f"), file, "outside"),
+            // What the compiler writes next to the artifacts of others.
+            (home.join("writes"), file, "allowed"),
+            (writes.clone(), file, "allowed"),
+            (writes.clone(), list, "outside"),
+            (writes.join("f"), file, "outside"),
+            (
+                writes.join("libown-0123456789abcdef.rmeta"),
+                file,
+                "allowed",
+            ),
+            (writes.join("rmetaAbCd12/full.rmeta"), file, "allowed"),
+            (writes.join("rustcAbCd12"), list, "allowed"),
+            (
+                writes.join(".tmpAbCd12.temp-archive/tmp.a"),
+                file,
+                "allowed",
+            ),
             (home.join("engine/other/f"), file, "outside"),
             (home.join("engine/other/missing"), file, "outside"),
             (dir.join("elsewhere"), file, "other"),

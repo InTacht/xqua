@@ -395,6 +395,41 @@ pub(crate) fn uses_rmeta(graph: &UnitGraph, consumer: usize, dep: usize) -> bool
         || (graph.is_pure_rlib(consumer) && c.key.mode == UnitMode::Build)
 }
 
+/// The one file of `dep` that `consumer` reads.
+pub(crate) fn dep_file(
+    graph: &UnitGraph,
+    layout: &Layout,
+    consumer: usize,
+    dep: usize,
+) -> Option<PathBuf> {
+    let art = artifacts(graph, layout, dep);
+    if uses_rmeta(graph, consumer, dep) {
+        art.rmeta.or(art.link)
+    } else {
+        art.link.or(art.rmeta)
+    }
+}
+
+/// Make `dir` the only `-L dependency` directory of `argv`. rustc lists these
+/// directories, so a listing by a macro cannot be told from its own, and the
+/// shared ones hold the artifacts of every other unit.
+pub(crate) fn search_only(argv: &mut Vec<String>, layout: &Layout, dir: &Path) {
+    let arg = |dir: &Path| format!("dependency={}", dir.display());
+    let shared = [arg(&layout.target_deps), arg(&layout.host_deps)];
+    let mut own = Some(arg(dir));
+    let mut out: Vec<String> = Vec::with_capacity(argv.len());
+    for value in argv.drain(..) {
+        if !shared.contains(&value) || out.last().is_none_or(|flag| flag != "-L") {
+            out.push(value);
+        } else if let Some(own) = own.take() {
+            out.push(own);
+        } else {
+            out.pop();
+        }
+    }
+    *argv = out;
+}
+
 /// True when the unit links: it needs every transitive rlib complete.
 pub(crate) fn links(graph: &UnitGraph, unit: usize) -> bool {
     let u = &graph.units[unit];
@@ -821,13 +856,7 @@ pub(crate) fn compile(
         let Some(name) = &dep.extern_name else {
             continue;
         };
-        let dart = artifacts(graph, layout, dep.unit);
-        let file = if uses_rmeta(graph, unit, dep.unit) {
-            dart.rmeta.or(dart.link)
-        } else {
-            dart.link.or(dart.rmeta)
-        };
-        if let Some(file) = file {
+        if let Some(file) = dep_file(graph, layout, unit, dep.unit) {
             push(&["--extern", &format!("{name}={}", file.display())]);
         }
     }
@@ -901,13 +930,27 @@ pub(crate) fn compile(
                 &format!("{}=/xq/pkg", m.dir.display()),
             ]);
         }
-    } else if let Some(top) = m.dir.parent() {
+    } else {
         // The crate id stays out of the text, so outputs show the same short
-        // path as before.
-        push(&[
-            "--remap-path-prefix",
-            &format!("{}=/xq/vendor", top.display()),
-        ]);
+        // path as before. A crate can compile a file of one that gave it the
+        // path as a `DEP_*` value.
+        //
+        // `ceiling: a file of any other crate shows its real path, because
+        // one argument for each crate of the closure is too long for Windows,
+        // revisit: when rustc reads its arguments from a file`.
+        let mut dirs = BTreeSet::from([m.dir.parent()]);
+        for run in own_run.map_or_else(Vec::new, |run| graph.links_providers(run)) {
+            let provider = graph.pkg(run);
+            if provider.registry.is_some() {
+                dirs.insert(provider.manifest.dir.parent());
+            }
+        }
+        for top in dirs.into_iter().flatten() {
+            push(&[
+                "--remap-path-prefix",
+                &format!("{}=/xq/vendor", top.display()),
+            ]);
+        }
     }
     if let Some(linker) = plan.linker_for(u.key.kind) {
         a.push("-C".into());

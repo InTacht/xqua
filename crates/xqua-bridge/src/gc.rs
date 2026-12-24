@@ -109,7 +109,8 @@ pub(crate) fn collect(
     let mut used = vendor_candidates(host, home, config.gc_grace_secs.saturating_mul(1000));
     let interval = config.build_shared_gc_interval_secs;
     let low = under_low_disk();
-    if low || crate_gc::measure_due(host, home, interval) {
+    let measured = low || crate_gc::measure_due(host, home, interval);
+    if measured {
         crate_gc::clean_staging(host, home)?;
     }
     let mut dirs_total: u64 = used.iter().map(|candidate| candidate.bytes).sum();
@@ -117,6 +118,10 @@ pub(crate) fn collect(
     used.sort_by_key(|candidate| candidate.last_used_ms);
     if vendor_total > config.build_vendor_budget_bytes || low {
         let guard = cas.lock_roots()?;
+        // Crates that no set has go before any set does.
+        if measured && !crate_gc::sweep(host, home, &guard)?.is_empty() {
+            vendor_total = dirs_total + crate_gc::crates_bytes(host, home, interval, false);
+        }
         for candidate in &used {
             let id = candidate.id.as_str();
             if Some(id) == keep_vendor {
@@ -141,6 +146,8 @@ pub(crate) fn collect(
             host.barrier()?;
             let top = vendor::dir(home, id);
             trash::trash(host, home, &top, &format!("vendor-{id}"))?;
+            // If this stops before the sweep, the next run does it.
+            crate_gc::forget_measure(host, home);
             guard.release(&vendor::root_id(id)?)?;
             remove_set_files(host, home, id);
             drop(handle);

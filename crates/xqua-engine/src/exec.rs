@@ -609,6 +609,16 @@ struct ExecJob {
     read_patch_root: Option<PathBuf>,
     /// The crate directories a registry unit may read.
     crate_reads: Option<CrateReads>,
+    /// The directory of [`Coordinator::make_links`], removed after the run.
+    links: Option<PathBuf>,
+}
+
+/// Remove a directory of links, if it is there.
+fn remove_links(dir: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
 }
 
 /// What [`Coordinator::registry_reads`] allows.
@@ -1819,6 +1829,9 @@ fn run_job(
                     staged_snapshots: None,
                 })
                 .map(|outcome| outcome.record().clone());
+            if let Some(dir) = &job.links {
+                let _ = remove_links(dir);
+            }
             Event::Finished {
                 unit: job.unit,
                 t0,
@@ -2958,25 +2971,28 @@ impl Coordinator<'_> {
     /// has a trace or denies the read`.
     fn lock_scoped(&mut self, unit: usize) -> bool {
         let graph = &self.plan.graph;
-        let runs_code = graph.units[unit].key.target == Target::Run
-            || self
-                .closure(unit)
-                .iter()
-                .any(|&dep| graph.pkg(dep).is_proc_macro());
-        graph.pkg(unit).registry.is_some()
-            && runs_code
-            && match self.read_patch_mode {
-                ReadPatchMode::Off => true,
-                ReadPatchMode::Auto => {
-                    self.read_patch_backend() != ReadPatchBackend::SeccompTraceV1
-                }
-                ReadPatchMode::Require => false,
-            }
+        if graph.pkg(unit).registry.is_none() {
+            return false;
+        }
+        let untraced = match self.read_patch_mode {
+            ReadPatchMode::Off => true,
+            ReadPatchMode::Auto => self.read_patch_backend() != ReadPatchBackend::SeccompTraceV1,
+            ReadPatchMode::Require => false,
+        };
+        let graph = &self.plan.graph;
+        untraced
+            && (graph.units[unit].key.target == Target::Run
+                || self
+                    .closure(unit)
+                    .iter()
+                    .any(|&dep| graph.pkg(dep).is_proc_macro()))
     }
 
     /// What a traced registry unit may read below the home; `None` for a
     /// workspace unit. Everything listed is covered by the unit's key: the
-    /// crates by their ids, the `OUT_DIR`s by the digests of their runs.
+    /// crates by their ids, the `OUT_DIR`s by the digests of their runs, the
+    /// artifacts by their digests. A directory that also holds something else
+    /// must not be here, because its listing would change without the key.
     fn registry_reads(&self, unit: usize) -> Option<RegistryReads> {
         let graph = self.graph();
         let own = graph.pkg(unit).registry.as_ref()?;
@@ -2990,7 +3006,7 @@ impl Coordinator<'_> {
                 }
                 units.push(run);
                 units.extend(self.closure(graph.script_compile(run)));
-                stack.extend(self.links_providers(run));
+                stack.extend(graph.links_providers(run));
             }
         } else {
             units.extend(self.closure(unit));
@@ -3007,11 +3023,20 @@ impl Coordinator<'_> {
                 .filter_map(|&dep| graph.pkg(dep).registry.as_ref())
                 .map(|registry| registry.crate_id.as_str().to_string()),
         );
-        let mut allowed = vec![
-            self.layout.host_deps.clone(),
-            self.layout.target_deps.clone(),
-            self.layout.engine_dir.join("jobserver.fifo"),
-        ];
+        let mut allowed = vec![self.layout.engine_dir.join("jobserver.fifo")];
+        let mut outputs = None;
+        if graph.units[unit].key.target == Target::Run {
+            // The binary under its own name and under the one it runs by.
+            let compile = graph.script_compile(unit);
+            allowed.extend(rustc_args::artifacts(graph, &self.layout, compile).link);
+            allowed.push(rustc_args::script_bin(graph, &self.layout, compile));
+        } else {
+            allowed.push(self.links_dir(unit));
+            allowed.extend(self.closure_files(unit));
+            let out_dir = rustc_args::artifacts(graph, &self.layout, unit).out_dir;
+            let extra = &graph.units[unit].extra;
+            outputs = Some((out_dir, format!("{}-{extra}", graph.crate_name(unit))));
+        }
         allowed.extend(
             runs.iter()
                 .map(|&run| self.run_out[run].clone())
@@ -3019,9 +3044,6 @@ impl Coordinator<'_> {
         );
         let mut search_dirs = Vec::new();
         if let Some(invocation) = &self.invocations[unit] {
-            if graph.units[unit].key.target == Target::Run {
-                allowed.extend(invocation.program.parent().map(Path::to_path_buf));
-            }
             let var = rustc_args::dylib_path_envvar();
             search_dirs.extend(
                 xqua_os::env_get(&invocation.env, var)
@@ -3029,22 +3051,46 @@ impl Coordinator<'_> {
                     .flat_map(std::env::split_paths),
             );
         }
-        crates.unit = Some(RegistryUnitReads { search_dirs });
+        crates.unit = Some(RegistryUnitReads {
+            search_dirs,
+            outputs,
+        });
         Some(RegistryReads { crates, allowed })
     }
 
-    /// The runs of other packages that give `DEP_*` values to a run.
-    fn links_providers(&self, run: usize) -> Vec<usize> {
+    /// The artifacts of its closure that a compile unit reads.
+    fn closure_files(&self, unit: usize) -> impl Iterator<Item = PathBuf> + '_ {
+        self.closure(unit)
+            .into_iter()
+            .filter_map(move |dep| rustc_args::dep_file(self.graph(), &self.layout, unit, dep))
+    }
+
+    /// The `-L dependency` directory of one traced registry unit. It lasts as
+    /// long as its compiler.
+    fn links_dir(&self, unit: usize) -> PathBuf {
         let graph = self.graph();
-        let pkg = graph.units[run].key.pkg;
-        graph.units[run]
-            .deps
-            .iter()
-            .map(|dep| dep.unit)
-            .filter(|&dep| {
-                graph.units[dep].key.pkg != pkg && graph.units[dep].key.target == Target::Run
-            })
-            .collect()
+        let u = &graph.units[unit];
+        self.layout.engine_dir.join("links").join(format!(
+            "{}-{}-{}",
+            graph.crate_name(unit),
+            u.extra,
+            u.key.mode.as_str()
+        ))
+    }
+
+    /// Fill [`Self::links_dir`] with a link to every artifact of the closure
+    /// and nothing else, so that a listing of it follows from the key.
+    #[cfg(target_os = "linux")]
+    fn make_links(&self, unit: usize) -> std::io::Result<PathBuf> {
+        let dir = self.links_dir(unit);
+        remove_links(&dir)?;
+        std::fs::create_dir_all(&dir)?;
+        for file in self.closure_files(unit) {
+            if let Some(name) = file.file_name() {
+                std::os::unix::fs::symlink(&file, dir.join(name))?;
+            }
+        }
+        Ok(dir)
     }
 
     /// True when the crate of a registry unit, or one that gives it `DEP_*`
@@ -3054,7 +3100,7 @@ impl Coordinator<'_> {
         let registry = |unit: usize| graph.pkg(unit).registry.as_ref();
         registry(unit).is_some()
             && std::iter::once(unit)
-                .chain(self.links_providers(unit))
+                .chain(graph.links_providers(unit))
                 .filter_map(registry)
                 .any(|registry| !self.crates.unchanged(&registry.crate_id))
     }
@@ -3091,7 +3137,7 @@ impl Coordinator<'_> {
         allowed.extend(xqua_os::system_optional_ro(self.sandbox_network));
         if is_run {
             allowed.push(self.run_out[unit].clone());
-        } else {
+        } else if self.graph().pkg(unit).registry.is_none() {
             allowed.push(rustc_args::artifacts(self.graph(), &self.layout, unit).out_dir);
             if matches!(self.graph().units[unit].key.target, Target::Test(_)) {
                 let tmp = self.plan.target_dir().join("tmp");
@@ -5364,11 +5410,25 @@ impl Coordinator<'_> {
             .then(|| self.registry_reads(unit))
             .flatten()
             .map(|reads| reads.crates);
+        #[allow(unused_mut)]
+        let mut argv = invocation.argv.clone();
+        #[allow(unused_mut)]
+        let mut sandbox = self.unit_policy(unit, is_run);
+        #[allow(unused_mut)]
+        let mut links = None;
+        // Only Linux has a trace.
+        #[cfg(target_os = "linux")]
+        if crate_reads.is_some() && !is_run {
+            let dir = self.make_links(unit).map_err(io("engine.links_dir"))?;
+            rustc_args::search_only(&mut argv, &self.layout, &dir);
+            sandbox.ro_paths.push(dir.clone());
+            links = Some(dir);
+        }
         Ok(Job::Exec(Box::new(ExecJob {
             unit,
             spec: ActionSpec {
                 tool,
-                argv: invocation.argv.clone(),
+                argv,
                 cwd: RelPath::parse(".")?,
                 inputs: BTreeMap::new(),
                 env: invocation.env.clone(),
@@ -5389,7 +5449,8 @@ impl Coordinator<'_> {
             },
             scratch: shared.then(|| self.store.use_scratch(&self.pre[unit])),
             inherit,
-            sandbox: self.unit_policy(unit, is_run),
+            sandbox,
+            links,
             read_patch,
             read_patch_allowed_ro,
             read_patch_root,

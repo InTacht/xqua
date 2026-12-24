@@ -2896,7 +2896,7 @@ mod tests {
         let first = flag();
         let second = flag();
         let mut lead = Box::pin(mutex.lock());
-        let mut follow = Box::pin(mutex.lock());
+        let mut follow = std::pin::pin!(mutex.lock());
         assert!(poll(lead.as_mut(), &first).is_pending());
         assert!(poll(follow.as_mut(), &second).is_pending());
         drop(hold);
@@ -2917,7 +2917,7 @@ mod tests {
         let hold = mutex.try_lock().unwrap();
         let first = flag();
         let second = flag();
-        let mut lead = Box::pin(mutex.lock());
+        let mut lead = std::pin::pin!(mutex.lock());
         let mut trailing = Box::pin(mutex.lock());
         assert!(poll(lead.as_mut(), &first).is_pending());
         assert!(poll(trailing.as_mut(), &second).is_pending());
@@ -2937,8 +2937,8 @@ mod tests {
         let held = lock.try_read().unwrap();
         let writer_flag = flag();
         let reader_flag = flag();
-        let mut writer = Box::pin(lock.write());
-        let mut reader = Box::pin(lock.read());
+        let mut writer = std::pin::pin!(lock.write());
+        let mut reader = std::pin::pin!(lock.read());
         assert!(poll(writer.as_mut(), &writer_flag).is_pending());
         assert!(poll(reader.as_mut(), &reader_flag).is_pending());
         drop(held);
@@ -2998,7 +2998,7 @@ mod tests {
         let reader_flag = flag();
         let writer_flag = flag();
         let mut reader = Box::pin(lock.read());
-        let mut writer = Box::pin(lock.write());
+        let mut writer = std::pin::pin!(lock.write());
         assert!(poll(reader.as_mut(), &reader_flag).is_pending());
         assert!(poll(writer.as_mut(), &writer_flag).is_pending());
         drop(held);
@@ -3052,7 +3052,7 @@ mod tests {
     fn semaphore_close_and_max_permits() {
         let sem = Semaphore::new(0);
         let slot = flag();
-        let mut waiting = Box::pin(sem.acquire());
+        let mut waiting = std::pin::pin!(sem.acquire());
         assert!(poll(waiting.as_mut(), &slot).is_pending());
         sem.close();
         assert!(woken(&slot));
@@ -3078,16 +3078,16 @@ mod tests {
         notify.notify_one();
         notify.notify_one();
         let slot = flag();
-        let mut first = Box::pin(notify.notified());
+        let mut first = std::pin::pin!(notify.notified());
         assert!(poll(first.as_mut(), &slot).is_ready());
-        let mut second = Box::pin(notify.notified());
+        let mut second = std::pin::pin!(notify.notified());
         assert!(poll(second.as_mut(), &slot).is_pending());
 
         let notify = Notify::new();
         let first_flag = flag();
         let second_flag = flag();
         let mut first = Box::pin(notify.notified());
-        let mut second = Box::pin(notify.notified());
+        let mut second = std::pin::pin!(notify.notified());
         assert!(poll(first.as_mut(), &first_flag).is_pending());
         assert!(poll(second.as_mut(), &second_flag).is_pending());
         notify.notify_one();
@@ -3100,21 +3100,21 @@ mod tests {
         let notify = Notify::new();
         let first_flag = flag();
         let second_flag = flag();
-        let mut first = Box::pin(notify.notified());
-        let mut second = Box::pin(notify.notified());
+        let mut first = std::pin::pin!(notify.notified());
+        let mut second = std::pin::pin!(notify.notified());
         assert!(poll(first.as_mut(), &first_flag).is_pending());
         assert!(poll(second.as_mut(), &second_flag).is_pending());
         notify.notify_waiters();
         assert!(poll(first.as_mut(), &first_flag).is_ready());
         assert!(poll(second.as_mut(), &second_flag).is_ready());
-        let mut third = Box::pin(notify.notified());
+        let mut third = std::pin::pin!(notify.notified());
         assert!(poll(third.as_mut(), &flag()).is_pending());
     }
 
     #[test]
     fn barrier_leader_and_drop_decrements() {
         let barrier = Barrier::new(0);
-        let mut solo = Box::pin(barrier.wait());
+        let mut solo = std::pin::pin!(barrier.wait());
         match poll(solo.as_mut(), &flag()) {
             Poll::Ready(result) => assert!(result.is_leader()),
             Poll::Pending => panic!("barrier of 1 did not release"),
@@ -3141,8 +3141,8 @@ mod tests {
         assert!(poll(early.as_mut(), &flag()).is_pending());
         drop(early);
         let follower_flag = flag();
-        let mut follower = Box::pin(barrier.wait());
-        let mut leader = Box::pin(barrier.wait());
+        let mut follower = std::pin::pin!(barrier.wait());
+        let mut leader = std::pin::pin!(barrier.wait());
         assert!(poll(follower.as_mut(), &follower_flag).is_pending());
         match poll(leader.as_mut(), &flag()) {
             Poll::Ready(result) => assert!(result.is_leader()),
@@ -3162,7 +3162,7 @@ mod tests {
         let first = flag();
         let second = flag();
         let mut lead = Box::pin(tx.send(10));
-        let mut follow = Box::pin(tx.send(11));
+        let mut follow = std::pin::pin!(tx.send(11));
         assert!(poll(lead.as_mut(), &first).is_pending());
         assert!(poll(follow.as_mut(), &second).is_pending());
         assert_eq!(rx.try_recv().unwrap(), 1);
@@ -3265,7 +3265,7 @@ mod tests {
         drop(changed);
         assert_eq!(*rx.borrow(), 5);
         {
-            let mut again = Box::pin(rx.changed());
+            let mut again = std::pin::pin!(rx.changed());
             match poll(again.as_mut(), &flag()) {
                 Poll::Ready(Err(WatchRecvError)) => {}
                 other => panic!("closed watch did not error: {other:?}"),
@@ -3336,7 +3336,7 @@ mod tests {
         let parent = CancellationToken::new();
         let child = parent.child_token();
         let slot = flag();
-        let mut waiting = Box::pin(child.cancelled());
+        let mut waiting = std::pin::pin!(child.cancelled());
         assert!(poll(waiting.as_mut(), &slot).is_pending());
         parent.cancel();
         assert!(parent.is_cancelled());

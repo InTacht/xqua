@@ -557,6 +557,22 @@ fn main() {
                 "pub fn v() -> u32 {\n    answer::answer!()\n}\n",
             )],
         ),
+        Krate::new(
+            "macscript",
+            "1.0.0",
+            "[build-dependencies]\nanswer = \"=1.0.0\"\n",
+            &[("answer", "1.0.0")],
+            &[
+                (
+                    "src/lib.rs",
+                    "pub fn seen() -> &'static str {\n    env!(\"XQ_SEEN\")\n}\n",
+                ),
+                (
+                    "build.rs",
+                    "fn main() {\n    println!(\"cargo:rustc-env=XQ_SEEN={}\", answer::answer!() + 1);\n}\n",
+                ),
+            ],
+        ),
     ]);
     crates
 }
@@ -572,6 +588,7 @@ fn test_crate_key_foreign_project() {
         ("native-sys", "1.0.0"),
         ("reader", "1.0.0"),
         ("expands", "1.0.0"),
+        ("macscript", "1.0.0"),
         ("leaf", "1.0.0"),
     ];
     let ws = world.checkout(
@@ -583,6 +600,7 @@ fn test_crate_key_foreign_project() {
             "native_sys::v()",
             "reader::seen()",
             "expands::v()",
+            "macscript::seen()",
             "leaf::v()",
         ],
     );
@@ -591,12 +609,12 @@ fn test_crate_key_foreign_project() {
         "[env]\nXQ_FOREIGN = \"yes\"\n",
     );
     world.build(&ws, &[]);
-    assert_eq!(run_app(&ws), ["11", "2", "77", "31", "42", "5"]);
-    deps[5] = ("leaf", "1.0.1");
+    assert_eq!(run_app(&ws), ["11", "2", "77", "31", "42", "43", "5"]);
+    deps[6] = ("leaf", "1.0.1");
     world.relock(&ws, "0.1.0", &deps);
     let second = world.build(&ws, &[]);
     second.assert_ran(&["app 0.1.0", "leaf 1.0.1"]);
-    assert_eq!(run_app(&ws), ["11", "2", "77", "31", "42", "6"]);
+    assert_eq!(run_app(&ws), ["11", "2", "77", "31", "42", "43", "6"]);
 }
 
 #[test]
@@ -710,35 +728,38 @@ fn test_crate_key_tampered_source() {
     assert_eq!(run_app(&ws), ["11", "5"]);
 }
 
+/// Give `ws` a linker of its own, which makes every unit that links, and so
+/// every build script run, one of this checkout.
+fn own_linker(ws: &Path, name: &str) {
+    let path = ws.join(name);
+    write(&path, &format!("#!/bin/sh\n# {name}\nexec cc \"$@\"\n"));
+    ok(
+        &Command::new("chmod")
+            .arg("+x")
+            .arg(&path)
+            .output()
+            .expect("chmod"),
+        "chmod",
+    );
+    write(
+        &ws.join(".cargo/config.toml"),
+        &format!(
+            "[target.x86_64-unknown-linux-gnu]\nlinker = {:?}\n",
+            path.display().to_string()
+        ),
+    );
+    std::thread::sleep(Duration::from_millis(1100));
+}
+
 /// Another linker: units that link run again. Libraries do not link.
 #[test]
 fn test_crate_key_linker() {
     let world = World::new("ck-linker", foreign_crates());
     let deps: Vec<Dep> = vec![("expands", "1.0.0"), ("leaf", "1.0.0")];
     let ws = world.checkout("ws", &deps, &["expands::v()", "leaf::v()"]);
-    let linker = |name: &str| {
-        let path = ws.join(name);
-        write(&path, &format!("#!/bin/sh\n# {name}\nexec cc \"$@\"\n"));
-        ok(
-            &Command::new("chmod")
-                .arg("+x")
-                .arg(&path)
-                .output()
-                .expect("chmod"),
-            "chmod",
-        );
-        write(
-            &ws.join(".cargo/config.toml"),
-            &format!(
-                "[target.x86_64-unknown-linux-gnu]\nlinker = {:?}\n",
-                path.display().to_string()
-            ),
-        );
-        std::thread::sleep(Duration::from_millis(1100));
-    };
-    linker("one.sh");
+    own_linker(&ws, "one.sh");
     world.build(&ws, &[]);
-    linker("two.sh");
+    own_linker(&ws, "two.sh");
     let ran = world.build(&ws, &[]).ran();
     for package in ["app 0.1.0", "answer 1.0.0"] {
         assert!(ran.contains(package), "{package} links: {ran:?}");
@@ -783,6 +804,115 @@ fn test_crate_key_sibling_read() {
         }
         assert_eq!(run_app(&ws), [sum(&sibling), "5".to_string()]);
     }
+}
+
+/// The number of files in `dir` whose name starts with `prefix`.
+fn count_in(dir: &str, prefix: &str) -> String {
+    format!(
+        "std::fs::read_dir({dir}).map_or(0, |dir| dir.flatten().filter(|e| e.file_name().to_string_lossy().starts_with({prefix:?})).count()).to_string()"
+    )
+}
+
+/// A macro crate, and a crate `user` whose `seen()` is what the macro found.
+fn macro_pair(name: &'static str, user: &'static str, value: &str) -> [Krate; 2] {
+    let body = format!(
+        "use proc_macro::TokenStream;\n#[proc_macro]\npub fn look(_: TokenStream) -> TokenStream {{\n    let arg = |key: &str| std::env::args().find_map(|a| a.strip_prefix(key).map(String::from));\n    let after = |key: &str| std::env::args().skip_while(|a| a != key).nth(1);\n    let _ = (&arg, &after);\n    let seen: String = {value};\n    format!(\"{{seen:?}}\").parse().unwrap()\n}}\n"
+    );
+    let lib = format!("pub fn seen() -> &'static str {{\n    {name}::look!()\n}}\n");
+    [
+        Krate::new(
+            name,
+            "1.0.0",
+            "[lib]\nproc-macro = true\n",
+            &[],
+            &[("src/lib.rs", &body)],
+        ),
+        Krate::new(
+            user,
+            "1.0.0",
+            "",
+            &[(name, "1.0.0")],
+            &[("src/lib.rs", &lib)],
+        ),
+    ]
+}
+
+/// Code of a crate lists the artifacts of the build, where every other crate
+/// of the lock shows up. It runs every time, so it sees a new crate.
+#[test]
+fn test_crate_key_artifact_listing() {
+    let mut world = World::new("ck-artifacts", chain());
+    world.publish(Krate::value("extra", "1.0.0", 1));
+    let deps = "std::path::Path::new(&std::env::var(\"OUT_DIR\").unwrap()).ancestors().nth(3).unwrap().join(\"deps\")";
+    world.publish(Krate::script("counts", &count_in(deps, "libextra")));
+    let out_dir = "after(\"--out-dir\").unwrap()";
+    for krate in macro_pair("listmac", "listuser", &count_in(out_dir, "libextra")) {
+        world.publish(krate);
+    }
+    // What rustc was told to search holds the closure only.
+    let search = "arg(\"dependency=\").unwrap()";
+    for krate in macro_pair("argmac", "arguser", &count_in(search, "")) {
+        world.publish(krate);
+    }
+    let mut locked = vec![
+        ("counts", "1.0.0"),
+        ("listuser", "1.0.0"),
+        ("arguser", "1.0.0"),
+    ];
+    let exprs = ["counts::seen()", "listuser::seen()", "arguser::seen()"];
+    let ws = world.checkout("ws", &locked, &exprs);
+    own_linker(&ws, "one.sh");
+    world.build(&ws, &[]);
+    assert_eq!(run_app(&ws), ["0", "0", "1"]);
+    locked.push(("extra", "1.0.0"));
+    world.relock(&ws, "0.1.0", &locked);
+    world.build(&ws, &[]);
+    let last = world.build(&ws, &[]);
+    // The rlib and the rmeta.
+    assert_eq!(run_app(&ws), ["2", "2", "1"], "{:#?}", last.units());
+    let ran = last.ran_labels();
+    for (label, runs) in [
+        (run_label("counts 1.0.0"), true),
+        ("listuser 1.0.0 (lib)".to_string(), true),
+        ("arguser 1.0.0 (lib)".to_string(), false),
+    ] {
+        assert_eq!(ran.contains(&label), runs, "{label}: {ran:?}");
+    }
+}
+
+/// A crate compiles a source file of the crate that gave it the path.
+#[test]
+fn test_crate_provider_source_path() {
+    let mut world = World::new("ck-provider-src", chain());
+    let give = "fn main() {\n    println!(\"cargo:dir={}\", env!(\"CARGO_MANIFEST_DIR\"));\n}\n";
+    world.publish(Krate::new(
+        "gives",
+        "1.0.0",
+        "links = \"xqgives\"\n",
+        &[],
+        &[
+            ("src/lib.rs", ""),
+            (
+                "src/part.rs",
+                "pub fn at() -> &'static str {\n    file!()\n}\n",
+            ),
+            ("build.rs", give),
+        ],
+    ));
+    let take = "fn main() {\n    println!(\"cargo:rustc-env=XQ_PART={}/src/part.rs\", std::env::var(\"DEP_XQGIVES_DIR\").unwrap());\n}\n";
+    world.publish(Krate::new(
+        "takes",
+        "1.0.0",
+        "",
+        &[("gives", "1.0.0")],
+        &[
+            ("src/lib.rs", "include!(env!(\"XQ_PART\"));\n"),
+            ("build.rs", take),
+        ],
+    ));
+    let ws = world.checkout("ws", &[("takes", "1.0.0")], &["takes::at()"]);
+    world.build(&ws, &[]);
+    assert_eq!(run_app(&ws), ["/xq/vendor/gives-1.0.0/src/part.rs"]);
 }
 
 fn snoops(lock: &Path) -> [Krate; 3] {

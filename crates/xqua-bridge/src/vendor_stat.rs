@@ -59,6 +59,9 @@ struct Entry {
 #[derive(PartialEq, Eq)]
 pub(crate) struct Stats {
     pub(crate) dev: u64,
+    /// The device of every entry that is not on `dev`; empty after a walk of
+    /// one device.
+    pub(crate) other_devs: BTreeMap<String, u64>,
     pub(crate) files: BTreeMap<String, Tuple>,
     pub(crate) dirs: BTreeMap<String, Tuple>,
 }
@@ -83,14 +86,24 @@ fn tuple_of(stat: &xqua_os::FileStat) -> Tuple {
     (stat.size, stat.mtime_ns, stat.ctime_ns, stat.ino, stat.mode)
 }
 
+fn entry_stat(path: &Path) -> Option<xqua_os::FileStat> {
+    #[allow(unused_mut)]
+    let mut stat = xqua_os::file_stat(path).ok()??;
+    #[cfg(test)]
+    if stat.is_dir && tests::is_on_two_devices(path) {
+        stat.dev += 1;
+    }
+    Some(stat)
+}
+
 /// Walk one directory `path` (relative `prefix`) and everything below it,
 /// into `stats`. `None` when anything is neither a regular file nor a
-/// directory, a device differs, a name is not UTF-8, or a read fails. A
-/// top-level file `skip` is left out.
+/// directory, a name is not UTF-8, a read fails, or, with `one_device`, an
+/// entry is not on `stats.dev`. A top-level file `skip` is left out.
 fn walk_into(
     path: &Path,
     prefix: &str,
-    dev: u64,
+    one_device: bool,
     skip: Option<&str>,
     stats: &mut Stats,
 ) -> Option<()> {
@@ -108,9 +121,15 @@ fn walk_into(
             if ft.is_symlink() || (!ft.is_dir() && !ft.is_file()) {
                 return None;
             }
-            let stat = xqua_os::file_stat(&entry.path()).ok()??;
-            if stat.is_symlink || stat.dev != dev || stat.is_dir != ft.is_dir() {
+            let stat = entry_stat(&entry.path())?;
+            if stat.is_symlink || stat.is_dir != ft.is_dir() {
                 return None;
+            }
+            if stat.dev != stats.dev {
+                if one_device {
+                    return None;
+                }
+                stats.other_devs.insert(rel.clone(), stat.dev);
             }
             let tuple = tuple_of(&stat);
             if stat.is_dir {
@@ -124,19 +143,21 @@ fn walk_into(
     Some(())
 }
 
-/// Every regular file and directory below `top`, on this thread. `None` as in
-/// [`walk_into`], and when `top` is not a directory.
+/// Every regular file and directory below `top`, on this thread and on any
+/// device: an overlay can report another one for directories than for files.
+/// `None` as in [`walk_into`], and when `top` is not a directory.
 pub(crate) fn walk_all(top: &Path) -> Option<Stats> {
-    let top_stat = xqua_os::file_stat(top).ok()??;
+    let top_stat = entry_stat(top)?;
     if top_stat.is_symlink || !top_stat.is_dir {
         return None;
     }
     let mut stats = Stats {
         dev: top_stat.dev,
+        other_devs: BTreeMap::new(),
         files: BTreeMap::new(),
         dirs: BTreeMap::new(),
     };
-    walk_into(top, "", top_stat.dev, None, &mut stats)?;
+    walk_into(top, "", false, None, &mut stats)?;
     Some(stats)
 }
 
@@ -155,6 +176,7 @@ fn stat_walk(top: &Path) -> Option<Stats> {
     let dev = top_stat.dev;
     let mut stats = Stats {
         dev,
+        other_devs: BTreeMap::new(),
         files: BTreeMap::new(),
         dirs: BTreeMap::new(),
     };
@@ -198,6 +220,7 @@ fn stat_walk(top: &Path) -> Option<Stats> {
                 }
                 let mut part = Stats {
                     dev,
+                    other_devs: BTreeMap::new(),
                     files: BTreeMap::new(),
                     dirs: BTreeMap::new(),
                 };
@@ -206,7 +229,7 @@ fn stat_walk(top: &Path) -> Option<Stats> {
                     let Some(name) = subdirs.get(i) else {
                         return Some(part);
                     };
-                    if walk_into(&top.join(name), name, dev, None, &mut part).is_none() {
+                    if walk_into(&top.join(name), name, true, None, &mut part).is_none() {
                         // Stop the others early; the result is `None` anyway.
                         next.store(usize::MAX / 2, Ordering::Relaxed);
                         return None;
@@ -830,15 +853,7 @@ pub(crate) fn entry_line(kind: &str, rel: &str, t: &Tuple) -> String {
 /// Parse one [`entry_line`].
 pub(crate) fn parse_entry<'a>(cur: &mut Cursor<'a>) -> Option<(&'a str, String, Tuple)> {
     let kind = cur.word()?;
-    let len: usize = cur.until(b':')?.parse().ok()?;
-    let end = cur.at.checked_add(len)?;
-    let rel = std::str::from_utf8(cur.bytes.get(cur.at..end)?)
-        .ok()?
-        .to_string();
-    if cur.bytes.get(end) != Some(&b' ') {
-        return None;
-    }
-    cur.at = end + 1;
+    let rel = cur.path()?;
     let tuple = (
         cur.word()?.parse().ok()?,
         cur.word()?.parse().ok()?,
@@ -882,6 +897,20 @@ impl<'a> Cursor<'a> {
         self.until(b' ')
     }
 
+    /// A path with its length in front, `<len>:<path>`, and a space.
+    pub(crate) fn path(&mut self) -> Option<String> {
+        let len: usize = self.until(b':')?.parse().ok()?;
+        let end = self.at.checked_add(len)?;
+        let path = std::str::from_utf8(self.bytes.get(self.at..end)?)
+            .ok()?
+            .to_string();
+        if self.bytes.get(end) != Some(&b' ') {
+            return None;
+        }
+        self.at = end + 1;
+        Some(path)
+    }
+
     /// The newline-terminated last field of a line.
     pub(crate) fn last(&mut self) -> Option<&'a str> {
         self.until(b'\n')
@@ -899,6 +928,16 @@ pub(crate) mod tests {
         None,
         Panic,
         Spawn,
+    }
+
+    /// Test hook: below these directories, every directory reports another
+    /// device than the files, as on an overlay with layers on two devices.
+    pub(crate) static TWO_DEVICES: std::sync::Mutex<Vec<PathBuf>> =
+        std::sync::Mutex::new(Vec::new());
+
+    pub(super) fn is_on_two_devices(path: &Path) -> bool {
+        let roots = TWO_DEVICES.lock().unwrap();
+        roots.iter().any(|root| path.starts_with(root))
     }
 
     thread_local! {
@@ -959,13 +998,13 @@ pub(crate) mod tests {
         if top_stat.is_symlink || !top_stat.is_dir {
             return None;
         }
-        let dev = top_stat.dev;
         let mut stats = Stats {
-            dev,
+            dev: top_stat.dev,
+            other_devs: BTreeMap::new(),
             files: BTreeMap::new(),
             dirs: BTreeMap::new(),
         };
-        walk_into(top, "", dev, Some(MARKER), &mut stats)?;
+        walk_into(top, "", true, Some(MARKER), &mut stats)?;
         Some(stats)
     }
 

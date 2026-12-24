@@ -23,7 +23,10 @@ use crate::{
     vendor_stat::{self, Clock, Cursor, MARGIN_NS, Tuple, entry_line, parse_entry, trusted},
 };
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
+/// The margin of a crate with entries on another device than the clock, whose
+/// times can be as coarse as 2 s.
+const OTHER_DEVICE_MARGIN_NS: i128 = 3 * MARGIN_NS;
 const MAX_SETTLE_ATTEMPTS: usize = 4;
 const SETTLE_SLACK_NS: i128 = 15_000_000;
 
@@ -31,6 +34,8 @@ const SETTLE_SLACK_NS: i128 = 15_000_000;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CrateStats {
     dev: u64,
+    /// The device of every entry that is not on `dev`.
+    other_devs: Vec<(String, u64)>,
     files: Vec<(String, Tuple)>,
     dirs: Vec<(String, Tuple)>,
 }
@@ -51,16 +56,31 @@ impl CrateStats {
     /// True when a later edit gives every changed file or directory another
     /// change time. Only the change time counts: nobody can set it back.
     pub(crate) fn settled(&self, clock: &Clock) -> bool {
-        self.dev == clock.dev
-            && self
-                .tuples()
-                .all(|tuple| tuple.2 < clock.mtime_ns - MARGIN_NS)
+        self.settles_at(clock).is_none_or(|at| at < clock.mtime_ns)
+    }
+
+    /// The time that `clock` has to pass for [`CrateStats::settled`].
+    fn settles_at(&self, clock: &Clock) -> Option<i128> {
+        let newest = self.tuples().map(|tuple| tuple.2).max()?;
+        Some(newest.saturating_add(self.margin(clock)))
+    }
+
+    /// The home is on a local filesystem, so the kernel that stamps the clock
+    /// stamps every device of an overlay, too.
+    fn margin(&self, clock: &Clock) -> i128 {
+        if self.dev == clock.dev && self.other_devs.is_empty() {
+            MARGIN_NS
+        } else {
+            OTHER_DEVICE_MARGIN_NS
+        }
     }
 
     /// True when every time is outside the window of `clock`, so a stat record
     /// may replace the next full check.
     pub(crate) fn trusted(&self, clock: &Clock) -> bool {
-        self.dev == clock.dev && self.tuples().all(|tuple| trusted(tuple, clock.mtime_ns))
+        let before = clock.mtime_ns - self.margin(clock);
+        self.tuples()
+            .all(|tuple| tuple.1 < before && tuple.2 < before)
     }
 }
 
@@ -92,11 +112,12 @@ impl Record {
 pub(crate) type Records = BTreeMap<String, Record>;
 
 /// Walk one crate directory. `None` when it is missing, or holds anything but
-/// regular files and directories of one device.
+/// regular files and directories.
 pub(crate) fn walk(top: &Path) -> Option<CrateStats> {
     let stats = vendor_stat::walk_all(top)?;
     Some(CrateStats {
         dev: stats.dev,
+        other_devs: stats.other_devs.into_iter().collect(),
         files: stats.files.into_iter().collect(),
         dirs: stats.dirs.into_iter().collect(),
     })
@@ -107,23 +128,22 @@ pub(crate) fn file_count(top: &Path) -> usize {
 }
 
 /// Wait until the change time of every file of `crates` is outside the clock
-/// window,
-/// once for all of them, and return the clock. Bounded: a file from the future, a clock that
-/// stands still, or another device only leaves tuples untrusted.
+/// window, once for all of them, and return the clock. Bounded: a file from
+/// the future or a clock that stands still only leaves tuples untrusted.
 pub(crate) fn settle(home: &Home, crates: &[&CrateDir]) -> Option<Clock> {
-    let newest = crate_dir::pooled(crates, |krate| {
-        walk(krate.top()).and_then(|stats| stats.tuples().map(|tuple| tuple.2).max())
+    let mut clock = vendor_stat::touch_clock(home)?;
+    let settles_at = crate_dir::pooled(crates, |krate| {
+        walk(krate.top()).and_then(|stats| stats.settles_at(&clock))
     })?
     .into_iter()
     .flatten()
     .max();
-    let mut clock = vendor_stat::touch_clock(home)?;
-    let Some(newest) = newest else {
+    let Some(settles_at) = settles_at else {
         return Some(clock);
     };
     for _ in 0..MAX_SETTLE_ATTEMPTS {
-        let remaining = newest.saturating_add(MARGIN_NS) - clock.mtime_ns;
-        if !(0..=2 * MARGIN_NS).contains(&remaining) {
+        let remaining = settles_at - clock.mtime_ns;
+        if !(0..=OTHER_DEVICE_MARGIN_NS + MARGIN_NS).contains(&remaining) {
             break;
         }
         std::thread::sleep(std::time::Duration::from_nanos(
@@ -187,7 +207,8 @@ pub(crate) fn store(home: &Home, vendor_id: &str, records: &Records) {
 
 /// ```text
 /// xqua-crate-stat <v> <vendor_id> <crate_count>
-/// c <crate_id> <dev> <hashed_at_ns> <file_count> <dir_count>
+/// c <crate_id> <dev> <hashed_at_ns> <other_dev_count> <file_count> <dir_count>
+/// o <len>:<path> <dev>
 /// f <len>:<path> <size> <mtime> <ctime> <ino> <mode>
 /// d <len>:<path> <size> <mtime> <ctime> <ino> <mode>
 /// ```
@@ -196,12 +217,16 @@ fn encode(vendor_id: &str, records: &Records) -> Vec<u8> {
     for (id, record) in records {
         let stats = &record.stats;
         out.push_str(&format!(
-            "c {id} {} {} {} {}\n",
+            "c {id} {} {} {} {} {}\n",
             stats.dev,
             record.hashed_at_ns,
+            stats.other_devs.len(),
             stats.files.len(),
             stats.dirs.len()
         ));
+        for (rel, dev) in &stats.other_devs {
+            out.push_str(&format!("o {}:{rel} {dev}\n", rel.len()));
+        }
         for (kind, list) in [("f", &stats.files), ("d", &stats.dirs)] {
             for (rel, tuple) in list {
                 out.push_str(&entry_line(kind, rel, tuple));
@@ -228,8 +253,16 @@ fn decode(bytes: &[u8], vendor_id: &str) -> Option<Records> {
         let id = cur.word()?.to_string();
         let dev = cur.word()?.parse().ok()?;
         let hashed_at_ns = cur.word()?.parse().ok()?;
+        let others: usize = cur.word()?.parse().ok()?;
         let files: usize = cur.word()?.parse().ok()?;
         let dirs: usize = cur.last()?.parse().ok()?;
+        let other_devs = (0..others)
+            .map(|_| {
+                let known = cur.word()? == "o";
+                let entry = (cur.path()?, cur.last()?.parse().ok()?);
+                known.then_some(entry)
+            })
+            .collect::<Option<Vec<_>>>()?;
         let mut list = |kind: &str, count: usize| -> Option<Vec<(String, Tuple)>> {
             (0..count)
                 .map(|_| {
@@ -240,6 +273,7 @@ fn decode(bytes: &[u8], vendor_id: &str) -> Option<Records> {
         };
         let stats = CrateStats {
             dev,
+            other_devs,
             files: list("f", files)?,
             dirs: list("d", dirs)?,
         };
@@ -258,11 +292,40 @@ fn decode(bytes: &[u8], vendor_id: &str) -> Option<Records> {
 mod tests {
     use super::*;
 
+    /// Times on another device than the clock can be coarser, so they need
+    /// more distance.
+    #[test]
+    fn test_crate_settles_later_on_other_device() {
+        let tuple: Tuple = (3, 0, 0, 12, 0o644);
+        let mut stats = CrateStats {
+            dev: 7,
+            other_devs: Vec::new(),
+            files: vec![("a-1.0.0/f".into(), tuple)],
+            dirs: Vec::new(),
+        };
+        let at = |dev: u64, margins: i128| Clock {
+            dev,
+            mtime_ns: margins * MARGIN_NS + 1,
+        };
+        let verdict = |stats: &CrateStats, clock: Clock| {
+            assert_eq!(stats.settled(&clock), stats.trusted(&clock));
+            stats.settled(&clock)
+        };
+        assert!(!verdict(&stats, at(7, 0)));
+        assert!(verdict(&stats, at(7, 1)));
+        assert!(!verdict(&stats, at(8, 2)), "all on another device");
+        assert!(verdict(&stats, at(8, 3)));
+        stats.other_devs.push(("a-1.0.0/f".into(), 8));
+        assert!(!verdict(&stats, at(7, 2)), "one file on another device");
+        assert!(verdict(&stats, at(7, 3)));
+    }
+
     #[test]
     fn test_crate_stat_encoding() {
         let tuple: Tuple = (3, 10, 11, 12, 0o644);
         let stats = CrateStats {
             dev: 7,
+            other_devs: vec![("a-1.0.0".into(), 8)],
             files: vec![("a-1.0.0/f g.rs".into(), tuple)],
             dirs: vec![("a-1.0.0".into(), tuple)],
         };

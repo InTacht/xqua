@@ -267,6 +267,35 @@ fn test_crate_edit_after_verification_is_seen() {
     }
 }
 
+/// On an overlay whose layers are on different filesystems, directories have
+/// another device than files. That is no damage, and nothing is lost by it:
+/// edits are seen, and a warm run takes the stat records.
+#[test]
+fn test_crate_on_two_devices() {
+    let dir = scratch("crate-devices");
+    let home = home_at(&dir.join("home"), NO_GRACE);
+    let trees = trees(&Cas::new(&home, &real_host()));
+    let all = dirs(&home, &trees);
+    crate::vendor_stat::tests::TWO_DEVICES
+        .lock()
+        .unwrap()
+        .push(crates_root(&home));
+    for (purpose, verify) in [
+        (Purpose::Gate, VendorVerify::Full),
+        (Purpose::Dev, VendorVerify::Full),
+        (Purpose::Dev, VendorVerify::Stat),
+    ] {
+        let (hold, _) = hold(&home, SET_A, &trees, purpose);
+        assert_eq!(hold.verify(), verify, "{purpose:?}");
+        assert!(all.iter().all(|krate| hold.unchanged(&krate.id)));
+    }
+    let (hold, _) = hold(&home, SET_A, &trees, Purpose::Dev);
+    let file = all[0].pkg_dir.join("Cargo.toml");
+    let bytes = std::fs::read(&file).expect("read");
+    std::fs::write(&file, bytes).expect("rewrite");
+    assert!(!hold.unchanged(&all[0].id));
+}
+
 /// A new lock set takes the stat records of the set used last, so only its new
 /// crates are read again.
 #[test]
@@ -443,4 +472,65 @@ fn test_crate_gc_budget() {
     assert_eq!(evicted.count(), 2, "{notes:?}");
     assert!(all.iter().all(|krate| !krate.top().exists()));
     assert_eq!(crate_gc::measure(&host, &tight), 0);
+}
+
+/// Crates that no lock set has go first. When that is enough, no set is
+/// evicted.
+#[test]
+fn test_crate_gc_sweeps_before_it_evicts() {
+    let dir = scratch("crate-sweep-first");
+    let config =
+        |budget: u64| format!("[gc]\ngrace_secs = 0\n[build]\nvendor_budget_bytes = {budget}\n");
+    let roomy = home_at(&dir.join("home"), &config(1 << 30));
+    let host = real_host();
+    let cas = Cas::new(&roomy, &host);
+    let trees = trees(&cas);
+    let all = dirs(&roomy, &trees);
+    drop(hold(&roomy, SET_A, &trees[..1], Purpose::Gate));
+    let kept = crate_gc::measure(&host, &roomy);
+    drop(hold(&roomy, SET_B, &trees[1..], Purpose::Gate));
+    // Set B lost its root, as when an eviction stopped half way.
+    let guard = cas.lock_roots().expect("roots");
+    guard
+        .release(&vendor::root_id(SET_B).expect("root"))
+        .expect("release");
+    drop(guard);
+    let tight = home_at(&dir.join("home"), &config(kept));
+    let notes = gc::collect(&host, &tight, &cas, None, None, true).expect("gc");
+    assert!(
+        notes.iter().all(|note| note.kind != "build.evicted"),
+        "{notes:?}"
+    );
+    let present: Vec<bool> = all.iter().map(|krate| krate.top().exists()).collect();
+    assert_eq!(present, [true, false]);
+}
+
+/// An eviction that stops between the root and the crates leaves no recorded
+/// size, so the next run looks for crates that no set has.
+#[test]
+fn test_crate_gc_stopped_eviction_is_measured_again() {
+    let dir = scratch("crate-stopped");
+    let config =
+        |budget: u64| format!("[gc]\ngrace_secs = 0\n[build]\nvendor_budget_bytes = {budget}\n");
+    let roomy = home_at(&dir.join("home"), &config(1 << 30));
+    let host = real_host();
+    let cas = Cas::new(&roomy, &host);
+    let trees = trees(&cas);
+    drop(hold(&roomy, SET_A, &trees, Purpose::Gate));
+    gc::collect(&host, &roomy, &cas, None, None, true).expect("gc");
+    let measured = roomy.path("build/vendor/crates.measured");
+    assert!(measured.exists());
+    // A directory cannot be removed like a root.
+    let root = roomy
+        .path("state/roots")
+        .join(vendor::root_id(SET_A).expect("root").as_str());
+    let root = [root.clone(), root.with_extension("json")]
+        .into_iter()
+        .find(|path| path.is_file())
+        .expect("root file");
+    std::fs::remove_file(&root).expect("remove");
+    std::fs::create_dir(&root).expect("dir");
+    let tight = home_at(&dir.join("home"), &config(0));
+    gc::collect(&host, &tight, &cas, None, None, true).expect_err("stopped");
+    assert!(!measured.exists());
 }
