@@ -2267,6 +2267,432 @@ read_patch = "off"
         assert_eq!(String::from_utf8_lossy(&out_b3.stdout).trim(), "pm-v2");
     }
 
+    /// A package whose proc macro runs `$CARGO locate-project --workspace`. It
+    /// has no `[workspace]`, so cargo looks for one in every directory above.
+    /// Without `HOME`, cargo 1.97.1 does not look for the user's git config,
+    /// which is no fact of the kind recorded here.
+    struct ParentFixture {
+        /// Parent of the package.
+        up: PathBuf,
+        home: PathBuf,
+        ws: PathBuf,
+    }
+
+    impl ParentFixture {
+        fn new(tag: &str, macro_extra: &str) -> Self {
+            let up = unique(tag).join("up");
+            let home = up.join("home");
+            write_home_config(&home, "");
+            let ws = up.join("ws");
+            write_file(
+                &ws.join("Cargo.toml"),
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+                 [dependencies]\nmacros = { path = \"macros\" }\n",
+            );
+            write_file(
+                &ws.join("src/main.rs"),
+                "fn main() { println!(\"{}\", macros::probe!()); }\n",
+            );
+            write_file(
+                &ws.join("macros/Cargo.toml"),
+                "[package]\nname = \"macros\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+                 [lib]\nproc-macro = true\n",
+            );
+            write_file(
+                &ws.join("macros/src/lib.rs"),
+                &format!(
+                    "extern crate proc_macro;\n\
+                     use proc_macro::TokenStream;\n\
+                     #[proc_macro]\n\
+                     pub fn probe(_: TokenStream) -> TokenStream {{\n    \
+                         let cargo = std::env::var(\"CARGO\").unwrap();\n    \
+                         let _ = std::process::Command::new(cargo)\n        \
+                             .args([\"locate-project\", \"--workspace\"])\n        \
+                             .env_remove(\"HOME\").env_remove(\"CARGO_HOME\")\n        \
+                             .env_remove(\"XDG_CONFIG_HOME\").output();\n    \
+                         {macro_extra}\n    \
+                         \"1u8\".parse().unwrap()\n\
+                     }}\n"
+                ),
+            );
+            write_file(
+                &ws.join("Cargo.lock"),
+                "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\n \"macros\",\n]\n\n[[package]]\nname = \"macros\"\nversion = \"0.1.0\"\n",
+            );
+            adopt_toolchain(&home, &ws);
+            settle();
+            Self { up, home, ws }
+        }
+
+        fn build(&self) -> Value {
+            let out = xqua(&self.home, &self.ws, &["build", "--json"]);
+            ok(&out, "xqua build");
+            json_stdout(&out)["data"].clone()
+        }
+
+        fn executed(&self) -> u64 {
+            self.build()["executed"].as_u64().expect("executed")
+        }
+
+        /// The read patches in the slots of this checkout.
+        fn slot_patches(&self) -> Vec<Value> {
+            let mut patches = Vec::new();
+            let mut stack = vec![self.home.join("build/engine")];
+            while let Some(dir) = stack.pop() {
+                for entry in fs::read_dir(&dir).expect("read engine dir") {
+                    let path = entry.expect("entry").path();
+                    if path.is_dir() {
+                        stack.push(path);
+                    } else if dir.ends_with("units")
+                        && let Ok(slot) =
+                            serde_json::from_slice::<Value>(&fs::read(&path).expect("slot"))
+                        && slot["read_patch"].is_object()
+                    {
+                        patches.push(slot["read_patch"].clone());
+                    }
+                }
+            }
+            patches
+        }
+    }
+
+    /// Cargo's lookups above the root are facts of the unit, so an unchanged
+    /// build runs nothing.
+    #[test]
+    fn test_engine_parent_lookups_noop() {
+        require_live_seccomp();
+        let fx = ParentFixture::new("rp-parents", "");
+        let first = fx.build();
+        assert!(first["executed"].as_u64().unwrap() > 0, "{first}");
+        let units = first["receipt"]["units"].as_array().expect("units");
+        let app = unit_named(units, "app ");
+        assert_eq!(app["shared"], "withheld:outside_pkg", "{app}");
+        let withheld = app["shared_withheld_path"].as_str().expect("path");
+        assert!(Path::new(withheld).is_absolute(), "{app}");
+        settle();
+        let second = fx.build();
+        assert_eq!(second["executed"], 0, "{second}");
+        let warm = fx.build();
+        assert_eq!(warm["executed"], 0, "{warm}");
+        assert!(warm["io"]["fsyncs"].as_u64().unwrap() <= 2, "{warm}");
+        assert_eq!(warm["io"]["dirs_read"], 1, "{warm}");
+
+        let patches = fx.slot_patches();
+        let patch = patches
+            .iter()
+            .find(|patch| patch["v"] == 3)
+            .unwrap_or_else(|| panic!("no version 3 patch in {patches:?}"));
+        for name in ["Cargo.toml", ".cargo/config.toml"] {
+            let absent = json!({ "kind": "absent", "path": fx.up.join(name) });
+            assert!(
+                patch["entries"].as_array().unwrap().contains(&absent),
+                "{absent} missing in {patch}"
+            );
+        }
+    }
+
+    /// A change of a file above the root runs the unit once.
+    #[test]
+    fn test_engine_parent_file_changes_run_once() {
+        require_live_seccomp();
+        let fx = ParentFixture::new("rp-parents-edit", "");
+        fx.executed();
+        settle();
+        assert_eq!(fx.executed(), 0);
+
+        let manifest = fx.up.join("Cargo.toml");
+        let package = "[package]\nname = \"up\"\nversion = \"0.1.0\"\n";
+        let steps: [(&str, &dyn Fn()); 3] = [
+            ("create", &|| write_file(&manifest, package)),
+            ("edit", &|| {
+                write_file(&manifest, &format!("{package}publish = false\n"))
+            }),
+            ("delete", &|| fs::remove_file(&manifest).expect("delete")),
+        ];
+        for (step, change) in steps {
+            change();
+            settle();
+            assert!(fx.executed() > 0, "{step}: must run");
+            assert_eq!(fx.executed(), 0, "{step}: must settle");
+        }
+
+        // The engine key covers this file too, so more than one unit may run.
+        write_file(&fx.up.join(".cargo/config.toml"), "[term]\nquiet = true\n");
+        settle();
+        assert!(fx.executed() > 0, "config: must run");
+        assert_eq!(fx.executed(), 0, "config: must settle");
+    }
+
+    /// A macro that only passes through a linked `.cargo` above the root records
+    /// no fact there, so the link does not make its unit stale.
+    #[test]
+    fn test_engine_link_above_the_root_noop() {
+        require_live_seccomp();
+        let fx = ParentFixture::new("rp-parents-link", "");
+        write_file(
+            &fx.ws.join("macros/src/lib.rs"),
+            "extern crate proc_macro;\n\
+             use proc_macro::TokenStream;\n\
+             #[proc_macro]\n\
+             pub fn probe(_: TokenStream) -> TokenStream {\n    \
+                 let up = std::env::current_dir().unwrap().parent().unwrap().to_path_buf();\n    \
+                 std::fs::read(up.join(\".cargo/tool\")).unwrap();\n    \
+                 \"1u8\".parse().unwrap()\n\
+             }\n",
+        );
+        let tool = fx.ws.join("dots/tool");
+        write_file(&tool, "one");
+        std::os::unix::fs::symlink(fx.ws.join("dots"), fx.up.join(".cargo")).expect("symlink");
+        settle();
+        assert!(fx.executed() > 0);
+        settle();
+        assert_eq!(fx.executed(), 0);
+        assert!(fx.slot_patches().iter().all(|patch| patch["v"] == 1));
+
+        write_file(&tool, "two");
+        settle();
+        assert!(fx.executed() > 0, "the file behind the link is an input");
+        assert_eq!(fx.executed(), 0);
+    }
+
+    /// What a unit learned above the root holds for the sandbox it ran in, so
+    /// a switch runs that unit once.
+    #[test]
+    fn test_engine_sandbox_switch_runs_once() {
+        require_live_seccomp();
+        let fx = ParentFixture::new("rp-parents-sandbox", "");
+        fx.executed();
+        settle();
+        assert_eq!(fx.executed(), 0);
+        write_home_config(&fx.home, "\n[build]\nsandbox = \"off\"\n");
+        let switched = fx.build();
+        assert_eq!(switched["receipt"]["sandbox"], "off", "{switched}");
+        assert_eq!(switched["executed"], 1, "{switched}");
+        let again = fx.build();
+        assert_eq!(again["executed"], 0, "{again}");
+    }
+
+    /// The label of a sandbox does not say what it opened. A path dependency on
+    /// the directory above opens the paths that the unit of `app` looked up, so
+    /// that unit runs once, although its own key and its facts are the same.
+    #[test]
+    fn test_engine_sandbox_roots_change_runs_once() {
+        require_live_seccomp();
+        let up = unique("rp-parents-roots").join("up");
+        let home = up.join("home");
+        write_home_config(&home, "");
+        let ws = up.join("ws");
+        let package = |name: &str| format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n");
+        write_file(&up.join("Cargo.toml"), &package("up"));
+        write_file(&up.join("src/lib.rs"), "");
+        write_file(
+            &ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"app\", \"macros\", \"other\"]\nresolver = \"2\"\n",
+        );
+        let app = format!(
+            "{}[dependencies]\nmacros = {{ path = \"../macros\" }}\n",
+            package("app")
+        );
+        write_file(&ws.join("app/Cargo.toml"), &app);
+        write_file(&ws.join("app/src/lib.rs"), "macros::probe!();\n");
+        let macros = format!("{}[lib]\nproc-macro = true\n", package("macros"));
+        write_file(&ws.join("macros/Cargo.toml"), &macros);
+        write_file(
+            &ws.join("macros/src/lib.rs"),
+            &format!(
+                "extern crate proc_macro;\n\
+                 #[proc_macro]\n\
+                 pub fn probe(_: proc_macro::TokenStream) -> proc_macro::TokenStream {{\n    \
+                     let _ = std::path::Path::new({:?}).exists();\n    \
+                     proc_macro::TokenStream::new()\n\
+                 }}\n",
+                up.join("Cargo.toml")
+            ),
+        );
+        write_file(&ws.join("other/Cargo.toml"), &package("other"));
+        write_file(&ws.join("other/src/lib.rs"), "");
+        let lock = |other: &str| {
+            format!(
+                "version = 4\n\n\
+                 [[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\n \"macros\",\n]\n\n\
+                 [[package]]\nname = \"macros\"\nversion = \"0.1.0\"\n\n\
+                 [[package]]\nname = \"other\"\nversion = \"0.1.0\"\n{other}"
+            )
+        };
+        write_file(&ws.join("Cargo.lock"), &lock(""));
+        adopt_toolchain(&home, &ws);
+        settle();
+        let build = || {
+            let out = xqua(
+                &home,
+                &ws,
+                &["build", "--workspace", "--why-rerun", "--json"],
+            );
+            ok(&out, "xqua build");
+            json_stdout(&out)["data"].clone()
+        };
+        build();
+        settle();
+        let before = build();
+        assert_eq!(before["executed"], 0, "{before}");
+
+        write_file(
+            &ws.join("other/Cargo.toml"),
+            &format!(
+                "{}[dependencies]\nup = {{ path = \"../..\" }}\n",
+                package("other")
+            ),
+        );
+        let up_lock = "dependencies = [\n \"up\",\n]\n\n\
+                       [[package]]\nname = \"up\"\nversion = \"0.1.0\"\n";
+        write_file(&ws.join("Cargo.lock"), &lock(up_lock));
+        settle();
+        let opened = build();
+        assert_eq!(
+            opened["receipt"]["sandbox"], before["receipt"]["sandbox"],
+            "{opened}"
+        );
+        let units = opened["receipt"]["units"].as_array().expect("units");
+        let app = unit_named(units, "app ");
+        assert_eq!(
+            app["rerun_reason"],
+            json!({ "code": "read_patch_stale", "details": ["sandbox_changed"] }),
+            "{app}"
+        );
+        let again = build();
+        assert_eq!(again["executed"], 0, "{again}");
+    }
+
+    /// `--sandbox` keeps its results under keys of their own, and the facts of
+    /// each run name the sandbox they were learned in.
+    #[test]
+    fn test_engine_parent_facts_follow_the_sandbox_option() {
+        require_live_seccomp();
+        let fx = ParentFixture::new("rp-parents-option", "");
+        let plain = fx.build();
+        settle();
+        assert_eq!(fx.executed(), 0);
+        let off = || {
+            let out = xqua(&fx.home, &fx.ws, &["build", "--sandbox", "off", "--json"]);
+            ok(&out, "xqua build --sandbox off");
+            json_stdout(&out)["data"].clone()
+        };
+        let labels = || -> Vec<Value> {
+            let bound = fx.slot_patches().into_iter().filter(|p| p["v"] == 3);
+            bound.map(|patch| patch["sandbox"].clone()).collect()
+        };
+        assert_eq!(labels(), [plain["receipt"]["sandbox"].clone()]);
+        let first = off();
+        assert_eq!(first["executed"], plain["executed"], "{first}");
+        assert!(labels().contains(&json!("off")), "{:?}", labels());
+        settle();
+        let again = off();
+        assert_eq!(again["executed"], 0, "{again}");
+    }
+
+    /// Any other read outside the root keeps the unit stale.
+    #[test]
+    fn test_engine_other_outside_read_stays_stale() {
+        require_live_seccomp();
+        let fx = ParentFixture::new(
+            "rp-parents-other",
+            "let up = std::env::current_dir().unwrap().parent().unwrap().to_path_buf(); \
+             let _ = std::fs::read(up.join(\"other.txt\"));",
+        );
+        fx.executed();
+        settle();
+        for _ in 0..2 {
+            let again = fx.build();
+            let units = again["receipt"]["units"].as_array().expect("units");
+            let app = unit_named(units, "app ");
+            assert_eq!(app["shared"], "withheld:outside_root", "{app}");
+            assert_eq!(
+                app["read_patch_outside_root_samples"],
+                json!([fx.up.join("other.txt")]),
+                "{app}"
+            );
+        }
+    }
+
+    /// Nobody publishes facts about one machine, so an entry that holds some is
+    /// refused, also by a run that checks no read patch. The absence of a
+    /// directory that compilers look for everywhere is no such fact.
+    #[test]
+    fn test_shared_entry_with_external_reads_is_refused() {
+        require_live_seccomp();
+        let (home, ws) = restore_fixture("rp-forged-entry");
+        build_units(&home, &ws, "auto");
+        let mut stack = vec![home.join("build/shared/u")];
+        let mut found = None;
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(&dir).expect("read store") {
+                let path = entry.expect("entry").path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.ends_with("entry.json") {
+                    let entry: Value =
+                        serde_json::from_slice(&fs::read(&path).expect("read")).expect("json");
+                    if entry["unit"].as_str().unwrap_or("").starts_with("corelib ") {
+                        found = Some((path, entry));
+                    }
+                }
+            }
+        }
+        let (path, entry) = found.expect("corelib entry");
+        let clean_checkout = || {
+            remove_store(&ws.join("target"));
+            remove_store(&home.join("build/engine"));
+        };
+        clean_checkout();
+        let units = build_units(&home, &ws, "off");
+        assert_eq!(unit_named(&units, "corelib ")["shared"], "hit");
+
+        let forge = |v: u32, fact: Option<Value>| {
+            let mut forged = entry.clone();
+            forged["read_patch"]["v"] = json!(v);
+            let entries = forged["read_patch"]["entries"].as_array_mut().unwrap();
+            entries.splice(0..0, fact);
+            let status = Command::new("chmod")
+                .args(["-R", "u+w"])
+                .arg(path.parent().unwrap())
+                .status()
+                .expect("chmod");
+            assert!(status.success());
+            fs::write(&path, serde_json::to_vec(&forged).unwrap()).expect("forge");
+        };
+        let fact = json!({ "kind": "absent", "path": ws.with_file_name("Cargo.toml") });
+        let host = json!({ "kind": "absent", "path": "/opt/rh" });
+        let host_file = json!({ "kind": "file", "path": "/opt/rh", "blob": "11".repeat(32) });
+        for mode in ["off", "auto"] {
+            if !Path::new("/opt/rh").exists() {
+                forge(2, Some(host.clone()));
+                clean_checkout();
+                let units = build_units(&home, &ws, mode);
+                let accepted = unit_named(&units, "corelib ");
+                assert_eq!(accepted["shared"], "hit", "{mode}: {accepted}");
+            }
+            for (v, fact) in [
+                (1, Some(fact.clone())),
+                (2, Some(fact.clone())),
+                (3, Some(fact.clone())),
+                (3, None),
+                (1, Some(host.clone())),
+                (3, Some(host.clone())),
+                (2, Some(host_file.clone())),
+            ] {
+                forge(v, fact);
+                clean_checkout();
+                let units = build_units(&home, &ws, mode);
+                let refused = unit_named(&units, "corelib ");
+                assert_ne!(refused["shared"], "hit", "{mode} {v}: {refused}");
+                assert_eq!(
+                    refused["shared_reject"]["reason"], "trace_unusable",
+                    "{mode} {v}: {refused}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn test_engine_shared_store_withholding_and_lookup_other_key() {
         require_live_seccomp();

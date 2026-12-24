@@ -1089,6 +1089,8 @@ struct PushStats {
     test_records_pushed: u64,
     shared_pushed: usize,
     skipped_existing: usize,
+    /// Records whose read patch is not in the local CAS.
+    skipped_missing: usize,
     bytes_up: u64,
 }
 
@@ -1167,7 +1169,9 @@ fn run_push(
     }
 
     if all {
-        for rec in list_exited_zero_records(home, host, &cas)? {
+        let (records, skipped) = list_exited_zero_records(home, host, &cas)?;
+        stats.skipped_missing += skipped;
+        for rec in records {
             push_cas_record(
                 &cas,
                 client.as_ref(),
@@ -1199,6 +1203,7 @@ fn run_push(
         "test_records_pushed": stats.test_records_pushed,
         "shared_pushed": stats.shared_pushed,
         "skipped_existing": stats.skipped_existing,
+        "skipped_missing": stats.skipped_missing,
         "bytes_up": stats.bytes_up,
     });
     if let Some(kid) = effective_sign_key
@@ -1213,7 +1218,7 @@ fn run_push(
         stats.trees_pushed,
         stats.records_pushed,
         stats.shared_pushed,
-        stats.skipped_existing,
+        stats.skipped_existing + stats.skipped_missing,
         stats.bytes_up
     );
     Ok(Output::new(data, human))
@@ -1265,6 +1270,20 @@ fn push_cas_record(
 fn has_external_reads(cas: &Cas<'_>, record: &TestResultRecord) -> Result<bool> {
     let blob = cas.get_blob(&BlobKey::parse(record.read_patch_blob.clone())?)?;
     Ok(serde_json::from_slice::<ReadPatch>(&blob).is_ok_and(|patch| patch.has_external_reads()))
+}
+
+/// True when the record of a native engine unit holds only for one root on this
+/// machine. Records of tasks name absolute paths too, but stay portable.
+fn is_root_bound(cas: &Cas<'_>, record: &ResultRecord) -> Result<bool> {
+    if record.read_patch_blob.is_empty() {
+        return Ok(false);
+    }
+    let blob = cas.get_blob(&BlobKey::parse(record.read_patch_blob.clone())?)?;
+    Ok(is_root_bound_patch(&blob))
+}
+
+fn is_root_bound_patch(blob: &[u8]) -> bool {
+    serde_json::from_slice::<ReadPatch>(blob).is_ok_and(|patch| patch.is_root_bound())
 }
 
 fn push_test_result_record(
@@ -1365,6 +1384,12 @@ fn push_action_record(
                 "refusing to push non-zero/incomplete action record {}",
                 record.key
             ),
+        ));
+    }
+    if is_root_bound(cas, record)? {
+        return Err(Error::operational(
+            "remote.push_non_portable",
+            format!("refusing to push non-portable action record {}", record.key),
         ));
     }
     let mut blob_keys = BTreeSet::new();
@@ -1543,12 +1568,18 @@ fn push_shared_item(
     Ok(())
 }
 
-fn list_exited_zero_records(home: &Home, host: &Host<'_>, cas: &Cas<'_>) -> Result<Vec<CasRecord>> {
+/// The records that `push --all` sends, and how many it leaves out because
+/// nothing can tell what they read.
+fn list_exited_zero_records(
+    home: &Home,
+    host: &Host<'_>,
+    cas: &Cas<'_>,
+) -> Result<(Vec<CasRecord>, usize)> {
     let index_root = home.path("cas/packs/index");
     let mut keys = Vec::new();
     let buckets = match host.fs.read_dir(&index_root) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), 0)),
         Err(e) => return Err(Error::from_io("cas.list", e)),
     };
     for bucket in buckets {
@@ -1567,25 +1598,33 @@ fn list_exited_zero_records(home: &Home, host: &Host<'_>, cas: &Cas<'_>) -> Resu
     }
     keys.sort();
     let mut records = Vec::new();
+    let mut skipped = 0;
     for key in keys {
         let Ok(bytes) = cas.get_record(&key) else {
             continue;
         };
-        match decode_cas_record(&key, &bytes, "result.corrupt") {
-            Ok(CasRecord::Action(record))
+        let Ok(record) = decode_cas_record(&key, &bytes, "result.corrupt") else {
+            continue;
+        };
+        let stays_local = match &record {
+            CasRecord::Action(record)
                 if matches!(record.outcome, ProcessOutcome::Exited { exit: 0 }) =>
             {
-                records.push(CasRecord::Action(record));
+                is_root_bound(cas, record)
             }
-            Ok(CasRecord::Test(record))
-                if record.replay_scope == "portable" && !has_external_reads(cas, &record)? =>
-            {
-                records.push(CasRecord::Test(record));
+            CasRecord::Test(record) if record.replay_scope == "portable" => {
+                has_external_reads(cas, record)
             }
-            _ => {}
+            _ => continue,
+        };
+        match stays_local {
+            Ok(true) => {}
+            Ok(false) => records.push(record),
+            Err(err) if err.code == "cas.missing" => skipped += 1,
+            Err(err) => return Err(err),
         }
     }
-    Ok(records)
+    Ok((records, skipped))
 }
 
 fn decode_record_frame_key_ok(key: &str) -> bool {
@@ -1679,11 +1718,20 @@ fn run_pull(
                             format!("invalid blob key: {}", e.message),
                         )
                     })?;
-                    if let Some(bytes) =
-                        fetch_and_verify_blob(&cas, client.as_ref(), &blob_key, &mut bytes_down)?
+                    let fetched =
+                        fetch_and_verify_blob(&cas, client.as_ref(), &blob_key, &mut bytes_down)?;
+                    if *blob_str == record.read_patch_blob
+                        && match &fetched {
+                            Some(bytes) => is_root_bound_patch(bytes),
+                            None => is_root_bound(&cas, &record)?,
+                        }
                     {
-                        blobs_to_commit.push(bytes);
+                        return Err(Error::operational(
+                            "remote.pull_non_portable",
+                            format!("refusing to pull non-portable action record {record_key}"),
+                        ));
                     }
+                    blobs_to_commit.extend(fetched);
                 }
                 if !record.output_tree.is_empty() {
                     let tree_key = TreeHash::parse(record.output_tree.clone()).map_err(|e| {

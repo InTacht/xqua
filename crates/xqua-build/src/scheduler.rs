@@ -40,9 +40,10 @@ use crate::{
     action::{ActionKey, ActionSpec, Budget, ProcessOutcome, RelPath, build_key},
     readpatch::{
         CaptureClock, DirDigestResult, NormalizeConfig, READ_PATCH_TRACKED_VERSION, ReadPatch,
-        ReadPatchVerification, ReplayPolicy, StagedSnapshot, collect_output_parent_stats,
-        hash_dir_listing, hash_regular_file_blob, is_immutable_system_tree,
-        materialize_read_patch_tracked, record_replay_policy, verify_read_patch,
+        ReadPatchVerification, ReplayPolicy, StagedSnapshot, UnitSandbox,
+        collect_output_parent_stats, hash_dir_listing, hash_regular_file_blob,
+        is_immutable_system_tree, materialize_read_patch_tracked,
+        materialize_read_patch_with_parents, record_replay_policy, verify_read_patch,
     },
     remote::{RemoteActionStore, RemoteObjKind, RemoteObjRef},
     result::{ResultRecord, load_result, store_result},
@@ -354,6 +355,8 @@ struct ExternalReads {
     /// The action has declared outputs in the caller's tree, which may hold
     /// files the action did not make.
     outputs: bool,
+    /// A native engine unit: what cargo looks up above the root is recorded.
+    parents: bool,
 }
 
 impl ExternalReads {
@@ -395,6 +398,7 @@ impl ExternalReads {
                 exempt,
                 tracked: Vec::new(),
                 outputs: false,
+                parents: true,
             };
         }
 
@@ -427,6 +431,7 @@ impl ExternalReads {
             exempt,
             tracked,
             outputs: !spec.outputs.is_empty(),
+            parents: false,
         }
     }
 
@@ -839,25 +844,40 @@ impl<'a> Scheduler<'a> {
                     .iter()
                     .map(|out| PathBuf::from(out.as_str()))
                     .collect();
-                let captured = materialize_read_patch_tracked(
-                    run.trace,
-                    read_patch,
-                    &NormalizeConfig {
-                        root: rp_root,
-                        scratch_dir: &canonical_scratch,
-                        home_root: home.root(),
-                        exclude_under_root: &exclude_under_root,
-                        record_output_reads: external.outputs,
-                        allowed_external_ro: &external.exempt,
-                        allowed_rw_dirs: &[],
-                        exempt_home_root: true,
-                        sense_impurities: false,
-                        pre_output_parent_stats: &pre_output_parent_stats,
-                        t0,
-                        staged_snapshots: staged_snapshots.as_ref(),
-                    },
-                    &external.tracked,
-                )?;
+                let config = NormalizeConfig {
+                    root: rp_root,
+                    scratch_dir: &canonical_scratch,
+                    home_root: home.root(),
+                    exclude_under_root: &exclude_under_root,
+                    record_output_reads: external.outputs,
+                    allowed_external_ro: &external.exempt,
+                    allowed_rw_dirs: &[],
+                    exempt_home_root: true,
+                    sense_impurities: false,
+                    pre_output_parent_stats: &pre_output_parent_stats,
+                    t0,
+                    staged_snapshots: staged_snapshots.as_ref(),
+                };
+                let captured = if external.parents {
+                    let label = run.sandbox.label();
+                    let unit_sandbox = UnitSandbox {
+                        label: &label,
+                        policy: sandbox.as_ref(),
+                    };
+                    materialize_read_patch_with_parents(
+                        run.trace,
+                        read_patch,
+                        &config,
+                        unit_sandbox,
+                    )?
+                } else {
+                    materialize_read_patch_tracked(
+                        run.trace,
+                        read_patch,
+                        &config,
+                        &external.tracked,
+                    )?
+                };
                 if read_patch == ReadPatchMode::Require
                     && captured.status != ReadPatchStatus::Verified
                 {
@@ -1236,8 +1256,8 @@ impl<'a> Scheduler<'a> {
                     format!("corrupt remote read_patch_blob {rp_key}: {e}"),
                 )
             })?;
-            if policy == ReplayPolicy::VerifyBlob {
-                if !external.recorded_by(&patch) {
+            if patch.is_root_bound() || policy == ReplayPolicy::VerifyBlob {
+                if patch.is_root_bound() || !external.recorded_by(&patch) {
                     self.refused_remote
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2224,6 +2244,7 @@ mod tests {
         exempt: Vec::new(),
         tracked: Vec::new(),
         outputs: false,
+        parents: false,
     };
     use crate::action::ToolId;
 
@@ -2636,6 +2657,9 @@ mod tests {
             outside_root: false,
             outside_root_samples: Vec::new(),
             output_reads: false,
+            root: None,
+            sandbox: None,
+            sandbox_roots: None,
             racy: false,
             unexpected_writes: false,
             unexpected_write_samples: Vec::new(),
@@ -2884,6 +2908,50 @@ mod tests {
         assert_eq!(remote.calls(), 0);
     }
 
+    /// Facts of another machine are refused in every mode, also when nothing
+    /// else would check them.
+    #[test]
+    fn test_remote_pull_refuses_a_root_bound_patch() {
+        let (dir_a, home_a, spec) = test_home_and_spec("sched-rem-v3-a", "echo ok");
+        let (_, home_b, _) = test_home_and_spec("sched-rem-v3-b", "echo ok");
+        let (_, home_c, _) = test_home_and_spec("sched-rem-v3-c", "echo ok");
+        let host = Host::real();
+        let remote = FakeRemote::new(true, true, true);
+        let sched = |home| Scheduler::new(home, &host, test_budget()).with_remote(remote.clone());
+        let mut record = sched(&home_a)
+            .execute(run_req(spec.clone(), &dir_a, false))
+            .expect("seed")
+            .record()
+            .clone();
+        let publish = |record: &mut ResultRecord, v: u32| {
+            let bytes = canonical_json(&serde_json::json!({
+                "v": v,
+                "backend": "seccomp-trace-v1",
+                "entries": [],
+                "root": std::fs::canonicalize(&dir_a).unwrap(),
+                "sandbox": "off",
+            }))
+            .unwrap();
+            let key = hex_encode(&hash_bytes(xqua_cas::hash::DOMAIN_BLOB, &bytes));
+            record.read_patch_status = "verified".to_string();
+            record.read_patch_blob = key.clone();
+            let mut st = remote.state.lock().unwrap();
+            st.blobs.insert(key, bytes);
+            st.records
+                .insert(record.key.clone(), canonical_json(record).unwrap());
+        };
+        for (v, home, executes) in [
+            (READ_PATCH_TRACKED_VERSION, &home_b, false),
+            (crate::READ_PATCH_PARENTS_VERSION, &home_c, true),
+        ] {
+            publish(&mut record, v);
+            let mut request = run_req(spec.clone(), &dir_a, false);
+            request.read_patch = ReadPatchMode::Off;
+            let outcome = sched(home).execute(request).expect("run");
+            assert_eq!(matches!(outcome, Outcome::Executed(_)), executes, "{v}");
+        }
+    }
+
     #[test]
     fn test_remote_push_replaces_a_refused_version_1_record() {
         let (dir_a, home_a, mut spec) = test_home_and_spec("sched-rem-v1-a", "echo ok");
@@ -2902,6 +2970,9 @@ mod tests {
             outside_root: false,
             outside_root_samples: Vec::new(),
             output_reads: false,
+            root: None,
+            sandbox: None,
+            sandbox_roots: None,
             racy,
             unexpected_writes: false,
             unexpected_write_samples: Vec::new(),

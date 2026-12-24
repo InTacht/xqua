@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+### Fixed
+
+- `xqua-engine` and `xqua-build`: as long as cargo does not look up your git config files (cargo 1.97.1 does when `HOME` is set, and then nothing changes), a unit on Linux whose macro runs `cargo locate-project` (for example through `proc-macro-crate`) no longer runs on every build together with everything that depends on it. The `Cargo.toml` and `.cargo` files that cargo looks for in the directories above the workspace, and the absence of two certificate directories, are now recorded inputs, so the unit runs again only when one of them changes. Such a unit stays in its checkout: it is not published to `build/shared`, and `xqua remote push` and `pull` leave out its action record. It still runs every time when a symlink is on the way. Older versions refuse the record of such a unit and run it on every build, as before.
+- `xqua-engine` and `xqua-build`: on Linux hosts where the compiler looks for `/opt/rh` or `/include` (seen with clang as `cc` on Ubuntu 24.04), build scripts, macros, and binaries that call it no longer run on every build. The absence of these two directories is now a recorded input, and units from a registry with it are still published to `build/shared`. When one of them exists, such units run on every build as before. 0.10.2 and 0.10.3 check and reuse such an entry; versions up to 0.10.1 refuse it and run the unit themselves.
+- `xqua-cli`: `xqua remote push --all` no longer stops at a record whose read patch is missing from the local store. It leaves the record out and counts it in `skipped_missing` and in `skipped=`; `--key` still fails with `cas.missing`.
+
+### Release Compatibility & Home Adoption
+
+- `HOME_VERSION` and the cache keys are unchanged from `v0.10.3`; a read patch with facts about the directories above the workspace has version `3`. An existing `~/.xqua` is adopted in place without migration, and nothing that was fresh is rebuilt.
+- **Once after the upgrade**: on Linux, units whose last record says that they read outside the root run once more, as they did on every build before. Those that looked up only the recorded paths are then fresh, together with the units that depend on them.
+- **Rollback**: run `xqua daemon stop && xqua upgrade --version 0.10.3`. 0.10.3 reads the same home; it runs the units that hold facts about the directories above the workspace on every build again. Its `xqua remote push --all` does not know to leave out their action records, so use `--shared` or `--key` there if absolute paths must not reach your remote cache.
+
 ## [0.10.3] - 2026-12-24
 
 ### Breaking Changes

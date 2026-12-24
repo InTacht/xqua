@@ -332,7 +332,6 @@ jobs:
             --test session_leases \
             --test session_queue \
             --test session_snapshots \
-            --test shared_cache \
             --test shim \
             --test signing_proof \
             --test target_dir \
@@ -349,6 +348,7 @@ jobs:
             --test readpatch \
             --test remote_cas \
             --test remote_exec \
+            --test shared_cache \
             --test test_cache \
             --test untrusted_repo
 
