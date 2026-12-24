@@ -509,7 +509,7 @@ argv = ["sh", "-c", "printf 'FAIL_OUT=%s\n' \"$API_TOKEN\"; printf 'FAIL_ERR=%s\
 [[tasks]]
 name = "secret_missing_out"
 secrets = ["API_TOKEN"]
-argv = ["true"]
+argv = ["sh", "-c", "exit 0"]
 outputs = ["does_not_exist.txt"]
 
 [[tasks]]

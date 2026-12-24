@@ -1389,7 +1389,7 @@ fn open(fs: &dyn Fs, spec: &GrantSpec, typed: &Path, rules: &Rules) -> Result<(P
         WalkError::Missing => spec.refuse(
             "grant.missing",
             format!(
-                "it does not exist; for a directory, run: mkdir -p {}",
+                "{} does not exist; if it should be a directory, create it first",
                 typed.display()
             ),
         ),

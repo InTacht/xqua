@@ -619,3 +619,53 @@ fn init_prints_working_entry_and_leaves_config() {
     assert_eq!(plain["ok"], true, "{plain}");
     assert!(plain["data"].get("grants_entry").is_none(), "{plain}");
 }
+
+/// An `xqua.toml` with member ids works in a second home, as in a fresh clone.
+#[test]
+fn workspace_init_registers_an_existing_file() {
+    let dir = scratch("init-existing");
+    let ws = dir.join("not-the-name");
+    common::write(&ws.join("README.md"), "hi\n");
+    git_init_and_commit(&ws);
+    common::git(&ws, &["branch", "-M", "main"]);
+    let homes = [dir.join("h1"), dir.join("h2")];
+    homes.iter().for_each(|home| prepare_home(home));
+    let run = |home: usize, args: &[&str]| run_xqua(&homes[home], &ws, args);
+    let add = ["workspace", "add", ".", "--pin", "main", "--json"];
+
+    let made = run(0, &["workspace", "init", "--name", "w", "--json"]);
+    let made = common::ok_json(&made, "init");
+    assert_eq!(made["data"]["existing_file"], false);
+    common::ok(&run(0, &add), "add");
+    let text = fs::read_to_string(ws.join("xqua.toml")).expect("xqua.toml");
+
+    let found = run(1, &["workspace", "init", "--json"]);
+    let found = common::ok_json(&found, "init with a file");
+    assert_eq!(found["data"]["existing_file"], true);
+    assert_eq!(found["data"]["name"], "w");
+    let again = run(1, &["workspace", "init"]);
+    common::ok(&again, "init again");
+    let human = String::from_utf8_lossy(&again.stdout);
+    assert!(human.contains("from the existing xqua.toml"), "{human}");
+
+    let session = [
+        "session",
+        "new",
+        "--workspace",
+        "w",
+        "--slug",
+        "s",
+        "--json",
+    ];
+    let error: Value = common::json_out(&run(1, &session));
+    assert_eq!(error["error"]["code"], "repo.not_found", "{error}");
+    let message = error["error"]["message"].as_str().expect("message");
+    assert!(message.contains("xqua workspace add"), "{message}");
+    common::ok(&run(1, &add), "add in the second home");
+    assert_eq!(
+        fs::read_to_string(ws.join("xqua.toml")).expect("xqua.toml"),
+        text,
+        "the second home found another id"
+    );
+    common::ok(&run(1, &session), "session new");
+}
