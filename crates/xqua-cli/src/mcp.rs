@@ -1477,6 +1477,8 @@ fn compact_eco_data(raw: &Value, eco: &str) -> Value {
         "failure_context",
         "artifacts",
         "affected",
+        "affected_empty",
+        "changed_files",
     ] {
         if let Some(v) = raw.get(key) {
             out.insert(key.to_string(), v.clone());
@@ -1564,6 +1566,8 @@ fn project_build_data(
                 "tests",
                 "failure_context",
                 "affected",
+                "affected_empty",
+                "changed_files",
                 "why_rerun",
                 "remote",
             ] {
@@ -1628,6 +1632,8 @@ fn project_build_data(
                 "vendor_id",
                 "diagnosis",
                 "affected",
+                "affected_empty",
+                "changed_files",
             ] {
                 if let Some(v) = raw.get(key) {
                     out.insert(key.to_string(), v.clone());

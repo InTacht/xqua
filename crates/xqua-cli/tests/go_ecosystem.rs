@@ -711,6 +711,61 @@ fn commands_replay_clean_and_affected() {
     assert!(json_out(&affected)["data"].get("skipped").is_none());
 }
 
+/// A source edit selects the Go tests, and their failure is reported.
+#[cfg(unix)]
+#[test]
+fn test_affected_runs_tests_after_source_edit() {
+    let dir = unique("go-affected-test");
+    let home = init_home(&dir);
+    let ws = dir.join("ws");
+    module(&ws, "");
+    let shim = go_shim_bytes().replace(
+        "exit 0\nfi\nexit 0\n",
+        &format!(
+            "exit 0\nfi\nif [ \"$1\" = \"test\" ] && grep -q broken '{}'; then exit 1; fi\nexit 0\n",
+            ws.join("main.go").display()
+        ),
+    );
+    assert!(shim.contains("grep"));
+    let go_bin = install_bytes(&dir.join("tools"), shim_name(), &shim);
+    adopt(&home, &ws, &go_bin, "go");
+    git(&ws, &["init"]);
+    git(&ws, &["add", "-A"]);
+    git(&ws, &["commit", "-m", "init"]);
+    let args = [
+        "test",
+        "--eco",
+        "go",
+        "--affected",
+        "--json",
+        "--sandbox",
+        "off",
+        "--read-patch",
+        "off",
+    ];
+    let clean = xqua(&home, &ws, &args);
+    assert!(clean.status.success());
+    assert_eq!(json_out(&clean)["data"]["skipped"], "affected");
+    assert!(json_out(&clean)["data"].get("affected_empty").is_none());
+
+    write(&ws.join(".github/ci.yml"), "name: ci\n");
+    let empty = xqua(&home, &ws, &args);
+    assert!(empty.status.success());
+    let body = json_out(&empty);
+    assert_eq!(body["data"]["skipped"], "affected", "{body}");
+    assert_eq!(body["data"]["affected_empty"], true, "{body}");
+    assert_eq!(body["data"]["changed_files"], 1, "{body}");
+
+    write(
+        &ws.join("main.go"),
+        "package main\n\nfunc broken() {}\n\nfunc main() {}\n",
+    );
+    let edited = xqua(&home, &ws, &args);
+    let body = json_out(&edited);
+    assert!(body["data"].get("skipped").is_none(), "{body}");
+    assert!(!edited.status.success(), "{body}");
+}
+
 #[test]
 fn fmt_check_passes_list_and_does_not_mutate() {
     let dir = unique("go-fmt-check");

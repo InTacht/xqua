@@ -802,7 +802,14 @@ pub(crate) fn print_bridge_human_summary(
     exit: i32,
 ) {
     let command = bridge.argv.get(1).map(String::as_str).unwrap_or("");
-    if data
+    if data["affected_empty"] == true {
+        // Printed with `--quiet` too: exit 0 alone would look like a tested change.
+        eprintln!(
+            "affected: {} files changed, no test selected",
+            data["changed_files"]
+        );
+        print_why_rerun(data);
+    } else if data
         .get("affected")
         .and_then(|a| a.get("skipped_all"))
         .and_then(serde_json::Value::as_bool)

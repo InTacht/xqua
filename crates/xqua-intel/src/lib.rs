@@ -6,7 +6,9 @@
 //!   `32` shard).
 //! - Worktree edits live strictly in an in-memory overlay and never mutate the
 //!   repository or cached base indexes.
-//! - Conservative widening guarantees zero false negatives for `xqua test --affected`.
+//! - Conservative widening keeps false negatives of `xqua test --affected` rare, not zero: a
+//!   Rust test that reads another package's file at run time is not selected when only that
+//!   file changes.
 //! - Python modules (`.py`, `.pyi`) are indexed at schema epoch [`PY_INDEX_SCHEMA`].
 //! - Go packages (`.go`) are indexed at schema epoch [`GO_INDEX_SCHEMA`].
 

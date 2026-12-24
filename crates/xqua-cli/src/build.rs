@@ -1570,6 +1570,21 @@ fn run_polyglot_bridge(home: &Home, host: &Host<'_>, cli: &BridgeCli) -> Result<
     if let Some(report) = failure_context {
         data.insert("failure_context".to_string(), json!(report));
     }
+    let parts: Vec<&Value> = [
+        (has_rust, &rust_data),
+        (has_js, &js_data),
+        (has_py, &py_data),
+        (has_go, &go_data),
+    ]
+    .into_iter()
+    .filter_map(|(present, part)| present.then_some(part))
+    .collect();
+    if let Some(first) = parts.first()
+        && parts.iter().all(|part| part["affected_empty"] == true)
+    {
+        data.insert("affected_empty".to_string(), json!(true));
+        data.insert("changed_files".to_string(), first["changed_files"].clone());
+    }
     if has_rust {
         data.insert("rust".to_string(), rust_data);
     }
@@ -1625,7 +1640,7 @@ fn run_js_bridge_inner(
         ) {
             let widened = impact.widened == xqua_intel::WideningScope::Workspace;
             let selected = match mode {
-                xqua_engine::js::JsMode::Test => !impact.affected_targets.is_empty(),
+                xqua_engine::js::JsMode::Test => !impact.affected_packages.is_empty(),
                 xqua_engine::js::JsMode::Check | xqua_engine::js::JsMode::Lint => {
                     !impact.affected_check_packages.is_empty()
                         || !impact.affected_check_targets.is_empty()
@@ -1633,7 +1648,7 @@ fn run_js_bridge_inner(
                 xqua_engine::js::JsMode::Build => true,
             };
             if !widened && !selected {
-                let data = json!({
+                let mut data = json!({
                     "ecosystem": "js",
                     "engine": "js",
                     "exit": 0,
@@ -1645,6 +1660,9 @@ fn run_js_bridge_inner(
                     "artifacts": [],
                     "network": false,
                 });
+                if mode == xqua_engine::js::JsMode::Test {
+                    note_affected_empty(&mut data, &impact);
+                }
                 return Ok((data, 0));
             }
         }
@@ -1963,7 +1981,7 @@ fn run_py_bridge_inner(
         ) {
             let widened = impact.widened == xqua_intel::WideningScope::Workspace;
             let selected = match mode {
-                xqua_engine::PyMode::Test => !impact.affected_targets.is_empty(),
+                xqua_engine::PyMode::Test => !impact.affected_packages.is_empty(),
                 xqua_engine::PyMode::Check | xqua_engine::PyMode::Lint => {
                     !impact.affected_check_packages.is_empty()
                         || !impact.affected_check_targets.is_empty()
@@ -1973,7 +1991,7 @@ fn run_py_bridge_inner(
                 | xqua_engine::PyMode::Run => true,
             };
             if !widened && !selected {
-                let data = json!({
+                let mut data = json!({
                     "ecosystem": "python",
                     "engine": "python",
                     "exit": 0,
@@ -1985,6 +2003,9 @@ fn run_py_bridge_inner(
                     "artifacts": [],
                     "network": false,
                 });
+                if mode == xqua_engine::PyMode::Test {
+                    note_affected_empty(&mut data, &impact);
+                }
                 return Ok((data, 0));
             }
         }
@@ -2268,7 +2289,7 @@ fn run_go_bridge_inner(
         ) {
             let widened = impact.widened == xqua_intel::WideningScope::Workspace;
             let selected = match mode {
-                xqua_engine::GoMode::Test => !impact.affected_targets.is_empty(),
+                xqua_engine::GoMode::Test => !impact.affected_packages.is_empty(),
                 xqua_engine::GoMode::Check | xqua_engine::GoMode::Lint => {
                     !impact.affected_check_packages.is_empty()
                         || !impact.affected_check_targets.is_empty()
@@ -2278,7 +2299,7 @@ fn run_go_bridge_inner(
                 | xqua_engine::GoMode::Run => true,
             };
             if !widened && !selected {
-                let data = json!({
+                let mut data = json!({
                     "ecosystem": "go",
                     "engine": "go",
                     "exit": 0,
@@ -2290,6 +2311,9 @@ fn run_go_bridge_inner(
                     "artifacts": [],
                     "network": false,
                 });
+                if mode == xqua_engine::GoMode::Test {
+                    note_affected_empty(&mut data, &impact);
+                }
                 return Ok((data, 0));
             }
         }
@@ -4004,6 +4028,21 @@ pub(crate) fn affected_metadata_json(
     })
 }
 
+/// Mark the data of a `test --affected` run that selected no test although files
+/// changed, so that exit `0` is not mistaken for a tested change.
+fn note_affected_empty(data: &mut Value, impact: &xqua_intel::ImpactReport) {
+    if impact.changed_files.is_empty() {
+        return;
+    }
+    if let Some(map) = data.as_object_mut() {
+        map.insert("affected_empty".to_string(), json!(true));
+        map.insert(
+            "changed_files".to_string(),
+            json!(impact.changed_files.len()),
+        );
+    }
+}
+
 pub(crate) fn relevant_engine_check_targets(
     argv: &[String],
     targets: &[xqua_intel::AffectedCheckTarget],
@@ -4183,6 +4222,9 @@ fn run_engine_affected(
                 ),
             })
         };
+        if !is_check_mode {
+            note_affected_empty(&mut data, &impact);
+        }
         if args.why_rerun()
             && let Some(map) = data.as_object_mut()
         {
@@ -4244,6 +4286,9 @@ fn run_engine_affected(
         )
     };
     let mut data = built.data;
+    if !is_check_mode && affected["skipped_all"] == true {
+        note_affected_empty(&mut data, &impact);
+    }
     if let Some(map) = data.as_object_mut() {
         map.insert("affected".to_string(), affected);
     }
@@ -4293,11 +4338,15 @@ fn run_bridge_affected(
         } else {
             SelectedAffectedTargets::Test(&[])
         };
-        json!({
+        let mut data = json!({
             "state": "exited",
             "exit": 0,
             "affected": affected_metadata_json(impact, "package", selected, true),
-        })
+        });
+        if !is_check_mode {
+            note_affected_empty(&mut data, impact);
+        }
+        data
     };
 
     let (relevant_check_targets, relevant_packages): (
