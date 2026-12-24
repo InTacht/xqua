@@ -15,6 +15,7 @@ use xqua_os::{
 };
 
 use crate::{
+    access,
     policy::{DaemonPolicy, auto_start_policy_with},
     proto::{
         CAP_INTEL_V1, CAP_WATCH_V1, FrameError, MAX_HASH_BATCH, PROTO_MIN, WireActionSpec,
@@ -150,11 +151,14 @@ fn connect(home: &Home) -> Result<(LocalIpcStream, WelcomeInfo)> {
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .map_err(|e| Error::from_io("daemon.timeout", e))?;
+    // Read after the connection exists: the daemon writes its secret before it
+    // listens. Daemons before 0.10.2 have none and ignore the field.
     let hello = json!({
         "type": "hello",
         "v": 1,
         "client_version": env!("CARGO_PKG_VERSION"),
         "proto": PROTO_MIN,
+        "access": access::read(home),
     });
     write_frame(&mut stream, &hello).map_err(connection)?;
     let welcome = read_frame(&mut stream).map_err(|_| connection_err("no welcome frame"))?;
@@ -228,6 +232,7 @@ pub(crate) fn ensure_with(
     home: &Home,
     mut spawn_fn: impl FnMut() -> Result<Option<DetachedChild>>,
 ) -> Result<()> {
+    access::check_home(home)?;
     match connect(home) {
         Ok((mut stream, welcome)) => {
             if adopt_running_daemon(home, &mut stream, &welcome)? {
@@ -316,6 +321,7 @@ pub(crate) fn ensure_auto_with(
 ) -> DaemonAvailability {
     match auto_start_policy_with(config, get_env) {
         DaemonPolicy::DisabledByEnv { reason } => DaemonAvailability::DisabledByEnv(reason),
+        _ if xqua_os::home_exposed(home.root()) => DaemonAvailability::NotRunning,
         DaemonPolicy::ConnectOnly { .. } => {
             if !is_running(home) {
                 return DaemonAvailability::NotRunning;
@@ -717,7 +723,11 @@ pub fn submit_outcome(
             "action cancelled before submission",
         ));
     }
-    let (mut stream, _) = connect(home)?;
+    // Nothing was submitted yet, so a refusal lets the caller run the action.
+    let (mut stream, _) = connect(home).map_err(|error| match error.code.as_str() {
+        "daemon.peer_mismatch" => connection_err(&error.message),
+        _ => error,
+    })?;
     let read_timeout = if opts.cancel.is_some() {
         Duration::from_millis(50)
     } else {
@@ -887,7 +897,12 @@ fn spawn_daemon(home: &Home) -> Result<DetachedChild> {
             "could not resolve xquad or xqua executable path",
         )
     })?;
-    let mut command = Command::new(&binary);
+    let itself = std::env::current_exe().is_ok_and(|current| current == binary);
+    let mut command = if itself {
+        xqua_os::self_command().map_err(|e| Error::from_io("daemon.spawn", e))?
+    } else {
+        Command::new(&binary)
+    };
     command.args(args).env("XQUA_HOME", home.root());
     xqua_os::spawn_detached(&mut command).map_err(|e| {
         Error::operational(
@@ -905,9 +920,11 @@ fn daemon_command_spec() -> Option<(PathBuf, &'static [&'static str])> {
         }
     }
     let current = std::env::current_exe().ok()?;
+    // Linux names a removed binary `xqua (deleted)`; it is still this program.
     let is_xqua_cli = current
         .file_stem()
         .and_then(|s| s.to_str())
+        .map(|stem| stem.trim_end_matches(" (deleted)"))
         .is_some_and(|stem| stem.eq_ignore_ascii_case("xqua"));
     if is_xqua_cli {
         return Some((current, &["--xqua-internal-daemon"]));
@@ -1185,7 +1202,7 @@ fn open_intel_stream(
     mut spawn_fn: impl FnMut() -> Result<Option<DetachedChild>>,
 ) -> Result<Option<LocalIpcStream>> {
     let policy = auto_start_policy_with(config, get_env);
-    if matches!(policy, DaemonPolicy::DisabledByEnv { .. }) {
+    if matches!(policy, DaemonPolicy::DisabledByEnv { .. }) || xqua_os::home_exposed(home.root()) {
         return Ok(None);
     }
     let adopt = allow_auto_start && matches!(policy, DaemonPolicy::AutoStart);

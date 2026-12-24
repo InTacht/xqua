@@ -22,7 +22,12 @@ fn xqua(home: &Path, cwd: &Path, args: &[&str]) -> Output {
 
 fn xqua_command(home: &Path, cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_xqua"));
-    command.env("XQUA_HOME", home).current_dir(cwd).args(args);
+    command
+        .env("XQUA_HOME", home)
+        // Fixture toolchains sit in the scratch directory beside the home.
+        .env("XQUA_TRUSTED_TOOLCHAINS", home.parent().expect("scratch"))
+        .current_dir(cwd)
+        .args(args);
     for (key, value) in env {
         command.env(key, value);
     }

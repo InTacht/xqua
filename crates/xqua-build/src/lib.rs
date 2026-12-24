@@ -51,7 +51,8 @@ pub use readpatch::{
     READ_PATCH_TRACKED_VERSION, READ_PATCH_VERSION, READPATCH_DIR_DOMAIN, ReadPatch,
     ReadPatchEntry, ReadPatchVerification, ReplayPolicy, StagedSnapshot, WarmFileHasher,
     capture_confined_manifest, hash_dir_listing, hash_regular_file_blob, materialize_read_patch,
-    materialize_read_patch_tracked, read_patch_status_allows_replay, verify_read_patch,
+    materialize_read_patch_tracked, read_patch_status_allows_replay, record_replay_policy,
+    verify_read_patch,
 };
 pub use remote::*;
 pub use result::{ResultRecord, load_result, store_result};

@@ -31,6 +31,7 @@ use xqua_os::{
 
 use crate::{
     Mode,
+    argv::gate_sandbox_scope,
     capacity::{Capacity, Grant},
     clock::{self, Sentinel, Stat},
     depinfo,
@@ -792,6 +793,9 @@ struct Coordinator<'r> {
     /// A shared run's slot, written once its `meta/` is published.
     pending_slot: Vec<Option<Slot>>,
     sandbox_mode: SandboxMode,
+    /// Names the sandbox in every unit's pre key when its results must stay
+    /// apart from a plain build's.
+    sandbox_scope: Option<&'static str>,
     sandbox_network: bool,
     observed_sandbox: Option<String>,
     progress: ProgressReporter<'r, std::io::Stderr>,
@@ -896,6 +900,13 @@ impl PreparedEngine {
             ..RemoteRunStats::default()
         });
         let read_patch_mode = read_patch_override.unwrap_or(plan.read_patch);
+        let gate = plan.ctx.purpose == Purpose::Gate;
+        let (sandbox_mode, sandbox_scope) = if gate {
+            let scope = gate_sandbox_scope(sandbox_mode, config.build_sandbox);
+            (sandbox_mode, scope)
+        } else {
+            plan.args.unit_sandbox(sandbox_mode, config.build_sandbox)
+        };
         let predicted = xqua_os::predict_status(&SandboxPolicy {
             mode: sandbox_mode,
             network: sandbox_network,
@@ -946,7 +957,6 @@ impl PreparedEngine {
             sentinels.push(ws_sentinel);
             ws_clock_dir = Some(dir);
         }
-        let gate = plan.ctx.purpose == Purpose::Gate;
         let stat = StatCache::load(
             &layout.target_profile_dir.join("statcache"),
             sentinels,
@@ -1074,6 +1084,7 @@ impl PreparedEngine {
             fetching: vec![None; n],
             pending_slot: vec![None; n],
             sandbox_mode,
+            sandbox_scope,
             sandbox_network,
             observed_sandbox: Some(predicted.label()),
             progress: ProgressReporter::stderr(progress, host.clock),
@@ -3862,6 +3873,15 @@ impl Coordinator<'_> {
         })
     }
 
+    /// `scope` as the pre keys fold it: unchanged without a `sandbox_scope`,
+    /// so those runs keep their keys.
+    fn keyed_scope(&self, scope: &str) -> String {
+        match self.sandbox_scope {
+            Some(mode) => format!("{scope}+sandbox={mode}"),
+            None => scope.to_string(),
+        }
+    }
+
     /// Build the invocation, scope, placement, and pre key of a unit whose
     /// producers are ready. Scope is static; placement decides only paths
     /// and the key's scope, never the environment.
@@ -3889,7 +3909,8 @@ impl Coordinator<'_> {
                 .unwrap_or_default();
             format!("<VENDOR>/{}/{pkg_dir_name}", self.plan.inputs.vendor_id)
         });
-        let checkout = self.plan.ctx.checkout_id.clone();
+        let checkout = self.keyed_scope(&self.plan.ctx.checkout_id);
+        let shared_scope = self.keyed_scope(PORTABLE_SCOPE);
         let static_portable = self.static_portable(unit);
         if u.key.target == Target::Run {
             let unit_tokens = ext_tokens.as_ref().unwrap_or(&self.tokens);
@@ -3961,7 +3982,7 @@ impl Coordinator<'_> {
                 let shared_bs = BsPre {
                     script_digest: &script_digest,
                     env_norm: &norm,
-                    scope: PORTABLE_SCOPE,
+                    scope: &shared_scope,
                     vendor_pkg_dir: portable_vendor,
                     portable_run: Some((&meta16, profile_dir)),
                 };
@@ -4222,7 +4243,7 @@ impl Coordinator<'_> {
         };
         let effective_target = unit_target(self.plan, unit);
         let pre_in = |scope: &str| {
-            let vendor_pkg_dir = if scope == PORTABLE_SCOPE {
+            let vendor_pkg_dir = if scope == shared_scope {
                 portable_vendor_dir.as_deref().unwrap_or("")
             } else {
                 registry_dir.as_deref().unwrap_or("")
@@ -4245,7 +4266,7 @@ impl Coordinator<'_> {
             (rp.key(), rp.parts())
         };
         let (pre, parts, scope, placement) = if portable {
-            let (shared_pre, shared_parts) = pre_in(PORTABLE_SCOPE);
+            let (shared_pre, shared_parts) = pre_in(&shared_scope);
             let placement = match force {
                 Some(why) => Placement::Fallback(why),
                 None => shared::place(
@@ -4277,7 +4298,8 @@ impl Coordinator<'_> {
 
     /// `linker_id`: explicit user/config/env linker hashed purely via filesystem
     /// (`ABSENT` when missing, zero unsandboxed `spawn_probe`); else for wasm
-    /// targets `rust-lld` + toolchain id + target; else host linker probe.
+    /// targets `rust-lld` + toolchain id + target; else the host linker probe,
+    /// which never runs a program the project chose.
     fn linker_id(
         &mut self,
         unit: usize,
@@ -4360,6 +4382,48 @@ impl Coordinator<'_> {
         Ok(keys::key(keys::LINKER, &parts))
     }
 
+    fn file_blob(&mut self, path: &Path) -> Result<String> {
+        Ok(self
+            .stat
+            .file(path)
+            .map_err(io("engine.linker"))?
+            .map(|h| h.blob)
+            .unwrap_or_default())
+    }
+
+    /// Digest and `--version` text of the C compiler driver a unit links with.
+    ///
+    /// A build script or `[env]` can put its own `cc` first on the unit's
+    /// `PATH`. rustc runs that one inside the sandbox, but a version probe runs
+    /// outside it, so only the `cc` found on the engine's own `PATH` is ever
+    /// executed, with the engine's own environment. Any other is keyed by
+    /// content, like an explicit `linker`.
+    ///
+    /// `ceiling: a project-chosen cc that forwards to another program does not
+    /// rekey when that program changes, revisit: when probes run sandboxed`.
+    fn cc_identity(
+        &mut self,
+        cc: Option<&Path>,
+        names: &[&str],
+        project_env: bool,
+    ) -> Result<(String, Vec<u8>)> {
+        let Some(cc) = cc else {
+            return Ok((ABSENT.to_string(), Vec::new()));
+        };
+        let digest = self.file_blob(cc)?;
+        let own_env = &self.plan.default_env;
+        let own_path = xqua_os::env_get(own_env, "PATH").unwrap_or_default();
+        if project_env || find_in_path(own_path, names).as_deref() != Some(cc) {
+            return Ok((digest, b"unprobed".to_vec()));
+        }
+        let mut cmd = std::process::Command::new(cc);
+        cmd.arg("--version").env_clear().envs(own_env);
+        let version = xqua_os::spawn_probe(&mut cmd)
+            .map(|out| out.stdout)
+            .unwrap_or_default();
+        Ok((digest, version))
+    }
+
     #[cfg(target_os = "macos")]
     fn probe_host_linker(
         &mut self,
@@ -4392,27 +4456,31 @@ impl Coordinator<'_> {
             return Ok(base.clone());
         }
         let cc = find_in_path(path, &["cc", "clang"]);
-        let (digest, version) = match &cc {
-            Some(cc) => {
-                let digest = self
-                    .stat
-                    .file(cc)
-                    .map_err(io("engine.linker"))?
-                    .map(|h| h.blob)
-                    .unwrap_or_default();
-                let mut cmd = std::process::Command::new(cc);
-                cmd.arg("--version").env_clear().envs(env);
-                let version = xqua_os::spawn_probe(&mut cmd)
-                    .map(|out| out.stdout)
-                    .unwrap_or_default();
-                (digest, version)
-            }
-            None => (ABSENT.to_string(), Vec::new()),
+        // `cc` and `xcrun` are shims that run the tool these variables select.
+        let project_sdk = ["SDKROOT", "DEVELOPER_DIR", "TOOLCHAINS"]
+            .iter()
+            .any(|name| {
+                xqua_os::env_get(env, name) != xqua_os::env_get(&self.plan.default_env, name)
+            });
+        let (digest, version) = self.cc_identity(cc.as_deref(), &["cc", "clang"], project_sdk)?;
+        let (sdk_path, sdk_version) = if project_sdk {
+            let clang =
+                Path::new(dev_dir).join("Toolchains/XcodeDefault.xctoolchain/usr/bin/clang");
+            let settings = Path::new(sdkroot).join("SDKSettings.json");
+            (
+                self.file_blob(&clang)?.into_bytes(),
+                self.file_blob(&settings)?.into_bytes(),
+            )
+        } else {
+            let own_env = &self.plan.default_env;
+            let own_path = xqua_os::env_get(own_env, "PATH").unwrap_or_default();
+            let xcrun = find_in_path(own_path, &["xcrun"])
+                .unwrap_or_else(|| PathBuf::from("/usr/bin/xcrun"));
+            (
+                probe_xcrun(&xcrun, "--show-sdk-path", own_env),
+                probe_xcrun(&xcrun, "--show-sdk-version", own_env),
+            )
         };
-        let xcrun =
-            find_in_path(path, &["xcrun"]).unwrap_or_else(|| PathBuf::from("/usr/bin/xcrun"));
-        let sdk_path = probe_xcrun(&xcrun, "--show-sdk-path", env);
-        let sdk_version = probe_xcrun(&xcrun, "--show-sdk-version", env);
         let base = keys::key(
             keys::LINKER,
             &[
@@ -4467,28 +4535,34 @@ impl Coordinator<'_> {
             }
             let host_arch = msvc_arch(xqua_eco_rust::HOST_TRIPLE);
             let target_arch = msvc_arch(target);
-            let mut candidates: Vec<PathBuf> = Vec::new();
-            if !vc_tools.is_empty() {
-                candidates.push(
-                    Path::new(vc_tools)
-                        .join("bin")
-                        .join(format!("Host{host_arch}"))
-                        .join(target_arch)
-                        .join("link.exe"),
-                );
-            }
-            for dir in std::env::split_paths(path) {
-                let cand = dir.join("link.exe");
-                if !is_git_usr_bin_link(&cand) {
-                    candidates.push(cand);
+            let candidates = |env: &BTreeMap<String, String>| -> Vec<PathBuf> {
+                let mut out = Vec::new();
+                let vc_tools = xqua_os::env_get(env, "VCTOOLSINSTALLDIR").unwrap_or_default();
+                if !vc_tools.is_empty() {
+                    out.push(
+                        Path::new(vc_tools)
+                            .join("bin")
+                            .join(format!("Host{host_arch}"))
+                            .join(target_arch)
+                            .join("link.exe"),
+                    );
                 }
-            }
+                let path = xqua_os::env_get(env, "PATH").unwrap_or_default();
+                out.extend(
+                    std::env::split_paths(path)
+                        .map(|dir| dir.join("link.exe"))
+                        .filter(|cand| !is_git_usr_bin_link(cand)),
+                );
+                out
+            };
+            let own_env = self.plan.default_env.clone();
+            let own = candidates(&own_env);
             let mut probe_candidate = |cand: &Path| -> Result<Option<(String, Vec<u8>)>> {
                 if !cand.is_file() {
                     return Ok(None);
                 }
                 let mut cmd = std::process::Command::new(cand);
-                cmd.env_clear().envs(env);
+                cmd.env_clear().envs(&own_env);
                 if let Ok(out) = xqua_os::spawn_probe(&mut cmd)
                     && is_msvc_linker_banner(&out.stdout, &out.stderr)
                 {
@@ -4505,18 +4579,35 @@ impl Coordinator<'_> {
                 Ok(None)
             };
             let mut found = None;
-            for cand in candidates {
+            let mut unprobed = Vec::new();
+            for cand in candidates(env) {
+                if !own.contains(&cand) {
+                    // Only the project put this one on the search path: it is
+                    // keyed by content and never run here.
+                    if cand.is_file() {
+                        unprobed.push(cand);
+                    }
+                    continue;
+                }
                 if let Some(hit) = probe_candidate(&cand)? {
                     found = Some(hit);
                     break;
                 }
             }
-            if found.is_none()
-                && let Some(vs_link) = find_msvc_link_via_vswhere(pf86, host_arch, target_arch, env)
-            {
-                found = probe_candidate(&vs_link)?;
+            if found.is_none() {
+                let own_pf86 = xqua_os::env_get(&own_env, "ProgramFiles(x86)")
+                    .unwrap_or(r"C:\Program Files (x86)");
+                if let Some(vs_link) =
+                    find_msvc_link_via_vswhere(own_pf86, host_arch, target_arch, &own_env)
+                {
+                    found = probe_candidate(&vs_link)?;
+                }
             }
-            let (digest, banner) = found.unwrap_or_else(|| (ABSENT.to_string(), Vec::new()));
+            let (digest, mut banner) = found.unwrap_or_else(|| (ABSENT.to_string(), Vec::new()));
+            for cand in &unprobed {
+                banner.extend_from_slice(b"\0unprobed\0");
+                banner.extend_from_slice(self.file_blob(cand)?.as_bytes());
+            }
             let base = keys::key(
                 keys::LINKER,
                 &[
@@ -4537,23 +4628,7 @@ impl Coordinator<'_> {
             return Ok(base.clone());
         }
         let cc = find_in_path(path, &["gcc.exe", "cc.exe"]);
-        let (digest, version) = match &cc {
-            Some(cc) => {
-                let digest = self
-                    .stat
-                    .file(cc)
-                    .map_err(io("engine.linker"))?
-                    .map(|h| h.blob)
-                    .unwrap_or_default();
-                let mut cmd = std::process::Command::new(cc);
-                cmd.arg("--version").env_clear().envs(env);
-                let version = xqua_os::spawn_probe(&mut cmd)
-                    .map(|out| out.stdout)
-                    .unwrap_or_default();
-                (digest, version)
-            }
-            None => (ABSENT.to_string(), Vec::new()),
-        };
+        let (digest, version) = self.cc_identity(cc.as_deref(), &["gcc.exe", "cc.exe"], false)?;
         let base = keys::key(
             keys::LINKER,
             &[digest.as_bytes(), &version, &keys::canon(&path)],
@@ -4574,23 +4649,7 @@ impl Coordinator<'_> {
             return Ok(base.clone());
         }
         let cc = find_in_path(path, &["cc"]);
-        let (digest, version) = match &cc {
-            Some(cc) => {
-                let digest = self
-                    .stat
-                    .file(cc)
-                    .map_err(io("engine.linker"))?
-                    .map(|h| h.blob)
-                    .unwrap_or_default();
-                let mut cmd = std::process::Command::new(cc);
-                cmd.arg("--version");
-                let version = xqua_os::spawn_probe(&mut cmd)
-                    .map(|out| out.stdout)
-                    .unwrap_or_default();
-                (digest, version)
-            }
-            None => (ABSENT.to_string(), Vec::new()),
-        };
+        let (digest, version) = self.cc_identity(cc.as_deref(), &["cc"], false)?;
         let base = keys::key(
             keys::LINKER,
             &[digest.as_bytes(), &version, &keys::canon(&path)],
@@ -5202,13 +5261,11 @@ impl Coordinator<'_> {
                 rw.push(self.plan.target_dir().join("tmp"));
             }
         }
-        let mut ro = vec![
-            ws_root.clone(),
-            self.plan.sysroot.clone(),
-            self.layout.engine_dir.clone(),
-            self.store.root().join("r"),
-            self.store.root().join("u"),
-        ];
+        let mut ro = vec![ws_root.clone(), self.plan.sysroot.clone()];
+        // Artifacts only. The rest of the engine dir and the shared store holds
+        // records that name and hash files the sandbox denies (`statcache`,
+        // `units`, `entry.json`), and entries of other projects.
+        ro.extend(self.layout.artifact_dirs());
         if ctx_root != ws_root {
             ro.push(ctx_root.clone());
         }
@@ -5242,6 +5299,7 @@ impl Coordinator<'_> {
         }
         let mut optional = xqua_os::system_optional_ro(self.sandbox_network);
         optional.push(self.plan.inputs.vendor_dir.clone());
+        optional.extend(self.layout.shared_runs(&self.run_out));
         if self.graph().units[unit].key.mode == UnitMode::Clippy {
             let pkg_dir = &self.graph().pkg(unit).manifest.dir;
             for cand in

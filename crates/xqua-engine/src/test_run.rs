@@ -99,6 +99,10 @@ pub struct TestSummary {
     pub doctests_passed: usize,
     pub doctests_failed: usize,
     pub no_run: bool,
+    /// OS sandbox of the test binaries, which can differ from the sandbox of
+    /// the build. Empty when none ran.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sandbox: String,
     #[serde(default)]
     pub suites_executed: usize,
     #[serde(default)]
@@ -1035,6 +1039,7 @@ fn build_allowed_external_ro(
     layout: &Layout,
     tool_exe: &Path,
     own_out_dir: Option<&Path>,
+    outs: &[PathBuf],
     bin_exes: &BTreeMap<String, PathBuf>,
     plugin_search_dirs: &[PathBuf],
     tmp: &Path,
@@ -1065,9 +1070,7 @@ fn build_allowed_external_ro(
     allowed.push(layout.target_deps.clone());
     allowed.push(layout.host_deps.clone());
     allowed.push(plan.inputs.vendor_dir.clone());
-    if !layout.store_runs.as_os_str().is_empty() {
-        allowed.push(layout.store_runs.clone());
-    }
+    allowed.extend(layout.shared_runs(outs));
     if let Some(out) = own_out_dir {
         allowed.push(out.to_path_buf());
     }
@@ -1914,7 +1917,7 @@ fn execute_suite_traced(
     })
 }
 
-fn os_sandbox_rank(mode: SandboxMode) -> u8 {
+pub(crate) fn os_sandbox_rank(mode: SandboxMode) -> u8 {
     match mode {
         SandboxMode::Off => 0,
         SandboxMode::Auto => 1,
@@ -2112,6 +2115,14 @@ pub(crate) fn run(
         });
     }
 
+    summary.sandbox = xqua_os::predict_status(&SandboxPolicy {
+        mode: SandboxMode::parse(test_sandbox_mode.as_str()).unwrap_or_default(),
+        network: test_network,
+        ..SandboxPolicy::default()
+    })
+    .map(|status| status.label())
+    .unwrap_or_default();
+
     let now_ms = host.clock.wall_ms();
     let ws_key = quarantine::workspace_key(host, &plan.inputs.workspace_root);
     let mut ledger = quarantine::load_ledger_readonly(host, home, &ws_key)?
@@ -2276,6 +2287,7 @@ pub(crate) fn run(
             layout,
             &exe,
             out_dir,
+            outs,
             &bin_exes,
             &plugin_search_dirs,
             &tmp,
@@ -2491,6 +2503,7 @@ pub(crate) fn run(
             layout,
             &plan.rustdoc,
             out_dir,
+            outs,
             &BTreeMap::new(),
             &plugin_search_dirs,
             &tmp,
@@ -4308,6 +4321,7 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
             doctests_passed: 3,
             doctests_failed: 0,
             no_run: false,
+            sandbox: String::new(),
             suites_executed: 2,
             suites_replayed: 1,
             suites_replayed_confined: 0,
@@ -4432,6 +4446,7 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
             doctests_passed: 4,
             doctests_failed: 0,
             no_run: false,
+            sandbox: String::new(),
             suites_executed: 1,
             suites_replayed: 0,
             suites_replayed_confined: 2,

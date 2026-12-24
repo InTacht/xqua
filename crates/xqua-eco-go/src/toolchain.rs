@@ -109,6 +109,14 @@ pub trait GoToolchainProbe {
     fn go_probe(&self, bin: &Path) -> Result<GoProbeInfo>;
 }
 
+/// Probes run in the workspace, outside the sandbox. `local` keeps its `go.mod`
+/// from selecting or downloading another toolchain, as in every later Go step.
+fn probe_command(bin: &Path) -> Command {
+    let mut cmd = Command::new(bin);
+    cmd.env("GOTOOLCHAIN", "local");
+    cmd
+}
+
 /// Real OS probe. Every child process goes through [`spawn_probe`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RealGoProbe;
@@ -119,7 +127,7 @@ impl GoToolchainProbe for RealGoProbe {
     }
 
     fn tool_version(&self, kind: GoToolKind, bin: &Path) -> Result<String> {
-        let mut cmd = Command::new(bin);
+        let mut cmd = probe_command(bin);
         match kind {
             GoToolKind::Go => {
                 cmd.arg("version");
@@ -158,7 +166,7 @@ impl GoToolchainProbe for RealGoProbe {
     }
 
     fn go_probe(&self, bin: &Path) -> Result<GoProbeInfo> {
-        let mut cmd = Command::new(bin);
+        let mut cmd = probe_command(bin);
         cmd.args(["env", "GOVERSION", "GOOS", "GOARCH"]);
         let output = spawn_probe(&mut cmd).map_err(|e| {
             Error::operational("toolchain.not_installed", format!("{}: {e}", bin.display()))
@@ -451,5 +459,21 @@ mod tests {
             go_toolchain_dir(Path::new("/home"), &spec)
                 .ends_with("toolchains/go/go/1.22.5-x86_64-unknown-linux-gnu-aaaaaaaaaaaaaaaa")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probes_never_let_go_mod_select_a_toolchain() {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = xqua_test_support::scratch("go-probe-local").join("go");
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\n[ \"$GOTOOLCHAIN\" = local ] || exit 9\ncase $1 in\nversion) echo 'go version go1.22.5 linux/amd64' ;;\nenv) printf 'go1.22.5\\nlinux\\namd64\\n' ;;\nesac\n",
+        )
+        .expect("fake go");
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let version = RealGoProbe.tool_version(GoToolKind::Go, &bin);
+        assert_eq!(version.expect("go version"), "1.22.5");
+        assert_eq!(RealGoProbe.go_probe(&bin).expect("go env").goos, "linux");
     }
 }

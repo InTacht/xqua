@@ -407,6 +407,21 @@ fn instance_lock_held(host: &Host<'_>, home: &Home) -> Result<bool> {
     }
 }
 
+/// The nonce lies in the home, so no bridge runs where a sandboxed process may
+/// read it.
+fn check_bridge_home(home: &Home) -> Result<()> {
+    if xqua_os::home_exposed(home.root()) {
+        return Err(Error::operational(
+            "bridge.home_exposed",
+            format!(
+                "a sandboxed process may read {}, so no bridge daemon runs there; see run/sandbox-readable in it",
+                home.root().display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn write_bridge_state(
     host: &Host<'_>,
     home: &Home,
@@ -425,7 +440,7 @@ fn write_bridge_state(
     atomic_write(
         host.fs,
         &home.cas_tmp(),
-        &home.run_dir().join("bridge.state.json"),
+        &home.run_dir().join(xqua_os::BRIDGE_STATE),
         &bytes,
         FileMode::Private,
     )
@@ -500,8 +515,8 @@ fn print_bridge_readiness(state: &BridgeStateFile) -> Result<()> {
         .map_err(|err| Error::from_io("bridge.readiness", err))
 }
 
-fn probe_current_exe(program: &Path) -> Result<()> {
-    let mut command = std::process::Command::new(program);
+fn probe_current_exe() -> Result<()> {
+    let mut command = self_command()?;
     command.arg("--version");
     match xqua_os::spawn_probe(&mut command) {
         Ok(out) if out.status.success() => Ok(()),
@@ -516,16 +531,19 @@ fn probe_current_exe(program: &Path) -> Result<()> {
     }
 }
 
-fn spawn_bridge_daemon(idle_secs: u64) -> Result<xqua_os::DetachedChild> {
-    let program = std::env::current_exe().map_err(|err| {
+fn self_command() -> Result<std::process::Command> {
+    xqua_os::self_command().map_err(|err| {
         Error::operational(
             "bridge.bootstrap_failed",
             format!("current exe unavailable: {err}"),
         )
-    })?;
-    probe_current_exe(&program)?;
+    })
+}
+
+fn spawn_bridge_daemon(idle_secs: u64) -> Result<xqua_os::DetachedChild> {
+    probe_current_exe()?;
     let idle = idle_secs.to_string();
-    let mut command = std::process::Command::new(&program);
+    let mut command = self_command()?;
     command.args(["server", "--bridge", "--idle-timeout-secs", idle.as_str()]);
     xqua_os::spawn_detached(&mut command).map_err(|err| {
         Error::operational(
@@ -537,6 +555,7 @@ fn spawn_bridge_daemon(idle_secs: u64) -> Result<xqua_os::DetachedChild> {
 
 fn run_bridge_bootstrap(host: &Host<'_>, args: &ServerArgs, timeout_ns: u64) -> Result<()> {
     let home = open_bridge_home(host, timeout_ns)?;
+    check_bridge_home(&home)?;
     let idle = args
         .idle_timeout_secs
         .unwrap_or(xqua_remote::bridge::DEFAULT_BRIDGE_IDLE_TIMEOUT_SECS);
@@ -545,7 +564,7 @@ fn run_bridge_bootstrap(host: &Host<'_>, args: &ServerArgs, timeout_ns: u64) -> 
     } else {
         Some(spawn_bridge_daemon(idle)?)
     };
-    let state_path = home.run_dir().join("bridge.state.json");
+    let state_path = home.run_dir().join(xqua_os::BRIDGE_STATE);
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         if let Some(state) = stable_bridge_state(host, &home, &state_path)? {
@@ -591,6 +610,7 @@ fn run_bridge_bootstrap(host: &Host<'_>, args: &ServerArgs, timeout_ns: u64) -> 
 
 fn run_bridge_daemon(host: &Host<'_>, args: &ServerArgs, timeout_ns: u64) -> Result<()> {
     let home = open_bridge_home(host, timeout_ns)?;
+    check_bridge_home(&home)?;
     let instance_path = home.run_dir().join("bridge.instance.lock");
     let live_path = home.run_dir().join("bridge.lock");
     let Some(instance) = xqua_os::try_lock_with(host.fs, &instance_path, LockMode::Exclusive)?
@@ -610,6 +630,12 @@ fn run_bridge_daemon(host: &Host<'_>, args: &ServerArgs, timeout_ns: u64) -> Res
     let port = listener.local_port();
     let nonce = fresh_nonce()?;
     write_bridge_state(host, &home, port, &nonce)?;
+    if let Err(error) = check_bridge_home(&home) {
+        let _ = host
+            .fs
+            .remove_file(&home.run_dir().join(xqua_os::BRIDGE_STATE));
+        return Err(error);
+    }
     let line = json!({
         "v": 1,
         "port": port,
@@ -642,4 +668,25 @@ fn run_bridge_stdio(host: &Host<'_>, timeout_ns: u64) -> Result<()> {
     let stdout = std::io::stdout();
     let paths = bridge_paths(&home, xqua_remote::bridge::DEFAULT_BRIDGE_IDLE_TIMEOUT_SECS);
     xqua_remote::bridge::serve_bridge_stdio(&cas, host, &paths, stdin.lock(), stdout.lock())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_erased_bridge_state_leaves_no_nonce_in_a_link() {
+        let dir = xqua_test_support::scratch("bridge-state-link");
+        let host = Host::real();
+        let env = xqua_home::MapEnv::new().with_var("XQUA_HOME", dir.to_str().expect("utf8"));
+        let home = Home::resolve(&env, &host).expect("resolve home");
+        home.ensure(&host).expect("ensure home");
+        write_bridge_state(&host, &home, 1, &fresh_nonce().expect("nonce")).expect("write");
+        let path = home.run_dir().join(xqua_os::BRIDGE_STATE);
+        let link = path.with_extension("link");
+        std::fs::hard_link(&path, &link).expect("link");
+        xqua_os::erase_private_file(&path).expect("erase");
+        assert!(!path.exists());
+        assert_eq!(std::fs::read(&link).expect("link"), b"");
+    }
 }

@@ -1225,6 +1225,7 @@ fn compile_phase_1(
     ws_root: &Path,
     targets: &[CompileTarget],
     sandbox: SandboxMode,
+    unit_sandbox: Option<SandboxMode>,
     read_patch: Option<ReadPatchMode>,
     json: bool,
     purpose: Purpose,
@@ -1271,12 +1272,15 @@ fn compile_phase_1(
             continue;
         }
         let argv = compile_argv_for_target(&manifest_path, t);
-        let engine_args = parse_engine_argv(&argv)?.ok_or_else(|| {
+        let mut engine_args = parse_engine_argv(&argv)?.ok_or_else(|| {
             Error::operational(
                 "prove.invalid_compile_args",
                 format!("failed to parse engine compile args for {}", t.target),
             )
         })?;
+        if let Some(mode) = unit_sandbox {
+            engine_args.set_sandbox_override(mode);
+        }
         // Ensure we compile in the requested mode (`Mode::Build` for bins, `Mode::Test --no-run`
         // for tests/lib) and release all engine locks before returning.
         debug_assert!(matches!(engine_args.mode(), Mode::Build | Mode::Test));
@@ -1889,6 +1893,15 @@ fn execute_resolved(
                 .or(resolved.prove_spec.sandbox)
                 .unwrap_or(home_cfg.prove.sandbox)
         };
+        // Stored compile results do not record their sandbox, so a `[prove]`
+        // setting that differs from `[build] sandbox` counts as an explicit
+        // mode and gets its own unit keys. Equal settings share the build's.
+        let unit_sandbox = match gate_sandbox {
+            Some(_) => None,
+            None => request
+                .sandbox
+                .or((sandbox != home_cfg.build_sandbox).then_some(sandbox)),
+        };
         let read_patch = request
             .read_patch
             .or(resolved.prove_spec.read_patch)
@@ -1949,6 +1962,7 @@ fn execute_resolved(
                 &resolved.ws_root,
                 &compile_targets,
                 sandbox,
+                unit_sandbox,
                 request.read_patch,
                 request.json,
                 purpose,

@@ -51,6 +51,9 @@ impl FakeProbe {
 }
 
 impl ToolchainProbe for FakeProbe {
+    fn trusted_dir(&self, dir: &Path) -> Option<PathBuf> {
+        Some(dir.to_path_buf())
+    }
     fn which(&self, _channel: &str, tool: &str) -> Result<PathBuf> {
         Ok(PathBuf::from(format!("/fake/{tool}")))
     }

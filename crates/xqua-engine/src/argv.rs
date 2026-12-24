@@ -10,7 +10,28 @@ use std::{
 use xqua_bridge::Purpose;
 use xqua_os::{Error, ReadPatchMode, Result, SandboxMode};
 
-use crate::{Mode, progress::ProgressMode};
+use crate::{Mode, progress::ProgressMode, test_run::os_sandbox_rank};
+
+/// The name that keeps a gate's compile results apart from a plain build's
+/// (`None` shares its keys). A gate runs under its own `sandbox`, so they are
+/// apart when exactly one of the two modes is `off`.
+///
+/// `auto` and `require` share: on one host both resolve to the same
+/// confinement wherever `require` is accepted.
+///
+/// The names differ from the `--sandbox` ones, because a gate's compile steps
+/// may have network access and those of a `--sandbox` run never do.
+/// `ceiling: results that auto stored on a host without a sandbox, for example
+/// through a shared remote, are reused under require elsewhere, revisit: when
+/// slots and shared entries record their sandbox label`.
+pub(crate) fn gate_sandbox_scope(gate: SandboxMode, build: SandboxMode) -> Option<&'static str> {
+    let apart = (gate == SandboxMode::Off) != (build == SandboxMode::Off);
+    apart.then_some(match gate {
+        SandboxMode::Off => "gate-off",
+        SandboxMode::Auto => "gate-auto",
+        SandboxMode::Require => "gate-require",
+    })
+}
 
 /// Target kind for affected-test filtering in `Mode::Test`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -154,7 +175,8 @@ pub struct EngineArgs {
     pub gate_test_cache: Option<GateTestCacheMode>,
     /// Whether `[[gates.checks]].allow_quarantined` permits quarantined suites in Gate.
     pub gate_allow_quarantined: bool,
-    /// Explicit non-gate CLI `--sandbox` override. Gates leave this unset.
+    /// Explicit CLI `--sandbox` of a dev run, or a `[prove] sandbox` that
+    /// differs from `[build] sandbox`. Gates leave this unset.
     pub(crate) sandbox_override: Option<SandboxMode>,
     /// Targets pruned by `-- <filter>` AST analysis (`xqua-intel`).
     pub pruned_targets: BTreeSet<AffectedTarget>,
@@ -440,7 +462,8 @@ impl EngineArgs {
         self.read_patch = Some(mode);
     }
 
-    /// Record an explicit CLI `--sandbox` override for non-gate `xqua test`.
+    /// Record an explicit CLI `--sandbox`. It decides the sandbox of the run's
+    /// units and, for `xqua test`, of the test binaries.
     pub fn set_sandbox_override(&mut self, mode: SandboxMode) {
         self.sandbox_override = Some(mode);
     }
@@ -448,6 +471,37 @@ impl EngineArgs {
     /// Explicit CLI `--sandbox` override, when the caller set one.
     pub fn sandbox_override(&self) -> Option<SandboxMode> {
         self.sandbox_override
+    }
+
+    /// The sandbox of a dev run's rustc units, build scripts, and proc macros,
+    /// and the name that keeps their results apart from other runs' (`None`
+    /// shares the keys of a run without `--sandbox`).
+    ///
+    /// `requested` is the mode without an override, `configured` is
+    /// `[build] sandbox`. `xqua test --sandbox` names the sandbox of the test
+    /// binaries, so it only ever strengthens the build.
+    ///
+    /// Stored results do not say how they were confined, so an explicit mode
+    /// that differs from `configured` gets its own keys, and `require` always
+    /// does: older results under the shared keys can come from `off`.
+    /// `ceiling: enforced auto results are built again under require, revisit:
+    /// when slots and shared entries record their sandbox label`.
+    pub(crate) fn unit_sandbox(
+        &self,
+        requested: SandboxMode,
+        configured: SandboxMode,
+    ) -> (SandboxMode, Option<&'static str>) {
+        let Some(explicit) = self.sandbox_override else {
+            return (requested, None);
+        };
+        let weaker = os_sandbox_rank(explicit) < os_sandbox_rank(requested);
+        let mode = if self.mode == Mode::Test && weaker {
+            requested
+        } else {
+            explicit
+        };
+        let own_keys = mode != configured || explicit == SandboxMode::Require;
+        (mode, own_keys.then(|| mode.as_str()))
     }
 
     /// Optional `--manifest-path`.
@@ -2273,5 +2327,56 @@ mod tests {
             Some(GateTestCacheMode::VerifiedOrConfined)
         );
         assert_eq!(a.test_inputs(), ["fixtures/**"]);
+    }
+
+    #[test]
+    fn test_gate_sandbox_scope_separates_only_off() {
+        use SandboxMode::{Auto, Off, Require};
+        for (gate, build, want) in [
+            (Auto, Auto, None),
+            (Require, Auto, None),
+            (Auto, Require, None),
+            (Require, Require, None),
+            (Off, Off, None),
+            (Off, Auto, Some("gate-off")),
+            (Off, Require, Some("gate-off")),
+            (Auto, Off, Some("gate-auto")),
+            (Require, Off, Some("gate-require")),
+        ] {
+            assert_eq!(gate_sandbox_scope(gate, build), want, "{gate:?} {build:?}");
+        }
+    }
+
+    #[test]
+    fn test_unit_sandbox_and_own_keys() {
+        use SandboxMode::{Auto, Off, Require};
+        for (sub, explicit, configured, want) in [
+            // Without the option the setting decides and keys stay shared.
+            ("build", None, Off, (Off, None)),
+            ("build", None, Require, (Require, None)),
+            ("build", Some(Require), Off, (Require, Some("require"))),
+            ("build", Some(Require), Require, (Require, Some("require"))),
+            ("check", Some(Off), Auto, (Off, Some("off"))),
+            ("clippy", Some(Auto), Require, (Auto, Some("auto"))),
+            ("build", Some(Auto), Auto, (Auto, None)),
+            ("build", Some(Off), Off, (Off, None)),
+            // `test` strengthens the build and never weakens it.
+            ("test", Some(Require), Off, (Require, Some("require"))),
+            ("test", Some(Off), Auto, (Auto, None)),
+            ("test", Some(Off), Require, (Require, None)),
+            ("test", Some(Auto), Off, (Auto, Some("auto"))),
+        ] {
+            let mut args = parse_engine_argv(&argv(&format!("xqua {sub}")))
+                .unwrap()
+                .unwrap();
+            if let Some(mode) = explicit {
+                args.set_sandbox_override(mode);
+            }
+            assert_eq!(
+                args.unit_sandbox(configured, configured),
+                want,
+                "{sub} {explicit:?} over {configured:?}"
+            );
+        }
     }
 }

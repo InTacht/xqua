@@ -1108,6 +1108,7 @@ fn materialize_bins(
         };
         let rel_target = bin_rel(install_path, bin_path)?;
         let bin_dir = nm_dir.join(&bin_dir_rel);
+        ensure_under(nm_dir, &bin_dir)?;
         host.fs
             .create_dir_all(&bin_dir)
             .map_err(|e| Error::from_io("js.materialize", e))?;
@@ -2071,8 +2072,13 @@ fn safe_rel(path: &str) -> Result<PathBuf> {
     Ok(out)
 }
 
+/// Refuse a path that leaves `root`, also through a `..` in a lock file value.
 fn ensure_under(root: &Path, path: &Path) -> Result<()> {
-    if path == root || path.starts_with(root) {
+    let plain = |rest: &Path| {
+        rest.components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+    };
+    if path.strip_prefix(root).is_ok_and(plain) {
         Ok(())
     } else {
         Err(Error::invariant(
@@ -2092,6 +2098,29 @@ mod tests {
 
     const INTEGRITY: &str = "sha512-shRLH9ogWlVqs+a/Wcc4wHmw+XRYyLJpDRBtMP89YS/b96HiTLXDhnuv8z3vfiSBsBDWx6WdAtdcfZO/WLLLOQ==";
     const PKG_BYTES: &[u8] = b"console.log(1)\n";
+
+    #[test]
+    fn install_paths_stay_in_the_materialized_tree() {
+        let host = Host::real();
+        let dir = xqua_test_support::scratch("js-install-path");
+        let env = MapEnv::new().with_var("XQUA_HOME", dir.join("home").to_string_lossy());
+        let home = Home::resolve(&env, &host).expect("home");
+        home.ensure(&host).expect("ensure");
+        let nm = home.path("build/js/nm/x");
+        let store = js_store_root(home.root()).join("pkg");
+        std::fs::create_dir_all(&store).expect("store");
+        let links = |path: &str| {
+            let links = BTreeMap::from([(path.to_string(), "pkg".to_string())]);
+            materialize_nm_links(&host, &home, &dir, &nm, &links)
+        };
+        links("node_modules/a").expect("plain path");
+        let outside = "node_modules/../../../../../../outside";
+        assert_eq!(links(outside).unwrap_err().code, "js.materialize");
+        assert!(std::fs::symlink_metadata(dir.join("outside")).is_err());
+        let bin = ("../../node_modules/a".into(), "b".into(), "b.js".into());
+        let error = materialize_bins(&host, &nm, &[bin]).unwrap_err();
+        assert_eq!(error.code, "js.materialize");
+    }
 
     #[test]
     fn parsers_strip_shadow_ws_and_file_urls() {

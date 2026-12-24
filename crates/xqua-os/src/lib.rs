@@ -12,6 +12,7 @@ use std::{collections::BTreeMap, io, path::Path};
 
 mod atomic;
 mod error;
+mod exposure;
 mod fskind;
 mod iostat;
 mod ipc;
@@ -34,6 +35,10 @@ mod watch;
 
 pub use atomic::{atomic_write, atomic_write_mode, replace_unsynced};
 pub use error::{EXIT_HOME, EXIT_INVARIANT, EXIT_OK, EXIT_OPERATIONAL, EXIT_USAGE, Error, Result};
+pub use exposure::{
+    BRIDGE_STATE, DAEMON_SECRET, bridge_cache_path, create_private_file, erase_private_file,
+    home_exposed, protect_home,
+};
 pub use fskind::{NETWORK_FS_TYPES, classify_mounts, fs_kind_real, is_network_fs};
 pub use iostat::{IoStats, io_stats, read_dir_counted, sync_dir_path, sync_handle};
 pub use ipc::{IpcEndpoint, LocalIpcListener, LocalIpcStream, MAX_UNIX_SOCKET_PATH};
@@ -44,8 +49,8 @@ pub use lock::{
     lock_with, rank_floor, try_lock, try_lock_file, try_lock_with,
 };
 pub use probe::{
-    XQUA_SHIM_MARKER_PREFIX, XQUA_SHIM_MARKER_SUFFIX, exec_passthrough, is_xqua_shim_binary,
-    spawn_probe,
+    TRUSTED_TOOLCHAINS_ENV, XQUA_SHIM_MARKER_PREFIX, XQUA_SHIM_MARKER_SUFFIX, exec_passthrough,
+    is_xqua_shim_binary, spawn_probe, trusted_toolchain_dir,
 };
 pub use process::{
     DetachedChild, DirectCommand, ProcessTree, SupervisedCommand, SupervisedStdio, kill_pid,
@@ -77,8 +82,8 @@ pub use short::short_path;
 pub use sys::{
     FileStat, PreparedSandbox, WINDOWS_FALLBACK_LABEL, file_nlink, file_stat, inherit_in_child,
     install_termination_flag, kill_group, open_read_nonblocking, predict_status, prepare_sandbox,
-    probe_landlock_abi, require_satisfiable, run_supervisor_if_requested, set_inheritable,
-    terminate_pid, termination_requested,
+    probe_landlock_abi, require_satisfiable, run_supervisor_if_requested, self_command,
+    set_inheritable, terminate_pid, termination_requested,
 };
 pub use trash::trash;
 pub use vsock::{

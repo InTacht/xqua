@@ -4,7 +4,7 @@
 use std::{
     ffi::OsString,
     io::{self, Read},
-    path::Path,
+    path::{Component, Path, PathBuf},
     process::{Command, Output},
 };
 
@@ -35,6 +35,60 @@ pub fn spawn_probe(command: &mut Command) -> io::Result<Output> {
     {
         command.output()
     }
+}
+
+/// The user's list of extra toolchain directories xqua may probe, separated
+/// like `PATH`.
+pub const TRUSTED_TOOLCHAINS_ENV: &str = "XQUA_TRUSTED_TOOLCHAINS";
+
+/// The directory to run a toolchain at `dir` from, or `None` when only a
+/// repository vouches for it.
+///
+/// Probes run outside the sandbox, so a toolchain is trusted only when it is
+/// installed in the xqua or rustup home, or when the user listed it (or a
+/// parent) in [`TRUSTED_TOOLCHAINS_ENV`]. Outside those homes the symlink-free
+/// path is returned, so a link swapped after the check has no effect.
+pub fn trusted_toolchain_dir(dir: &Path) -> Option<PathBuf> {
+    let user_home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    let install_dir = |var: &str, default: &str| {
+        std::env::var_os(var)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| user_home.as_ref().map(|home| Path::new(home).join(default)))
+            .map(|home| home.join("toolchains"))
+    };
+    let installed = [
+        install_dir("XQUA_HOME", ".xqua"),
+        install_dir("RUSTUP_HOME", ".rustup"),
+    ];
+    let listed = std::env::var_os(TRUSTED_TOOLCHAINS_ENV).unwrap_or_default();
+    trusted_under(
+        dir,
+        &installed.into_iter().flatten().collect::<Vec<_>>(),
+        &std::env::split_paths(&listed).collect::<Vec<_>>(),
+    )
+}
+
+fn trusted_under(dir: &Path, installed: &[PathBuf], listed: &[PathBuf]) -> Option<PathBuf> {
+    // `rustup toolchain link` puts a symlink in the rustup home. The user made
+    // that link, so being named below the home is enough.
+    let plain = !dir.components().any(|c| c == Component::ParentDir);
+    if plain
+        && installed
+            .iter()
+            .any(|root| root.is_absolute() && dir != root && dir.starts_with(root))
+    {
+        return Some(dir.to_path_buf());
+    }
+    let canonical = |path: &Path| {
+        std::fs::canonicalize(path)
+            .ok()
+            .map(crate::simplify_windows_verbatim)
+    };
+    let real = canonical(dir)?;
+    let below =
+        |root: &PathBuf| root.is_absolute() && canonical(root).is_some_and(|r| real.starts_with(r));
+    installed.iter().chain(listed).any(below).then_some(real)
 }
 
 /// Replace the current process on Unix (`exec`) or run inheriting all stdio
@@ -143,10 +197,15 @@ fn binary_contains_shim_marker(candidate: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::{ffi::OsString, io, path::Path};
+    use std::{
+        ffi::OsString,
+        io,
+        path::{Path, PathBuf},
+    };
 
     use super::{
         XQUA_SHIM_MARKER_PREFIX, XQUA_SHIM_MARKER_SUFFIX, exec_passthrough, is_xqua_shim_binary,
+        trusted_under,
     };
 
     #[test]
@@ -187,6 +246,42 @@ mod tests {
         partial[80..80 + XQUA_SHIM_MARKER_SUFFIX.len()].copy_from_slice(XQUA_SHIM_MARKER_SUFFIX);
         std::fs::write(&non_shim, &partial).expect("write non-shim");
         assert!(!is_xqua_shim_binary(&non_shim));
+    }
+
+    #[test]
+    fn test_trusted_toolchain_dir_rules() {
+        let dir = xqua_test_support::scratch("trusted-toolchain");
+        let dir = crate::simplify_windows_verbatim(std::fs::canonicalize(dir).expect("canonical"));
+        let installed = dir.join("rustup/toolchains");
+        let repo = dir.join("repo/tc");
+        for path in [&installed.join("stable"), &repo, &dir.join("repo/tc-evil")] {
+            std::fs::create_dir_all(path).expect("dir");
+        }
+        let roots = [installed.clone()];
+        let ok = |path: &Path, listed: &[PathBuf]| trusted_under(path, &roots, listed);
+        let stable = installed.join("stable");
+        assert_eq!(ok(&stable, &[]), Some(stable.clone()));
+        assert_eq!(ok(&repo, &[]), None);
+        assert_eq!(ok(&installed.join("../../repo/tc"), &[]), None);
+        assert_eq!(ok(&installed.join("missing/../../../repo/tc"), &[]), None);
+        // An empty or relative entry must not trust the current directory.
+        assert_eq!(ok(&repo, &[PathBuf::new(), PathBuf::from(".")]), None);
+        assert_eq!(ok(&repo, std::slice::from_ref(&repo)), Some(repo.clone()));
+        assert_eq!(ok(&repo, &[dir.join("repo")]), Some(repo.clone()));
+        assert_eq!(
+            ok(&dir.join("repo/tc-evil"), std::slice::from_ref(&repo)),
+            None
+        );
+        #[cfg(unix)]
+        {
+            let linked = installed.join("linked");
+            std::os::unix::fs::symlink(&repo, &linked).expect("link");
+            assert_eq!(ok(&linked, &[]), Some(linked.clone()));
+            // A repository link into the rustup home runs the real target.
+            let inward = dir.join("repo/inward");
+            std::os::unix::fs::symlink(&stable, &inward).expect("link");
+            assert_eq!(ok(&inward, &[]), Some(stable));
+        }
     }
 
     #[test]

@@ -3067,15 +3067,15 @@ fn bridge_ws_key(dest: &BridgeDest, origin: &str) -> String {
 }
 
 fn bridge_cache_path(home: &Home, dest: &BridgeDest) -> PathBuf {
-    let name = match dest {
-        BridgeDest::Windows => "bridge-windows.json".to_string(),
-        BridgeDest::Wsl { distro: None } => "bridge-wsl-default.json".to_string(),
+    let target = match dest {
+        BridgeDest::Windows => "windows".to_string(),
+        BridgeDest::Wsl { distro: None } => "wsl-default".to_string(),
         BridgeDest::Wsl { distro: Some(name) } => {
             let digest = hex_trunc(&hash(DOMAIN_BRIDGE_WS, &[name.as_bytes()]), 8);
-            format!("bridge-wsl-{digest}.json")
+            format!("wsl-{digest}")
         }
     };
-    home.path("state").join(name)
+    home.path(xqua_os::bridge_cache_path(&target))
 }
 
 fn load_bridge_cache(host: &Host<'_>, path: &Path) -> Option<BridgeCache> {
@@ -3096,8 +3096,15 @@ fn write_bridge_cache(
 ) -> Result<()> {
     let mut bytes = serde_json::to_vec(cache).expect("encode bridge cache");
     bytes.push(b'\n');
-    atomic_write(host.fs, &home.cas_tmp(), path, &bytes, FileMode::Private)
-        .map_err(|err| Error::from_io("bridge.state_write", err))
+    let io = |err| Error::from_io("bridge.state_write", err);
+    // The old file can hold the nonce of a bridge that still runs.
+    xqua_os::erase_private_file(path).map_err(io)?;
+    atomic_write(host.fs, &home.cas_tmp(), path, &bytes, FileMode::Private).map_err(io)?;
+    // A sandboxed process may read this home, so do not keep the nonce in it.
+    if xqua_os::home_exposed(home.root()) {
+        xqua_os::erase_private_file(path).map_err(io)?;
+    }
+    Ok(())
 }
 
 fn bridge_status(
@@ -3170,11 +3177,7 @@ fn bridge_stop(
     {
         client.shutdown(false, true)?;
     }
-    if host.fs.metadata(&path).is_ok() {
-        host.fs
-            .remove_file(&path)
-            .map_err(|err| Error::from_io("bridge.state_write", err))?;
-    }
+    xqua_os::erase_private_file(&path).map_err(|err| Error::from_io("bridge.state_write", err))?;
     Ok(RemoteResult::Output(Output::new(
         json!({
             "running": false,
@@ -4089,7 +4092,45 @@ fn pull_bridge_outputs(
 mod tests {
     use clap::Parser;
 
+    use super::{BridgeCache, BridgeDest, Home, Host, bridge_cache_path, write_bridge_cache};
     use crate::{Cli, Cmd};
+
+    #[test]
+    fn test_replaced_bridge_cache_leaves_no_nonce_in_a_link() {
+        let dir = xqua_test_support::scratch("bridge-cache-link");
+        let host = Host::real();
+        let env = xqua_home::MapEnv::new().with_var("XQUA_HOME", dir.to_str().expect("utf8"));
+        let home = Home::resolve(&env, &host).expect("resolve home");
+        home.ensure(&host).expect("ensure home");
+        for distro in [None, Some("a \"b\" \\".to_string())] {
+            let dest = BridgeDest::Wsl { distro };
+            let path = bridge_cache_path(&home, &dest);
+            let cache = BridgeCache {
+                v: 1,
+                target: dest.label().to_string(),
+                distro: dest.distro().map(str::to_string),
+                vm_id: "00000000-0000-4000-8000-000000000001".to_string(),
+                port: 1,
+                pid: 2,
+                daemon_version: "0.1.0".to_string(),
+                nonce: "0123456789abcdef".repeat(4),
+            };
+            write_bridge_cache(&host, &home, &path, &cache).expect("first");
+            let link = path.with_extension("link");
+            std::fs::hard_link(&path, &link).expect("link");
+            write_bridge_cache(&host, &home, &path, &cache).expect("second");
+            assert_eq!(std::fs::read(&link).expect("link"), b"");
+            assert!(super::load_bridge_cache(&host, &path).is_some());
+
+            // A file of the user that is linked there keeps its content.
+            std::fs::remove_file(&path).expect("remove");
+            std::fs::write(&link, "my notes").expect("notes");
+            std::fs::hard_link(&link, &path).expect("link");
+            write_bridge_cache(&host, &home, &path, &cache).expect("third");
+            assert_eq!(std::fs::read(&link).expect("link"), b"my notes");
+            std::fs::remove_file(&link).expect("remove");
+        }
+    }
 
     #[test]
     fn test_remote_pull_shared_cli_parse_with_and_without_key() {

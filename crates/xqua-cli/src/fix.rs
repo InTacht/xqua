@@ -327,6 +327,9 @@ pub(crate) fn run_in_with_daemon(
             args.json,
             ProgressMode::Auto,
         )?;
+        if let Some(mode) = sandbox_override {
+            engine_args.set_sandbox_override(mode);
+        }
         let rust_manifest = if rust_only {
             canon_mp.clone()
         } else {

@@ -25,7 +25,7 @@ mod imp {
     }
 
     #[cfg(unix)]
-    pub fn supervise_trace(_args: Vec<std::ffi::OsString>) -> ! {
+    pub fn supervise_trace(_args: Vec<std::ffi::OsString>, _env: Vec<std::ffi::CString>) -> ! {
         eprintln!("xqua supervisor: seccomp-trace-v1 is only supported on Linux x86_64/aarch64");
         std::process::exit(2);
     }
@@ -1191,7 +1191,7 @@ mod imp {
         });
     }
 
-    pub fn supervise_trace(mut args: Vec<OsString>) -> ! {
+    pub fn supervise_trace(mut args: Vec<OsString>, env: Vec<CString>) -> ! {
         if args.len() < 8 {
             eprintln!("xqua supervisor: malformed trace invocation");
             std::process::exit(2);
@@ -1309,16 +1309,7 @@ mod imp {
         let mut argv_ptrs: Vec<*const libc::c_char> = c_argv.iter().map(|s| s.as_ptr()).collect();
         argv_ptrs.push(std::ptr::null());
 
-        let mut c_envp = Vec::new();
-        for (k, v) in std::env::vars_os() {
-            let mut kv = k.into_vec();
-            kv.push(b'=');
-            kv.extend_from_slice(&v.into_vec());
-            if let Ok(c) = CString::new(kv) {
-                c_envp.push(c);
-            }
-        }
-        let mut envp_ptrs: Vec<*const libc::c_char> = c_envp.iter().map(|s| s.as_ptr()).collect();
+        let mut envp_ptrs: Vec<*const libc::c_char> = env.iter().map(|s| s.as_ptr()).collect();
         envp_ptrs.push(std::ptr::null());
 
         let mut bpf_insns = build_seccomp_filter(sense_impurities);
@@ -2815,7 +2806,10 @@ mod imp {
                 return;
             };
             let args: Vec<OsString> = raw.split('\n').map(OsString::from).collect();
-            supervise_trace(args);
+            let env = std::env::vars()
+                .filter_map(|(name, value)| CString::new(format!("{name}={value}")).ok())
+                .collect();
+            supervise_trace(args, env);
         }
 
         #[test]

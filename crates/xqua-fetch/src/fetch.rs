@@ -1474,6 +1474,7 @@ mod tests {
         assert!(!inside.exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_remove_staging_refuses_symlinked_registry_tmp() {
         let (home, _host) = fixture();

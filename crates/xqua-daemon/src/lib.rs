@@ -7,6 +7,7 @@
 //! On Unix the endpoint is `<home>/run/xquad.sock` (0600 in a 0700 run dir);
 //! on Windows it is a single-user named pipe `\\.\pipe\xqua-d-<hash16>`.
 
+mod access;
 pub mod client;
 pub mod hash_cache;
 pub mod policy;

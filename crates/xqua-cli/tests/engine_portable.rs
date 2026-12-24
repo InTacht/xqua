@@ -512,6 +512,20 @@ fn test_portable_sandbox_auto_and_require_degradation() {
         );
     }
 
+    // An explicit `--sandbox require` does the same over `sandbox = "off"`.
+    write_home_config(&home, "off");
+    for sub in ["build", "check", "test"] {
+        let run = xqua(&home, &ws, &[sub, "--sandbox", "require", "--json"]);
+        let body = json_stdout(&run);
+        if cfg!(target_os = "macos") {
+            assert_eq!(body["data"]["receipt"]["sandbox"], "seatbelt-v1", "{body}");
+        } else {
+            assert_eq!(run.status.code(), Some(2), "{sub}: {body}");
+            assert_eq!(body["error"]["code"], "sandbox.unsupported", "{body}");
+        }
+    }
+    write_home_config(&home, "require");
+
     // 4. Explicit `--sandbox off` reports `"off"` and succeeds.
     let off_exec = xqua(
         &home,

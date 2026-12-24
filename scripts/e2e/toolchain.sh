@@ -70,6 +70,8 @@ export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-1.97.1-x86_64-unknown-linux-gnu}"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME_ROOT/target}"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
 export RUSTC_WRAPPER="${RUSTC_WRAPPER:-sccache}"
+# This suite adopts path toolchains it builds under its own scratch home.
+export XQUA_TRUSTED_TOOLCHAINS="$HOME_ROOT"
 XQUA="${XQUA_BIN:-$CARGO_TARGET_DIR/debug/xqua}"
 REGISTRY_BIN="$CARGO_TARGET_DIR/debug/registry-fixture"
 SERVER_PID=""

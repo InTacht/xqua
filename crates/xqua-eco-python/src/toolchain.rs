@@ -171,7 +171,8 @@ impl PyToolchainProbe for RealPyProbe {
 
     fn python_probe(&self, bin: &Path) -> Result<PyProbeInfo> {
         let mut cmd = Command::new(bin);
-        cmd.arg("-c").arg(PYTHON_PROBE);
+        // `-I`: without it `-c` imports modules from the current directory.
+        cmd.arg("-I").arg("-c").arg(PYTHON_PROBE);
         let output = spawn_probe(&mut cmd).map_err(|e| {
             Error::operational("toolchain.probe", format!("{}: {e}", bin.display()))
         })?;

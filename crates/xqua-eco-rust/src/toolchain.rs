@@ -119,6 +119,11 @@ pub trait ToolchainProbe {
     fn targets(&self, channel: &str) -> Result<BTreeSet<String>>;
     /// Every installed toolchain name.
     fn installed(&self) -> Result<BTreeSet<String>>;
+    /// The directory to run the toolchain at `dir` from, when the user trusts
+    /// it. Asked on every resolution and never cached.
+    fn trusted_dir(&self, dir: &Path) -> Option<PathBuf> {
+        xqua_os::trusted_toolchain_dir(dir)
+    }
 }
 
 /// A fully resolved toolchain.
@@ -432,7 +437,7 @@ pub fn resolve(
             validate_channel(probe, &channel, host_triple)?;
             resolve_rustup(host, probe, &channel, input.as_ref(), host_triple)
         }
-        (None, Some(path)) => resolve_path(host, probe, &path, root),
+        (None, Some(path)) => resolve_path(host, probe, &consented_path(probe, &path, root)?),
         (None, None) => Err(Error::operational(
             "toolchain.no_channel",
             "no Rust toolchain is selected for this workspace: run `xqua toolchain resolve --channel stable` (or another installed channel) to record one in xqua.lock, or add a rust-toolchain.toml",
@@ -524,24 +529,34 @@ fn resolve_path_bin(host: &Host<'_>, dir: &Path, name: &str) -> Result<Option<Pa
     Ok(None)
 }
 
+/// Where to run a `path` toolchain from. The repository picks the path and
+/// the version probes run outside the sandbox, so the user must vouch for it.
+fn consented_path(probe: &dyn ToolchainProbe, path: &Path, root: &Path) -> Result<PathBuf> {
+    let dir = root.join(path);
+    probe.trusted_dir(&dir).ok_or_else(|| {
+        Error::operational(
+            "toolchain.path_untrusted",
+            format!(
+                "rust-toolchain.toml selects the toolchain at {dir}, which neither xqua nor rustup installed; to allow it, set {var}={dir} in your own environment",
+                dir = dir.display(),
+                var = xqua_os::TRUSTED_TOOLCHAINS_ENV,
+            ),
+        )
+    })
+}
+
 fn resolve_path(
     host: &Host<'_>,
     probe: &dyn ToolchainProbe,
-    path: &Path,
-    root: &Path,
+    dir: &Path,
 ) -> Result<ResolvedToolchain> {
-    let dir = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        root.join(path)
-    };
-    let rustc = resolve_path_bin(host, &dir, "rustc")?.ok_or_else(|| {
+    let rustc = resolve_path_bin(host, dir, "rustc")?.ok_or_else(|| {
         Error::operational(
             "toolchain.path_invalid",
             format!("{} has no bin/rustc", dir.display()),
         )
     })?;
-    let cargo = resolve_path_bin(host, &dir, "cargo")?.filter(|p| !xqua_os::is_xqua_shim_binary(p));
+    let cargo = resolve_path_bin(host, dir, "cargo")?.filter(|p| !xqua_os::is_xqua_shim_binary(p));
     let version = probe.rustc_version(&rustc)?;
     let cargo_version = match &cargo {
         Some(c) => Some(probe.cargo_version(c)?),
@@ -1457,7 +1472,7 @@ mod lean_tests {
     fn test_real_probe_cargo_version_injects_shim_bypass_and_path_skips_shim() {
         use std::os::unix::fs::PermissionsExt;
 
-        use super::{RealProbe, ToolchainProbe, resolve};
+        use super::{RealProbe, ToolchainProbe, resolve_path};
 
         let dir = xqua_test_support::scratch("real-probe-shim-bypass");
         let bin = dir.join("tc/bin");
@@ -1500,16 +1515,8 @@ mod lean_tests {
         std::fs::set_permissions(&shim_cargo, std::fs::Permissions::from_mode(0o755))
             .expect("chmod");
 
-        let ws = dir.join("ws");
-        std::fs::create_dir_all(&ws).expect("ws");
-        std::fs::write(
-            ws.join("rust-toolchain.toml"),
-            format!("[toolchain]\npath = {:?}\n", dir.join("tc")),
-        )
-        .expect("toolchain toml");
-        let host = Host::real();
         let resolved =
-            resolve(&host, &RealProbe, &ws, None, crate::HOST_TRIPLE).expect("resolve path");
+            resolve_path(&Host::real(), &RealProbe, &dir.join("tc")).expect("resolve path");
         assert!(resolved.cargo.is_none(), "shim cargo must be skipped");
     }
 }

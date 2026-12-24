@@ -2127,3 +2127,145 @@ fn test_shared_path_gate_verifies_bytes() {
     ok(&gate2, "gate build v2");
     assert_eq!(run_bin(&worktree, "debug"), "v2");
 }
+
+// ---- results of runs under another sandbox
+
+/// Published results of an unconfined build serve other unconfined builds and
+/// never a `--sandbox require` run, which publishes its own.
+#[test]
+fn test_shared_require_takes_no_off_result() {
+    let fx = standard("shared-sandbox-flag");
+    fx.config("\n[build]\nsandbox = \"off\"\n");
+    let [one, two, three, four] = ["one", "two", "three", "four"].map(|c| fx.checkout(c, ""));
+    settle();
+    let open = fx.engine_ok(&one, &["build"]);
+    assert_eq!(open["receipt"]["sandbox"], "off", "{open}");
+    assert_eq!(unit(&open, PM_LIB)["shared"], "published", "{open}");
+    assert_all_hits(&fx.engine_ok(&two, &["build"]), "control under off");
+
+    let require = ["build", "--sandbox", "require"];
+    let confined = fx.engine_ok(&three, &require);
+    assert_eq!(confined["shared_hits"], 0, "{confined}");
+    assert_eq!(confined["executed"], confined["units"], "{confined}");
+    assert_all_hits(&fx.engine_ok(&four, &require), "control under require");
+}
+
+/// `(reused, pre)` of the registry proc macro, the unit a gate may take from
+/// the store or its checkout.
+fn registry_unit(receipt: &Value) -> (bool, String) {
+    let units = receipt["units"].as_array().expect("units");
+    let pm = units.iter().find(|u| u["unit"] == PM_LIB).expect(PM_LIB);
+    let reused = pm["fresh"] == true || pm["shared"] == "hit";
+    (reused, pm["pre"].as_str().expect("pre").to_string())
+}
+
+/// A gate shares compile results with plain builds unless exactly one of the
+/// two runs without a sandbox. Then neither takes the other's.
+#[test]
+fn test_shared_gate_sandbox_off_on_one_side_only() {
+    for (build, gates) in [
+        // An entry without `sandbox` is a gate with default settings.
+        ("auto", [("", true), ("require", true), ("off", false)]),
+        ("off", [("off", true), ("auto", false), ("require", false)]),
+    ] {
+        // No build scripts: a gate runs those itself, so units that read them
+        // differ from a plain build's in any case.
+        let dir = xqua_test_support::scratch(&format!("shared-gate-{build}"));
+        let main = "fn main() {\n    println!(\"{}\", pmreg::answer!());\n}\n";
+        let fx = Fx::new(dir.clone(), dir, vec![RegCrate::pmreg()], main, None);
+        fx.config(&format!("\n[build]\nsandbox = \"{build}\"\n"));
+        let one = fx.checkout("one", "");
+        let origin = fx.checkout("origin", "");
+        settle();
+        let plain = fx.engine_ok(&one, &["build"]);
+        assert_eq!(unit(&plain, PM_LIB)["shared"], "published", "{plain}");
+        let (_, plain_pre) = registry_unit(&plain["receipt"]);
+
+        let added = xqua(
+            &fx.home,
+            &fx.dir,
+            &["repo", "add", origin.to_str().unwrap(), "--json"],
+        );
+        ok(&added, "repo add");
+        let xws = fx.dir.join("xws");
+        ok(
+            &xqua(
+                &fx.home,
+                &fx.dir,
+                &["workspace", "init", xws.to_str().unwrap(), "--name", "xws"],
+            ),
+            "workspace init",
+        );
+        let mut toml = format!(
+            "[workspace]\nschema = 1\nname = \"xws\"\n\
+             members = [{{ repo = {}, pin = \"main\" }}]\n\n\
+             [sessions]\nlanding = \"gated\"\n\n[gates]\nrequired = []\n",
+            json(&added)["data"]["repo_id"]
+        );
+        for (mode, _) in gates {
+            toml.push_str(&format!(
+                "\n[[gates.checks]]\nname = \"g{mode}\"\nargv = [\"xqua\", \"build\"]\n"
+            ));
+            if !mode.is_empty() {
+                toml.push_str(&format!("sandbox = \"{mode}\"\n"));
+            }
+        }
+        std::fs::write(xws.join("xqua.toml"), toml).expect("xqua.toml");
+        let created = xqua(
+            &fx.home,
+            &xws,
+            &[
+                "session",
+                "new",
+                "--workspace",
+                "xws",
+                "--repo",
+                "origin",
+                "--slug",
+                "s1",
+                "--json",
+            ],
+        );
+        ok(&created, "session new");
+        let created = json(&created)["data"].clone();
+        let session = created["id"].as_str().expect("id");
+        let worktree = PathBuf::from(created["repos"][0]["worktree"].as_str().expect("worktree"));
+        ok(
+            &xqua(&fx.home, &worktree, &["session", "open", session]),
+            "session open",
+        );
+        settle();
+
+        for (mode, shares) in gates {
+            let what = format!("build {build}, gate {mode:?}");
+            let gate = format!("g{mode}");
+            let args = ["run", "--gate", &gate, "--in", session, "--json", "--"];
+            let run = xqua(
+                &fx.home,
+                &worktree,
+                &[&args[..], &["xqua", "build"]].concat(),
+            );
+            ok(&run, &what);
+            let receipt = last_gate_receipt(&fx.home);
+            let (reused, pre) = registry_unit(&receipt);
+            assert_eq!(reused, shares, "{what}: {receipt}");
+            assert_eq!(pre == plain_pre, shares, "{what}: {receipt}");
+
+            // The gate left its own `app` in the checkout.
+            let after = fx.engine_ok(&worktree, &["build"]);
+            let app = unit(&after, "app 0.1.0 (bin app)");
+            assert_eq!(app["fresh"], shares, "{what}: {after}");
+        }
+    }
+}
+
+fn last_gate_receipt(home: &Path) -> Value {
+    std::fs::read_dir(home.join("build/receipts"))
+        .expect("receipts")
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("engine-"))
+        .map(|e| serde_json::from_slice(&std::fs::read(e.path()).unwrap()).unwrap())
+        .filter(|r: &Value| r["purpose"] == "gate")
+        .max_by_key(|r| r["ended_at"].as_u64())
+        .expect("gate receipt")
+}

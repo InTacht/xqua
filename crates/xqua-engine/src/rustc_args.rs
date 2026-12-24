@@ -153,6 +153,32 @@ impl Layout {
                 && is_artifact_path(value, &self.store_runs))
     }
 
+    /// The directories of the engine dir that hold only build artifacts.
+    pub(crate) fn artifact_dirs(&self) -> BTreeSet<PathBuf> {
+        [
+            &self.host_deps,
+            &self.host_build,
+            &self.target_deps,
+            &self.target_build,
+        ]
+        .into_iter()
+        .cloned()
+        .collect()
+    }
+
+    /// The `OUT_DIR`s in `run_out` that live in the shared store.
+    pub(crate) fn shared_runs<'a>(
+        &'a self,
+        run_out: &'a [PathBuf],
+    ) -> impl Iterator<Item = PathBuf> + 'a {
+        run_out
+            .iter()
+            .filter(|out| {
+                !self.store_runs.as_os_str().is_empty() && out.starts_with(&self.store_runs)
+            })
+            .cloned()
+    }
+
     /// The real directory of an artifact search path that leads out of the
     /// engine dir and the shared run roots through a link.
     pub(crate) fn linked_out(&self, value: &str) -> Option<PathBuf> {

@@ -1,18 +1,25 @@
 #![allow(unsafe_code)]
 
+#[cfg(not(target_os = "linux"))]
+use std::os::unix::fs::MetadataExt;
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::OpenOptionsExt;
 use std::{
-    ffi::{OsStr, OsString},
+    collections::BTreeMap,
+    ffi::{CString, OsStr, OsString},
     fs::File,
-    io::{self, Read},
+    io::{self, Read, Write},
     os::unix::{
+        ffi::OsStrExt,
         io::{AsRawFd, FromRawFd, RawFd},
         process::{CommandExt, ExitStatusExt},
     },
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
-    sync::atomic::{AtomicBool, AtomicI32, Ordering},
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, AtomicI32, Ordering},
+    },
 };
 
 use crate::seam::FsKind;
@@ -163,7 +170,6 @@ impl SysChild {
             ));
         }
         let trace_mode = spec.trace.map(|TraceRequest { mode, .. }| mode);
-        let sense_impurities = spec.trace.is_some_and(|req| req.sense_impurities);
         #[cfg(not(all(
             target_os = "linux",
             any(target_arch = "x86_64", target_arch = "aarch64")
@@ -177,17 +183,22 @@ impl SysChild {
 
         let foreground = spec.stdio == crate::process::SupervisedStdio::InheritForeground;
         let own_pgrp = !foreground;
+        let tool_env = encode_env(spec.env)?;
+        let supervisor = supervisorprogram(spec.supervisor)?;
         let prepared = match spec.sandbox {
-            Some(policy) => {
-                crate::sys::prepare_sandbox(policy, spec.tool_path, Some(spec.supervisor))?
-            }
+            Some(policy) => crate::sys::prepare_sandbox(policy, spec.tool_path, Some(&supervisor))?,
             None => crate::sys::PreparedSandbox::inactive(),
         };
         let status = prepared.status();
 
         let (read, write) = supervision_pipe()?;
         let fd = read.as_raw_fd();
-        let mut command = Command::new(spec.supervisor);
+        let mut command = Command::new(&supervisor);
+        command.arg0(spec.supervisor);
+        #[cfg(target_os = "linux")]
+        if status.is_enforced() {
+            close_unpassed(&mut command);
+        }
         // The read end survives the supervisor's exec and is passed by number;
         // the inherited locks, when given, are the supervisor's to hold.
         inherit_in_child(&mut command, &read);
@@ -214,10 +225,14 @@ impl SysChild {
                     .stderr(Stdio::inherit());
             }
         }
+        // The supervisor starts before the tool is confined, and a repository can
+        // declare any variable, including ones the dynamic loader acts on. So
+        // the supervisor's own environment stays empty and the tool's arrives
+        // as data, applied only when the tool itself is executed.
         command.current_dir(spec.cwd).env_clear();
-        for (name, value) in spec.env {
-            command.env(name, value);
-        }
+        let (env_read, env_write) = supervision_pipe()?;
+        let env_fd = env_read.as_raw_fd();
+        inherit_in_child(&mut command, &env_read);
         if own_pgrp {
             command.process_group(0);
         }
@@ -238,9 +253,11 @@ impl SysChild {
                 None => "-1".to_string(),
             };
             let fg_flag = if foreground { "1" } else { "0" };
+            let sense_impurities = spec.trace.is_some_and(|req| req.sense_impurities);
             let impurity_flag = if sense_impurities { "1" } else { "0" };
             command
                 .arg(super::trace::SUPERVISE_TRACE_FLAG)
+                .arg(env_fd.to_string())
                 .arg(fd.to_string())
                 .arg(trace_fd.to_string())
                 .arg(ll_fd_arg)
@@ -250,10 +267,12 @@ impl SysChild {
                 .arg(&spec.argv[0])
                 .arg(spec.tool_path)
                 .args(&spec.argv[1..]);
-            let child = command.spawn()?;
+            let mut child = command.spawn()?;
             drop(prepared);
             drop(read);
             drop(trace_w);
+            drop(env_read);
+            send_to_supervisor(&mut child, own_pgrp, env_write, &tool_env)?;
             return Ok((
                 Self {
                     child,
@@ -267,15 +286,21 @@ impl SysChild {
 
         #[cfg(target_os = "macos")]
         let child = if let Some(sbpl_text) = prepared.sbpl().map(str::to_owned) {
-            use std::io::Write;
             let (sb_read, sb_write) = supervision_pipe()?;
             let sb_fd = sb_read.as_raw_fd();
             inherit_in_child(&mut command, &sb_read);
             let fg_flag = if foreground { "1" } else { "0" };
+            let keep: Vec<String> = spec
+                .inherit
+                .iter()
+                .map(|file| file.as_raw_fd().to_string())
+                .collect();
             command
                 .arg(SUPERVISE_SB_FLAG)
+                .arg(env_fd.to_string())
                 .arg(fd.to_string())
                 .arg(sb_fd.to_string())
+                .arg(keep.join(","))
                 .arg(fg_flag)
                 .arg(&spec.argv[0])
                 .arg(spec.tool_path)
@@ -283,35 +308,25 @@ impl SysChild {
             let mut child = command.spawn()?;
             drop(read);
             drop(sb_read);
-            let write_res = {
-                let mut writer = sb_write;
-                writer.write_all(sbpl_text.as_bytes())
-            };
+            drop(env_read);
             drop(prepared);
-            if let Err(err) = write_res {
-                if own_pgrp {
-                    let _ = kill_group(child.id());
-                } else {
-                    let _ = terminate_pid(child.id());
-                }
-                let _ = child.wait();
-                return Err(io::Error::new(
-                    err.kind(),
-                    format!("sandbox.setup_failed: {err}"),
-                ));
-            }
+            send_to_supervisor(&mut child, own_pgrp, env_write, &tool_env)?;
+            send_to_supervisor(&mut child, own_pgrp, sb_write, sbpl_text.as_bytes())?;
             child
         } else {
             command
                 .arg(SUPERVISE_FLAG)
+                .arg(env_fd.to_string())
                 .arg(fd.to_string())
                 .arg(&spec.argv[0])
                 .arg(spec.tool_path)
                 .args(&spec.argv[1..]);
             prepared.install(&mut command);
-            let child = command.spawn()?;
+            let mut child = command.spawn()?;
             drop(prepared);
             drop(read);
+            drop(env_read);
+            send_to_supervisor(&mut child, own_pgrp, env_write, &tool_env)?;
             child
         };
 
@@ -319,14 +334,17 @@ impl SysChild {
         let child = {
             command
                 .arg(SUPERVISE_FLAG)
+                .arg(env_fd.to_string())
                 .arg(fd.to_string())
                 .arg(&spec.argv[0])
                 .arg(spec.tool_path)
                 .args(&spec.argv[1..]);
             prepared.install(&mut command);
-            let child = command.spawn()?;
+            let mut child = command.spawn()?;
             drop(prepared);
             drop(read);
+            drop(env_read);
+            send_to_supervisor(&mut child, own_pgrp, env_write, &tool_env)?;
             child
         };
 
@@ -439,6 +457,53 @@ fn inherit_fd_in_child(cmd: &mut Command, fd: RawFd) {
     }
 }
 
+/// Let `cmd`'s child keep only stdin, stdout, stderr, and the descriptors that
+/// a later [`inherit_in_child`] on `cmd` passes on. Whatever the caller of this
+/// process left open would otherwise reach the tool past its sandbox. Every
+/// kernel with Landlock has this call, so a failure stops the spawn.
+#[cfg(target_os = "linux")]
+pub(crate) fn close_unpassed(cmd: &mut Command) {
+    // SAFETY: the closure runs between fork and exec and makes one system call
+    // that only sets flags in the child's own descriptor table.
+    unsafe {
+        cmd.pre_exec(|| {
+            let (first, last) = (3 as libc::c_uint, libc::c_uint::MAX);
+            if libc::syscall(
+                libc::SYS_close_range,
+                first,
+                last,
+                libc::CLOSE_RANGE_CLOEXEC as libc::c_uint,
+            ) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+/// Close every descriptor of this process above stderr on `exec`, except `keep`.
+#[cfg(any(target_os = "macos", test))]
+fn close_on_exec_except(keep: &[RawFd]) -> io::Result<()> {
+    for entry in std::fs::read_dir("/dev/fd")? {
+        let name = entry?.file_name();
+        let Some(fd) = name.to_str().and_then(|name| name.parse::<RawFd>().ok()) else {
+            continue;
+        };
+        if fd <= 2 || keep.contains(&fd) {
+            continue;
+        }
+        // SAFETY: only sets a flag; a number that is already closed is refused.
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::EBADF) {
+                return Err(error);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Clear or set `FD_CLOEXEC` so the descriptor survives `exec` (inherited by a
 /// spawned child and its descendants) or is closed on `exec`.
 pub fn set_inheritable(file: &File, inheritable: bool) -> io::Result<()> {
@@ -528,6 +593,122 @@ fn supervision_pipe() -> io::Result<(File, File)> {
     Ok(unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) })
 }
 
+/// Set once this process is known to be `xqua` or `xquad`, whose supervisor is
+/// always the program already running.
+static RUNNING_EXE: OnceLock<RunningExe> = OnceLock::new();
+
+/// The executable this process started from.
+struct RunningExe {
+    #[cfg(not(target_os = "linux"))]
+    file: Option<(PathBuf, u64, u64)>,
+}
+
+impl RunningExe {
+    fn capture() -> Self {
+        Self {
+            #[cfg(not(target_os = "linux"))]
+            file: std::env::current_exe().ok().and_then(|path| {
+                let meta = std::fs::metadata(&path).ok()?;
+                Some((path, meta.dev(), meta.ino()))
+            }),
+        }
+    }
+
+    /// A path that executes the running program, never a file that has taken
+    /// its place on disk.
+    #[cfg(target_os = "linux")]
+    fn program(&self) -> io::Result<PathBuf> {
+        Ok(PathBuf::from("/proc/self/exe"))
+    }
+
+    /// `ceiling: without /proc/self/exe the file is checked, then executed by
+    /// path, so a swap between the two is not seen, revisit: when macOS can
+    /// execute an open descriptor`.
+    #[cfg(not(target_os = "linux"))]
+    fn program(&self) -> io::Result<PathBuf> {
+        if let Some((path, dev, ino)) = &self.file
+            && std::fs::metadata(path).is_ok_and(|now| (now.dev(), now.ino()) == (*dev, *ino))
+        {
+            return Ok(path.clone());
+        }
+        Err(io::Error::other(
+            "supervisor.replaced: the running xqua binary was replaced or removed; run the command again (and `xqua daemon stop` if a daemon is running)",
+        ))
+    }
+}
+
+/// The program to start as supervisor when the caller configured `configured`.
+/// Only a process that is not `xqua` itself (a library test) uses the path.
+fn supervisorprogram(configured: &Path) -> io::Result<PathBuf> {
+    match RUNNING_EXE.get() {
+        Some(running) => running.program(),
+        None => Ok(configured.to_path_buf()),
+    }
+}
+
+/// A command that starts this same program again.
+pub fn self_command() -> io::Result<Command> {
+    let path = std::env::current_exe()?;
+    let mut command = Command::new(RUNNING_EXE.get_or_init(RunningExe::capture).program()?);
+    command.arg0(path);
+    Ok(command)
+}
+
+/// The tool environment as the supervisor reads it: a byte length, then one
+/// NUL-terminated `NAME=value` per variable.
+fn encode_env(env: &BTreeMap<String, String>) -> io::Result<Vec<u8>> {
+    let mut out = vec![0u8; 8];
+    for (name, value) in env {
+        if name.contains('\0') || value.contains('\0') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("nul byte in environment variable {name:?}"),
+            ));
+        }
+        out.extend_from_slice(name.as_bytes());
+        out.push(b'=');
+        out.extend_from_slice(value.as_bytes());
+        out.push(0);
+    }
+    let len = (out.len() - 8) as u64;
+    out[..8].copy_from_slice(&len.to_le_bytes());
+    Ok(out)
+}
+
+fn read_env(mut pipe: impl Read) -> io::Result<Vec<CString>> {
+    let mut len = [0u8; 8];
+    pipe.read_exact(&mut len)?;
+    let len = u64::from_le_bytes(len);
+    let mut bytes = Vec::new();
+    pipe.take(len).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != len || bytes.last().is_some_and(|last| *last != 0) {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(bytes
+        .split_inclusive(|byte| *byte == 0)
+        .filter_map(|entry| CString::from_vec_with_nul(entry.to_vec()).ok())
+        .collect())
+}
+
+/// Write `bytes` to a supervisor that reads them before running its tool. A
+/// supervisor that cannot be configured is stopped.
+fn send_to_supervisor(
+    child: &mut Child,
+    own_pgrp: bool,
+    mut pipe: File,
+    bytes: &[u8],
+) -> io::Result<()> {
+    pipe.write_all(bytes).map_err(|err| {
+        let _ = if own_pgrp {
+            kill_group(child.id())
+        } else {
+            terminate_pid(child.id())
+        };
+        let _ = child.wait();
+        io::Error::new(err.kind(), format!("sandbox.setup_failed: {err}"))
+    })
+}
+
 /// Foreground supervised child state:
 /// `0` = pre-spawn, `-1` = spawning, `pid > 0` = running child, `-2` = done.
 static FG_STATE: AtomicI32 = AtomicI32::new(0);
@@ -561,26 +742,56 @@ extern "C" fn fg_signal_handler(_signal: libc::c_int) {
 /// mirrors its exit status. In foreground mode (`InheritForeground`), it tracks
 /// the direct child PID in `FG_STATE` so cancellation kills only that child.
 pub fn run_supervisor_if_requested() {
+    RUNNING_EXE.get_or_init(RunningExe::capture);
     let mut args = std::env::args_os();
     let _program = args.next();
+    // Started through /proc/self/exe the kernel would list this process as `exe`.
+    #[cfg(target_os = "linux")]
+    if let Some(name) = _program
+        .as_ref()
+        .and_then(|program| Path::new(program).file_name())
+        .and_then(|name| CString::new(name.as_bytes()).ok())
+    {
+        // SAFETY: `name` is NUL-terminated and the kernel copies at most 16 bytes.
+        unsafe { libc::prctl(libc::PR_SET_NAME, name.as_ptr()) };
+    }
     let Some(flag) = args.next() else {
         return;
     };
-    if flag == OsStr::new(SUPERVISE_FLAG) {
-        supervise(args.collect());
-    } else if flag == OsStr::new(super::trace::SUPERVISE_TRACE_FLAG) {
-        super::trace::supervise_trace(args.collect());
-    } else if flag == OsStr::new(SUPERVISE_SB_FLAG) {
-        #[cfg(target_os = "macos")]
-        {
-            supervise_sb(args.collect());
+    let trace = flag == OsStr::new(super::trace::SUPERVISE_TRACE_FLAG);
+    let seatbelt = flag == OsStr::new(SUPERVISE_SB_FLAG);
+    if !trace && !seatbelt && flag != OsStr::new(SUPERVISE_FLAG) {
+        return;
+    }
+    let env_fd = args
+        .next()
+        .and_then(|text| text.to_str().and_then(|text| text.parse::<RawFd>().ok()));
+    let Some(env_fd) = env_fd else {
+        eprintln!("xqua supervisor: bad environment descriptor");
+        std::process::exit(2);
+    };
+    // SAFETY: the requester passed this descriptor for the supervisor to own.
+    let env = match read_env(unsafe { File::from_raw_fd(env_fd) }) {
+        Ok(env) => env,
+        Err(err) => {
+            eprintln!("xqua supervisor: failed to read the tool environment: {err}");
+            std::process::exit(2);
         }
+    };
+    let args = args.collect();
+    if trace {
+        super::trace::supervise_trace(args, env);
+    }
+    if seatbelt {
+        #[cfg(target_os = "macos")]
+        supervise_sb(args, env);
         #[cfg(not(target_os = "macos"))]
         {
             eprintln!("xqua supervisor: seatbelt supervision is macOS-only");
             std::process::exit(2);
         }
     }
+    supervise(args, env);
 }
 
 fn install_supervisor_signals_and_watcher(watch: File, foreground: bool) {
@@ -710,10 +921,19 @@ fn spawn_and_wait_supervised_child(
     invoked: OsString,
     tool: PathBuf,
     rest: Vec<OsString>,
+    env: Vec<CString>,
 ) -> ! {
     let mut command = Command::new(&tool);
     command.arg0(&invoked);
     command.args(&rest);
+    command.env_clear().envs(env.iter().filter_map(|entry| {
+        let entry = entry.to_bytes();
+        let split = entry.iter().position(|byte| *byte == b'=')?;
+        Some((
+            OsStr::from_bytes(&entry[..split]),
+            OsStr::from_bytes(&entry[split + 1..]),
+        ))
+    }));
 
     if foreground {
         let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
@@ -801,7 +1021,7 @@ fn spawn_and_wait_supervised_child(
     }
 }
 
-fn supervise(mut args: Vec<OsString>) -> ! {
+fn supervise(mut args: Vec<OsString>, env: Vec<CString>) -> ! {
     if args.len() < 3 {
         eprintln!("xqua supervisor: malformed invocation");
         std::process::exit(2);
@@ -822,14 +1042,14 @@ fn supervise(mut args: Vec<OsString>) -> ! {
     let _ = set_inheritable(&watch, false);
     install_supervisor_signals_and_watcher(watch, foreground);
 
-    spawn_and_wait_supervised_child(foreground, invoked, tool, rest);
+    spawn_and_wait_supervised_child(foreground, invoked, tool, rest, env);
 }
 
 #[cfg(target_os = "macos")]
-fn supervise_sb(mut args: Vec<OsString>) -> ! {
+fn supervise_sb(mut args: Vec<OsString>, env: Vec<CString>) -> ! {
     use super::seatbelt::MAX_SBPL_BYTES;
 
-    if args.len() < 5 {
+    if args.len() < 6 {
         eprintln!("xqua supervisor: malformed seatbelt invocation");
         std::process::exit(2);
     }
@@ -847,7 +1067,17 @@ fn supervise_sb(mut args: Vec<OsString>) -> ! {
             std::process::exit(2);
         }
     };
-    let foreground = match args[2].to_str() {
+    let keep: Option<Vec<RawFd>> = args[2].to_str().and_then(|text| {
+        text.split(',')
+            .filter(|fd| !fd.is_empty())
+            .map(|fd| fd.parse().ok())
+            .collect()
+    });
+    let Some(keep) = keep else {
+        eprintln!("xqua supervisor: bad list of passed descriptors");
+        std::process::exit(2);
+    };
+    let foreground = match args[3].to_str() {
         Some("0") => false,
         Some("1") => true,
         _ => {
@@ -855,9 +1085,15 @@ fn supervise_sb(mut args: Vec<OsString>) -> ! {
             std::process::exit(2);
         }
     };
-    let invoked = args.remove(3);
-    let tool = PathBuf::from(args.remove(3));
-    let rest = args.split_off(3);
+    let invoked = args.remove(4);
+    let tool = PathBuf::from(args.remove(4));
+    let rest = args.split_off(4);
+
+    // Seatbelt checks a file when it is opened, not one that is open already.
+    if let Err(err) = close_on_exec_except(&keep) {
+        eprintln!("xqua supervisor: failed to close inherited descriptors: {err}");
+        std::process::exit(126);
+    }
 
     let watch = unsafe { File::from_raw_fd(death_fd) };
     let _ = set_inheritable(&watch, false);
@@ -891,7 +1127,7 @@ fn supervise_sb(mut args: Vec<OsString>) -> ! {
 
     install_supervisor_signals_and_watcher(watch, foreground);
 
-    spawn_and_wait_supervised_child(foreground, invoked, tool, rest);
+    spawn_and_wait_supervised_child(foreground, invoked, tool, rest, env);
 }
 
 #[cfg(target_os = "linux")]
@@ -1443,6 +1679,26 @@ pub type LocalIpcStream = UnixIpcStream;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The macOS supervisor uses this; the call itself works on any Unix.
+    #[test]
+    fn only_kept_descriptors_survive_an_exec() {
+        let dir = xqua_test_support::scratch("fd-keep");
+        let open = |name: &str| {
+            let file = File::create(dir.join(name)).expect("file");
+            set_inheritable(&file, true).expect("inheritable");
+            file
+        };
+        let (kept, other) = (open("kept"), open("other"));
+        close_on_exec_except(&[kept.as_raw_fd()]).expect("close");
+        let closes = |file: &File| {
+            let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFD) };
+            assert!(flags >= 0, "the descriptor stays open in this process");
+            flags & libc::FD_CLOEXEC != 0
+        };
+        assert!(!closes(&kept));
+        assert!(closes(&other));
+    }
 
     #[test]
     fn reflink_missing_source_fails_and_leaves_no_dst() {

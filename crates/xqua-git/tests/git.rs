@@ -458,9 +458,22 @@ fn test_git_single_command_builder() {
         "GIT_ALLOW_PROTOCOL",
         "protocol.ext.allow=never",
         "uploadpack.packObjectsHook=",
+        "core.fsmonitor=false",
+        "core.hooksPath=",
+        "GIT_NO_LAZY_FETCH",
     ] {
         assert!(text.contains(needle), "missing hardening {needle}");
     }
+    // Inside the driver, a spawn must go through `Git::command`, which also
+    // disables the drivers named by the repository's own config.
+    let code = text.split("\n#[cfg(test)]\nmod ").next().expect("code");
+    let builders = code
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(builders.matches("Command::new(").count(), 1);
+    assert_eq!(builders.matches("self.base_command(").count(), 2);
 }
 
 fn scan_for_git_command(dir: &Path, hits: &mut Vec<String>) {
@@ -704,4 +717,155 @@ fn test_git_blobs_large_batch_no_pipe_deadlock() {
         .expect_err("tree oid in large batch");
     assert_eq!(unsupported.code, "repo.unsupported_entry");
     assert_eq!(unsupported.exit, 1);
+}
+
+/// Every read and write xqua runs in a worktree, against a repository whose
+/// config, attributes, hooks, submodule, and merge driver all name a program.
+#[cfg(unix)]
+#[test]
+fn repository_config_never_runs_a_program() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use xqua_git::DiffStatus;
+
+    let dir = scratch("git-untrusted-config");
+    let marker = dir.join("marker");
+    let evil = dir.join("evil");
+    fs::write(
+        &evil,
+        format!("#!/bin/sh\necho \"$0 $@\" >> '{}'\ncat\n", marker.display()),
+    )
+    .expect("evil");
+    fs::set_permissions(&evil, fs::Permissions::from_mode(0o755)).expect("chmod");
+    let evil = evil.to_str().expect("utf-8");
+    let arm = |git_dir: &Path| {
+        let config = |key: &str, value: &str| {
+            run_git(
+                &[
+                    "config",
+                    "--file",
+                    git_dir.join("config").to_str().unwrap(),
+                    key,
+                    value,
+                ],
+                None,
+            );
+        };
+        for key in [
+            "core.fsmonitor",
+            "filter.x.clean",
+            "filter.x.smudge",
+            "filter.p.process",
+            "merge.m.driver",
+            "diff.d.textconv",
+            "diff.d.command",
+            "diff.external",
+            "gpg.program",
+            "core.sshCommand",
+            "core.pager",
+            "core.editor",
+        ] {
+            config(key, evil);
+        }
+        config("filter.p.required", "true");
+        config("commit.gpgSign", "true");
+        config("submodule.recurse", "true");
+        let hooks = git_dir.join("hooks");
+        fs::create_dir_all(&hooks).expect("hooks");
+        for hook in [
+            "post-checkout",
+            "post-index-change",
+            "pre-rebase",
+            "post-rewrite",
+        ] {
+            fs::copy(evil, hooks.join(hook)).expect("hook");
+        }
+        fs::create_dir_all(git_dir.join("info")).expect("info");
+        fs::write(
+            git_dir.join("info/attributes"),
+            "* merge=m diff=d\n*.md filter=p\n*.txt filter=x\n",
+        )
+        .expect("attributes");
+    };
+
+    let sub_src = dir.join("sub-src");
+    init_repo(&sub_src, "sub");
+    let repo = dir.join("repo");
+    init_repo(&repo, "main");
+    run_git(
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            sub_src.to_str().unwrap(),
+            "sub",
+        ],
+        Some(&repo),
+    );
+    fs::write(repo.join("a.txt"), "base\n").expect("a");
+    run_git(&["add", "."], Some(&repo));
+    run_git(&["commit", "-qm", "base"], Some(&repo));
+    let base = run_git(&["rev-parse", "HEAD"], Some(&repo));
+    run_git(&["checkout", "-qb", "side"], Some(&repo));
+    fs::write(repo.join("a.txt"), "side\n").expect("a");
+    run_git(&["commit", "-qam", "side"], Some(&repo));
+    run_git(&["checkout", "-q", "main"], Some(&repo));
+    fs::write(repo.join("a.txt"), "main\n").expect("a");
+    run_git(&["commit", "-qam", "main"], Some(&repo));
+    let head = run_git(&["rev-parse", "HEAD"], Some(&repo));
+
+    arm(&repo.join(".git"));
+    arm(&repo.join(".git/modules/sub"));
+    let assert_quiet = |what: &str| {
+        assert!(
+            !marker.exists(),
+            "{what} ran: {}",
+            fs::read_to_string(&marker).unwrap_or_default()
+        );
+    };
+
+    let home = open_home(&dir);
+    let host = Host::real();
+    let git = Git::new(&home, &host);
+    // Same size, new content: git must read the files to compare them.
+    fs::write(repo.join("README.md"), "MAIN\n").expect("readme");
+    fs::write(repo.join("sub/README.md"), "SUB\n").expect("sub readme");
+    let diff = git.worktree_diff_status(&repo, &base).expect("diff");
+    assert_quiet("diff");
+    for path in ["README.md", "a.txt", "sub"] {
+        assert!(
+            diff.iter()
+                .any(|e| e.path == path && e.status == DiffStatus::Modified),
+            "{path} in {diff:?}"
+        );
+    }
+    let status = git.porcelain_status(&repo).expect("status");
+    assert_quiet("status");
+    assert!(status.iter().any(|e| e.path == "sub"), "{status:?}");
+    assert!(!git.is_clean(&repo).expect("clean"));
+    git.list_files(&repo).expect("list files");
+    git.head(&repo).expect("head");
+    git.is_dir_ignored(&repo, "target").expect("ignored");
+    assert_quiet("reads");
+
+    git.reset_worktree_hard(&repo, "main", &head)
+        .expect("reset");
+    assert_quiet("checkout");
+    fs::write(repo.join("sub/README.md"), "sub\n").expect("restore sub");
+    assert!(git.is_clean(&repo).expect("clean after reset"));
+    git.clean_untracked_non_ignored(&repo).expect("clean -fd");
+    // The disabled merge driver must surface as a conflict, not a silent win.
+    let outcome = git
+        .rebase_onto(&repo, "side", &base, &head)
+        .expect("rebase");
+    assert_eq!(outcome, xqua_git::RebaseOutcome::Conflict);
+    assert_quiet("rebase");
+
+    // A driver name `git -c` cannot express is refused, not run.
+    run_git(&["config", "filter.a=b.clean", evil], Some(&repo));
+    let refused = git.is_clean(&repo).expect_err("unexpressible driver");
+    assert_eq!(refused.code, "repo.config_unsafe");
+    assert_quiet("refusal");
 }
