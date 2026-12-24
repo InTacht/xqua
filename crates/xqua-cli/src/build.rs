@@ -29,7 +29,7 @@ use xqua_cas::{
     hash::{hash, hex_encode},
 };
 use xqua_eco_js::{EcosystemFilter, EcosystemKind, discover_workspace};
-use xqua_home::Home;
+use xqua_home::{Home, TestSandboxMode};
 use xqua_os::{Error, Host, ReadPatchMode, Result, SandboxMode};
 use xqua_record::{
     Actor, CommandSpec, EventLog, EvidenceBody, EvidenceLog, Receipts, Subject, VerificationSummary,
@@ -110,8 +110,8 @@ pub struct BridgeCli {
     pub cwd: Option<PathBuf>,
     /// `--eco <auto|rust|js|python|go|all>`. `Auto` when omitted.
     pub eco: EcosystemFilter,
-    /// `--sandbox <auto|require|off>` override.
-    pub sandbox: Option<SandboxMode>,
+    /// `--sandbox <auto|require|off>` override. `test` also accepts `trace`.
+    pub sandbox: Option<TestSandboxMode>,
     /// When true, `--affected` may auto-start `xquad`. MCP passes false.
     pub allow_daemon_auto_start: bool,
     /// `--no-failure-context` (`xqua test` only).
@@ -121,6 +121,11 @@ pub struct BridgeCli {
 }
 
 impl BridgeCli {
+    /// `--sandbox` for everything but Rust test binaries. `trace` is `None`.
+    fn os_sandbox(&self) -> Option<SandboxMode> {
+        self.sandbox.and_then(TestSandboxMode::os_mode)
+    }
+
     /// The one-shot failure-context budget for a failing `xqua test`, or
     /// `None` when the run is not a test or the caller disabled it.
     fn failure_budget(&self) -> Option<usize> {
@@ -400,12 +405,12 @@ fn split_argv_inner(raw: &[OsString], allow_run: bool) -> Option<BridgeCli> {
         } else if token == "--sandbox" {
             match raw.get(index + 1) {
                 Some(next) if next != "--" => {
-                    match SandboxMode::parse(next) {
+                    match parse_sandbox(sub, next) {
                         Some(mode) => sandbox = Some(mode),
                         None if parse_error.is_none() => {
                             parse_error = Some((
                                 "fmt.bad_sandbox",
-                                "sandbox must be auto, require, or off".to_string(),
+                                format!("sandbox must be {}", sandbox_values(sub)),
                             ));
                         }
                         None => {}
@@ -416,19 +421,19 @@ fn split_argv_inner(raw: &[OsString], allow_run: bool) -> Option<BridgeCli> {
                     if parse_error.is_none() {
                         parse_error = Some((
                             "fmt.bad_sandbox",
-                            "--sandbox requires auto, require, or off".to_string(),
+                            format!("--sandbox requires {}", sandbox_values(sub)),
                         ));
                     }
                     index += 1;
                 }
             }
         } else if let Some(value) = token.strip_prefix("--sandbox=") {
-            match SandboxMode::parse(value) {
+            match parse_sandbox(sub, value) {
                 Some(mode) => sandbox = Some(mode),
                 None if parse_error.is_none() => {
                     parse_error = Some((
                         "fmt.bad_sandbox",
-                        "sandbox must be auto, require, or off".to_string(),
+                        format!("sandbox must be {}", sandbox_values(sub)),
                     ));
                 }
                 None => {}
@@ -458,6 +463,18 @@ fn split_argv_inner(raw: &[OsString], allow_run: bool) -> Option<BridgeCli> {
         no_failure_context,
         context_budget_bytes,
     })
+}
+
+/// Only `test` has suites that can run without a sandbox and still be traced.
+fn parse_sandbox(sub: &str, value: &str) -> Option<TestSandboxMode> {
+    TestSandboxMode::parse(value).filter(|mode| sub == "test" || *mode != TestSandboxMode::Trace)
+}
+
+fn sandbox_values(sub: &str) -> &'static str {
+    match sub {
+        "test" => "auto, require, off, or trace",
+        _ => "auto, require, or off",
+    }
 }
 
 fn parse_eco_filter(value: &str) -> Option<EcosystemFilter> {
@@ -912,7 +929,11 @@ pub fn run_bridge(home: &Home, host: &Host<'_>, cli: &BridgeCli) -> Result<(Valu
             "--base requires --affected",
         ));
     }
-    match classify_eco(home, host, cli)? {
+    let class = classify_eco(home, host, cli)?;
+    if matches!(class, EcoClass::Js | EcoClass::Python | EcoClass::Go) {
+        refuse_trace_without_rust(cli)?;
+    }
+    match class {
         EcoClass::Rust => {}
         EcoClass::Js => return run_js_bridge(home, host, cli),
         EcoClass::Python => return run_py_bridge(home, host, cli),
@@ -920,6 +941,17 @@ pub fn run_bridge(home: &Home, host: &Host<'_>, cli: &BridgeCli) -> Result<(Valu
         EcoClass::Polyglot => return run_polyglot_bridge(home, host, cli),
     }
     run_rust_bridge(home, host, cli, true)
+}
+
+/// `--sandbox trace` is about Rust tests. Alone, the others would ignore it.
+fn refuse_trace_without_rust(cli: &BridgeCli) -> Result<()> {
+    if cli.sandbox == Some(TestSandboxMode::Trace) {
+        return Err(Error::operational(
+            "fmt.bad_sandbox",
+            "--sandbox trace works only for Rust tests; use auto, require, or off",
+        ));
+    }
+    Ok(())
 }
 
 /// Run the Rust native engine or `--via cargo` bridge.
@@ -935,7 +967,7 @@ fn run_rust_bridge(
             engine.set_read_patch(mode);
         }
         if let Some(mode) = cli.sandbox {
-            engine.set_sandbox_override(mode);
+            engine.set_test_sandbox_override(mode);
         }
         if engine.quarantine_list() || engine.quarantine_clear().is_some() {
             return run_quarantine_cmd(home, host, cli, &engine);
@@ -955,7 +987,7 @@ fn run_rust_bridge(
     // cargo builds and tests in one process, so one run cannot differ.
     let configured = home.config(host)?.build_sandbox;
     if let Some(mode) = cli.sandbox
-        && mode != configured
+        && mode != TestSandboxMode::from(configured)
     {
         return Err(Error::operational(
             "conformance.unsupported",
@@ -1388,6 +1420,9 @@ fn run_polyglot_bridge(home: &Home, host: &Host<'_>, cli: &BridgeCli) -> Result<
         || !detected.tsconfigs.is_empty();
     let has_py = workspace_has_python(&detected);
     let has_go = workspace_has_go(&detected);
+    if !has_rust {
+        refuse_trace_without_rust(cli)?;
+    }
     let mut exit = 0i32;
     let mut rust_data = Value::Null;
     let mut rust_exit = 0i32;
@@ -1669,7 +1704,7 @@ fn run_js_bridge_inner(
         }
     }
     let config = home.config(host)?;
-    let sandbox = cli.sandbox.unwrap_or(config.build_sandbox);
+    let sandbox = cli.os_sandbox().unwrap_or(config.build_sandbox);
     let read_patch = cli.read_patch.unwrap_or(config.build_read_patch);
     let mut options = xqua_engine::js::JsRunOptions::new(mode, &cwd);
     options.ceiling = ceiling;
@@ -2012,7 +2047,7 @@ fn run_py_bridge_inner(
         }
     }
     let config = home.config(host)?;
-    let sandbox = cli.sandbox.unwrap_or(config.build_sandbox);
+    let sandbox = cli.os_sandbox().unwrap_or(config.build_sandbox);
     let read_patch = cli.read_patch.unwrap_or(config.build_read_patch);
     let mut options = xqua_engine::PyRunOptions::new(mode, &cwd);
     options.manifest_path = manifest.clone().or(detected.py_manifest.clone());
@@ -2320,7 +2355,7 @@ fn run_go_bridge_inner(
         }
     }
     let config = home.config(host)?;
-    let sandbox = cli.sandbox.unwrap_or(config.build_sandbox);
+    let sandbox = cli.os_sandbox().unwrap_or(config.build_sandbox);
     let read_patch = cli.read_patch.unwrap_or(config.build_read_patch);
     let mut options = xqua_engine::GoRunOptions::new(mode, &cwd);
     options.manifest_path = manifest.clone().or(detected.go_mod.clone());
@@ -2946,7 +2981,7 @@ pub fn execute_engine_with_opts(
     let config = home.config(host)?;
     let ws_policy = resolve_workspace_for_policy(home, host, Some(context), policy_dir)?;
     if let Some(ws) = &ws_policy {
-        let resolved_test = ws.test.resolve(&config.test);
+        let resolved_test = ws.test.resolve(&config.test, args.test_sandbox_override());
         effective_args.set_test_config_override(resolved_test);
         effective_args.set_pinned_quarantine(ws.test.quarantine.iter().cloned().collect());
         if effective_args.test_inputs().is_empty() {
@@ -4854,10 +4889,24 @@ impl WarmFileHasher for DaemonWarmFileHasher {
 mod tests {
     use std::ffi::OsString;
 
-    use super::{BridgeCli, split_argv};
+    use super::{BridgeCli, SandboxMode, TestSandboxMode, split_argv};
 
     fn os(args: &[&str]) -> Vec<OsString> {
         args.iter().map(OsString::from).collect()
+    }
+
+    /// In a mixed workspace the option reaches only the Rust phase.
+    #[test]
+    fn sandbox_trace_is_for_rust_tests() {
+        let trace = split_argv(&os(&["xqua", "test", "--sandbox", "trace"])).unwrap();
+        assert_eq!(trace.sandbox, Some(TestSandboxMode::Trace));
+        assert_eq!((trace.os_sandbox(), trace.parse_error), (None, None));
+        let auto = split_argv(&os(&["xqua", "test", "--sandbox=auto"])).unwrap();
+        assert_eq!(auto.os_sandbox(), Some(SandboxMode::Auto));
+        for sub in ["build", "check", "clippy"] {
+            let refused = split_argv(&os(&["xqua", sub, "--sandbox=trace"])).unwrap();
+            assert!(refused.parse_error.is_some(), "{sub}");
+        }
     }
 
     #[test]

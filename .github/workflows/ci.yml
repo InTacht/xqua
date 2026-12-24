@@ -136,6 +136,8 @@ jobs:
           export XQUA_HOME="$RUNNER_WORKSPACE/.xqua-ci"
           echo "XQUA_HOME=$XQUA_HOME" >> "$GITHUB_ENV"
           mkdir -p "$XQUA_HOME"
+          # Our test fixtures live in ~/.cache, outside the default test sandbox.
+          printf '[test]\nsandbox = "trace"\n' > "$XQUA_HOME/config.toml"
           xqua lock --check --json
           xqua fetch
           tmp_json="$(mktemp -d)"
@@ -289,6 +291,8 @@ jobs:
           export XQUA_HOME="$RUNNER_WORKSPACE/.xqua-ci"
           echo "XQUA_HOME=$XQUA_HOME" >> "$GITHUB_ENV"
           mkdir -p "$XQUA_HOME"
+          # Our test fixtures live in ~/.cache, outside the default test sandbox.
+          printf '[test]\nsandbox = "trace"\n' > "$XQUA_HOME/config.toml"
           xqua fetch
       - name: Allow user namespaces
         # The sandbox suite makes bind mounts in one, and Ubuntu 24.04 restricts
@@ -454,6 +458,8 @@ jobs:
           export XQUA_HOME="$home_path"
           echo "XQUA_HOME=$XQUA_HOME" >> "$GITHUB_ENV"
           mkdir -p "$RUNNER_WORKSPACE/.xqua-ci"
+          # Our test fixtures live in ~/.cache, outside the default test sandbox.
+          printf '[test]\nsandbox = "trace"\n' > "$XQUA_HOME/config.toml"
           xqua lock --check --json
           xqua fetch
       - name: Check CLI without default features

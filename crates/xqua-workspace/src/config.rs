@@ -3817,7 +3817,7 @@ mod tests {
             flake_retries: Some(4),
             ..TestConfig::default()
         };
-        let resolved = sparse.test.resolve(&home_base);
+        let resolved = sparse.test.resolve(&home_base, None);
         assert_eq!(resolved.cache, TestCacheMode::Off);
         assert_eq!(resolved.flake_detect, FlakeDetectMode::On);
         assert_eq!(resolved.flake_retries, Some(4));
@@ -3828,7 +3828,7 @@ mod tests {
         );
 
         home_base.flake_retries = None;
-        let resolved_default_retries = sparse.test.resolve(&home_base);
+        let resolved_default_retries = sparse.test.resolve(&home_base, None);
         assert_eq!(resolved_default_retries.flake_retries, None);
         assert_eq!(resolved_default_retries.effective_flake_retries(), 2);
 

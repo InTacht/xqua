@@ -192,6 +192,8 @@ EOF
 
 On Windows, take the `workspace` line from the error message. If the job caches its xqua home, write the entry only when it is not there yet. The workflow file is part of the repository, so in CI the entry only records the intent; the runner is the boundary.
 
+`[test] sandbox`, `[test] network`, and `[prove] sandbox` in `xqua.toml` need no approval, because they can only tighten: the stricter of `xqua.toml` and your `config.toml` applies, in the order `off`, `trace` (`[test]` only), `auto`, `require`. A looser value is ignored, and `xqua test` and `xqua prove` say so in a note. Use `--sandbox` or your `config.toml` to loosen them. `xqua prove` as a gate is not affected; its table is bound to the evidence. See [Sandbox of Rust tests](build-engine.md#sandbox-of-rust-tests).
+
 ### `WAIT` Wave Barriers, CAS Outputs, and Ephemeral Secrets
 
 - **CLI and MCP**:

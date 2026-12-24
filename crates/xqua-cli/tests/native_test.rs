@@ -382,7 +382,8 @@ fn fixture(tag: &str) -> Fx {
     std::fs::create_dir_all(&home).expect("home");
     std::fs::write(
         home.join("config.toml"),
-        "[gc]\ngrace_secs = 0\n\n[daemon]\nenabled = false\n",
+        // A test of this workspace starts `xqua`, which reads the user's toolchains.
+        "[gc]\ngrace_secs = 0\n\n[daemon]\nenabled = false\n\n[test]\nsandbox = \"trace\"\n",
     )
     .expect("config");
     let alpha = reg_alpha();
@@ -1353,7 +1354,7 @@ fn test_test_oracle_cargo_1971() {
     // The recorder rustc and rustdoc write argv logs beside the workspace.
     std::fs::write(
         fx.home.join("config.toml"),
-        "[gc]\ngrace_secs = 0\n\n[daemon]\nenabled = false\n[build]\nsandbox = \"off\"\n",
+        "[gc]\ngrace_secs = 0\n\n[daemon]\nenabled = false\n[build]\nsandbox = \"off\"\n[test]\nsandbox = \"trace\"\n",
     )
     .expect("config");
     let scratch = fx.dir.join("oracle");
@@ -1818,7 +1819,7 @@ fn test_parallel_suites_overlap_and_do_not_interleave_output() {
         overlap_suite("suite_a", "suite_b"),
         overlap_suite("suite_b", "suite_a"),
     );
-    let (dir, home, ws) = local_ws_fixture(
+    let (_, home, ws) = local_ws_fixture(
         "native-par-overlap",
         &[("suite_a", &suite_a), ("suite_b", &suite_b)],
     );
@@ -1827,7 +1828,7 @@ fn test_parallel_suites_overlap_and_do_not_interleave_output() {
         "precompile parallel overlap",
     );
     let run = |mode: &str, flags: &[&str]| {
-        let marks = dir.join(mode);
+        let marks = ws.join(mode);
         std::fs::create_dir(&marks).expect("marks");
         let mut args = vec!["test", "--workspace", "-j", "2"];
         args.extend_from_slice(flags);
@@ -1853,7 +1854,7 @@ fn test_parallel_suites_overlap_and_do_not_interleave_output() {
 
 #[test]
 fn test_parallel_fail_fast_cancels_slow_sibling() {
-    let (dir, home, ws) = local_ws_fixture(
+    let (_, home, ws) = local_ws_fixture(
         "native-par-ff",
         &[
             (
@@ -1881,7 +1882,7 @@ fn sleep_forever() {
         &xqua(&home, &ws, &["test", "--workspace", "--no-run", "--json"]),
         "precompile fail-fast",
     );
-    let marker = dir.join("slow.marker");
+    let marker = ws.join("slow.marker");
     let start = Instant::now();
     let out = xqua_env(
         &home,

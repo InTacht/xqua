@@ -8,6 +8,7 @@ use std::{
 };
 
 use xqua_bridge::Purpose;
+use xqua_home::TestSandboxMode;
 use xqua_os::{Error, ReadPatchMode, Result, SandboxMode};
 
 use crate::{Mode, progress::ProgressMode, test_run::os_sandbox_rank};
@@ -178,6 +179,8 @@ pub struct EngineArgs {
     /// Explicit CLI `--sandbox` of a dev run, or a `[prove] sandbox` that
     /// differs from `[build] sandbox`. Gates leave this unset.
     pub(crate) sandbox_override: Option<SandboxMode>,
+    /// `xqua test --sandbox trace`: only the test binaries run without a sandbox.
+    trace_tests: bool,
     /// Targets pruned by `-- <filter>` AST analysis (`xqua-intel`).
     pub pruned_targets: BTreeSet<AffectedTarget>,
     /// Package names whose doctests were pruned by `-- <filter>` AST analysis.
@@ -279,6 +282,7 @@ impl EngineArgs {
             gate_test_cache: None,
             gate_allow_quarantined: false,
             sandbox_override: None,
+            trace_tests: false,
             pruned_targets: BTreeSet::new(),
             pruned_doctests: BTreeSet::new(),
         })
@@ -411,6 +415,7 @@ impl EngineArgs {
             gate_test_cache: None,
             gate_allow_quarantined: false,
             sandbox_override: None,
+            trace_tests: false,
             pruned_targets: BTreeSet::new(),
             pruned_doctests: BTreeSet::new(),
         })
@@ -471,6 +476,21 @@ impl EngineArgs {
     /// Explicit CLI `--sandbox` override, when the caller set one.
     pub fn sandbox_override(&self) -> Option<SandboxMode> {
         self.sandbox_override
+    }
+
+    /// Record an explicit `xqua test --sandbox`. `trace` says nothing about the
+    /// build, which keeps `[build] sandbox`.
+    pub fn set_test_sandbox_override(&mut self, mode: TestSandboxMode) {
+        self.sandbox_override = mode.os_mode();
+        self.trace_tests = mode == TestSandboxMode::Trace;
+    }
+
+    /// Explicit `--sandbox` of the test binaries, when the caller set one.
+    pub fn test_sandbox_override(&self) -> Option<TestSandboxMode> {
+        if self.trace_tests {
+            return Some(TestSandboxMode::Trace);
+        }
+        self.sandbox_override.map(TestSandboxMode::from)
     }
 
     /// The sandbox of a dev run's rustc units, build scripts, and proc macros,
@@ -853,6 +873,7 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
         gate_test_cache: None,
         gate_allow_quarantined: false,
         sandbox_override: None,
+        trace_tests: false,
         pruned_targets: BTreeSet::new(),
         pruned_doctests: BTreeSet::new(),
     };
@@ -2377,6 +2398,28 @@ mod tests {
                 want,
                 "{sub} {explicit:?} over {configured:?}"
             );
+        }
+    }
+
+    #[test]
+    fn flag_trace_leaves_build_sandbox_alone() {
+        let mut args = parse_engine_argv(&argv("xqua test")).unwrap().unwrap();
+        assert_eq!(args.test_sandbox_override(), None);
+        args.set_test_sandbox_override(TestSandboxMode::Trace);
+        assert_eq!(args.test_sandbox_override(), Some(TestSandboxMode::Trace));
+        for configured in [SandboxMode::Auto, SandboxMode::Require, SandboxMode::Off] {
+            let units = args.unit_sandbox(configured, configured);
+            assert_eq!(units, (configured, None));
+        }
+        for (mode, build) in [
+            (TestSandboxMode::Off, SandboxMode::Off),
+            (TestSandboxMode::Auto, SandboxMode::Auto),
+            (TestSandboxMode::Require, SandboxMode::Require),
+        ] {
+            let mut args = parse_engine_argv(&argv("xqua test")).unwrap().unwrap();
+            args.set_test_sandbox_override(mode);
+            assert_eq!(args.test_sandbox_override(), Some(mode));
+            assert_eq!(args.sandbox_override(), Some(build));
         }
     }
 }

@@ -199,12 +199,16 @@ impl TestResultRecord {
     }
 }
 
+/// `open_network_label` is the sandbox label of a run outside a gate that may use the
+/// network, else `None`. No such record has `net_enforced`: its trace has shown that
+/// the suite opened no socket, and the label that it ran under the same sandbox.
 pub(crate) fn replay_posture_ok(
     record: &TestResultRecord,
     is_gate: bool,
     sandbox_mode: TestSandboxMode,
     expected_replay_scope: &str,
     allow_confined: bool,
+    open_network_label: Option<&str>,
 ) -> bool {
     if record.exit != 0 || record.failed != 0 {
         return false;
@@ -229,7 +233,10 @@ pub(crate) fn replay_posture_ok(
     match sandbox_mode {
         TestSandboxMode::Off => false,
         TestSandboxMode::Auto | TestSandboxMode::Require => {
-            record.net_enforced && is_enforced_sandbox_label(&record.sandbox)
+            (record.net_enforced && is_enforced_sandbox_label(&record.sandbox))
+                || (is_verified
+                    && record.replay_scope == "local"
+                    && open_network_label == Some(record.sandbox.as_str()))
         }
         TestSandboxMode::Trace => is_verified,
     }
@@ -612,6 +619,7 @@ pub(crate) fn lookup_cached_suite(
     is_gate: bool,
     sandbox_mode: TestSandboxMode,
     allow_confined: bool,
+    open_network_label: Option<&str>,
 ) -> Result<CacheLookup> {
     match cas.get_record(&suite_key.key) {
         Ok(payload) => {
@@ -628,6 +636,7 @@ pub(crate) fn lookup_cached_suite(
                 sandbox_mode,
                 &suite_key.replay_scope,
                 allow_confined,
+                open_network_label,
             ) {
                 return Ok(CacheLookup::Miss {
                     stale_reason: None,
@@ -791,6 +800,8 @@ fn try_remote_lookup(
         sandbox_mode,
         &suite_key.replay_scope,
         allow_confined,
+        // Such records are local, and only portable ones come from a remote.
+        None,
     ) {
         return Ok(None);
     }
@@ -1061,6 +1072,7 @@ mod tests {
             TestSandboxMode::Trace,
             "local",
             false,
+            None,
         ));
         assert!(!replay_posture_ok(
             &local_ok,
@@ -1068,6 +1080,7 @@ mod tests {
             TestSandboxMode::Auto,
             "portable",
             false,
+            None,
         ));
 
         let portable_ok = sample_record(&key, "portable", true, "landlock-v4");
@@ -1078,6 +1091,7 @@ mod tests {
             TestSandboxMode::Auto,
             "portable",
             false,
+            None,
         ));
         assert!(replay_posture_ok(
             &portable_ok,
@@ -1085,6 +1099,7 @@ mod tests {
             TestSandboxMode::Require,
             "portable",
             false,
+            None,
         ));
 
         let mut bad_failed = portable_ok.clone();
@@ -1231,6 +1246,7 @@ mod tests {
             false,
             TestSandboxMode::Trace,
             false,
+            None,
         )
         .unwrap();
         assert!(matches!(hit, CacheLookup::HitLocal { .. }));
@@ -1246,6 +1262,7 @@ mod tests {
             false,
             TestSandboxMode::Trace,
             false,
+            None,
         )
         .unwrap();
         assert!(matches!(
@@ -1389,6 +1406,7 @@ mod tests {
                 false,
                 TestSandboxMode::Trace,
                 false,
+                None,
             )
             .unwrap();
             assert_eq!(
@@ -1396,6 +1414,61 @@ mod tests {
                 external,
                 "a remote record must not vouch for paths of another machine"
             );
+        }
+    }
+
+    /// Whether `record` replays outside a gate under `mode` with the network open.
+    fn replays_open(record: &TestResultRecord, mode: TestSandboxMode, label: &str) -> bool {
+        replay_posture_ok(record, false, mode, "local", false, Some(label))
+    }
+
+    #[test]
+    fn open_network_record_replays_under_the_same_label() {
+        let record = sample_record(&"a".repeat(64), "local", false, "landlock-v6");
+        for mode in [TestSandboxMode::Auto, TestSandboxMode::Require] {
+            assert!(replays_open(&record, mode, "landlock-v6"));
+            // The caller denies the network.
+            assert!(!replay_posture_ok(
+                &record, false, mode, "local", false, None
+            ));
+        }
+        assert!(!replays_open(&record, TestSandboxMode::Off, "landlock-v6"));
+        let mut untraced = record.clone();
+        untraced.read_patch_status = "untraced".to_string();
+        assert!(!replays_open(
+            &untraced,
+            TestSandboxMode::Auto,
+            "landlock-v6"
+        ));
+    }
+
+    #[test]
+    fn label_change_does_not_replay() {
+        for (made, now) in [
+            ("unsupported", "landlock-v6"),
+            ("landlock-v5", "landlock-v6"),
+            ("landlock-v6", "unsupported"),
+        ] {
+            let record = sample_record(&"a".repeat(64), "local", false, made);
+            assert!(!replays_open(&record, TestSandboxMode::Auto, now));
+        }
+    }
+
+    #[test]
+    fn trace_record_does_not_replay_under_auto() {
+        let record = sample_record(&"a".repeat(64), "local", false, "off");
+        assert!(replays_open(&record, TestSandboxMode::Trace, "off"));
+        assert!(!replays_open(&record, TestSandboxMode::Auto, "landlock-v6"));
+    }
+
+    #[test]
+    fn gate_refuses_network_allowed_record() {
+        let record = sample_record(&"a".repeat(64), "local", false, "landlock-v6");
+        for label in [None, Some("landlock-v6")] {
+            let auto = TestSandboxMode::Auto;
+            assert!(!replay_posture_ok(
+                &record, true, auto, "portable", false, label
+            ));
         }
     }
 
@@ -1413,6 +1486,7 @@ mod tests {
             TestSandboxMode::Auto,
             "portable",
             false,
+            None,
         ));
         assert!(replay_posture_ok(
             &confined,
@@ -1420,6 +1494,7 @@ mod tests {
             TestSandboxMode::Auto,
             "portable",
             true,
+            None,
         ));
         assert!(!replay_posture_ok(
             &confined,
@@ -1427,6 +1502,7 @@ mod tests {
             TestSandboxMode::Trace,
             "portable",
             true,
+            None,
         ));
         assert!(replay_posture_ok(
             &confined,
@@ -1434,6 +1510,7 @@ mod tests {
             TestSandboxMode::Auto,
             "portable",
             true,
+            None,
         ));
 
         let mut bad_sb = confined.clone();
@@ -1625,6 +1702,7 @@ mod tests {
             true,
             TestSandboxMode::Auto,
             true,
+            None,
         )
         .unwrap_err();
         assert_eq!(err.code, "test.cache_corrupt");
@@ -1660,6 +1738,7 @@ mod tests {
             true,
             TestSandboxMode::Auto,
             true,
+            None,
         )
         .unwrap();
         assert!(matches!(miss, CacheLookup::Miss { .. }));

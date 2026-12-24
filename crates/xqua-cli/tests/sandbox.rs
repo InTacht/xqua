@@ -1158,7 +1158,7 @@ fn test_sandbox_require_of_exec_fix_and_prove_keeps_its_own_results() {
 }
 
 /// Set `[prove] sandbox` in the home config, or in the workspace's
-/// `xqua.toml`, which wins over it.
+/// `xqua.toml`, which can only tighten it.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn set_prove_sandbox(file: &Path, mode: &str) {
     let text = fs::read_to_string(file).expect("config");
@@ -1178,11 +1178,23 @@ fn test_prove_sandbox_setting_keeps_its_own_results() {
             }
         };
 
-        // A build under `require` takes nothing from an open `prove`.
+        // A build under `require` takes nothing from an open `prove`. A repository
+        // cannot open one.
         let (home, ws, leak) = leaking_package(&format!("prove-off-{place}"), "require");
         set_prove_sandbox(&file(&home, &ws), "off");
         let (_, leaked) = run_leaking(&home, &ws, &leak, &["prove", "sim"]);
-        assert!(leaked, "{place}: the setting leaves the script unconfined");
+        assert_eq!(leaked, !in_workspace, "{place}");
+        if in_workspace {
+            let note = xqua(&home, &ws, &["prove", "sim"]).stderr;
+            let note = String::from_utf8_lossy(&note).into_owned();
+            assert!(
+                note.contains("asks for [prove] sandbox = \"off\""),
+                "{note}"
+            );
+            let off = ["prove", "sim", "--sandbox", "off"];
+            let (_, leaked) = run_leaking(&home, &ws, &leak, &off);
+            assert!(leaked, "the user can open it");
+        }
         let (built, leaked) = run_leaking(&home, &ws, &leak, &["build"]);
         assert!(!leaked, "{place}: the build is confined");
         assert_eq!(built["executed"], built["units"], "{place}: {built}");

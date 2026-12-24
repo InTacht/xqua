@@ -24,8 +24,8 @@ use xqua_record::{
     Actor, CommandSpec, EventLog, EvidenceBody, EvidenceLog, Subject, VerificationSummary,
 };
 use xqua_workspace::{
-    ProveFuzzSpec, ProveSimKind, ProveSimSpec, ProveSpec, ProveTargetKind, RustFormalBackend,
-    ScopePolicy, Workspace, glob_match, parse_toml,
+    ProveFuzzSpec, ProveSimKind, ProveSimSpec, ProveSpec, ProveTargetKind, REPO_MAY,
+    RustFormalBackend, ScopePolicy, Workspace, glob_match, merge_sandbox, parse_toml,
 };
 
 use crate::{build, run};
@@ -1888,10 +1888,24 @@ fn execute_resolved(
         let sandbox = if let Some(gs) = gate_sandbox {
             gs
         } else {
-            request
-                .sandbox
-                .or(resolved.prove_spec.sandbox)
-                .unwrap_or(home_cfg.prove.sandbox)
+            let repo = resolved.prove_spec.sandbox;
+            let configured = if run::is_gate_command() {
+                // The command of a gate keeps the rule its evidence was made with.
+                repo.unwrap_or(home_cfg.prove.sandbox)
+            } else {
+                merge_sandbox(home_cfg.prove.sandbox, repo, REPO_MAY)
+            };
+            if let (None, Some(asked)) = (request.sandbox, repo)
+                && asked != configured
+            {
+                eprintln!(
+                    "note: xqua.toml asks for [prove] sandbox = \"{}\"; a repository can only \
+                     tighten this setting. Using {}.",
+                    asked.as_str(),
+                    configured.as_str()
+                );
+            }
+            request.sandbox.unwrap_or(configured)
         };
         // Stored compile results do not record their sandbox, so a `[prove]`
         // setting that differs from `[build] sandbox` counts as an explicit

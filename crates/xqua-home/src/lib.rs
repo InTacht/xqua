@@ -24,8 +24,8 @@ pub use config::{
     MAX_WATCH_HASH_CACHE_BYTES, MAX_WATCH_HASH_CACHE_MAX_ENTRIES, MAX_WATCH_MAX_DIRS_PER_ROOT,
     MAX_WATCH_MAX_ROOTS, MIN_PROVE_FUZZ_MAX_RUNS, MIN_PROVE_FUZZ_TIMEOUT_MS,
     MIN_QUARANTINE_THRESHOLD, MIN_WATCH_MAX_DIRS_PER_ROOT, MIN_WATCH_MAX_ROOTS, NpmRegistryConfig,
-    ProveConfig, PypiRegistryConfig, PythonConfig, QuarantineMode, RemoteMode, TestCacheMode,
-    TestConfig, TestConfinementMode, TestEnvIsolation, TestSandboxMode, WatchConfig,
+    ProveConfig, PypiRegistryConfig, PythonConfig, QuarantineMode, RemoteMode, RepoPosture,
+    TestCacheMode, TestConfig, TestConfinementMode, TestEnvIsolation, TestSandboxMode, WatchConfig,
     default_gc_budget, invalid_test_env_allowlist_reason,
 };
 pub use env::{Env, MapEnv, RealEnv};
