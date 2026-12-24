@@ -1366,6 +1366,11 @@ pub fn install_termination_flag() {
     });
 }
 
+/// True if signals only set the flag, so that waiting code has to poll it.
+pub fn termination_flag_installed() -> bool {
+    INSTALL_TERMINATION.is_completed()
+}
+
 /// True once a termination signal arrived after [`install_termination_flag`].
 pub fn termination_requested() -> bool {
     TERMINATION.load(std::sync::atomic::Ordering::SeqCst)

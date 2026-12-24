@@ -752,6 +752,45 @@ fn granted_gate_refuses_what_it_cannot_honor() {
     assert!(world.bodies("action").is_empty());
 }
 
+/// The environment can require the remote for everything else. The command of a gate
+/// with path grants never uses it, so nothing connects.
+#[test]
+fn granted_gate_never_opens_a_required_remote() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("address"));
+    let connections = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&connections);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            seen.fetch_add(1, Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+    let world = World::with_sdk("gs-grant-remote", "true");
+    let run = |argv: &[&str]| {
+        world
+            .command(&world.worktree, &world.gate_args(argv))
+            .env("XQUA_REMOTE_REQUIRE", "1")
+            .env("XQUA_REMOTE_URL", &url)
+            .env("XQUA_REMOTE_MODE", "read-write")
+            .env("XQUA_REMOTE_ALLOW_INSECURE_HTTP", "1")
+            .output()
+            .expect("run xqua")
+    };
+    let granted = ok_json(&run(&["sh", "-c", "true"]), "granted gate");
+    assert!(granted["data"].get("remote").is_none(), "{granted}");
+    assert_eq!(connections.load(Ordering::SeqCst), 0);
+    // Control: a gate without grants needs the remote, which does not answer.
+    world.configure(TRUE_GATE);
+    assert!(!run(&["true"]).status.success());
+    assert!(connections.load(Ordering::SeqCst) > 0);
+}
+
 #[test]
 fn gate_grant_evidence_and_binding() {
     let script = "cat ~/.cache/sdk/data";

@@ -826,8 +826,14 @@ inputs = ["fresh.txt"]
 outputs = ["out.txt"]
 "#,
     );
-    // Write input immediately before running so it lands inside MARGIN_NS.
-    write(&ws.join("fresh.txt"), "just-written\n");
+    // An input dated ahead is inside MARGIN_NS however long the start takes; one that
+    // was only just written leaves it after 1 s.
+    let fresh = ws.join("fresh.txt");
+    write(&fresh, "just-written\n");
+    let ahead = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+    let file = fs::File::options().write(true).open(&fresh).unwrap();
+    file.set_modified(ahead).unwrap();
+    drop(file);
     let out = ok_json(
         &xqua(
             &home,

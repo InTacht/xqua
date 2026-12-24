@@ -1433,8 +1433,10 @@ fn run_gate_binary(
     })
 }
 
-/// Run a plain gate that has path grants, and seal it. The run gets what the
-/// scheduler gives to other gates, except that it is never cached or replayed.
+/// Run a plain gate that has path grants, and seal it. Unlike other plain gates it
+/// is never cached or replayed, and it takes no job slot.
+/// ceiling: such runs do not count against the job budget, like those of
+/// `xqua exec`, revisit: when gates with path grants run in parallel.
 #[allow(clippy::too_many_arguments)]
 fn run_granted_gate(
     home: &Home,
@@ -2026,6 +2028,8 @@ fn execute(
                 .is_ok_and(|s| s.running && s.version == env!("CARGO_PKG_VERSION"))
     };
 
+    let signals = SignalBridge::if_installed();
+    let cancel = signals.as_ref().map(|(cancel, _)| cancel);
     // Prefer a ready daemon; fall back to the in-process scheduler when the
     // connection fails, never on an action error.
     if can_try_daemon {
@@ -2048,7 +2052,7 @@ fn execute(
             no_cache,
             sandbox: Some(sandbox),
             read_patch: Some(read_patch),
-            cancel: None,
+            cancel,
         };
         match xqua_daemon::submit_outcome(home, spec, &opts, &mut sink) {
             Ok(outcome) => return Ok(outcome),
@@ -2074,7 +2078,7 @@ fn execute(
         session: session.to_string(),
         checkout: checkout.to_string(),
         no_cache,
-        cancel: None,
+        cancel: cancel.cloned(),
         slot_wait: xqua_build::SlotWait::Deadline,
         base_env: Default::default(),
         scratch: None,
