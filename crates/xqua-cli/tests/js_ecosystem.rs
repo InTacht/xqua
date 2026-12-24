@@ -811,6 +811,63 @@ fn test_js_fix_typecheck_regression_rolls_back() {
     );
 }
 
+/// A source edit selects the JS tests, and their failure is reported.
+#[cfg(unix)]
+#[test]
+fn test_affected_runs_tests_after_source_edit() {
+    let dir = unique("js-affected-test");
+    let home = init_home(&dir);
+    let ws = dir.join("ws");
+    write(
+        &ws.join("package.json"),
+        r#"{"name":"demo","version":"1.0.0"}"#,
+    );
+    write(&ws.join("package-lock.json"), &canonical_lock(3));
+    let app = ws.join("src/app.ts");
+    write(&app, "export const n = 1;\n");
+    write(
+        &ws.join("tsconfig.json"),
+        r#"{"compilerOptions":{"strict":true}}"#,
+    );
+    let version = "case \"$1\" in --version|-v|-V) echo 1.0.0; exit 0 ;; esac\n";
+    let tsgo = sh_shim(
+        &dir.join("tools/tsgo.sh"),
+        &format!("#!/bin/sh\n{version}exit 0\n"),
+    );
+    let node = sh_shim(
+        &dir.join("tools/node.sh"),
+        &format!(
+            "#!/bin/sh\n{version}if grep -q broken '{}'; then exit 1; fi\nexit 0\n",
+            app.display()
+        ),
+    );
+    adopt(&home, &ws, &tsgo, "tsgo");
+    adopt(&home, &ws, &node, "node");
+    git(&ws, &["init"]);
+    git(&ws, &["add", "-A"]);
+    git(&ws, &["commit", "-m", "init"]);
+    let args = [
+        "test",
+        "--eco",
+        "js",
+        "--affected",
+        "--json",
+        "--sandbox",
+        "off",
+        "--read-patch",
+        "off",
+    ];
+    let clean = xqua(&home, &ws, &args);
+    assert!(clean.status.success());
+    assert_eq!(json_out(&clean)["data"]["skipped"], "affected");
+
+    write(&app, "export const broken = 1;\n");
+    let edited = xqua(&home, &ws, &args);
+    let body = json_out(&edited);
+    assert!(body["data"].get("skipped").is_none(), "{body}");
+    assert!(!edited.status.success(), "{body}");
+}
+
 #[test]
 fn intel_prunes_unaffected_packages_and_widens_on_syntax_error() {
     let dir = unique("js-intel");

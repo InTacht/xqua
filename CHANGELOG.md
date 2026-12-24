@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+### Fixed
+
+- `xqua-cli`: `xqua test --affected` runs the JavaScript/TypeScript, Python, and Go tests after an edit of their sources. It looked only at the selected Cargo targets, so in most cases it reported `"skipped": "affected"` with exit `0` and ran no test. `xqua check --affected` and `xqua lint --affected` were not affected. Expect more tests to run, and failures that were hidden before. In a repository with several languages, a change in one of them can also run the tests of the others.
+
 ## [0.10.2] - 2026-12-24
 
 ### Breaking Changes

@@ -730,6 +730,54 @@ fn commands_replay_clean_and_affected() {
     assert_eq!(json_out(&affected)["data"]["ecosystem"], "python");
 }
 
+/// A source edit selects the Python tests, and their failure is reported.
+#[cfg(unix)]
+#[test]
+fn test_affected_runs_tests_after_source_edit() {
+    let dir = unique("py-affected-test");
+    let home = init_home(&dir);
+    let ws = dir.join("ws");
+    project(&ws, "");
+    uv_lock(&ws, "");
+    let shim = install_shim(&dir);
+    for tool in ["python", "ruff", "pyright"] {
+        adopt(&home, &ws, &shim, tool);
+    }
+    let pytest = install_shim(&dir.join("pytest"));
+    write(
+        &pytest,
+        &format!(
+            "#!/bin/sh\ncase \"$1\" in --version|-V) echo tool 1.0.0; exit 0 ;; esac\n\
+             if grep -q 'return 9' '{}'; then exit 1; fi\nexit 0\n",
+            ws.join("app.py").display()
+        ),
+    );
+    adopt(&home, &ws, &pytest, "pytest");
+    git(&ws, &["init"]);
+    git(&ws, &["add", "-A"]);
+    git(&ws, &["commit", "-m", "init"]);
+    let args = [
+        "test",
+        "--eco",
+        "python",
+        "--affected",
+        "--json",
+        "--sandbox",
+        "off",
+        "--read-patch",
+        "off",
+    ];
+    let clean = xqua(&home, &ws, &args);
+    assert!(clean.status.success());
+    assert_eq!(json_out(&clean)["data"]["skipped"], "affected");
+
+    write(&ws.join("app.py"), "def answer():\n    return 9\n");
+    let edited = xqua(&home, &ws, &args);
+    let body = json_out(&edited);
+    assert!(body["data"].get("skipped").is_none(), "{body}");
+    assert!(!edited.status.success(), "{body}");
+}
+
 #[test]
 fn fmt_check_passes_check_and_does_not_mutate() {
     let dir = unique("py-fmt-check");

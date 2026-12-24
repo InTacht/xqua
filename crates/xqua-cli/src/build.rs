@@ -1615,7 +1615,7 @@ fn run_js_bridge_inner(
         ) {
             let widened = impact.widened == xqua_intel::WideningScope::Workspace;
             let selected = match mode {
-                xqua_engine::js::JsMode::Test => !impact.affected_targets.is_empty(),
+                xqua_engine::js::JsMode::Test => !impact.affected_packages.is_empty(),
                 xqua_engine::js::JsMode::Check | xqua_engine::js::JsMode::Lint => {
                     !impact.affected_check_packages.is_empty()
                         || !impact.affected_check_targets.is_empty()
@@ -1953,7 +1953,7 @@ fn run_py_bridge_inner(
         ) {
             let widened = impact.widened == xqua_intel::WideningScope::Workspace;
             let selected = match mode {
-                xqua_engine::PyMode::Test => !impact.affected_targets.is_empty(),
+                xqua_engine::PyMode::Test => !impact.affected_packages.is_empty(),
                 xqua_engine::PyMode::Check | xqua_engine::PyMode::Lint => {
                     !impact.affected_check_packages.is_empty()
                         || !impact.affected_check_targets.is_empty()
@@ -2258,7 +2258,7 @@ fn run_go_bridge_inner(
         ) {
             let widened = impact.widened == xqua_intel::WideningScope::Workspace;
             let selected = match mode {
-                xqua_engine::GoMode::Test => !impact.affected_targets.is_empty(),
+                xqua_engine::GoMode::Test => !impact.affected_packages.is_empty(),
                 xqua_engine::GoMode::Check | xqua_engine::GoMode::Lint => {
                     !impact.affected_check_packages.is_empty()
                         || !impact.affected_check_targets.is_empty()
