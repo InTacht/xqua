@@ -756,6 +756,13 @@ pub struct GateSpec {
     /// Allow this gate check to execute when quarantined suites exist. Default false.
     #[serde(skip_serializing_if = "is_false")]
     pub allow_quarantined: bool,
+    /// Paths outside the workspace that the gate asks to read. They apply only if
+    /// the user allows them in the config of the xqua home.
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "serialize_grants"
+    )]
+    pub ro_paths: Vec<GrantSpec>,
 }
 
 fn is_false(value: &bool) -> bool {

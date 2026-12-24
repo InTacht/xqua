@@ -866,13 +866,24 @@ fn scrub_bytes_slice(bytes: &[u8], secrets: &[String], budget: usize) -> Vec<u8>
     redactor.out
 }
 
-struct SignalBridge {
+/// Cancels a token when this process is asked to end, until it is dropped.
+pub(crate) struct SignalBridge {
     stop: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl SignalBridge {
-    fn new(cancel: CancelToken) -> Self {
+    /// A token for a run that otherwise leaves signals to the system. `None`
+    /// unless something in this process already turned them into a flag, for
+    /// example an earlier gate of the same queue step.
+    pub(crate) fn if_installed() -> Option<(CancelToken, Self)> {
+        xqua_os::termination_flag_installed().then(|| {
+            let cancel = CancelToken::new();
+            (cancel.clone(), Self::new(cancel))
+        })
+    }
+
+    pub(crate) fn new(cancel: CancelToken) -> Self {
         if xqua_os::termination_requested() {
             cancel.cancel();
         }

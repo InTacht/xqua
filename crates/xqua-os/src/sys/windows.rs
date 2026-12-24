@@ -1321,6 +1321,11 @@ pub fn install_termination_flag() {
     });
 }
 
+/// True if signals only set the flag, so that waiting code has to poll it.
+pub fn termination_flag_installed() -> bool {
+    TERMINATION_ONCE.is_completed()
+}
+
 /// True once a console termination event arrived after
 /// [`install_termination_flag`].
 pub fn termination_requested() -> bool {

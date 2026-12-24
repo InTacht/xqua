@@ -1460,6 +1460,7 @@ const SESSION_OPS: &[OpDoc] = &[
             "queue.rebase_unverified",
             "queue.session_moved",
             "queue.gate_failed",
+            "run.cancelled",
             "queue.wait_timeout",
             "queue.bad_wait",
             "land.base_not_landed",

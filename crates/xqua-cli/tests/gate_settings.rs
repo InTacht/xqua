@@ -628,3 +628,335 @@ fn printed_entry_names_a_gate_with_control_characters() {
     append_config(&world.home, &printed_entry(&refused));
     ok_json(&world.xqua(&world.worktree, &args), "approved gate");
 }
+
+/// The keys of a gate that runs `script` and asks to read `~/.cache/sdk`.
+fn sdk_gate(script: &str) -> String {
+    format!(
+        "argv = {}\nro_paths = [\"~/.cache/sdk\"]\n",
+        serde_json::to_string(&["sh", "-c", script]).expect("argv")
+    )
+}
+
+impl World {
+    /// A world whose gate runs `script` with a grant for the directory `sdk` in the
+    /// cache of the user, whose home is the root of the world.
+    fn with_sdk(tag: &str, script: &str) -> Self {
+        let world = Self::new(tag, &sdk_gate(script));
+        write(&world.sdk().join("data"), "one\n");
+        world.allow_sdk();
+        world
+    }
+
+    fn sdk(&self) -> PathBuf {
+        self.root.join(".cache/sdk")
+    }
+
+    fn allow_sdk(&self) {
+        allow(&self.home, &self.workspace, "ro_paths = [\"~/.cache/sdk\"]");
+    }
+
+    /// The bodies of the records of `kind`.
+    fn bodies(&self, kind: &str) -> Vec<Value> {
+        let args = [
+            "evidence",
+            "ls",
+            "--session",
+            &self.id,
+            "--kind",
+            kind,
+            "--json",
+        ];
+        let listed = self.ok(&self.workspace, &args);
+        listed["data"]["records"]
+            .as_array()
+            .expect("records")
+            .iter()
+            .map(|row| {
+                let id = row["id"].as_str().expect("id");
+                let shown = self.ok(&self.workspace, &["evidence", "show", id, "--json"]);
+                shown["data"]["body"].clone()
+            })
+            .collect()
+    }
+
+    fn entries(&self, dir: &str) -> usize {
+        fs::read_dir(self.home.join(dir)).map_or(0, Iterator::count)
+    }
+}
+
+#[test]
+fn gate_ro_grant_never_replays() {
+    let script = "set -e\ntest \"$XQUA_IN_ACTION\" = 1\ntouch \"$TMPDIR/x\"\n\
+                  if touch ~/.cache/sdk/new; then exit 9; fi\ngrep one ~/.cache/sdk/data";
+    let world = World::with_sdk("gs-grant", script);
+    let argv = ["sh", "-c", script];
+    let first = ok_json(&world.run_gate(&argv), "gate run");
+    let data = &first["data"];
+    assert_eq!(
+        data["path_grants"],
+        serde_json::json!([{
+            "access": "ro",
+            "declared": "~/.cache/sdk",
+            "path": fs::canonicalize(world.sdk()).expect("sdk"),
+            "enforced": true,
+        }])
+    );
+    let key = data["key"].as_str().expect("key");
+    let digest = world.bodies("gate")[0]["body"]["gate_digest"].clone();
+    assert_eq!(
+        key,
+        format!("granted-{}", &digest.as_str().expect("digest")[..16])
+    );
+    assert!(!world.sdk().join("new").exists());
+
+    // The same commit, but the command now fails.
+    write(&world.sdk().join("data"), "two\n");
+    let second = world.run_gate(&argv);
+    assert_eq!(second.status.code(), Some(1));
+    assert_eq!(json_out(&second)["data"]["replayed"], false);
+    assert_eq!(world.gate_ids().len(), 1);
+    assert_eq!(world.entries("build/actions"), 0, "the run was stored");
+    assert_eq!(world.entries("build/scratch/ephemeral"), 0);
+
+    // Without the grant the same path is closed.
+    world.configure(&sdk_gate(script).replace("ro_paths", "# ro_paths"));
+    write(&world.sdk().join("data"), "one\n");
+    assert!(!world.run_gate(&argv).status.success());
+    // Control: a gate without grants replays, and reports none.
+    world.configure(TRUE_GATE);
+    for replayed in [false, true] {
+        let run = ok_json(&world.run_gate(&["true"]), "plain gate");
+        assert_eq!(run["data"]["replayed"], replayed);
+        assert!(run["data"].get("path_grants").is_none());
+    }
+}
+
+#[test]
+fn granted_gate_refuses_what_it_cannot_honor() {
+    let world = World::with_sdk("gs-grant-refuse", "touch ran");
+    let argv = ["sh", "-c", "touch ran"];
+    let base = sdk_gate("touch ran");
+    for config in [
+        format!("{base}read_patch = \"require\"\n"),
+        format!("{base}\n[build]\nread_patch = \"require\"\n"),
+    ] {
+        world.configure(&config);
+        assert_eq!(code(&world.run_gate(&argv)), "readpatch.unsupported");
+    }
+    world.configure(&base);
+    let mut args = world.gate_args(&argv);
+    args.insert(1, "--remote-require");
+    let refused = world.xqua(&world.worktree, &args);
+    assert_eq!(code(&refused), "grant.remote_require");
+    assert!(!world.worktree.join("ran").exists());
+    assert!(world.bodies("action").is_empty());
+}
+
+/// The environment can require the remote for everything else. The command of a gate
+/// with path grants never uses it, so nothing connects.
+#[test]
+fn granted_gate_never_opens_a_required_remote() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("address"));
+    let connections = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&connections);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            seen.fetch_add(1, Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+    let world = World::with_sdk("gs-grant-remote", "true");
+    let run = |argv: &[&str]| {
+        world
+            .command(&world.worktree, &world.gate_args(argv))
+            .env("XQUA_REMOTE_REQUIRE", "1")
+            .env("XQUA_REMOTE_URL", &url)
+            .env("XQUA_REMOTE_MODE", "read-write")
+            .env("XQUA_REMOTE_ALLOW_INSECURE_HTTP", "1")
+            .output()
+            .expect("run xqua")
+    };
+    let granted = ok_json(&run(&["sh", "-c", "true"]), "granted gate");
+    assert!(granted["data"].get("remote").is_none(), "{granted}");
+    assert_eq!(connections.load(Ordering::SeqCst), 0);
+    // Control: a gate without grants needs the remote, which does not answer.
+    world.configure(TRUE_GATE);
+    assert!(!run(&["true"]).status.success());
+    assert!(connections.load(Ordering::SeqCst) > 0);
+}
+
+#[test]
+fn gate_grant_evidence_and_binding() {
+    let script = "cat ~/.cache/sdk/data";
+    let world = World::with_sdk("gs-grant-bind", script);
+    let argv = ["sh", "-c", script];
+    world.pass(&argv, "r1");
+
+    let listed = world.ok(&world.workspace, &["workspace", "ls", "--json"]);
+    let declared = &listed["data"]["workspaces"][0]["gates"][0];
+    assert_eq!(declared["ro_paths"], serde_json::json!(["~/.cache/sdk"]));
+    let gate = world.bodies("gate").remove(0);
+    let action = world.bodies("action").remove(0);
+    // 0.10 compares only this field, and only with the digest of the argv.
+    assert_eq!(gate["body"]["argv_digest"], declared["gate_digest"]);
+    assert_ne!(gate["body"]["argv_digest"], declared["argv_digest"]);
+    let witnesses = &gate["proof"]["witnesses"];
+    assert_eq!(witnesses["argv_digest"], declared["argv_digest"]);
+    assert_eq!(
+        action["proof"]["witnesses"]["grants_digest"]
+            .as_str()
+            .map(str::len),
+        Some(64)
+    );
+    let canonical = fs::canonicalize(world.sdk()).expect("sdk");
+    let sandbox = format!("sandbox:{}", action["body"]["sandbox"].as_str().unwrap());
+    for record in [&gate, &action] {
+        let count = |list: &str, entry: &str| {
+            let list = record["proof"][list].as_array().expect("list");
+            list.iter().filter(|item| *item == entry).count()
+        };
+        assert_eq!(count("assumptions", "path_grant:ro:~/.cache/sdk"), 1);
+        assert_eq!(count("assumptions", &sandbox), 1);
+        assert_eq!(count("unverified", "inputs:path_grants_unrecorded"), 1);
+        assert!(
+            !record.to_string().contains(canonical.to_str().unwrap()),
+            "{record}"
+        );
+    }
+    world.ok(&world.workspace, &["evidence", "verify", "--json"]);
+    let events = world.xqua(
+        &world.workspace,
+        &["events", "--kind", "run.requested", "--json"],
+    );
+    let events = String::from_utf8_lossy(&events.stdout).into_owned();
+    assert!(events.contains("\"path_grants\""), "{events}");
+
+    let granted = sdk_gate(script);
+    let others = [
+        granted.replace("/sdk\"", "/sdk/data\""),
+        granted.replace("ro_paths", "# ro_paths"),
+        format!("{granted}network = true\n"),
+        format!("{granted}sandbox = \"require\"\n"),
+    ];
+    for other in &others {
+        world.configure(other);
+        assert_eq!(world.session_code("gate"), "record.gate_missing", "{other}");
+    }
+    world.configure(&granted);
+    assert_eq!(world.session_code("gate"), "ok");
+    for other in &others {
+        world.configure(other);
+        assert_eq!(world.session_code("land"), "land.gates_changed", "{other}");
+    }
+    world.configure(&granted);
+    assert_eq!(world.session_code("land"), "ok");
+}
+
+/// The reverse: a pass without a grant is none for the gate with one.
+#[test]
+fn plain_pass_does_not_satisfy_a_granted_gate() {
+    let world = World::with_sdk("gs-grant-plain", "true");
+    world.configure(&sdk_gate("true").replace("ro_paths", "# ro_paths"));
+    world.pass(&["sh", "-c", "true"], "r1");
+    world.configure(&sdk_gate("true"));
+    assert_eq!(world.session_code("gate"), "record.gate_missing");
+}
+
+#[test]
+fn gate_paths_need_consent() {
+    let world = World::new("gs-grant-consent", &sdk_gate("touch ran"));
+    let argv = ["sh", "-c", "touch ran"];
+    write(&world.sdk().join("data"), "one\n");
+    // The approvals that every world has are for the gate without a sandbox.
+    let refused = world.run_gate(&argv);
+    assert_eq!(refused.status.code(), Some(2));
+    assert_eq!(code(&refused), "grant.not_allowed");
+    assert!(!world.worktree.join("ran").exists());
+    assert!(world.bodies("action").is_empty());
+    let entry = printed_entry(&json_out(&refused));
+    assert!(entry.contains("\nro_paths = ["), "{entry}");
+    append_config(&world.home, &entry);
+    // The file `ran` is new in the worktree, but git sees no tracked change.
+    ok_json(&world.run_gate(&argv), "approved gate");
+    assert!(world.worktree.join("ran").exists());
+    assert_eq!(world.gate_ids().len(), 1);
+}
+
+/// The user takes the consent back after the gate was checked.
+#[test]
+fn consent_removed_before_the_start_runs_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let world = World::with_sdk("gs-grant-revoked", "touch ran");
+    // xqua reads the committed files between the two checks.
+    let bin = world.root.join("bin");
+    let marker = world.root.join("revoked");
+    write(
+        &bin.join("git"),
+        &format!(
+            "#!/bin/sh\nPATH=${{PATH#*:}}\nfor arg; do\n    if [ \"$arg\" = cat-file ]; then\n        \
+             touch '{}'\n        echo '[daemon]\nenabled = false' > '{}'\n    fi\ndone\nexec git \"$@\"\n",
+            marker.display(),
+            world.home.join("config.toml").display()
+        ),
+    );
+    fs::set_permissions(bin.join("git"), fs::Permissions::from_mode(0o755)).expect("chmod");
+    let mut command = world.command(
+        &world.worktree,
+        &world.gate_args(&["sh", "-c", "touch ran"]),
+    );
+    let path = command
+        .get_envs()
+        .find_map(|(name, value)| value.filter(|_| name == "PATH"))
+        .expect("PATH")
+        .to_string_lossy()
+        .into_owned();
+    let output = command
+        .env("PATH", format!("{}:{path}", bin.display()))
+        .output()
+        .expect("run xqua");
+    assert!(marker.exists(), "the consent was never removed");
+    assert_eq!(code(&output), "grant.not_allowed");
+    assert!(!world.worktree.join("ran").exists());
+    assert!(world.bodies("action").is_empty());
+    assert!(world.bodies("gate").is_empty());
+    assert_eq!(world.entries("build/scratch/ephemeral"), 0);
+}
+
+#[test]
+fn cancelled_granted_gate_seals_no_gate_evidence() {
+    let script = "echo $$ > pid; exec sleep 120";
+    let world = World::with_sdk("gs-grant-cancel", script);
+    let gate = world
+        .command(&world.worktree, &world.gate_args(&["sh", "-c", script]))
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    let pid = world.worktree.join("pid");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !fs::read_to_string(&pid).is_ok_and(|text| text.ends_with('\n')) {
+        assert!(std::time::Instant::now() < deadline, "the gate never ran");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let kill = |args: &[&str]| {
+        std::process::Command::new("kill")
+            .args(args)
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("kill")
+            .success()
+    };
+    assert!(kill(&["-TERM", &gate.id().to_string()]));
+    let output = gate.wait_with_output().expect("gate");
+    assert_eq!(output.status.code(), Some(130));
+    let child = fs::read_to_string(&pid).expect("pid");
+    assert!(!kill(&["-0", child.trim()]), "the command still runs");
+    assert!(world.gate_ids().is_empty());
+    assert_eq!(world.entries("build/scratch/ephemeral"), 0);
+}

@@ -18,16 +18,20 @@ fn git(cwd: &Path, args: &[&str]) -> String {
     common::git_out(cwd, args)
 }
 
-fn xqua(home: &Path, cwd: &Path, args: &[&str]) -> Output {
-    common::command(home, cwd)
+fn command(home: &Path, cwd: &Path, args: &[&str]) -> Command {
+    let mut command = common::command(home, cwd);
+    command
         .env_remove("CI")
         .env_remove("GITHUB_ACTIONS")
         .env_remove("XQUA_NO_DAEMON")
         .env_remove("RUSTUP_TOOLCHAIN")
         .env_remove("RUSTC")
-        .args(args)
-        .output()
-        .expect("run xqua")
+        .args(args);
+    command
+}
+
+fn xqua(home: &Path, cwd: &Path, args: &[&str]) -> Output {
+    command(home, cwd, args).output().expect("run xqua")
 }
 
 fn ok_json(home: &Path, cwd: &Path, args: &[&str]) -> Value {
@@ -540,6 +544,217 @@ fn cli_queue_step_waits_for_consent_to_run_a_gate() {
         assert_eq!(entries.len(), 1, "{entries:?}");
         assert_eq!(entries[0]["session"], b.as_str());
         assert_ne!(entries[0]["phase"], "ejected", "{entries:?}");
+    }
+    common::append_config(&world.home, &common::printed_entry(&refused));
+    let parked = queue(&world, &["step", &b]);
+    assert_eq!(parked["step"], "awaiting_approval", "{parked}");
+    approve_latest(&world, &b, &b_wt, "b-rev2");
+    assert_eq!(queue(&world, &["step", &b])["step"], "landed");
+}
+
+/// A path outside the workspaces that a gate can be allowed to read.
+#[cfg(unix)]
+struct Sdk(PathBuf);
+
+#[cfg(unix)]
+impl Drop for Sdk {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(unix)]
+impl Sdk {
+    fn new(tag: &str) -> Self {
+        Self(xqua_test_support::grantable(tag))
+    }
+
+    /// The key that asks for the path, and that allows it in an entry.
+    fn key(&self) -> String {
+        format!("ro_paths = [{}]", json!(self.0))
+    }
+}
+
+/// What a gate does is in the file `mode` of its worktree, which git ignores.
+#[cfg(unix)]
+const MODE_GATE: &[&str] = &[
+    "sh",
+    "-c",
+    "case \"$(cat mode 2>/dev/null)\" in wait) echo $$ > pid; exec sleep 60;; fail) exit 130;; esac",
+];
+
+#[cfg(unix)]
+const MODE_FILES: &[(&str, &str)] = &[
+    (".gitignore", "/mode\n/pid\n"),
+    ("a.txt", "0\n"),
+    ("b.txt", "0\n"),
+];
+
+/// Run one step of `id`, whose gate waits, and end it like Ctrl-C. Returns the
+/// error code.
+#[cfg(unix)]
+fn interrupted_step(world: &World, id: &str, worktree: &Path) -> String {
+    use std::{
+        process::Stdio,
+        time::{Duration, Instant},
+    };
+
+    let pid_file = worktree.join("pid");
+    let _ = fs::remove_file(&pid_file);
+    fs::write(worktree.join("mode"), "wait").expect("mode");
+    let step = command(
+        &world.home,
+        &world.workspace,
+        &["session", "queue", "step", id, "--json"],
+    )
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .expect("spawn");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !fs::read_to_string(&pid_file).is_ok_and(|text| text.ends_with('\n')) {
+        assert!(Instant::now() < deadline, "the gate never ran");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let kill = |args: &[&str]| {
+        Command::new("kill")
+            .args(args)
+            .stderr(Stdio::null())
+            .status()
+            .expect("kill")
+            .success()
+    };
+    let sent = Instant::now();
+    assert!(kill(&["-INT", &step.id().to_string()]));
+    let output = step.wait_with_output().expect("step");
+    assert!(
+        sent.elapsed() < Duration::from_secs(30),
+        "the step waited for the gate"
+    );
+    let child = fs::read_to_string(&pid_file).expect("pid");
+    assert!(!kill(&["-0", child.trim()]), "the gate still runs");
+    let value = envelope(&output);
+    assert_eq!(output.status.code(), Some(2), "{value}");
+    value["error"]["code"].as_str().expect("code").to_string()
+}
+
+#[cfg(unix)]
+fn phase_of(world: &World, id: &str) -> Value {
+    queue_entries(world, &[])
+        .into_iter()
+        .find(|entry| entry["session"] == id)
+        .expect("entry")["phase"]
+        .clone()
+}
+
+/// An interrupted gate says nothing about the commit. One that exits 130 by
+/// itself failed.
+#[test]
+#[cfg(unix)]
+fn cli_interrupted_queue_step_runs_the_gate_again() {
+    let sdk = Sdk::new("queue-interrupt");
+    let extra = format!("{}\n", sdk.key());
+    let world = init_world("queue-interrupt", MODE_FILES, MODE_GATE, &extra, false);
+    common::allow(&world.home, &world.workspace, &sdk.key());
+    let (a, _, _) = gated_work(&world, "a", "default", &[("a.txt", "A\n")]);
+    let (b, b_wt, _) = gated_work(&world, "b", "default", &[("b.txt", "B\n")]);
+    queue(&world, &["enter", &a]);
+    queue(&world, &["enter", &b]);
+    assert_eq!(queue(&world, &["step", &a])["step"], "landed");
+
+    for _ in 0..2 {
+        assert_eq!(interrupted_step(&world, &b, &b_wt), "run.cancelled");
+        assert_eq!(phase_of(&world, &b), "gating");
+    }
+    fs::remove_file(b_wt.join("mode")).expect("mode");
+    let parked = queue(&world, &["step", &b]);
+    assert_eq!(parked["step"], "awaiting_approval", "{parked}");
+    approve_latest(&world, &b, &b_wt, "b-rev2");
+    assert_eq!(queue(&world, &["step", &b])["step"], "landed");
+
+    let (c, c_wt, _) = gated_work(&world, "c", "default", &[("c.txt", "C\n")]);
+    queue(&world, &["enter", &c]);
+    fs::write(c_wt.join("mode"), "fail").expect("mode");
+    err_json(
+        &world.home,
+        &world.workspace,
+        &["session", "queue", "step", &c, "--json"],
+        2,
+        "queue.gate_failed",
+    );
+    assert_eq!(phase_of(&world, &c), "ejected");
+}
+
+/// The gate with path grants handles signals itself. The plain gates after it in
+/// the same step, which use the action cache, still end.
+#[test]
+#[cfg(unix)]
+fn cli_interrupt_reaches_a_plain_gate_after_a_granted_one() {
+    let sdk = Sdk::new("queue-interrupt-later");
+    let world = init_world(
+        "queue-interrupt-later",
+        MODE_FILES,
+        &["true"],
+        &format!(
+            "{}\n[[gates.checks]]\nname = \"later\"\nargv = {}\n",
+            sdk.key(),
+            json!(MODE_GATE)
+        ),
+        false,
+    );
+    common::allow(&world.home, &world.workspace, &sdk.key());
+    let toml = world.workspace.join("xqua.toml");
+    let text = fs::read_to_string(&toml).expect("toml");
+    let both = text.replace(
+        "required = [\"check\"]",
+        "required = [\"check\", \"later\"]",
+    );
+    assert_ne!(both, text);
+    fs::write(&toml, both).expect("toml");
+    let gated = |slug: &str, path: &str| {
+        let (id, worktree) = new_work(&world, slug, "default");
+        edit_commit(&worktree, &[(path, "1\n")]);
+        run_gate(&world, &id, &worktree);
+        approve_latest(&world, &id, &worktree, &format!("{slug}-check"));
+        let mut later = vec!["run", "--in", &id, "--gate", "later", "--json", "--"];
+        later.extend(MODE_GATE);
+        ok_json(&world.home, &worktree, &later);
+        approve_latest(&world, &id, &worktree, &format!("{slug}-later"));
+        ok_json(&world.home, &worktree, &["session", "gate", &id, "--json"]);
+        (id, worktree)
+    };
+    let (a, _) = gated("a", "a.txt");
+    let (b, b_wt) = gated("b", "b.txt");
+    queue(&world, &["enter", &a]);
+    queue(&world, &["enter", &b]);
+    assert_eq!(queue(&world, &["step", &a])["step"], "landed");
+
+    assert_eq!(interrupted_step(&world, &b, &b_wt), "run.cancelled");
+    assert_eq!(phase_of(&world, &b), "gating");
+}
+
+/// The same for a gate that may not read the paths it asks for.
+#[test]
+#[cfg(unix)]
+fn cli_queue_step_waits_for_consent_to_paths() {
+    let sdk = Sdk::new("queue-paths");
+    let extra = format!("{}\n", sdk.key());
+    let world = init_world("queue-paths", TEXT_FILES, &["true"], &extra, false);
+    let config = world.home.join("config.toml");
+    let plain = fs::read_to_string(&config).expect("config");
+    common::allow(&world.home, &world.workspace, &sdk.key());
+    let (a, _, _) = gated_work(&world, "a", "default", &[("a.txt", "A\n")]);
+    let (b, b_wt, _) = gated_work(&world, "b", "default", &[("b.txt", "B\n")]);
+    queue(&world, &["enter", &a]);
+    queue(&world, &["enter", &b]);
+    fs::write(&config, plain).expect("config");
+    assert_eq!(queue(&world, &["step", &a])["step"], "landed");
+
+    let step = ["session", "queue", "step", &b, "--json"];
+    let mut refused = Value::Null;
+    for _ in 0..2 {
+        refused = err_json(&world.home, &world.workspace, &step, 2, "grant.not_allowed");
+        assert_eq!(phase_of(&world, &b), "gating");
     }
     common::append_config(&world.home, &common::printed_entry(&refused));
     let parked = queue(&world, &["step", &b]);

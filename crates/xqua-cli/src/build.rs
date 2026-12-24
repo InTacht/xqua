@@ -811,6 +811,7 @@ pub fn execute_bridge(
         scheduler = scheduler.with_supervisor(exe);
     }
     let session = ctx.session.clone().unwrap_or_else(|| "cli".to_string());
+    let signals = crate::task::SignalBridge::if_installed();
     let outcome = scheduler
         .execute(RunRequest {
             spec: spec.clone(),
@@ -818,7 +819,7 @@ pub fn execute_bridge(
             session,
             checkout: checkout_id,
             no_cache: true,
-            cancel: None,
+            cancel: signals.as_ref().map(|(cancel, _)| cancel.clone()),
             slot_wait: xqua_build::SlotWait::Deadline,
             base_env: Default::default(),
             scratch: None,

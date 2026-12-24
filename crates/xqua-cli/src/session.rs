@@ -555,6 +555,7 @@ pub(crate) fn queue_step(
     let mut helped = None;
     let mut last = None;
     let step = loop {
+        interrupted(id)?;
         // A positive `--wait` starts no further step once the host clock is past
         // the deadline. The poll sleep below is the only wall-time call.
         if matches!(wait, Some(wait_ns) if wait_ns > 0) && host.clock.mono_ns() >= deadline {
@@ -592,8 +593,21 @@ pub(crate) fn queue_step(
     queue_step_output(home, host, id, &step, helped.as_ref())
 }
 
+/// Refuse to go on after Ctrl-C or a termination signal. The flag decides, not the
+/// exit code, because a gate can exit 130 by itself.
+fn interrupted(id: &SessionId) -> Result<()> {
+    if xqua_os::termination_requested() {
+        return Err(Error::operational(
+            xqua_build::RUN_CANCELLED,
+            format!("the queue step of session {id} was interrupted; the next step continues it"),
+        ));
+    }
+    Ok(())
+}
+
 /// Run `gates` in declared order across active session worktrees in ascending
 /// `repo_id` order; the first non-zero exit is the failure handed to `queue_gated`.
+/// After an interrupt nothing is handed over, so the next step runs the gates again.
 fn run_queue_gates(
     home: &Home,
     host: &Host<'_>,
@@ -648,8 +662,9 @@ fn run_queue_gates(
         for repo in &active_repos {
             let worktree = PathBuf::from(&repo.worktree);
             let renewed = home.renew_lock_deadline(host.clock.mono_ns());
-            let exit = run::run_in_with_daemon(&renewed, host, &args, &worktree, allow_auto_start)?
-                .exit_code();
+            let ran = run::run_in_with_daemon(&renewed, host, &args, &worktree, allow_auto_start);
+            interrupted(id)?;
+            let exit = ran?.exit_code();
             if exit != 0 {
                 return Ok(Some(GateFailure {
                     gate: name.clone(),
