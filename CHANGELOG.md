@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+## [0.10.3] - 2026-12-24
+
+### Breaking Changes
+
+- `xqua-cli` and `xqua-engine`: sandboxed programs cannot read or write a target directory outside the workspace that a project's `.cargo/config.toml` chose, except the binaries they start.
+  - **Impact**: this concerns `build.target-dir` in a config file in or above the project that names a directory outside both the Cargo workspace and the registered checkout or session worktree. Programs started by `xqua exec`, `xqua xtask`, or `xqua prove`, integration tests with `[test] sandbox` set to `auto` or `require`, and proc macros in integration tests can no longer read or write there, except the binaries they start. An xtask that packages `<target>/release/*` fails, and so does a program or test that loads or links a shared library from beside its binary, such as a `cdylib` of the workspace. `--via cargo` exits `2` with `target_dir.untrusted_config`. Building still works, and output still goes to that directory. A target directory inside the workspace, one set in the config of your cargo home (`CARGO_HOME`, else `~/.cargo`), and runs where no sandbox is enforced (`off`, Windows) are unaffected. A cargo home inside the project, or inside a repository that contains it, counts as part of the project. A passed test result that 0.10.2 stored is still reused, even if the test would now fail because it wrote to `<target>/tmp`; `xqua test --no-test-cache` runs it again.
+  - **Mitigation / Migration**: pass `--target-dir`, set `CARGO_TARGET_DIR`, or move the setting to the config of your cargo home (`CARGO_HOME`, else `~/.cargo`). For a target directory elsewhere in a monorepo, `xqua repo add <checkout>` also allows it. That opens the whole checkout to sandboxed programs.
+  - **Rollback**: run `xqua daemon stop && xqua upgrade --version 0.10.2`. No stored data changes.
+- `xqua-bridge`: the default home `~/.xqua` is refused as a target directory also when `XQUA_HOME` names another home.
+  - **Impact**: a target directory that is `~/.xqua`, contains it, or lies inside it exits `2` with `target_dir.unsafe_root`, whatever chose it. A session worktree of that home can still use its own target directory.
+  - **Mitigation / Migration**: choose a directory next to `~/.xqua` instead.
+  - **Rollback**: run `xqua daemon stop && xqua upgrade --version 0.10.2`. No stored data changes.
+
+### Changed
+
+- `xqua-cli` and `xqua-engine`: when a sandboxed program fails and had no access to the target directory, a note names the directory, the config file that chose it, and how to allow it. It also says when your cargo home does not count because a repository contains it, for example when `$HOME` is one. `xqua exec --json` also reports it as `data.note`.
+
+### Security
+
+- `xqua-bridge`: only the user's own settings open a target directory outside the workspace to sandboxed programs. When a project's config chose it, they can read only the binaries they need. This covers `xqua exec`, `xqua xtask`, `xqua test`, `xqua prove`, native compile steps, and `--via cargo`. The path of the default home is compared after resolving symbolic links, also when it does not exist yet.
+
+### Release Compatibility & Home Adoption
+
+- `HOME_VERSION`, the cache keys, and all stored formats are unchanged from `v0.10.2`. An existing `~/.xqua` is adopted in place, and upgrading alone invalidates no stored result. A changed `PATH`, as with the setup action, or a newly registered checkout can cause one rebuild.
+- **Rollback**: run `xqua daemon stop && xqua upgrade --version 0.10.2`. No stored data changes.
+
 ## [0.10.2] - 2026-12-24
 
 ### Breaking Changes

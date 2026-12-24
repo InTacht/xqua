@@ -6,7 +6,7 @@
 
 `xqua` is InTacht's developer toolchain for the AI era: a content-addressed workspace, session, action, and polyglot build/test toolchain (Rust, TypeScript/JavaScript, Python, and Go) backed by deterministic simulation and a tamper-evident journal.
 
-## Capabilities (v0.10.2)
+## Capabilities (v0.10.3)
 
 - **Native Rust build, metadata, lint, fmt, fix, exec & test (`build`, `check`, `test`, `lint`/`clippy`, `fix`, `metadata`, `rustc`, `fmt`, `exec`, `xtask`, `clean`)**: Content-keyed compilation across Linux, macOS Apple Silicon, and Windows; cross-checkout path-package and registry sharing (`build/shared/`, cross-host `<VENDOR>` + `<PKG>` path normalization, `FileRef.exec`), two-phase ABFS `ReadPatch` build-script and proc-macro input verification (`--read-patch <auto|require|off>`, Linux `seccomp-trace-v1`), 4-pillar hermetic `TestResultRecord` caching with Linux `seccomp-trace-v1` impurity sensing, hybrid macOS Seatbelt test-result caching (`confined-seatbelt-v1`, `[test].confinement`, `[test].inputs`, `[gates].test_cache = "verified_or_confined"`), opt-in flake quarantine (`--rerun-flaky`), and AST `-- <filter>` binary pruning, bounded parallel `xqua test` by default (`--sequential` opt-out), native `clippy-driver` linting (`xqua lint` with `clippy` alias), `--workspace --exclude <PKG>` member filtering, `--manifest-path <Cargo.toml>` and scoped external path dependencies in standalone dev builds, native `--target-dir` uplift and `xqua metadata --format-version 1`, cross-target `rustflags`/`linker_id`, `Lto::Thin`/mixed `cdylib+rlib`/`staticlib+rlib` LTO, `xqua rustc`, opt-in `--why-rerun` causal cache-miss attribution, uplifted `artifacts` JSON reporting on `build --json`, canonical CAS `WritePatch` manifests with atomic CoW/reflink/hardlink materialization and LIFO rollback, sandboxed native `rustfmt` (`xqua fmt` invokes the resolved toolchain `rustfmt` directly), live stderr `--progress`, diagnostic cascade compression + `TestFailureDiff`, budgeted `failure_context` on a failing native `xqua test` (`--no-failure-context`, `--context-budget-bytes`), transactional `xqua fix --machine-applicable --eco auto|rust|js|python|go|all` (one invocation is one transaction across detected ecosystems), `xqua exec --network` granular TCP access, `[gc].budget_bytes` enforcement with per-slot generation pruning and `xqua clean` (including `staged_scratch`), plus a `--via cargo` compatibility bridge.
 - **Unified verification trio (`prove`, `sim`, `test`)**: Dedicated `#![forbid(unsafe_code)]` engine (`xqua prove {fuzz,sim,formal,promote,corpus}`) uniting coverage/property fuzzing + BLAKE3 CAS corpus + deterministic `ddmin` crash shrinking + protected/symlink-refusing regression test promotion (`prove promote`), built-in + workspace deterministic simulation (`prove sim`), pinned Lean 4 formal verification (`[[toolchain.lean]]` in `xqua.lock`, `--trust=0`, isolated `<scratch>/lake_work`, `.olean` CAS cache, kernel audit rejecting `sorryAx`/untracked axioms/`unsafe`/`@[implemented_by]`), optional Rust formal backends (`kani`, `anneal`, `smt`), Anneal-style `EvidenceBody.proof` separation (`proven`/`assumed`/`unverified`/`witness_digest`/`toolchain`), `--affected` selection, and declared gate refusals (`gate.affected_forbidden`, `gate.override_forbidden`).
@@ -47,10 +47,10 @@ Install a SHA-256 verified `xqua` binary on Linux (`x86_64`, `arm64`), macOS (`a
 ```yaml
 - uses: InTacht/xqua@v0
   with:
-    version: latest # or a pinned SemVer tag such as 0.10.2
+    version: latest # or a pinned SemVer tag such as 0.10.3
 ```
 
-`@v0` floats to the latest `v0.x` release; pin an exact tag (`InTacht/xqua@v0.10.2`) or a 40-character commit SHA when you need an immutable action ref. Set `cache: 'false'` in security-sensitive workflows to verify the archive against `SHA256SUMS` on every run instead of restoring from `actions/cache`.
+`@v0` floats to the latest `v0.x` release; pin an exact tag (`InTacht/xqua@v0.10.3`) or a 40-character commit SHA when you need an immutable action ref. Set `cache: 'false'` in security-sensitive workflows to verify the archive against `SHA256SUMS` on every run instead of restoring from `actions/cache`.
 
 ### Build from source
 

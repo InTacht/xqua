@@ -205,6 +205,7 @@ pub trait Upgrade {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Home {
     root: PathBuf,
+    default_root: Option<PathBuf>,
     lock_deadline_ns: Option<u64>,
     lock_timeout_ns: Option<u64>,
 }
@@ -262,12 +263,16 @@ impl Home {
         }
         xqua_os::protect_home(&resolved);
         // The daemons of the user's usual home can run at the same time.
-        if let Some(default) = default.map(PathBuf::from).filter(|dir| dir.is_absolute()) {
-            let default = normalize_absolute(&default);
-            xqua_os::protect_home(&canonicalize_lenient(host.fs, &default));
+        let default_root = default
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute())
+            .map(|dir| normalize_absolute(&dir));
+        if let Some(default) = &default_root {
+            xqua_os::protect_home(&canonicalize_lenient(host.fs, default));
         }
         Ok(Self {
             root: resolved,
+            default_root,
             lock_deadline_ns: None,
             lock_timeout_ns: None,
         })
@@ -276,6 +281,12 @@ impl Home {
     /// The absolute home root.
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// The user's usual home `~/.xqua`, also when `XQUA_HOME` names another
+    /// one. Symbolic links in it are not resolved, and it need not exist.
+    pub fn default_root(&self) -> Option<&Path> {
+        self.default_root.as_deref()
     }
 
     /// Carry the monotonic deadline every blocking lock wait in this command

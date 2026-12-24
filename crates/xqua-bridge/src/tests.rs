@@ -1492,6 +1492,7 @@ fn fake_plan(home: &Home, root: &Path, buildkey: &str, purpose: Purpose) -> Plan
         vendor_dir: vendor::dir(home, VID),
         target_dir: root.join("target"),
         target_dir_source: crate::TargetDirSource::WorkspaceDefault,
+        withheld_target_dir: None,
         jobs: 1,
         unpinned: false,
         clippy: None,
@@ -2475,6 +2476,8 @@ fn test_target_dir_config_precedence_and_safety() {
             workspace_root: &ws,
             ctx_root: &ws,
             home_root: &absent_home,
+            default_home: None,
+            cargo_home: None,
             policy: PathPolicy::AllowExternalDeps,
             in_session_or_gate: false,
         },
@@ -2494,6 +2497,8 @@ fn test_target_dir_config_precedence_and_safety() {
             workspace_root: &ws,
             ctx_root: &ws,
             home_root: &absent_home,
+            default_home: None,
+            cargo_home: None,
             policy: PathPolicy::AllowExternalDeps,
             in_session_or_gate: false,
         },
@@ -2515,6 +2520,8 @@ fn test_target_dir_config_precedence_and_safety() {
             workspace_root: &ws,
             ctx_root: &ws,
             home_root: &absent_home,
+            default_home: None,
+            cargo_home: None,
             policy: PathPolicy::AllowExternalDeps,
             in_session_or_gate: false,
         },
@@ -2533,6 +2540,8 @@ fn test_target_dir_config_precedence_and_safety() {
             workspace_root: &ws,
             ctx_root: &ws,
             home_root: &absent_home,
+            default_home: None,
+            cargo_home: None,
             policy: PathPolicy::ContainmentRoot,
             in_session_or_gate: true,
         },
@@ -2553,6 +2562,8 @@ fn test_target_dir_config_precedence_and_safety() {
             workspace_root: &ws,
             ctx_root: &ws,
             home_root: &absent_home,
+            default_home: None,
+            cargo_home: None,
             policy: PathPolicy::ContainmentRoot,
             in_session_or_gate: true,
         },
@@ -2577,6 +2588,8 @@ fn test_target_dir_config_precedence_and_safety() {
                 workspace_root: &ws,
                 ctx_root: &ws,
                 home_root: &absent_home,
+                default_home: None,
+                cargo_home: None,
                 policy: PathPolicy::AllowExternalDeps,
                 in_session_or_gate: false,
             },
@@ -2597,6 +2610,8 @@ fn test_target_dir_config_precedence_and_safety() {
             workspace_root: &ws,
             ctx_root: &ws,
             home_root: &absent_home,
+            default_home: None,
+            cargo_home: None,
             policy: PathPolicy::ContainmentRoot,
             in_session_or_gate: true,
         },
@@ -2620,6 +2635,8 @@ fn test_target_dir_config_precedence_and_safety() {
             workspace_root: &ws,
             ctx_root: &ws,
             home_root: &absent_home,
+            default_home: None,
+            cargo_home: None,
             policy: PathPolicy::AllowExternalDeps,
             in_session_or_gate: false,
         },
@@ -2646,6 +2663,8 @@ fn test_target_dir_config_precedence_and_safety() {
                 workspace_root: &ws,
                 ctx_root: &ws,
                 home_root: &absent_home,
+                default_home: None,
+                cargo_home: None,
                 policy: PathPolicy::AllowExternalDeps,
                 in_session_or_gate: false,
             },
@@ -2664,6 +2683,8 @@ fn test_target_dir_config_precedence_and_safety() {
                 workspace_root: &ws,
                 ctx_root: &ws,
                 home_root: &absent_home,
+                default_home: None,
+                cargo_home: None,
                 policy: PathPolicy::AllowExternalDeps,
                 in_session_or_gate: false,
             },
@@ -2684,6 +2705,8 @@ fn test_target_dir_config_precedence_and_safety() {
                 workspace_root: &ws,
                 ctx_root: &ws,
                 home_root: &absent_home,
+                default_home: None,
+                cargo_home: None,
                 policy: PathPolicy::ContainmentRoot,
                 in_session_or_gate: true,
             },
@@ -2873,4 +2896,263 @@ fn test_rustc_sub_typed_rustflags_linkers_lto_thin_and_gate_isolation() {
         crate::flags_digest(dev_rf.as_deref(), &configs),
         crate::flags_digest(None, &configs)
     );
+}
+
+/// A workspace `<dir>/outer/ws` with a config file that names `<dir>/out`.
+#[cfg(unix)]
+struct TargetFixture {
+    dir: PathBuf,
+    ws: PathBuf,
+}
+
+#[cfg(unix)]
+impl TargetFixture {
+    fn new(tag: &str) -> Self {
+        let dir = std::fs::canonicalize(scratch(tag)).expect("canon");
+        let ws = dir.join("outer/ws");
+        std::fs::create_dir_all(&ws).expect("mkdir");
+        Self { dir, ws }
+    }
+
+    fn config(&self, cargo_dir: &Path, target: &Path) -> PathBuf {
+        std::fs::create_dir_all(cargo_dir).expect("mkdir");
+        let file = cargo_dir.join("config.toml");
+        std::fs::write(
+            &file,
+            format!("[build]\ntarget-dir = \"{}\"\n", target.display()),
+        )
+        .expect("write");
+        file
+    }
+
+    fn resolve(
+        &self,
+        cli: Option<&Path>,
+        env: &[(&str, &Path)],
+        default_home: Option<&Path>,
+    ) -> xqua_os::Result<crate::ResolvedTargetDir> {
+        let env = env
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.display().to_string()))
+            .collect();
+        let host = real_host();
+        let cargo_home = crate::CargoHome::from_env(&env);
+        let configs = config::scan_bounded(
+            &host,
+            &self.ws,
+            Some(&self.dir),
+            cargo_home.as_ref().map(crate::CargoHome::dir),
+        )
+        .expect("scan");
+        crate::resolve_target_dir(
+            &host,
+            &crate::TargetDirRequest {
+                cli_target_dir: cli,
+                env: crate::TargetDirEnv::Dev(&env),
+                configs: &configs,
+                caller_cwd: &self.ws,
+                workspace_root: &self.ws,
+                ctx_root: &self.ws,
+                home_root: &self.dir.join("active-home"),
+                default_home,
+                cargo_home: cargo_home.as_ref(),
+                policy: PathPolicy::AllowExternalDeps,
+                in_session_or_gate: false,
+            },
+        )
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_only_the_user_opens_a_target_dir_outside_the_workspace() {
+    let fx = TargetFixture::new("target-dir-choice");
+    let out = fx.dir.join("out");
+    let usual = fx.dir.join("user");
+    let user = [("HOME", usual.as_path())];
+    let withheld = |env: &[(&str, &Path)]| {
+        let found = fx.resolve(None, env, None).expect("resolve");
+        assert_eq!(found.path(), out);
+        found.withheld().map(|target| target.config_file)
+    };
+
+    // The user's cargo home, in its usual place, elsewhere, or as a link.
+    let own = fx.config(&usual.join(".cargo"), &out);
+    assert_eq!(withheld(&user), None);
+    let other = fx.dir.join("cargo");
+    fx.config(&other, &out);
+    assert_eq!(withheld(&[("CARGO_HOME", &other)]), None);
+    std::fs::create_dir_all(fx.dir.join("dotfiles")).expect("mkdir");
+    let real = fx.dir.join("dotfiles/cargo.toml");
+    std::fs::rename(&own, &real).expect("move");
+    std::os::unix::fs::symlink(&real, &own).expect("symlink");
+    assert_eq!(withheld(&user), None);
+
+    // The same directory when a repository can have written the file.
+    for (cargo_dir, env) in [
+        (fx.ws.join("cargo"), "CARGO_HOME"),
+        (fx.dir.join("outer/.cargo"), "CARGO_HOME"),
+        (fx.dir.join("outer/.cargo"), "UNUSED"),
+        (fx.ws.join(".cargo"), "UNUSED"),
+    ] {
+        let file = fx.config(&cargo_dir, &out);
+        assert_eq!(
+            withheld(&[(env, &cargo_dir), ("HOME", &usual)]).as_ref(),
+            Some(&file)
+        );
+        std::fs::remove_file(file).expect("remove");
+    }
+    let shared = fx.dir.join("outer/shared");
+    let file = fx.config(&shared, &out);
+    assert_eq!(withheld(&[("CARGO_HOME", &shared)]), None);
+    std::fs::create_dir_all(fx.dir.join("outer/.git")).expect("mkdir");
+    assert_eq!(withheld(&[("CARGO_HOME", &shared)]), Some(file));
+
+    // The user's flag and variables open it, whatever the repository says.
+    let file = fx.config(&fx.ws.join(".cargo"), &out);
+    assert_eq!(withheld(&user), Some(file.clone()));
+    let cli = fx.resolve(Some(&out), &user, None).expect("flag");
+    assert_eq!(cli.withheld(), None);
+    for name in ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"] {
+        assert_eq!(withheld(&[(name, &out)]), None, "{name}");
+    }
+    let note = fx
+        .resolve(None, &user, None)
+        .expect("resolve")
+        .withheld()
+        .expect("withheld")
+        .to_string();
+    for part in [
+        out.to_str().expect("utf-8"),
+        file.to_str().expect("utf-8"),
+        "--target-dir",
+        "CARGO_TARGET_DIR",
+    ] {
+        assert!(note.contains(part), "{note}");
+    }
+
+    // A repository may choose a directory of its own, but not its metadata.
+    for (target, closed) in [("custom", false), (".git/hooks", true)] {
+        fx.config(&fx.ws.join(".cargo"), Path::new(target));
+        let found = fx.resolve(None, &user, None).expect("resolve");
+        assert_eq!(found.path(), fx.ws.join(target));
+        assert_eq!(found.withheld().is_some(), closed, "{target}");
+    }
+}
+
+/// Cargo reads `~/.cargo` for a project below the home directory, also when
+/// `CARGO_HOME` names another place, as in the official Rust containers.
+#[cfg(unix)]
+#[test]
+fn test_usual_cargo_home_counts_beside_another_one() {
+    let mut fx = TargetFixture::new("target-dir-usual-home");
+    let out = fx.dir.join("out");
+    let user = fx.dir.join("root");
+    fx.ws = user.join("app");
+    std::fs::create_dir_all(&fx.ws).expect("mkdir");
+    let env = [
+        ("CARGO_HOME", &*fx.dir.join("usr/local/cargo")),
+        ("HOME", user.as_path()),
+    ];
+    std::fs::create_dir_all(env[0].1).expect("mkdir");
+    let file = fx.config(&user.join(".cargo"), &out);
+    let withheld = |env: &[(&str, &Path)]| {
+        let found = fx.resolve(None, env, None).expect("resolve");
+        assert_eq!(found.path(), out);
+        assert_eq!(found.config_file(), Some(file.as_path()));
+        found.withheld()
+    };
+    assert_eq!(withheld(&env), None);
+    // The same file is not the user's when the home directory is another one,
+    let other = [env[0], ("HOME", fx.dir.as_path())];
+    assert_eq!(withheld(&other).map(|t| t.config_file), Some(file.clone()));
+    // or when it is a repository. Then the note says why.
+    std::fs::create_dir_all(user.join(".git")).expect("mkdir");
+    for env in [&env[..], &env[1..]] {
+        let target = withheld(env).expect("withheld");
+        assert_eq!(target.cargo_home_repo.as_ref(), Some(&user));
+        let note = target.to_string();
+        let reason = format!("the repository {} contains it", user.display());
+        assert!(note.contains(&reason), "{note}");
+        assert!(!note.contains("move the setting"), "{note}");
+    }
+}
+
+/// The note offers the user's cargo home only where the setting would count and
+/// is not there already.
+#[cfg(unix)]
+#[test]
+fn test_note_offers_the_cargo_home_only_where_it_helps() {
+    let fx = TargetFixture::new("target-dir-note");
+    let out = fx.dir.join("out");
+    let above = fx.dir.join("outer/.cargo");
+    let other = fx.dir.join("cargo");
+    let user = fx.dir.join("user");
+    std::fs::create_dir_all(&other).expect("mkdir");
+    let offers = |cargo_home: &Path| {
+        let env = [("CARGO_HOME", cargo_home), ("HOME", user.as_path())];
+        let found = fx.resolve(None, &env, None).expect("resolve");
+        let note = found.withheld().expect("withheld").to_string();
+        assert!(note.contains("--target-dir"), "{note}");
+        assert!(note.contains("CARGO_TARGET_DIR"), "{note}");
+        note.contains("your cargo home (CARGO_HOME, else ~/.cargo)")
+    };
+    // The config of a cargo home above the workspace, then the project's own.
+    fx.config(&above, &out);
+    assert!(!offers(&above));
+    assert!(offers(&other));
+    fx.config(&fx.ws.join(".cargo"), &out);
+    assert!(!offers(&above));
+    assert!(offers(&other));
+}
+
+#[cfg(unix)]
+#[test]
+fn test_default_home_is_never_a_target_dir() {
+    let mut fx = TargetFixture::new("target-dir-default-home");
+    let refused = |fx: &TargetFixture, home: &Path, target: &Path| {
+        let found = fx.resolve(Some(target), &[], Some(home));
+        let from_env = fx.resolve(None, &[("CARGO_TARGET_DIR", target)], Some(home));
+        assert_eq!(found.is_err(), from_env.is_err());
+        match found {
+            Err(error) => {
+                assert_eq!(error.code, "target_dir.unsafe_root", "{}", target.display());
+                true
+            }
+            Ok(_) => false,
+        }
+    };
+    let user = fx.dir.join("user");
+    let home = user.join(".xqua");
+    // First while neither directory exists, then with both.
+    for _ in 0..2 {
+        for target in [&home, &user, &home.join("cas/new")] {
+            assert!(refused(&fx, &home, target), "{}", target.display());
+        }
+        assert!(!refused(&fx, &home, &user.join("target")));
+        std::fs::create_dir_all(home.join("cas")).expect("mkdir");
+    }
+
+    // A link to a directory that does not exist yet protects both ends.
+    let linked = fx.dir.join("linked");
+    std::fs::create_dir_all(&linked).expect("mkdir");
+    let home = linked.join(".xqua");
+    let data = fx.dir.join("data");
+    std::os::unix::fs::symlink("../data/xqua", &home).expect("symlink");
+    for _ in 0..2 {
+        for target in [&linked, &data, &data.join("xqua"), &data.join("xqua/out")] {
+            assert!(refused(&fx, &home, target), "{}", target.display());
+        }
+        assert!(!refused(&fx, &home, &data.join("target")));
+        std::fs::create_dir_all(data.join("xqua")).expect("mkdir");
+    }
+    let alias = fx.dir.join("alias");
+    std::os::unix::fs::symlink(&data, &alias).expect("symlink");
+    assert!(refused(&fx, &home, &alias.join("xqua/out")));
+
+    // A session worktree of that home still builds into its own directory.
+    fx.ws = data.join("xqua/sessions/s-1/app");
+    std::fs::create_dir_all(&fx.ws).expect("mkdir");
+    assert!(!refused(&fx, &home, &fx.ws.join("target")));
+    assert!(refused(&fx, &home, &data.join("xqua/sessions/s-2")));
 }

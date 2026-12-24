@@ -75,6 +75,7 @@ fn test_env(ws_root: PathBuf, ws_key: String) -> ProveEnv {
         rust_toolchain: Some("1.97.1".to_string()),
         affected_assumption: None,
         extra_env: BTreeMap::new(),
+        withheld_target_dir: None,
     }
 }
 
