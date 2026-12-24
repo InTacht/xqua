@@ -20,8 +20,8 @@ use crate::{
     corpus::{commit_fuzz_target, load_corpus_index, target_slug},
     model::{
         CorpusEntry, CrashArtifact, FuzzTargetReport, MAX_PROVE_FUZZ_RUNS, MAX_PROVE_TIMEOUT_MS,
-        MAX_SHRINK_STEPS, MIN_PROVE_TIMEOUT_MS, ProveEnv, SplitMix64, format_seed_hex,
-        materialize_prove_read_patch, parse_seed_u64, run_traced_with_timeout,
+        MAX_SHRINK_STEPS, MIN_PROVE_TIMEOUT_MS, ProveEnv, SplitMix64, binary_ro_paths,
+        format_seed_hex, materialize_prove_read_patch, parse_seed_u64, run_traced_with_timeout,
     },
     shrink::{FailureSignature, compute_failure_signature, format_crash_previews, shrink_input},
 };
@@ -213,19 +213,6 @@ fn target_argv(spec: &ProveFuzzSpec, binary: &Path) -> Vec<String> {
         }
     }
     argv
-}
-
-fn fuzz_ro_paths(env: &ProveEnv, binary: &Path) -> Vec<PathBuf> {
-    let mut ro = vec![env.ws_root.clone()];
-    if let Some(parent) = binary.parent() {
-        ro.push(parent.to_path_buf());
-    }
-    if let Ok(canon) = std::fs::canonicalize(binary)
-        && let Some(parent) = canon.parent()
-    {
-        ro.push(parent.to_path_buf());
-    }
-    ro
 }
 
 fn write_scratch_file(host: &Host<'_>, path: &Path, bytes: &[u8]) -> Result<()> {
@@ -458,7 +445,7 @@ pub fn run_fuzz_target(
         .create_dir_all(&scratch_dir)
         .map_err(|e| Error::from_io("prove.scratch", e))?;
 
-    let ro_paths = fuzz_ro_paths(env, binary);
+    let ro_paths = binary_ro_paths(env, binary);
     let mut trace_summary = TraceSummary {
         sandbox: env.sandbox.as_str().to_string(),
         net_enforced: false,

@@ -1217,6 +1217,15 @@ fn affected_meta_json(impact: &ImpactReport, selected_count: usize, skipped_all:
     })
 }
 
+/// The binaries of the declared Rust targets.
+#[derive(Default)]
+struct CompiledTargets {
+    binaries: BTreeMap<String, PathBuf>,
+    rustc_version: Option<String>,
+    /// Set when a proof may read only its own binary in the target directory.
+    withheld: Option<xqua_bridge::WithheldTargetDir>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compile_phase_1(
     home: &Home,
@@ -1230,9 +1239,9 @@ fn compile_phase_1(
     json: bool,
     purpose: Purpose,
     network: bool,
-) -> Result<(BTreeMap<String, PathBuf>, Option<String>)> {
+) -> Result<CompiledTargets> {
     if targets.is_empty() {
-        return Ok((BTreeMap::new(), None));
+        return Ok(CompiledTargets::default());
     }
     let manifest_path = ws_root.join("Cargo.toml");
     if !fs_is_file(host, &manifest_path) {
@@ -1261,14 +1270,13 @@ fn compile_phase_1(
         }
     };
 
-    let mut compiled = BTreeMap::new();
-    let mut rustc_version: Option<String> = None;
+    let mut compiled = CompiledTargets::default();
     let mut built_cache: BTreeMap<(String, &'static str, String), PathBuf> = BTreeMap::new();
 
     for t in targets {
         let dedup_key = (t.package.clone(), t.target_kind.as_str(), t.target.clone());
         if let Some(cached_bin) = built_cache.get(&dedup_key) {
-            compiled.insert(t.key.clone(), cached_bin.clone());
+            compiled.binaries.insert(t.key.clone(), cached_bin.clone());
             continue;
         }
         let argv = compile_argv_for_target(&manifest_path, t);
@@ -1313,15 +1321,16 @@ fn compile_phase_1(
                 ),
             ));
         }
-        if rustc_version.is_none() {
-            rustc_version = extract_rust_version(&done.run);
+        if compiled.rustc_version.is_none() {
+            compiled.rustc_version = extract_rust_version(&done.run);
         }
         let bin = resolve_compiled_binary(host, &done.run, t)?;
+        compiled.withheld = done.withheld_target_dir;
         built_cache.insert(dedup_key, bin.clone());
-        compiled.insert(t.key.clone(), bin);
+        compiled.binaries.insert(t.key.clone(), bin);
     }
 
-    Ok((compiled, rustc_version))
+    Ok(compiled)
 }
 
 fn compile_argv_for_target(manifest_path: &Path, t: &CompileTarget) -> Vec<String> {
@@ -1955,7 +1964,7 @@ fn execute_resolved(
             } else {
                 Purpose::Dev
             };
-            let (compiled_binaries, compiled_rust_ver) = compile_phase_1(
+            let compiled = compile_phase_1(
                 home,
                 host,
                 context,
@@ -1968,8 +1977,8 @@ fn execute_resolved(
                 purpose,
                 network,
             )?;
-            if compiled_rust_ver.is_some() {
-                rust_toolchain = compiled_rust_ver;
+            if compiled.rustc_version.is_some() {
+                rust_toolchain = compiled.rustc_version;
             }
 
             let env = ProveEnv {
@@ -1987,20 +1996,27 @@ fn execute_resolved(
                 rust_toolchain,
                 affected_assumption,
                 extra_env: BTreeMap::new(),
+                withheld_target_dir: compiled.withheld.as_ref().map(|target| target.dir.clone()),
             };
 
             #[cfg(feature = "sim")]
             let report = {
                 let ws_root_ref = resolved.ws_root.clone();
                 let mut cb = |q: &BuiltinSimQuery| invoke_builtin_sim(&ws_root_ref, q);
-                run_prove(home, host, &env, request, &compiled_binaries, Some(&mut cb))?
+                run_prove(home, host, &env, request, &compiled.binaries, Some(&mut cb))
             };
             #[cfg(not(feature = "sim"))]
             let report = {
                 let cb: Option<fn(&BuiltinSimQuery) -> Result<BuiltinSimOutcome>> = None;
-                run_prove(home, host, &env, request, &compiled_binaries, cb)?
+                run_prove(home, host, &env, request, &compiled.binaries, cb)
             };
-            report
+            if let Some(target) = &compiled.withheld
+                && report.as_ref().map_or(true, |report| report.exit_code != 0)
+                && build::sandbox_enforced(sandbox, false)
+            {
+                eprintln!("note: {target}");
+            }
+            report?
         };
 
         let ended_at = host.clock.wall_ms();

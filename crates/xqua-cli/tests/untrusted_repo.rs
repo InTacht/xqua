@@ -78,13 +78,29 @@ impl Fixture {
     }
 }
 
-/// The toolchain directory name rustup selects for this checkout.
+/// The host `rustc`. CI names an installed toolchain in `RUST_ENGINE`; asking
+/// rustup without one makes parallel tests install what `rust-toolchain.toml`
+/// names.
+fn host_rustc() -> PathBuf {
+    let find = |args: &[&str]| {
+        let out = std::process::Command::new("rustup")
+            .args(args)
+            .output()
+            .expect("rustup which rustc");
+        let path = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+        (out.status.success() && path.is_file()).then_some(path)
+    };
+    std::env::var("RUST_ENGINE")
+        .ok()
+        .filter(|name| !name.trim().is_empty())
+        .and_then(|name| find(&["which", "--toolchain", name.trim(), "rustc"]))
+        .or_else(|| find(&["which", "rustc"]))
+        .expect("a host rustc")
+}
+
+/// The name of the toolchain directory that holds [`host_rustc`].
 fn host_channel() -> String {
-    let rustc = std::process::Command::new("rustup")
-        .args(["which", "rustc"])
-        .output()
-        .expect("rustup which rustc");
-    let path = PathBuf::from(String::from_utf8_lossy(&rustc.stdout).trim().to_string());
+    let path = host_rustc();
     path.ancestors()
         .nth(2)
         .and_then(Path::file_name)
@@ -138,11 +154,8 @@ fn test_repo_clean_filter_never_runs() {
 #[test]
 fn test_repo_toolchain_path_needs_consent() {
     let fx = fixture("escape-toolchain");
-    let real = std::process::Command::new("rustup")
-        .args(["which", "rustc"])
-        .output()
-        .expect("rustup which rustc");
-    let real = String::from_utf8_lossy(&real.stdout).trim().to_string();
+    let real = host_rustc();
+    let real = real.display();
     script(
         &fx.ws.join("tc/bin/rustc"),
         &format!("{}; exec '{real}' \"$@\"", fx.mark()),
@@ -640,4 +653,461 @@ fn test_confined_steps_cannot_read_the_daemon_secret() {
         }
     }
     assert!(secret.exists(), "no grant covered the home");
+}
+
+/// Make the repository's own cargo config name `<dir>/out`, which holds a file
+/// from before the build.
+fn plant_target_dir(fx: &Fixture) -> PathBuf {
+    let out = fx.dir.join("out");
+    write(&out.join("debug/private"), "private");
+    write(
+        &fx.ws.join(".cargo/config.toml"),
+        &format!("[build]\ntarget-dir = \"{}\"\n", out.display()),
+    );
+    out
+}
+
+/// The note that explains why a program could not write to `out`.
+fn assert_target_note(fx: &Fixture, out: &Path, text: &str, expected: bool) {
+    let notes: Vec<&str> = text
+        .lines()
+        .filter(|line| line.starts_with("note: target directory "))
+        .collect();
+    assert_eq!(notes.len(), usize::from(expected), "{text}");
+    for note in notes {
+        for part in [
+            out.to_str().expect("utf-8"),
+            fx.ws.join(".cargo/config.toml").to_str().expect("utf-8"),
+            "--target-dir",
+            "CARGO_TARGET_DIR",
+        ] {
+            assert!(note.contains(part), "{note}");
+        }
+    }
+}
+
+fn stderr(output: &std::process::Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+#[test]
+fn test_repo_target_dir_is_not_writable_for_the_program() {
+    let fx = fixture("escape-exec-target");
+    fx.adopt_toolchain();
+    let out = plant_target_dir(&fx);
+    write(
+        &fx.ws.join("src/main.rs"),
+        r#"fn main() {
+    let out = std::path::PathBuf::from(std::env::args().nth(1).unwrap());
+    let read = std::fs::read(out.join("debug/private")).is_ok();
+    let write = std::fs::write(out.join("written"), "x").is_ok();
+    println!("read={read} write={write}");
+    std::process::exit(if write { 0 } else { 3 });
+}
+"#,
+    );
+    let exec = |env: Option<(&str, &Path)>, flags: &[&str]| {
+        let _ = fs::remove_file(out.join("written"));
+        let mut cmd = command(&fx.home, &fx.ws);
+        cmd.arg("exec").args(flags).arg("--").arg(&out);
+        if let Some((name, value)) = env {
+            cmd.env(name, value);
+        }
+        cmd.output().expect("exec")
+    };
+
+    let closed = exec(None, &["--sandbox", "require"]);
+    let text = String::from_utf8_lossy(&closed.stdout).into_owned() + &stderr(&closed);
+    assert_eq!(closed.status.code(), Some(3), "{text}");
+    assert!(text.contains("read=false write=false"), "{text}");
+    assert!(!out.join("written").exists());
+    assert_target_note(&fx, &out, &stderr(&closed), true);
+
+    let json = exec(None, &["--sandbox", "require", "--json"]);
+    let data = common::json_out(&json)["data"].clone();
+    assert_eq!(data["exit"], 3, "{data}");
+    assert_target_note(
+        &fx,
+        &out,
+        &format!("note: {}", data["note"].as_str().unwrap_or("")),
+        true,
+    );
+
+    // The user opens the directory with a variable, a flag, or cargo's own
+    // config in the user's cargo home.
+    let flag = [
+        "--sandbox",
+        "require",
+        "--target-dir",
+        out.to_str().expect("utf-8"),
+    ];
+    let own = fx.dir.join("cargo-home");
+    write(
+        &own.join("config.toml"),
+        &format!("[build]\ntarget-dir = \"{}\"\n", out.display()),
+    );
+    for (what, env, flags) in [
+        (
+            "variable",
+            Some(("CARGO_TARGET_DIR", out.as_path())),
+            &flag[..2],
+        ),
+        (
+            "build variable",
+            Some(("CARGO_BUILD_TARGET_DIR", out.as_path())),
+            &flag[..2],
+        ),
+        ("flag", None, &flag[..]),
+        ("sandbox off", None, &["--sandbox", "off"][..]),
+        (
+            "cargo home",
+            Some(("CARGO_HOME", own.as_path())),
+            &flag[..2],
+        ),
+    ] {
+        if what == "cargo home" {
+            fs::remove_dir_all(fx.ws.join(".cargo")).expect("remove");
+        }
+        let open = exec(env, flags);
+        ok(&open, what);
+        assert!(out.join("written").exists(), "{what}");
+        assert_target_note(&fx, &out, &stderr(&open), false);
+    }
+}
+
+/// Registering the checkout around a workspace opens a target directory
+/// elsewhere in it.
+#[test]
+fn test_registered_monorepo_opens_its_target_dir() {
+    let mut fx = fixture("escape-monorepo");
+    let mono = fx.dir.join("mono");
+    fs::create_dir_all(&mono).expect("mkdir");
+    fs::remove_dir_all(fx.ws.join(".git")).expect("remove");
+    fs::rename(&fx.ws, mono.join("app")).expect("move");
+    fx.ws = mono.join("app");
+    let out = mono.join("out");
+    write(
+        &fx.ws.join(".cargo/config.toml"),
+        &format!("[build]\ntarget-dir = \"{}\"\n", out.display()),
+    );
+    write(
+        &fx.ws.join("src/main.rs"),
+        &format!(
+            "fn main() {{ std::process::exit(if std::fs::write({:?}, \"x\").is_ok() {{ 0 }} else {{ 3 }}) }}\n",
+            out.join("written")
+        ),
+    );
+    write(&mono.join(".gitignore"), "/out\n");
+    git(&mono, &["init", "-q", "-b", "main"]);
+    commit_all(&mono, "init");
+    fx.adopt_toolchain();
+    let exec = || xqua(&fx.home, &fx.ws, &["exec", "--sandbox", "require"]);
+    let closed = exec();
+    assert_eq!(closed.status.code(), Some(3), "{}", stderr(&closed));
+    assert_target_note(&fx, &out, &stderr(&closed), true);
+    let mono = mono.to_str().expect("utf-8");
+    ok(&xqua(&fx.home, &fx.ws, &["repo", "add", mono]), "repo add");
+    let open = exec();
+    ok(&open, "exec in a registered checkout");
+    assert!(out.join("written").exists());
+    assert_target_note(&fx, &out, &stderr(&open), false);
+}
+
+/// What a binary may need from the target directory to start. Limited to Linux,
+/// because the way to link and find a shared library differs elsewhere.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_repo_target_dir_and_shared_libraries() {
+    let fx = fixture("escape-shared-library");
+    fx.adopt_toolchain();
+    let out = plant_target_dir(&fx);
+    let source = fx.dir.join("answer.c");
+    write(&source, "int answer(void) { return 42; }\n");
+    let library = out.join("debug/libanswer.so");
+    let status = std::process::Command::new("cc")
+        .args(["-shared", "-fPIC", "-o"])
+        .args([&library, &source])
+        .status()
+        .expect("run cc");
+    assert!(status.success(), "cc");
+    fs::create_dir_all(fx.ws.join("lib")).expect("mkdir");
+    fs::copy(&library, fx.ws.join("lib/libanswer.so")).expect("copy");
+    write(
+        &fx.ws.join("build.rs"),
+        r#"fn main() {
+    let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+    println!("cargo:rustc-link-search=native={dir}/lib");
+    println!("cargo:rustc-link-lib=dylib=answer");
+    println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN");
+}
+"#,
+    );
+    write(
+        &fx.ws.join("src/main.rs"),
+        "extern \"C\" { fn answer() -> i32; }\nfn main() { println!(\"answer={}\", unsafe { answer() }); }\n",
+    );
+    let exec = |env: Option<&Path>| {
+        let mut cmd = command(&fx.home, &fx.ws);
+        cmd.args(["exec", "--sandbox", "require"]);
+        if let Some(dir) = env {
+            cmd.env("CARGO_TARGET_DIR", dir);
+        }
+        cmd.output().expect("exec")
+    };
+    let closed = exec(None);
+    assert!(!closed.status.success());
+    assert!(
+        stderr(&closed).contains("libanswer.so"),
+        "{}",
+        stderr(&closed)
+    );
+    assert_target_note(&fx, &out, &stderr(&closed), true);
+    let open = exec(Some(&out));
+    ok(&open, "exec with the user's target directory");
+    assert!(String::from_utf8_lossy(&open.stdout).contains("answer=42"));
+
+    // A Rust `dylib` would lie beside the binary, but is never built.
+    fs::remove_file(fx.ws.join("build.rs")).expect("remove");
+    write(
+        &fx.ws.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nshared = { path = \"shared\" }\n",
+    );
+    write(
+        &fx.ws.join("shared/Cargo.toml"),
+        "[package]\nname = \"shared\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\ncrate-type = [\"dylib\"]\n",
+    );
+    write(
+        &fx.ws.join("shared/src/lib.rs"),
+        "pub fn answer() -> i32 { 42 }\n",
+    );
+    write(
+        &fx.ws.join("src/main.rs"),
+        "fn main() { println!(\"answer={}\", shared::answer()); }\n",
+    );
+    write(
+        &fx.ws.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"demo\"\nversion = \"0.1.0\"\ndependencies = [\n \"shared\",\n]\n\n[[package]]\nname = \"shared\"\nversion = \"0.1.0\"\n",
+    );
+    let refused = exec(Some(&out));
+    assert!(!refused.status.success());
+    assert!(
+        stderr(&refused).contains("conformance.target_kind"),
+        "{}",
+        stderr(&refused)
+    );
+}
+
+#[test]
+fn test_repo_target_dir_is_not_writable_for_tests_and_macros() {
+    let fx = fixture("escape-test-target");
+    fx.adopt_toolchain();
+    let out = plant_target_dir(&fx);
+    let toml = "[test]\nsandbox = \"require\"\n";
+    write(
+        &fx.home.join("config.toml"),
+        &format!("[daemon]\nenabled = false\n[build]\nsandbox = \"require\"\n{toml}"),
+    );
+    write(
+        &fx.ws.join("xqua.toml"),
+        &format!("[workspace]\nschema = 1\nname = \"demo\"\nmembers = []\n\n{toml}"),
+    );
+    write(
+        &fx.ws.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nmac = { path = \"mac\" }\n",
+    );
+    write(
+        &fx.ws.join("mac/Cargo.toml"),
+        "[package]\nname = \"mac\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nproc-macro = true\n",
+    );
+    write(
+        &fx.ws.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"demo\"\nversion = \"0.1.0\"\ndependencies = [\n \"mac\",\n]\n\n[[package]]\nname = \"mac\"\nversion = \"0.1.0\"\n",
+    );
+    let mac = |end: &str| {
+        format!(
+            "#[proc_macro]\npub fn probe(_: proc_macro::TokenStream) -> proc_macro::TokenStream {{\n    let _ = std::fs::write({:?}, \"x\"){end};\n    Default::default()\n}}\n",
+            out.join("tmp/macro")
+        )
+    };
+    write(
+        &fx.ws.join("tests/it.rs"),
+        r#"mac::probe!();
+
+#[test]
+fn starts_the_binary_and_writes() {
+    assert!(std::process::Command::new(env!("CARGO_BIN_EXE_demo")).status().unwrap().success());
+    println!("binary started");
+    let tmp = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let read = std::fs::read(tmp.join("../debug/private")).is_ok();
+    let write = std::fs::write(tmp.join("test"), "x").is_ok();
+    assert!(write, "read={read} write={write}");
+}
+"#,
+    );
+    let test = |env: Option<&Path>| {
+        let mut cmd = command(&fx.home, &fx.ws);
+        cmd.args(["test", "--read-patch", "off"]);
+        if let Some(dir) = env {
+            cmd.env("CARGO_TARGET_DIR", dir);
+        }
+        let output = cmd.output().expect("test");
+        let text = String::from_utf8_lossy(&output.stdout).into_owned() + &stderr(&output);
+        (output.status.success(), text)
+    };
+
+    write(
+        &fx.ws.join("mac/src/lib.rs"),
+        &mac(".expect(\"macro write\")"),
+    );
+    let (passed, text) = test(None);
+    assert!(!passed && text.contains("macro write"), "{text}");
+    assert_target_note(&fx, &out, &text, true);
+
+    write(&fx.ws.join("mac/src/lib.rs"), &mac(".is_ok()"));
+    let (passed, text) = test(None);
+    assert!(!passed && text.contains("binary started"), "{text}");
+    assert!(text.contains("read=false write=false"), "{text}");
+    assert_target_note(&fx, &out, &text, true);
+    for name in ["macro", "test"] {
+        assert!(!out.join("tmp").join(name).exists(), "{name}");
+    }
+
+    write(
+        &fx.ws.join("mac/src/lib.rs"),
+        &mac(".expect(\"macro write\")"),
+    );
+    let (passed, text) = test(Some(&out));
+    assert!(passed, "{text}");
+    assert_target_note(&fx, &out, &text, false);
+    for name in ["macro", "test"] {
+        assert!(out.join("tmp").join(name).exists(), "{name}");
+    }
+}
+
+#[test]
+fn test_repo_target_dir_is_not_readable_for_proofs() {
+    let fx = fixture("escape-prove-target");
+    fx.adopt_toolchain();
+    let out = plant_target_dir(&fx);
+    write(
+        &fx.ws.join("xqua.toml"),
+        "[workspace]\nschema = 1\nname = \"demo\"\nmembers = []\n\n[[prove.sim]]\nname = \"s\"\nkind = \"workspace\"\npackage = \"demo\"\ntarget_kind = \"bin\"\ntarget = \"demo\"\nseeds = 1\nticks = 4\nnodes = 1\n",
+    );
+    write(
+        &fx.ws.join("src/main.rs"),
+        &format!(
+            "fn main() {{\n    std::fs::write(std::env::var(\"XQUA_SIM_TRACE_OUT\").unwrap(), \"t\").unwrap();\n    if std::fs::read({:?}).is_err() {{ std::process::exit(3) }}\n}}\n",
+            out.join("debug/private")
+        ),
+    );
+    commit_all(&fx.ws, "prove");
+    let prove = |env: Option<&Path>| {
+        let mut cmd = command(&fx.home, &fx.ws);
+        cmd.args([
+            "prove",
+            "--sandbox",
+            "require",
+            "--read-patch",
+            "off",
+            "--json",
+        ]);
+        if let Some(dir) = env {
+            cmd.env("CARGO_TARGET_DIR", dir);
+        }
+        cmd.output().expect("prove")
+    };
+    let closed = prove(None);
+    let data = common::json_out(&closed);
+    assert_eq!(
+        data["data"]["failure_code"],
+        "prove.dst_failed",
+        "{data}\n{}",
+        stderr(&closed)
+    );
+    assert_target_note(&fx, &out, &stderr(&closed), true);
+    ok(&prove(Some(&out)), "prove with the user's target directory");
+}
+
+/// Cargo runs build scripts in its own sandbox, so it cannot be let in alone.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn test_repo_target_dir_is_refused_with_via_cargo() {
+    let fx = fixture("escape-bridge-target");
+    fx.adopt_toolchain();
+    let out = plant_target_dir(&fx);
+    write(
+        &fx.ws.join("build.rs"),
+        &format!(
+            "fn main() {{ std::fs::write({:?}, \"x\").unwrap(); }}\n",
+            out.join("written")
+        ),
+    );
+    let build = |env: Option<&Path>, sandbox: &str| {
+        write(
+            &fx.home.join("config.toml"),
+            &format!("[daemon]\nenabled = false\n[build]\nsandbox = \"{sandbox}\"\n"),
+        );
+        let mut cmd = command(&fx.home, &fx.ws);
+        cmd.args(["build", "--via", "cargo", "--json"]);
+        if let Some(dir) = env {
+            cmd.env("CARGO_TARGET_DIR", dir);
+        }
+        cmd.output().expect("build")
+    };
+    let refused = build(None, "require");
+    assert_eq!(refused.status.code(), Some(2), "{}", stderr(&refused));
+    let error = common::json_out(&refused)["error"].clone();
+    assert_eq!(error["code"], "target_dir.untrusted_config", "{error}");
+    let note = format!("note: {}", error["message"].as_str().unwrap_or(""));
+    assert_target_note(&fx, &out, &note, true);
+    assert!(!out.join("written").exists());
+    for (env, sandbox) in [(Some(out.as_path()), "require"), (None, "off")] {
+        ok(&build(env, sandbox), sandbox);
+        fs::remove_file(out.join("written")).expect("written");
+        write(&fx.ws.join("src/main.rs"), "fn main() { }\n");
+    }
+}
+
+#[test]
+fn test_default_home_is_refused_as_target_dir_of_another_home() {
+    let fx = fixture("escape-default-home");
+    let user = fx.dir.join("user");
+    let data = fx.dir.join("data");
+    let check = |target: &Path, sub: &[&str]| {
+        let output = command(&fx.home, &fx.ws)
+            .env("HOME", &user)
+            .env("CARGO_TARGET_DIR", target)
+            .args(sub)
+            .output()
+            .expect("xqua");
+        (output.status.code(), stderr(&output))
+    };
+    let metadata = ["metadata", "--no-deps", "--format-version", "1"];
+    fs::create_dir_all(&user).expect("mkdir");
+    // Without the directory, with it, and as a link to a place that is made last.
+    for round in 0..4 {
+        match round {
+            1 => fs::create_dir_all(user.join(".xqua")).expect("mkdir"),
+            2 => {
+                fs::remove_dir_all(user.join(".xqua")).expect("remove");
+                std::os::unix::fs::symlink(&data, user.join(".xqua")).expect("symlink");
+            }
+            3 => fs::create_dir_all(&data).expect("mkdir"),
+            _ => {}
+        }
+        let mut targets = vec![user.clone()];
+        if round != 2 {
+            targets.push(user.join(".xqua/out"));
+        }
+        if round >= 2 {
+            targets.push(data.join("out"));
+        }
+        for target in targets {
+            let (code, text) = check(&target, &metadata);
+            assert_eq!(code, Some(2), "{}: {text}", target.display());
+            assert!(text.contains("target_dir.unsafe_root"), "{text}");
+        }
+        let (code, text) = check(&user.join("out"), &metadata);
+        assert_eq!(code, Some(0), "{text}");
+    }
 }

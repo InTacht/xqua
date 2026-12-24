@@ -335,6 +335,8 @@ pub fn run_in_with_daemon(
                 workspace_root: &canon_ws,
                 ctx_root: &canon_wt,
                 home_root: home.root(),
+                default_home: home.default_root(),
+                cargo_home: None,
                 policy: xqua_bridge::PathPolicy::ContainmentRoot,
                 in_session_or_gate: true,
             },

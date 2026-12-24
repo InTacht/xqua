@@ -341,6 +341,7 @@ jobs:
           # Nested PTRACE_TRACEME, `--read-patch require`, or replay that needs
           # a live inner tracer. readpatch.rs panics with
           # "seccomp probe failed pre-attach (code=11)" when this step is traced.
+          # untrusted_repo covers traced build scripts only when it is untraced itself.
           xqua test -p xqua-cli --read-patch off \
             --test external_path_deps \
             --test js_tsgo_flow \
@@ -348,7 +349,8 @@ jobs:
             --test readpatch \
             --test remote_cas \
             --test remote_exec \
-            --test test_cache
+            --test test_cache \
+            --test untrusted_repo
 
   portable:
     # The portable matrix verifies the CLI, simulation crates, core engine
@@ -464,7 +466,7 @@ jobs:
       - name: Test portable native engine CLI
         if: needs.changes.outputs.rust == 'true'
         shell: bash
-        run: xqua test -p xqua-cli --read-patch off --test init --test engine_portable --test exec --test sandbox --test readpatch --test daemon_autostart --test warm_intel_daemon --test remote_cas --test remote_exec --test test_cache --test prove --test lock_update --test shim --test js_ecosystem --test js_tsgo_flow --test python_ecosystem --test go_ecosystem
+        run: xqua test -p xqua-cli --read-patch off --test init --test engine_portable --test exec --test sandbox --test readpatch --test daemon_autostart --test warm_intel_daemon --test remote_cas --test remote_exec --test test_cache --test prove --test lock_update --test shim --test js_ecosystem --test js_tsgo_flow --test python_ecosystem --test go_ecosystem --test untrusted_repo
       - name: Simulation smoke
         if: needs.changes.outputs.rust == 'true'
         shell: bash

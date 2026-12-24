@@ -1033,6 +1033,23 @@ fn separate_untracked_records(suite_key: &mut TestSuiteKey, external_pkgs: &[Pat
     }
 }
 
+/// What a suite reads to start the binaries of its package: their directory, or
+/// only the files in a target directory that stays closed to sandboxed programs.
+fn bin_exe_roots(plan: &EnginePlan, bin_exes: &BTreeMap<String, PathBuf>) -> Vec<PathBuf> {
+    let files_only = plan.withheld_target_dir().is_some();
+    bin_exes
+        .values()
+        .filter_map(|path| {
+            if files_only {
+                Some(path.as_path())
+            } else {
+                path.parent()
+            }
+        })
+        .map(Path::to_path_buf)
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_allowed_external_ro(
     plan: &EnginePlan,
@@ -1074,11 +1091,9 @@ fn build_allowed_external_ro(
     if let Some(out) = own_out_dir {
         allowed.push(out.to_path_buf());
     }
-    for path in bin_exes.values() {
-        if let Some(parent) = path.parent()
-            && !allowed.contains(&parent.to_path_buf())
-        {
-            allowed.push(parent.to_path_buf());
+    for path in bin_exe_roots(plan, bin_exes) {
+        if !allowed.contains(&path) {
+            allowed.push(path);
         }
     }
     for dir in plugin_search_dirs {
@@ -1881,6 +1896,7 @@ fn execute_suite_traced(
     ensure_tmp_and_barrier(host, plan, tmp, needs_tmp, tmp_ready)?;
     ensure_scratch_dir(scratch_dir)?;
     if needs_tmp
+        && plan.withheld_target_dir().is_none()
         && tmp.exists()
         && let Some(policy) = sandbox_policy.as_mut()
         && !policy.rw_paths.iter().any(|p| p == tmp)
@@ -2305,11 +2321,7 @@ pub(crate) fn run(
             if let Some(out) = out_dir {
                 engine_overrides.push(out.to_path_buf());
             }
-            for bin in bin_exes.values() {
-                if let Some(parent) = bin.parent() {
-                    engine_overrides.push(parent.to_path_buf());
-                }
-            }
+            engine_overrides.extend(bin_exe_roots(plan, &bin_exes));
             engine_overrides.extend(plugin_search_dirs.iter().cloned());
             let policy = build_confined_sandbox_policy(
                 &plan.inputs.workspace_root,
@@ -2588,6 +2600,12 @@ pub(crate) fn run(
         });
     }
 
+    let confined_suites = xqua_os::is_enforced_sandbox_label(&summary.sandbox)
+        && suites
+            .iter()
+            .map(|spec| &spec.sandbox_policy)
+            .chain(doctests.iter().map(|spec| &spec.sandbox_policy))
+            .any(Option::is_some);
     let mut failure: Option<(i32, &'static str)> = None;
     let mut stopped = false;
     let mut diagnostics = Vec::new();
@@ -3569,6 +3587,13 @@ pub(crate) fn run(
     summary.test_cache_roots = test_cache_roots;
     summary.test_witness_cap_exceeded = witness_cap_exceeded;
     let (exit, state) = failure.unwrap_or((0, "exited"));
+    if exit != 0
+        && needs_tmp
+        && confined_suites
+        && let Some(withheld) = plan.withheld_target_dir()
+    {
+        eprintln!("note: {withheld}");
+    }
     Ok(TestRunOutcome {
         exit,
         state,
