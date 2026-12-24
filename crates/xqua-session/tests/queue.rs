@@ -12,7 +12,9 @@ use serde_json::json;
 use xqua_git::{Git, RepoId};
 use xqua_home::{Home, MapEnv};
 use xqua_os::{Failpoints, Fault, Host};
-use xqua_record::{Actor, CommandSpec, EvidenceBody, EvidenceLog, RepoSubject, Subject};
+use xqua_record::{
+    Actor, CommandSpec, EvidenceBody, EvidenceLog, RepoSubject, Subject, VerificationSummary,
+};
 use xqua_session::{
     ApprovalOrigin, Effect, ForkRequest, GateEvidenceBody, GateFailure, HelpLand, LeaseClaim,
     MAX_QUEUE_GROUP_REPOS, MAX_QUEUE_PER_REPO, NewSession, Pending, QueueApprovals, QueueFilter,
@@ -267,6 +269,7 @@ fn seal_gate(
     let body = GateEvidenceBody {
         gate_name: gate.name.clone(),
         argv_digest: gate.argv_digest.clone(),
+        gate_digest: None,
         input_tree: tree.to_string(),
         commit_tree: tree.to_string(),
         exit: 0,
@@ -295,7 +298,13 @@ fn seal_gate(
         started_at: 1,
         ended_at: 2,
         body: body.to_value(),
-        proof: None,
+        proof: Some(VerificationSummary {
+            assumptions: vec![
+                format!("sandbox:{}", gate.sandbox.as_str()),
+                format!("network:{}", gate.network),
+            ],
+            ..VerificationSummary::default()
+        }),
     };
     EvidenceLog::new(&fixture.home, &fixture.host)
         .append(evidence)
@@ -477,6 +486,100 @@ fn queue_head_at_tip_lands_without_rebase() {
         sessions.load(&record.id).unwrap().state,
         SessionState::Landed
     );
+}
+
+/// Edit the registered `xqua.toml` of workspace `w`.
+fn edit_toml(fixture: &Fixture, from: &str, to: &str) {
+    let path = fixture.dir.join("w").join("xqua.toml");
+    let text = fs::read_to_string(&path).expect("toml");
+    assert!(text.contains(from), "{text}");
+    fs::write(&path, text.replacen(from, to, 1)).expect("edit toml");
+}
+
+/// `seal_gate` writes records without a gate digest, as 0.10 did.
+#[test]
+fn queue_ready_entry_with_legacy_evidence_lands_unless_the_gate_changes() {
+    let gate = "argv = [\"true\", \"check\"]\n";
+    for (tag, extra) in [
+        ("queue-legacy-same", ""),
+        ("queue-legacy-tighter", "sandbox = \"require\"\n"),
+        ("queue-legacy-looser", "network = true\n"),
+    ] {
+        let fixture = Fixture::new(tag);
+        setup(&fixture, "w", Some("fresh"));
+        let sessions = fixture.sessions();
+        let record = approved(&fixture, "w", "legacy", "l.txt", "l\n");
+        sessions.queue_enter(&record.id).expect("enter");
+        let ready = advance(&sessions, &record.id, &HelpLand::Off);
+        assert!(matches!(ready, QueueStep::Ready { .. }), "{tag}: {ready:?}");
+        edit_toml(&fixture, gate, &format!("{gate}{extra}"));
+        if extra.is_empty() {
+            let landed = land_queued(&sessions, &record.id);
+            assert!(matches!(landed, QueueStep::Landed { .. }));
+            continue;
+        }
+        let drive = sessions.queue_drive(&record.id).unwrap().unwrap();
+        let error = sessions
+            .queue_step(&drive, &HelpLand::Off)
+            .expect_err("changed settings eject the entry");
+        assert_eq!(error.code, "land.gates_changed", "{tag}");
+        drop(drive);
+        let phase = phase_of(&sessions, &record.id);
+        assert!(
+            matches!(phase, QueuePhase::Ejected { .. }),
+            "{tag}: {phase:?}"
+        );
+        assert_eq!(
+            sessions.load(&record.id).unwrap().state,
+            SessionState::Gated
+        );
+
+        // The same commit recovers with a new pass and a new approval.
+        let workspace = Workspaces::new(&fixture.home, &fixture.host)
+            .load("w")
+            .expect("workspace");
+        approve(&fixture, &record, &workspace);
+        sessions.queue_enter(&record.id).expect("enter again");
+        let landed = land_queued(&sessions, &record.id);
+        assert!(matches!(landed, QueueStep::Landed { .. }), "{tag}");
+        assert_eq!(bare_tip(&fixture, &record), record.repos[0].commit);
+    }
+}
+
+/// A rebased session needs a gate that passed under the current settings. The
+/// session stays active, and the queue entry is ejected.
+#[test]
+fn queue_entry_without_a_matching_pass_is_ejected() {
+    let fixture = Fixture::new("queue-gate-missing");
+    setup(&fixture, "w", Some("fresh"));
+    let sessions = fixture.sessions();
+    let a = approved(&fixture, "w", "miss-a", "ma.txt", "a\n");
+    let b = approved(&fixture, "w", "miss-b", "mb.txt", "b\n");
+    sessions.queue_enter(&a.id).unwrap();
+    sessions.queue_enter(&b.id).unwrap();
+    advance(&sessions, &a.id, &HelpLand::Off);
+    let drive = sessions.queue_drive(&b.id).unwrap().unwrap();
+    let (step, _) = sessions.queue_step(&drive, &HelpLand::Off).unwrap();
+    let QueueStep::RunGates { head, heads, .. } = step else {
+        panic!("{step:?}");
+    };
+    seal_current(&fixture, &sessions.load(&b.id).unwrap());
+    edit_toml(
+        &fixture,
+        "[[gates.checks]]\n",
+        "[[gates.checks]]\nnetwork = true\n",
+    );
+    let error = sessions
+        .queue_gated(&drive, &head, &heads, None)
+        .expect_err("the pass has other settings");
+    assert_eq!(error.code, "record.gate_missing");
+    assert!(error.message.contains("other settings"), "{error:?}");
+    drop(drive);
+    assert!(matches!(
+        phase_of(&sessions, &b.id),
+        QueuePhase::Ejected { .. }
+    ));
+    assert_eq!(sessions.load(&b.id).unwrap().state, SessionState::Active);
 }
 
 #[test]

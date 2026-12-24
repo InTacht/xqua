@@ -15,7 +15,7 @@ use xqua_home::{Home, MapEnv};
 use xqua_os::{Failpoints, Fault, Host};
 use xqua_record::{
     Actor, Approval, CommandSpec, EventLog, EvidenceBody, EvidenceLog, Gate as ApprovalGate,
-    Receipts, RepoSubject, Subject,
+    Receipts, RepoSubject, Subject, VerificationSummary,
 };
 use xqua_session::{
     EvidenceId, ForkRequest, GateEvidenceBody, NewSession, ReconcileMode, Recovery, SessionFiles,
@@ -244,12 +244,13 @@ fn seal_gate(fixture: &Fixture, input: GateInput<'_>) -> String {
     let body = GateEvidenceBody {
         gate_name: input.gate.name.clone(),
         argv_digest: input.digest.to_string(),
+        gate_digest: None,
         input_tree: input.input_tree.to_string(),
         commit_tree: input.tree.to_string(),
         exit: input.body_exit,
         action_evidence: EvidenceId::parse("a".repeat(64)).expect("evidence"),
     };
-    let evidence = evidence_body(
+    let mut evidence = evidence_body(
         input.session,
         "gate",
         input.repo_id,
@@ -257,6 +258,13 @@ fn seal_gate(fixture: &Fixture, input: GateInput<'_>) -> String {
         input.tree,
         body.to_value(),
     );
+    evidence.proof = Some(VerificationSummary {
+        assumptions: vec![
+            format!("sandbox:{}", input.gate.sandbox.as_str()),
+            format!("network:{}", input.gate.network),
+        ],
+        ..VerificationSummary::default()
+    });
     EvidenceLog::new(&fixture.home, &host)
         .append(evidence)
         .expect("seal gate")
@@ -1242,6 +1250,234 @@ fn test_session_land_negative_argv_edited() {
         .expect_err("a changed argv is refused");
     assert_eq!(error.code, "land.gates_changed");
     assert_eq!(landing_ref(&fixture, &record), base, "no ref moved");
+}
+
+/// Replace everything from `[gates]` on in the registered `xqua.toml`.
+fn set_gates(workspace: &Workspace, gates: &str) {
+    let path = workspace.root.join("xqua.toml");
+    let text = fs::read_to_string(&path).expect("toml");
+    let head = text.split("[gates]").next().expect("head");
+    fs::write(
+        &path,
+        format!("{head}[gates]\nrequired = [\"check\"]\n{gates}"),
+    )
+    .expect("gates");
+}
+
+fn check(argv: &str, rest: &str) -> String {
+    let argv: Vec<String> = argv.split(' ').map(|word| format!("{word:?}")).collect();
+    format!(
+        "[[gates.checks]]\nname = \"check\"\nargv = [{}]\n{rest}",
+        argv.join(", ")
+    )
+}
+
+/// Bind one gate record of `xqua` 0.10.2, and the action record it names, to the
+/// HEAD of `record` and the declared argv of gate `check`; then approve it.
+fn seal_legacy(fixture: &Fixture, record: &SessionRecord, workspace: &Workspace, name: &str) {
+    let all: serde_json::Value = serde_json::from_str(include_str!(
+        "../../xqua-record/tests/fixtures/gates-0.10.2.json"
+    ))
+    .expect("fixture");
+    let repo = &record.repos[0];
+    let (commit, tree) = head_of(Path::new(&repo.worktree));
+    let host = fixture.host();
+    let log = EvidenceLog::new(&fixture.home, &host);
+    let adopt = |part: &str| -> EvidenceBody {
+        let mut body: EvidenceBody =
+            serde_json::from_value(all[name][part].clone()).expect("a 0.10.2 record");
+        body.actor.session = record.id.clone();
+        body.subject = Subject {
+            session: record.id.clone(),
+            repos: vec![RepoSubject {
+                repo_id: repo.repo_id.clone(),
+                commit: commit.clone(),
+                tree: tree.clone(),
+            }],
+        };
+        body
+    };
+    let action = log.append(adopt("action")).expect("action").id;
+    let mut gate = adopt("gate");
+    gate.body["gate_name"] = json!("check");
+    gate.body["argv_digest"] = json!(workspace.gate("check").expect("gate").argv_digest);
+    gate.body["commit_tree"] = json!(tree);
+    gate.body["input_tree"] = json!(tree);
+    gate.body["action_evidence"] = json!(action);
+    let gate = log.append(gate).expect("gate").id;
+    seal_approval(
+        fixture,
+        &record.id,
+        &repo.repo_id,
+        &commit,
+        &tree,
+        &gate,
+        "reviewer",
+    );
+}
+
+/// Evidence of `xqua` 0.10.2 has no gate digest. It satisfies a gate only if it
+/// proves the current settings by itself.
+#[test]
+fn evidence_of_0_10_2_counts_only_under_settings_it_proves() {
+    let test = |rest: &str| check("xqua test", rest);
+    let build_require = "[build]\nread_patch = \"require\"\n";
+    let cases = [
+        ("plain", check("true", ""), true),
+        ("test", test(""), true),
+        // L1
+        ("plain", check("true", "sandbox = \"off\"\n"), false),
+        ("plain", check("true", "sandbox = \"require\"\n"), false),
+        ("plain", check("true", "network = true\n"), false),
+        // L2
+        ("plain", check("true", "read_patch = \"require\"\n"), true),
+        (
+            "plain_off",
+            check("true", "read_patch = \"require\"\n"),
+            false,
+        ),
+        ("plain_off", check("true", build_require), false),
+        ("engine_off", check("xqua check", build_require), false),
+        ("engine_require", check("xqua check", build_require), true),
+        (
+            "plain_off",
+            check("xqua check --via cargo", build_require),
+            true,
+        ),
+        // L3
+        ("test_replayed", test(""), false),
+        (
+            "test_replayed",
+            test("test_cache = \"verified_only\"\n"),
+            true,
+        ),
+        (
+            "test_replayed",
+            format!("test_cache = \"verified_only\"\n{}", test("")),
+            true,
+        ),
+        // L4
+        ("test_quarantined", test(""), false),
+        ("test_quarantined", test("allow_quarantined = true\n"), true),
+        // L5
+        ("test", test("[test]\nstrict_ro_workspace = true\n"), false),
+        ("test", test("[test]\nstrict_ro_workspace = false\n"), true),
+        ("test", test("[test]\ncache = \"require\"\n"), false),
+        ("test", test("[test]\nconfinement = \"auto\"\n"), false),
+        (
+            "plain",
+            check("true", "[test]\nstrict_ro_workspace = true\n"),
+            true,
+        ),
+        // L6
+        (
+            "task",
+            check(
+                "xqua task run verify",
+                "sandbox = \"off\"\n[[tasks]]\nname = \"verify\"\nargv = [\"true\"]\n",
+            ),
+            false,
+        ),
+        ("prove", check("xqua prove sim", ""), false),
+        ("prove", check("xqua prove sim", build_require), false),
+    ];
+    let fixture = Fixture::new("legacy-gates");
+    setup_workspace(&fixture, "w", true);
+    let host = fixture.host();
+    let sessions = Sessions::new(&fixture.home, &host);
+    let workspaces = Workspaces::new(&fixture.home, &host);
+    let root = workspaces.load("w").expect("workspace");
+    let try_gate = |name: &str, gates: &str, file: &str| {
+        set_gates(&root, gates);
+        let workspace = workspaces.load("w").expect("workspace");
+        let record = create_work(&fixture, "w", "s");
+        let record = sessions.open(&record.id).expect("open");
+        commit_in(Path::new(&record.repos[0].worktree), file, &record.id);
+        seal_legacy(&fixture, &record, &workspace, name);
+        sessions
+            .gate(&record.id)
+            .map(|record| record.id)
+            .map_err(|error| error.code)
+    };
+    for (name, gates, counts) in cases {
+        let result = try_gate(name, &gates, "file.txt");
+        assert_eq!(result.is_ok(), counts, "{name}: {result:?}\n{gates}");
+        if let Err(code) = result {
+            assert_eq!(code, "record.gate_missing", "{name}:\n{gates}");
+        }
+    }
+    // L6: the `xqua.toml` of the commit governs `xqua prove`, and no legacy
+    // record of a prove gate is held to `read_patch`.
+    let mut gated = String::new();
+    for rest in ["", build_require] {
+        gated = try_gate("prove", &check("xqua prove sim", rest), "xqua.toml").expect("gate");
+    }
+    let landed = sessions.land(&gated).expect("lands on 0.10.2 evidence");
+    assert_eq!(landed.state, SessionState::Landed);
+    EvidenceLog::new(&fixture.home, &host)
+        .verify()
+        .expect("the chain stays valid");
+}
+
+/// After gating, a changed setting refuses the landing but keeps the session
+/// gated. A new pass and approval of the same commit land it.
+#[test]
+fn a_gated_session_recovers_on_the_same_commit() {
+    let fixture = Fixture::new("gate-land-recover");
+    setup_workspace(&fixture, "w", true);
+    let host = fixture.host();
+    let sessions = Sessions::new(&fixture.home, &host);
+    let (record, workspace, base, _gate) = gated_session(&fixture, "w", "settings");
+    set_gates(&workspace, &check("true check", "sandbox = \"require\"\n"));
+    let error = sessions.land(&record.id).expect_err("changed settings");
+    assert_eq!(error.code, "land.gates_changed");
+    assert_eq!(landing_ref(&fixture, &record), base, "no ref moved");
+    assert_eq!(
+        sessions.load(&record.id).expect("load").state,
+        SessionState::Gated
+    );
+
+    // This pass carries the digest of the current settings, and no proof.
+    let changed = Workspaces::new(&fixture.home, &host)
+        .load("w")
+        .expect("workspace");
+    let repo = &record.repos[0];
+    let digest = changed.gate_digest("check").expect("digest");
+    let body = GateEvidenceBody {
+        gate_name: "check".to_string(),
+        argv_digest: changed.gate("check").expect("gate").argv_digest.clone(),
+        gate_digest: Some(digest.clone()),
+        input_tree: repo.tree.clone(),
+        commit_tree: repo.tree.clone(),
+        exit: 0,
+        action_evidence: EvidenceId::parse("a".repeat(64)).expect("evidence"),
+    }
+    .to_value();
+    assert_eq!(body["gate_digest"], digest);
+    let gate = EvidenceLog::new(&fixture.home, &host)
+        .append(evidence_body(
+            &record.id,
+            "gate",
+            &repo.repo_id,
+            &repo.commit,
+            &repo.tree,
+            body,
+        ))
+        .expect("gate")
+        .id;
+    let error = sessions.land(&record.id).expect_err("not approved yet");
+    assert_eq!(error.code, "record.approval_missing");
+    seal_approval(
+        &fixture,
+        &record.id,
+        &repo.repo_id,
+        &repo.commit,
+        &repo.tree,
+        &gate,
+        "reviewer",
+    );
+    let landed = sessions.land(&record.id).expect("lands");
+    assert_eq!(landing_ref(&fixture, &landed), repo.commit);
 }
 
 #[test]

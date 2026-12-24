@@ -946,41 +946,28 @@ fn test_gate_head_changed_during_run() {
         8 * 1024 * 1024 * 1024,
         2 * 1024 * 1024 * 1024,
     );
-    declare_gate(&fixture, "sleepy", &["sh", "-c", "sleep 0.8"]);
-    let child = command(&fixture.home, &fixture.worktree)
-        .args([
+    // The gate makes the commit itself, so it always falls into the run.
+    let script =
+        "git -c user.name=E2E -c user.email=e2e@example.com commit --allow-empty -q -m race";
+    declare_gate(&fixture, "racy", &["sh", "-c", script]);
+    let toml = fixture.dir.join("ws/xqua.toml");
+    let text = fs::read_to_string(&toml).expect("workspace toml");
+    fs::write(&toml, format!("{text}sandbox = \"off\"\n")).expect("write workspace toml");
+    let output = try_run(
+        &fixture,
+        &[
             "run",
             "--gate",
-            "sleepy",
+            "racy",
             "--in",
             fixture.session.as_str(),
             "--json",
             "--",
             "sh",
             "-c",
-            "sleep 0.8",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn gate run");
-    thread::sleep(Duration::from_millis(250));
-    git(
-        &fixture.worktree,
-        &[
-            "-c",
-            "user.name=E2E",
-            "-c",
-            "user.email=e2e@example.com",
-            "commit",
-            "--allow-empty",
-            "-q",
-            "-m",
-            "race",
+            script,
         ],
     );
-    let output = child.wait_with_output().expect("wait gate run");
     assert_eq!(json_error_code(&output), "gate.head_changed");
     let listed = xqua_json(
         &fixture.home,

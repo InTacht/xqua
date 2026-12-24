@@ -7,8 +7,22 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- `xqua-session`, `xqua-record`, and `xqua-cli`: a gate pass counts only under the settings it was made with, not only for the same `argv`. See [Gate settings](docs/workspaces-and-sessions.md#gate-settings).
+  - **Impact**:
+    - After an edit of a bound setting in `xqua.toml`, tighter or looser, earlier passes of that gate stop counting. `session gate` exits `4` with `record.gate_missing`. `session land` and `session reconcile` of a gated session exit `1` with `land.gates_changed`, and a queue entry is ejected; the session stays gated. For an `xqua task run` gate, every `[[tasks]]` entry is bound; for `xqua prove`, the registered `[prove]` table.
+    - Evidence that 0.10 sealed still counts, with its approvals and signatures, if it proves the current settings. Entries that wait in a queue land as before if nothing changed. It does not count for a gate that now requires `[test]` `strict_ro_workspace = true`, `cache = "require"`, or any `confinement`, nor for an `xqua prove` gate whose commit has no `xqua.toml` at its top.
+    - 0.10 evidence of an `xqua task run` gate never counts, because it does not say which tasks ran. Such gates have to run again. This also applies to `session reconcile` of work already merged upstream, and to every gated session of a workspace that requires such a gate.
+    - `xqua task run` gates always execute, with every task in them, also those with `cache = true`. The same holds for an `xqua prove` gate that names `xqua` by a path or puts `--lock-timeout` before the command. An `xqua test` gate written that way is refused for Rust, as before (`conformance.nested_engine`). For other languages its command runs again, but may reuse its own stored test results.
+    - An `xqua prove` gate reads `xqua.toml` in the worktree only if the gated commit contains it. Otherwise the registered `[prove]` governs. Before, a file that git ignores also counted.
+    - When a gate passed more than once, any matching pass can be approved, but approvals are counted per pass. Two reviewers who approved different passes no longer meet a floor of two.
+  - **Mitigation / Migration**: land or reconcile sessions in flight before you upgrade or edit gate settings. Otherwise run the named gate again on the same commit, approve the new record, and land, reconcile, or enter the queue again. No new commit is needed. Upgrade everyone who uses the home, and restart the daemon: an older `xqua` that lands compares only the `argv`.
+  - **Rollback**: run `xqua daemon stop && xqua upgrade --version 0.10.3`. Records written by this version stay valid there, and landing compares only the `argv` again. 0.10.3 counts approvals only on the first pass of a gate with the same `argv` and tree: if it reports `record.approval_missing` or `record.approvals_insufficient`, approve the oldest matching pass again.
+
 ### Added
 
+- `xqua-cli`: `xqua workspace ls --json` prints the `gate_digest` of every gate, and gate records list their settings as `gate:<setting>=<value>`.
 - `xqua-cli`: `xqua exec --ro-path <PATH>` and `--rw-path <PATH>` open a path outside the workspace to the sandboxed run of the binary. Both can be repeated. The build never sees them.
 - `xqua-workspace`: `ro_paths` and `rw_paths` on `[[tasks]]` ask for such paths. They count only when the user lists them for that workspace under `[[path_grants]]` in the `config.toml` of the xqua home; the error `grant.not_allowed` prints the entry to add. Tasks with these keys are never cached. See [Path grants](docs/workspaces-and-sessions.md#path-grants).
   - `xqua` 0.10.3 and earlier refuse an `xqua.toml` with these keys, so upgrade everyone who uses the workspace before you commit them. They ignore `[[path_grants]]` with a warning.
@@ -23,9 +37,11 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 - Documentation: `xqua test --affected` does not select a Rust test that reads another package's file at run time when only that file changes. The docs said that it misses no test.
 - `install.sh` no longer ends with an error after a successful install when `SHELL` is not set, as in many containers.
 - `xqua-os`: on Windows, reading the metadata of a drive root such as `C:\` no longer returns that of the current directory on the drive.
+- Setup action (`InTacht/xqua@v0`): `PATH` now gets one directory that is the same for every `xqua` version (`$RUNNER_TEMP/xqua-bin`). Before, the directory name contained the version, and because `PATH` is part of the linker key, every `xqua` upgrade rebuilt units in CI. `bin-path` and `version` are unchanged. Each cache rebuilds once after this change, because `PATH` changes once.
 
 ### Security
 
+- `xqua-session` and `xqua-cli`: evidence made while a gate, its tasks, or its `[prove]` table was weaker no longer satisfies the gate after the settings are restored, also not through a replayed run. A gate whose settings change during the run seals nothing (`gate.settings_changed`).
 - `xqua-os`: a granted path is checked before the command starts. Credentials, the xqua home, the workspace, git directories, system locations, symbolic links, and bind mounts that lead to any of them are refused. On Linux the sandbox rules are made from the checked file descriptors.
 - `xqua-cli`: a repository cannot widen its own access. Requests in `xqua.toml`, and `--ro-path` or `--rw-path` in the `argv` of a task that runs `xqua exec`, need the user's entry; `config.toml` is not trusted for this when a workspace could have written it. [SECURITY.md](SECURITY.md) lists the limits.
 - `xqua-cli`: gates refuse `--ro-path` and `--rw-path` in the `argv` of `xqua exec` with `gate.override_forbidden`.
@@ -33,6 +49,7 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 ### Release Compatibility & Home Adoption
 
 - `HOME_VERSION` and the cache keys are unchanged from `v0.10.3`; a read patch with facts about the directories above the workspace has version `3`. An existing `~/.xqua` is adopted in place without migration, and nothing that was fresh is rebuilt.
+- Gate records gain the optional field `gate_digest`; older versions ignore it, and older records are never rewritten.
 - **Once after the upgrade**: on Linux, units whose last record says that they read outside the root run once more, as they did on every build before. Those that looked up only the recorded paths are then fresh, together with the units that depend on them.
 - **Rollback**: remove `ro_paths` and `rw_paths` from every `xqua.toml`, then run `xqua daemon stop && xqua upgrade --version 0.10.3`. 0.10.3 reads the same home; it runs the units that hold facts about the directories above the workspace on every build again. Its `xqua remote push --all` does not know to leave out their action records, so use `--shared` or `--key` there if absolute paths must not reach your remote cache.
 

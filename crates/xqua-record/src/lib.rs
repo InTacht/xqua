@@ -16,8 +16,8 @@ mod upgrade;
 pub use events::{Event, EventLog, next_after_cursor};
 pub use evidence::{
     Actor, Approval, ApprovalSignature, CarriedGate, CommandSpec, DOMAIN_APPROVAL_SIG, Evidence,
-    EvidenceBody, EvidenceLog, EvidenceVerifyReport, Gate, GateExpectation, RepoSubject,
-    SelfApproval, Subject, TrustedPublicKey, VerificationSummary, VerifiedApprovals,
+    EvidenceBody, EvidenceLog, EvidenceVerifyReport, Gate, GateExpectation, LegacyGate,
+    RepoSubject, SelfApproval, Subject, TrustedPublicKey, VerificationSummary, VerifiedApprovals,
     approval_signing_payload, parse_record_signature, verify_approval_signature,
 };
 pub use keys::{KeyId, KeyMetadata, KeyStore};

@@ -6,7 +6,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use serde_json::json;
+use serde_json::{Value, json};
 use xqua_cas::{
     Journal, canonical_json,
     hash::evidence_id,
@@ -20,10 +20,27 @@ use xqua_os::{
 use xqua_os_sim::{SimClock, SimFaults, SimFs};
 use xqua_record::{
     Actor, Approval, ApprovalSignature, CarriedGate, CommandSpec, EventLog, Evidence, EvidenceBody,
-    EvidenceLog, Gate, GateExpectation, JOURNAL_POISON, JournalUpgrade, KeyId, KeyStore, Receipts,
-    RepoSubject, Subject, TrustedPublicKey, VerificationSummary, VerifiedApprovals,
-    legacy_after_base, verify_approval_signature,
+    EvidenceLog, Gate, GateExpectation, JOURNAL_POISON, JournalUpgrade, KeyId, KeyStore,
+    LegacyGate, Receipts, RepoSubject, Subject, TrustedPublicKey, VerificationSummary,
+    VerifiedApprovals, legacy_after_base, verify_approval_signature,
 };
+
+/// The settings that [`declared_proof`] satisfies, with every reuse forbidden.
+const LEGACY: LegacyGate<'static> = LegacyGate {
+    sandbox: "auto",
+    network: false,
+    read_patch_required: false,
+    replays: false,
+    confined_replays: false,
+    quarantined: false,
+};
+
+fn declared_proof() -> VerificationSummary {
+    VerificationSummary {
+        assumptions: vec!["sandbox:auto".to_string(), "network:false".to_string()],
+        ..VerificationSummary::default()
+    }
+}
 
 struct Fixture {
     fs: SimFs,
@@ -804,7 +821,7 @@ fn test_records_rejects_tampered_legacy_body_and_broken_prev() {
 }
 
 #[test]
-fn test_gate_argv_digest_lookup() {
+fn superseded_gate_reports_a_pass_that_no_longer_matches() {
     let f = fixture();
     let host = Host {
         fs: &f.fs,
@@ -812,24 +829,24 @@ fn test_gate_argv_digest_lookup() {
         fp: &f.faults,
     };
     let log = EvidenceLog::new(&f.home, &host);
-    let approved = subject("me");
-    let mut gate = body("gate", "me");
-    gate.subject = approved.clone();
-    gate.body = json!({
-        "gate_name": "check",
-        "argv_digest": "ab".repeat(32),
-    });
-    log.append(gate).expect("gate");
-    assert_eq!(
-        log.gate_argv_digest("check", "me", &approved)
-            .expect("lookup"),
-        Some("ab".repeat(32))
-    );
-    assert!(
-        log.gate_argv_digest("check", "me", &subject("other"))
+    let digest = "ab".repeat(32);
+    let other = "cd".repeat(32);
+    let current = carry_subject("c1", "t1");
+    let superseded = |argv: &str, sub: &Subject| {
+        log.superseded_gate(&[carry_expectation(argv, sub, None)])
             .expect("lookup")
-            .is_none()
-    );
+            .map(str::to_string)
+    };
+    assert_eq!(superseded(&digest, &current), None, "the gate never ran");
+    append_carry_gate(&log, &current, "t1", &other, 1);
+    assert_eq!(superseded(&digest, &current), None, "the gate never passed");
+    append_carry_gate(&log, &current, "t1", &other, 0);
+    assert_eq!(superseded(&digest, &current).as_deref(), Some("check"));
+    assert_eq!(superseded(&digest, &subject("other")), None);
+    // One pass under the current settings is enough, in any position.
+    append_carry_gate(&log, &current, "t1", &digest, 0);
+    assert_eq!(superseded(&digest, &current), None);
+    assert_eq!(superseded(&other, &current), None);
 }
 
 #[test]
@@ -1145,6 +1162,7 @@ fn test_evidence_duplicate_id_legal() {
         }],
     };
     let mut gate = body("gate", "s1");
+    gate.proof = Some(declared_proof());
     gate.subject = sub.clone();
     gate.body = json!({
         "gate_name": "check",
@@ -1222,6 +1240,8 @@ fn test_evidence_duplicate_id_legal() {
     let expected = [GateExpectation {
         gate_name: "check",
         argv_digest: &"ab".repeat(32),
+        gate_digest: "",
+        legacy: Some(LEGACY),
         commit_tree: "t1",
         session: "s1",
         subject: &sub,
@@ -1540,6 +1560,7 @@ fn test_verify_gate_bindings_min_counts_distinct_sessions() {
     };
     let digest = "ab".repeat(32);
     let mut gate = body("gate", "s1");
+    gate.proof = Some(declared_proof());
     gate.subject = sub.clone();
     gate.body = json!({
         "gate_name": "check",
@@ -1552,6 +1573,8 @@ fn test_verify_gate_bindings_min_counts_distinct_sessions() {
     let expected = [GateExpectation {
         gate_name: "check",
         argv_digest: &digest,
+        gate_digest: "",
+        legacy: Some(LEGACY),
         commit_tree: "t",
         session: "s1",
         subject: &sub,
@@ -1889,6 +1912,7 @@ fn test_verify_gate_bindings_with_signing_and_bipartite() {
     };
     let digest = "ab".repeat(32);
     let mut gate = body("gate", "s1");
+    gate.proof = Some(declared_proof());
     gate.subject = sub.clone();
     gate.body = json!({
         "gate_name": "check",
@@ -1901,6 +1925,8 @@ fn test_verify_gate_bindings_with_signing_and_bipartite() {
     let expected = [GateExpectation {
         gate_name: "check",
         argv_digest: &digest,
+        gate_digest: "",
+        legacy: Some(LEGACY),
         commit_tree: "t",
         session: "s1",
         subject: &sub,
@@ -2040,6 +2066,7 @@ fn test_verify_gate_bindings_bipartite_bottleneck() {
     let sub = subject("s1");
     let digest = "cd".repeat(32);
     let mut gate = body("gate", "s1");
+    gate.proof = Some(declared_proof());
     gate.subject = sub.clone();
     gate.body = json!({
         "gate_name": "check",
@@ -2052,6 +2079,8 @@ fn test_verify_gate_bindings_bipartite_bottleneck() {
     let expected = [GateExpectation {
         gate_name: "check",
         argv_digest: &digest,
+        gate_digest: "",
+        legacy: Some(LEGACY),
         commit_tree: "t",
         session: "s1",
         subject: &sub,
@@ -2155,6 +2184,7 @@ fn test_verification_summary_anneal_roundtrip_and_consistency() {
     let log = EvidenceLog::new(&f.home, &host);
     let action_ev = log.append(populated).expect("append valid action");
     let mut gate = body("gate", "s1");
+    gate.proof = Some(declared_proof());
     gate.body = json!({"action_evidence": action_ev.id});
     gate.proof = Some(VerificationSummary {
         replayed_verified: vec!["prove:formal:replayed_verified".to_string()],
@@ -2342,6 +2372,7 @@ fn append_carry_gate(
     exit: i32,
 ) -> String {
     let mut gate = body("gate", "s1");
+    gate.proof = Some(declared_proof());
     gate.subject = sub.clone();
     gate.exit = exit;
     gate.body = json!({
@@ -2379,12 +2410,15 @@ fn carry_expectation<'a>(
     GateExpectation {
         gate_name: "check",
         argv_digest: digest,
+        gate_digest: "",
+        legacy: Some(LEGACY),
         commit_tree: "t1",
         session: "s1",
         subject: current,
         carried: origin.map(|(subject, commit_tree)| CarriedGate {
             subject,
             commit_tree,
+            legacy: Some(LEGACY),
         }),
     }
 }
@@ -2607,4 +2641,377 @@ fn carried_gate_lookup_scans_every_passing_origin_record() {
             .count(),
         1
     );
+}
+
+/// Seal a passing gate record for (`c1`, `t1`) with the given body field and proof.
+fn append_gate_with(
+    log: &EvidenceLog,
+    gate_digest: Option<Value>,
+    proof: Option<VerificationSummary>,
+) -> String {
+    let mut gate = body("gate", "s1");
+    gate.subject = carry_subject("c1", "t1");
+    gate.body = json!({
+        "gate_name": "check",
+        "argv_digest": "ab".repeat(32),
+        "commit_tree": "t1",
+        "input_tree": "t1",
+        "exit": 0,
+    });
+    if let Some(digest) = gate_digest {
+        gate.body["gate_digest"] = digest;
+    }
+    gate.proof = proof;
+    log.append(gate).expect("gate").id
+}
+
+#[test]
+fn a_recorded_gate_digest_decides_alone() {
+    let argv = "ab".repeat(32);
+    let current = carry_subject("c1", "t1");
+    for (recorded, proof, counts) in [
+        (Some(json!("d1")), None, true),
+        (Some(json!("d2")), Some(declared_proof()), false),
+        (Some(json!(null)), Some(declared_proof()), false),
+        (None, Some(declared_proof()), true),
+        (None, None, false),
+    ] {
+        let f = fixture();
+        let host = Host {
+            fs: &f.fs,
+            clock: &f.clock,
+            fp: &f.faults,
+        };
+        let log = EvidenceLog::new(&f.home, &host);
+        let what = format!("{recorded:?}, proof {}", proof.is_some());
+        let gate = append_gate_with(&log, recorded, proof);
+        append_carry_approval(&log, "rev1", &current, &gate, None);
+        let expected = [GateExpectation {
+            gate_digest: "d1",
+            ..carry_expectation(&argv, &current, None)
+        }];
+        match log.verify_gate_bindings(&expected) {
+            Ok(_) => assert!(counts, "{what}"),
+            Err(error) => {
+                assert!(!counts, "{what}: {error:?}");
+                assert_eq!(error.code, "record.gate_missing");
+                assert!(error.message.contains("other settings"), "{error:?}");
+            }
+        }
+    }
+}
+
+/// Bring one gate record that `xqua` 0.10.2 wrote, and the action record it
+/// names, into `log` for the subject (`c1`, `t1`).
+fn adopt_legacy_gate(log: &EvidenceLog, name: &str, edit: impl Fn(&mut EvidenceBody)) -> String {
+    let all: Value =
+        serde_json::from_str(include_str!("fixtures/gates-0.10.2.json")).expect("fixture");
+    let adopt = |part: &str| -> EvidenceBody {
+        let mut record: EvidenceBody =
+            serde_json::from_value(all[name][part].clone()).expect("a 0.10.2 record");
+        assert!(record.body.get("gate_digest").is_none());
+        record.subject = carry_subject("c1", "t1");
+        record.actor.session = "s1".to_string();
+        record
+    };
+    let action = log.append(adopt("action")).expect("action").id;
+    let mut gate = adopt("gate");
+    gate.body["gate_name"] = json!("check");
+    gate.body["argv_digest"] = json!("ab".repeat(32));
+    gate.body["commit_tree"] = json!("t1");
+    gate.body["input_tree"] = json!("t1");
+    gate.body["action_evidence"] = json!(action);
+    edit(&mut gate);
+    log.append(gate).expect("gate").id
+}
+
+#[test]
+fn records_of_0_10_2_count_only_if_they_prove_the_current_settings() {
+    fn proof(record: &mut EvidenceBody) -> &mut VerificationSummary {
+        record.proof.as_mut().expect("proof")
+    }
+    /// What a gate on macOS records when it replays a confined suite.
+    fn confined(record: &mut EvidenceBody) {
+        let assumptions = &mut proof(record).assumptions;
+        assumptions.retain(|entry| !entry.contains("landlock") && !entry.starts_with("readpatch"));
+        for entry in [
+            "sandbox:seatbelt-v1",
+            "readpatch:auto",
+            "readpatch_backend:confined-seatbelt-v1",
+            "readpatch:confined",
+            "tests:replayed_confined=1",
+        ] {
+            assumptions.push(entry.to_string());
+        }
+    }
+    let same = |_: &mut EvidenceBody| {};
+    let argv = "ab".repeat(32);
+    let current = carry_subject("c1", "t1");
+    let verified = LegacyGate {
+        replays: true,
+        ..LEGACY
+    };
+    let require = LegacyGate {
+        read_patch_required: true,
+        ..LEGACY
+    };
+    type Edit<'a> = &'a dyn Fn(&mut EvidenceBody);
+    let cases: Vec<(&str, &str, Edit<'_>, Option<LegacyGate<'_>>, bool)> = vec![
+        ("unchanged", "plain", &same, Some(LEGACY), true),
+        (
+            "unchanged engine gate",
+            "engine_off",
+            &same,
+            Some(LEGACY),
+            true,
+        ),
+        ("unchanged test gate", "test", &same, Some(LEGACY), true),
+        (
+            "L1 sandbox",
+            "plain",
+            &same,
+            Some(LegacyGate {
+                sandbox: "require",
+                ..LEGACY
+            }),
+            false,
+        ),
+        (
+            "L1 the declared value counts, not the observed one",
+            "engine_off",
+            &same,
+            Some(LegacyGate {
+                sandbox: "landlock-v7",
+                ..LEGACY
+            }),
+            false,
+        ),
+        (
+            "L1 network",
+            "plain",
+            &same,
+            Some(LegacyGate {
+                network: true,
+                ..LEGACY
+            }),
+            false,
+        ),
+        (
+            "L1 no proof",
+            "plain",
+            &|record| record.proof = None,
+            Some(LEGACY),
+            false,
+        ),
+        ("L2 required", "engine_require", &same, Some(require), true),
+        (
+            "L2 turned out verified",
+            "plain",
+            &same,
+            Some(require),
+            true,
+        ),
+        ("L2 plain", "plain_off", &same, Some(require), false),
+        ("L2 engine", "engine_off", &same, Some(require), false),
+        (
+            "L2 unknown action",
+            "plain",
+            &|record| record.body["action_evidence"] = json!("0".repeat(64)),
+            Some(require),
+            false,
+        ),
+        ("L3 off", "test_replayed", &same, Some(LEGACY), false),
+        (
+            "L3 off, remote",
+            "test",
+            &|record| {
+                proof(record)
+                    .replayed_verified
+                    .push("tests:replayed_remote=1".to_string());
+            },
+            Some(LEGACY),
+            false,
+        ),
+        (
+            "L3 verified_only",
+            "test_replayed",
+            &same,
+            Some(verified),
+            true,
+        ),
+        ("L3 confined", "test", &confined, Some(verified), false),
+        (
+            "L3 verified_or_confined",
+            "test",
+            &confined,
+            Some(LegacyGate {
+                confined_replays: true,
+                ..verified
+            }),
+            true,
+        ),
+        ("L4", "test_quarantined", &same, Some(LEGACY), false),
+        (
+            "L4 allowed",
+            "test_quarantined",
+            &same,
+            Some(LegacyGate {
+                quarantined: true,
+                ..LEGACY
+            }),
+            true,
+        ),
+        (
+            "L5 and L6, decided by the caller",
+            "plain",
+            &same,
+            None,
+            false,
+        ),
+    ];
+    for (what, name, edit, legacy, counts) in cases {
+        let f = fixture();
+        let host = Host {
+            fs: &f.fs,
+            clock: &f.clock,
+            fp: &f.faults,
+        };
+        let log = EvidenceLog::new(&f.home, &host);
+        let gate = adopt_legacy_gate(&log, name, edit);
+        append_carry_approval(&log, "rev1", &current, &gate, None);
+        let expected = [GateExpectation {
+            legacy,
+            ..carry_expectation(&argv, &current, None)
+        }];
+        let result = log.verify_gate_bindings(&expected);
+        assert_eq!(result.is_ok(), counts, "{what}: {result:?}");
+        if let Err(error) = result {
+            assert_eq!(error.code, "record.gate_missing", "{what}");
+        }
+        log.verify().expect("the chain stays valid");
+    }
+}
+
+#[test]
+fn approvals_are_counted_per_gate_record() {
+    let f = fixture();
+    let host = Host {
+        fs: &f.fs,
+        clock: &f.clock,
+        fp: &f.faults,
+    };
+    let log = EvidenceLog::new(&f.home, &host);
+    let digest = "ab".repeat(32);
+    let current = carry_subject("c1", "t1");
+    let expected = [carry_expectation(&digest, &current, None)];
+    let first = append_carry_gate(&log, &current, "t1", &digest, 0);
+    let second = append_carry_gate(&log, &current, "t1", &digest, 0);
+    append_carry_approval(&log, "revB", &current, &second, None);
+    log.verify_gate_bindings(&expected)
+        .expect("an approval of the second pass counts");
+    append_carry_approval(&log, "revA", &current, &first, None);
+    let error = log
+        .verify_gate_bindings_min(&expected, 2)
+        .expect_err("approvals of two records do not add up");
+    assert_eq!(error.code, "record.approvals_insufficient");
+    append_carry_approval(&log, "revB", &current, &first, None);
+    log.verify_gate_bindings_min(&expected, 2)
+        .expect("one record has both");
+
+    // The error is that of the record with the most approvers.
+    let third = append_carry_gate(&log, &current, "t1", &digest, 0);
+    append_carry_approval(&log, "revC", &current, &third, None);
+    let error = log
+        .verify_gate_bindings_min(&expected, 3)
+        .expect_err("floor 3");
+    assert!(error.message.contains("has 2 distinct"), "{error:?}");
+}
+
+#[test]
+fn distinct_signing_keys_are_counted_per_gate_record() {
+    let f = fixture();
+    let host = Host {
+        fs: &f.fs,
+        clock: &f.clock,
+        fp: &f.faults,
+    };
+    let log = EvidenceLog::new(&f.home, &host);
+    let store = KeyStore::new(&f.home, &host);
+    let keys = [store.keygen().expect("k1"), store.keygen().expect("k2")];
+    let trusted = keys.each_ref().map(|key| TrustedPublicKey {
+        id: key.id.clone(),
+        public: key.public.clone(),
+    });
+    let digest = "ab".repeat(32);
+    let current = carry_subject("c1", "t1");
+    let expected = [carry_expectation(&digest, &current, None)];
+    let first = append_carry_gate(&log, &current, "t1", &digest, 0);
+    let second = append_carry_gate(&log, &current, "t1", &digest, 0);
+    let approve = |gate: &str, reviewer: &str, key: usize| {
+        let sig = store
+            .sign_approval(&keys[key].id, gate, reviewer, &current)
+            .expect("sign");
+        append_carry_approval(&log, reviewer, &current, gate, Some(sig));
+    };
+    approve(&first, "revA", 0);
+    approve(&first, "revB", 0);
+    approve(&second, "revB", 1);
+    let error = log
+        .verify_gate_bindings_with_signing(&expected, 2, Some(&trusted))
+        .expect_err("the second key signed another record");
+    assert_eq!(error.code, "record.signature_duplicate_key");
+    approve(&first, "revB", 1);
+    log.verify_gate_bindings_with_signing(&expected, 2, Some(&trusted))
+        .expect("two reviewers and two keys on one record");
+}
+
+#[test]
+fn carried_gates_follow_the_same_settings_rules() {
+    let argv = "ab".repeat(32);
+    let origin = carry_subject("c0", "t0");
+    let current = carry_subject("c1", "t1");
+    for (origin_digest, legacy, counts) in [
+        (Some("d1"), None, true),
+        (Some("d2"), Some(LEGACY), false),
+        (None, Some(LEGACY), true),
+        (None, None, false),
+    ] {
+        let f = fixture();
+        let host = Host {
+            fs: &f.fs,
+            clock: &f.clock,
+            fp: &f.faults,
+        };
+        let log = EvidenceLog::new(&f.home, &host);
+        let mut gate = body("gate", "s1");
+        gate.subject = origin.clone();
+        gate.proof = Some(declared_proof());
+        gate.body = json!({
+            "gate_name": "check",
+            "argv_digest": argv,
+            "commit_tree": "t0",
+            "input_tree": "t0",
+            "exit": 0,
+        });
+        if let Some(digest) = origin_digest {
+            gate.body["gate_digest"] = json!(digest);
+        }
+        let origin_gate = log.append(gate).expect("origin gate").id;
+        append_carry_approval(&log, "rev1", &origin, &origin_gate, None);
+        append_gate_with(&log, Some(json!("d1")), None);
+        let expected = [GateExpectation {
+            gate_digest: "d1",
+            carried: Some(CarriedGate {
+                subject: &origin,
+                commit_tree: "t0",
+                legacy,
+            }),
+            ..carry_expectation(&argv, &current, None)
+        }];
+        let result = log.verify_gate_bindings(&expected);
+        assert_eq!(result.is_ok(), counts, "{origin_digest:?}: {result:?}");
+        if let Err(error) = result {
+            assert_eq!(error.code, "record.approval_missing");
+        }
+    }
 }

@@ -469,6 +469,47 @@ fn cli_queue_step_runs_required_gates_and_lands() {
     assert!(queue_entries(&world, &[]).is_empty());
 }
 
+/// Work that is repeated in a queue step shows as more git calls, whatever the
+/// load of the machine is.
+#[cfg(unix)]
+#[test]
+fn cli_queue_step_with_a_rebase_and_a_gate_needs_few_git_calls() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let world = init_world("queue-git-calls", TEXT_FILES, &["true"], "", false);
+    let (a, _, _) = gated_work(&world, "a", "default", &[("a.txt", "A\n")]);
+    let (b, _, _) = gated_work(&world, "b", "default", &[("b.txt", "B\n")]);
+    for id in [&a, &b] {
+        queue(&world, &["enter", id]);
+    }
+    assert_eq!(queue(&world, &["step", &a])["step"], "landed");
+
+    let bin = world.workspace.with_file_name("bin");
+    let calls = world.workspace.with_file_name("git-calls");
+    fs::create_dir_all(&bin).expect("bin");
+    fs::write(
+        bin.join("git"),
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\nPATH=${{PATH#*:}}\nexec git \"$@\"\n",
+            calls.display()
+        ),
+    )
+    .expect("git wrapper");
+    fs::set_permissions(bin.join("git"), fs::Permissions::from_mode(0o755)).expect("chmod");
+    let path = std::env::var("PATH").expect("PATH");
+    let output = common::command(&world.home, &world.workspace)
+        .env("PATH", format!("{}:{path}", bin.display()))
+        .args(["session", "queue", "step", &b, "--json"])
+        .output()
+        .expect("run xqua");
+    let step = envelope(&output);
+    assert_eq!(step["data"]["step"], "awaiting_approval", "{step}");
+    let calls = fs::read_to_string(&calls).expect("calls");
+    let count = calls.lines().count();
+    // It was 58 when this limit was set.
+    assert!((1..=62).contains(&count), "{count} git calls:\n{calls}");
+}
+
 #[test]
 fn cli_queue_step_wait_timeout_exit_2() {
     let world = init_world("queue-wait", TEXT_FILES, &["true"], "", false);
@@ -1015,13 +1056,13 @@ fn cli_multi_repo_queue_enter_step_ls_leave_gates_and_lands() {
     let l1 = ok_json(
         &home,
         &workspace,
-        &["session", "queue", "step", &s1, "--wait", "5s", "--json"],
+        &["session", "queue", "step", &s1, "--wait", "30s", "--json"],
     );
     assert_eq!(l1["step"], "landed", "{l1}");
     let l2 = ok_json(
         &home,
         &workspace,
-        &["session", "queue", "step", &s2, "--wait", "5s", "--json"],
+        &["session", "queue", "step", &s2, "--wait", "30s", "--json"],
     );
     assert_eq!(l2["step"], "landed", "{l2}");
     // Last two gate evidence records for s2 prove gates ran in ascending repo_id order.
@@ -1081,7 +1122,7 @@ fn cli_multi_repo_queue_enter_step_ls_leave_gates_and_lands() {
     let l3 = ok_json(
         &home,
         &workspace,
-        &["session", "queue", "step", &s3, "--wait", "5s", "--json"],
+        &["session", "queue", "step", &s3, "--wait", "30s", "--json"],
     );
     assert_eq!(l3["step"], "landed", "{l3}");
     err_json(

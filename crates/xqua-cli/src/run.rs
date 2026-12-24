@@ -28,6 +28,7 @@ use xqua_record::{
 use xqua_session::{
     GateEvidenceBody, SessionId, SessionKind, SessionRecord, Sessions, repo_subject,
 };
+use xqua_workspace::{GateKind, GateSpec, Workspace, Workspaces};
 
 /// `xqua run` arguments.
 #[derive(Args, Debug)]
@@ -97,11 +98,42 @@ impl RunResult {
     }
 }
 
+/// Set for the command of a gate that is itself an `xqua` command and does not
+/// run in this process, which could not know otherwise that it runs for a gate.
+const GATE_COMMAND_ENV: &str = "XQUA_GATE_COMMAND";
+
+/// Whether this process is the command of a gate.
+pub(crate) fn is_gate_command() -> bool {
+    std::env::var_os(GATE_COMMAND_ENV).is_some_and(|value| value == "1")
+}
+
 pub(crate) struct Context {
     pub(crate) session: Option<SessionRecord>,
     pub(crate) repo_id: String,
     pub(crate) worktree: PathBuf,
     pub(crate) checkout: String,
+    /// The workspace of the session as a gate run loaded it. `prepare_gate` sets
+    /// it, so that every part of the run applies the settings it will seal.
+    pub(crate) gate_workspace: Option<Workspace>,
+}
+
+impl Context {
+    /// The registered workspace of the session, if there is one.
+    pub(crate) fn session_workspace(
+        &self,
+        home: &Home,
+        host: &Host<'_>,
+    ) -> Result<Option<Workspace>> {
+        if self.gate_workspace.is_some() {
+            return Ok(self.gate_workspace.clone());
+        }
+        match &self.session {
+            Some(record) if !record.workspace.is_empty() => Workspaces::new(home, host)
+                .load(&record.workspace)
+                .map(Some),
+            _ => Ok(None),
+        }
+    }
 }
 
 pub(crate) struct CliSink;
@@ -131,11 +163,7 @@ pub fn run(home: &Home, host: &Host<'_>, args: &RunArgs) -> Result<RunResult> {
 
 /// The `xqua run --in <session> --gate <name> --json` arguments for a declared
 /// gate. JSON mode routes child stdout to stderr.
-pub(crate) fn gate_run_args(
-    session: &str,
-    gate: &xqua_workspace::GateSpec,
-    no_cache: bool,
-) -> RunArgs {
+pub(crate) fn gate_run_args(session: &str, gate: &GateSpec, no_cache: bool) -> RunArgs {
     RunArgs {
         input: Some(session.to_string()),
         cwd: None,
@@ -196,12 +224,12 @@ pub fn run_in_with_daemon(
         })?),
         None => None,
     };
-    let context = resolve_context(home, host, args.input.as_deref(), cwd)?;
+    let mut context = resolve_context(home, host, args.input.as_deref(), cwd)?;
 
     let cas = Cas::new(home, host);
     let (inputs, gate_info) = match &args.gate {
         Some(name) => {
-            let prepared = prepare_gate(home, host, &context, name, args)?;
+            let prepared = prepare_gate(home, host, &mut context, name, args)?;
             (prepared.inputs.clone(), Some(prepared))
         }
         None => {
@@ -383,6 +411,12 @@ pub fn run_in_with_daemon(
         ));
     }
 
+    // The action key does not cover the tables of `xqua.toml` that such a command
+    // reads: it always executes. Most run in this process instead; what remains
+    // is `xqua task run`, and `xqua` named by a path or with `--lock-timeout`.
+    let is_xqua_gate = gate_info
+        .as_ref()
+        .is_some_and(|gate| gate.spec.kind() != GateKind::Other);
     // A plain action resolves its tool before anything is recorded.
     let plain_spec = match (&bridge, &engine, is_prove_gate) {
         (Some(_), _, _) | (_, Some(_), _) | (_, _, true) => None,
@@ -395,6 +429,9 @@ pub fn run_in_with_daemon(
             let mut env = default_env(&declared);
             let tool =
                 resolve_action_tool(&args.command[0], &context.worktree, &mut env, &declared)?;
+            if is_xqua_gate {
+                xqua_os::env_upsert(&mut env, GATE_COMMAND_ENV, "1".to_string());
+            }
             // A gate always runs from the repository root of the session
             // worktree.
             let cwd_rel = if args.gate.is_some() {
@@ -522,6 +559,7 @@ pub fn run_in_with_daemon(
             args.no_cache,
         );
     }
+    let no_cache = args.no_cache || is_xqua_gate;
     let config = home.config(host)?;
     let remote_flags = crate::remote::RemoteFlags {
         no_remote: args.no_remote,
@@ -566,21 +604,31 @@ pub fn run_in_with_daemon(
                     network,
                     ..SandboxPolicy::default()
                 });
-            execute(
-                home,
-                host,
-                &config,
-                &spec,
-                &context,
-                args.no_cache,
-                &session_id,
-                &context.checkout,
-                &policy,
-                read_patch,
-                args.json,
-                allow_auto_start,
-                remote_adapter.clone(),
-            )
+            loop {
+                let outcome = execute(
+                    home,
+                    host,
+                    &config,
+                    &spec,
+                    &context,
+                    no_cache,
+                    &session_id,
+                    &context.checkout,
+                    &policy,
+                    read_patch,
+                    args.json,
+                    allow_auto_start,
+                    remote_adapter.clone(),
+                );
+                // `no_cache` still attaches to a run in progress, which can have
+                // started under other settings.
+                // `ceiling: no limit on the attempts, only a steady stream of
+                // competing runs of the same command can starve a gate,
+                // revisit: a no-attach mode in the scheduler`.
+                if !(is_xqua_gate && outcome.as_ref().is_ok_and(Outcome::is_replayed)) {
+                    break outcome;
+                }
+            }
             .map(|outcome| (spec, outcome))
         }
         (None, None) => Err(Error::invariant(
@@ -652,7 +700,7 @@ pub fn run_in_with_daemon(
             &subject,
             &command,
             action_evidence,
-            args.no_cache,
+            no_cache,
             GateExtra::None,
         )?;
     }
@@ -793,6 +841,7 @@ fn gate_proof_summary(
     let mut witnesses = BTreeMap::new();
     witnesses.insert("action_evidence".to_string(), action_evidence.to_string());
     witnesses.insert("argv_digest".to_string(), gate.spec.argv_digest.clone());
+    witnesses.insert("gate_digest".to_string(), gate.digest.clone());
     witnesses.insert("commit".to_string(), gate.commit.clone());
     witnesses.insert("commit_tree".to_string(), gate.commit_tree.clone());
     witnesses.insert(
@@ -806,6 +855,13 @@ fn gate_proof_summary(
         format!("network:{}", gate.spec.network),
         "gate:head_tree_verified_at_seal".to_string(),
     ];
+    // For reviewers; the digest is what counts. The argv is a witness.
+    assumptions.extend(
+        gate.settings
+            .iter()
+            .filter(|(name, value)| *name != "argv" && value != "n/a")
+            .map(|(name, value)| format!("gate:{name}={value}")),
+    );
     let mut unverified = Vec::new();
     let mut proven = Vec::new();
     let mut assumed = Vec::new();
@@ -979,10 +1035,11 @@ fn seal_action_with_proof(
 /// recomputed over the HEAD path list before the session lock (rank 50 work
 /// cannot run under rank 70); under the session lock HEAD is re-read and the
 /// recomputed tree must equal the content form of the commit tree. Either
-/// change refuses the seal; the action evidence remains.
+/// change refuses the seal; the action evidence remains. So does a change of the
+/// gate's settings, which are read again there.
 ///
-/// `ceiling: gate tree checks are two point-in-time reads, revisit: sandboxed
-/// materialized inputs`.
+/// `ceiling: gate tree and settings checks are two point-in-time reads, revisit:
+/// sandboxed materialized inputs`.
 #[allow(clippy::too_many_arguments)]
 fn seal_gate(
     home: &Home,
@@ -1033,11 +1090,22 @@ fn seal_gate(
     if now_tree != gate.head_tree {
         return Err(tree_changed());
     }
+    let live = Workspaces::new(home, host).load(&session.workspace)?;
+    if live.gate(&gate.spec.name).is_none() || live.gate_digest(&gate.spec.name)? != gate.digest {
+        return Err(Error::usage(
+            "gate.settings_changed",
+            format!(
+                "the settings of gate {} changed in xqua.toml during the gate run; no gate evidence was sealed",
+                gate.spec.name
+            ),
+        ));
+    }
     if matches!(command.outcome, ProcessOutcome::Exited { exit: 0 }) {
         let proof = gate_proof_summary(gate, &action_evidence, command, extra);
         let body = GateEvidenceBody {
             gate_name: gate.spec.name.clone(),
             argv_digest: gate.spec.argv_digest.clone(),
+            gate_digest: Some(gate.digest.clone()),
             input_tree: gate.commit_tree.clone(),
             commit_tree: gate.commit_tree.clone(),
             exit: 0,
@@ -1812,20 +1880,19 @@ pub(crate) fn resolve_workspace_build_read_patch(
     context: &Context,
     cwd: &Path,
 ) -> Result<Option<ReadPatchMode>> {
-    let workspaces = xqua_workspace::Workspaces::new(home, host);
-    if let Some(rec) = &context.session
-        && !rec.workspace.is_empty()
-    {
-        return Ok(workspaces.load(&rec.workspace)?.build.read_patch);
-    }
-    Ok(workspaces
-        .find_nearest(cwd)?
-        .and_then(|ws| ws.build.read_patch))
+    let workspace = match context.session_workspace(home, host)? {
+        Some(workspace) => Some(workspace),
+        None => Workspaces::new(home, host).find_nearest(cwd)?,
+    };
+    Ok(workspace.and_then(|ws| ws.build.read_patch))
 }
 
 /// What a gate run checked before executing.
 struct PreparedGate {
-    spec: xqua_workspace::GateSpec,
+    spec: GateSpec,
+    /// `Workspace::gate_settings` before the run, and their digest.
+    settings: Vec<(&'static str, String)>,
+    digest: String,
     ws_read_patch: Option<ReadPatchMode>,
     ws_test: xqua_workspace::WorkspaceTestSpec,
     effective_test_cache: xqua_workspace::GateTestCachePolicy,
@@ -1891,10 +1958,11 @@ fn gate_argv_carries_remote_override(argv: &[String]) -> bool {
         })
 }
 
+/// Check a gate run, and hold `context` to the workspace it was checked with.
 fn prepare_gate(
     home: &Home,
     host: &Host<'_>,
-    context: &Context,
+    context: &mut Context,
     name: &str,
     args: &RunArgs,
 ) -> Result<PreparedGate> {
@@ -1916,8 +1984,7 @@ fn prepare_gate(
             "a gate run needs a work session",
         ));
     }
-    let workspaces = xqua_workspace::Workspaces::new(home, host);
-    let workspace = workspaces.load(&record.workspace)?;
+    let workspace = Workspaces::new(home, host).load(&record.workspace)?;
     let gate = workspace.gate(name).ok_or_else(|| {
         Error::usage(
             "gate.undeclared",
@@ -2015,8 +2082,10 @@ fn prepare_gate(
     let mut inputs = BTreeMap::new();
     inputs.insert(Mount::parse("worktree")?, head_tree.clone());
     let effective_test_cache = workspace.effective_test_cache(name);
-    Ok(PreparedGate {
+    let prepared = PreparedGate {
         spec: gate.clone(),
+        settings: workspace.gate_settings(name)?,
+        digest: workspace.gate_digest(name)?,
         ws_read_patch: workspace.build.read_patch,
         ws_test: workspace.test.clone(),
         effective_test_cache,
@@ -2025,7 +2094,9 @@ fn prepare_gate(
         commit_tree,
         rels,
         head_tree,
-    })
+    };
+    context.gate_workspace = Some(workspace);
+    Ok(prepared)
 }
 
 pub(crate) fn resolve_context(
@@ -2059,6 +2130,7 @@ pub(crate) fn resolve_context(
         repo_id: String::new(),
         worktree: cwd.to_path_buf(),
         checkout: String::new(),
+        gate_workspace: None,
     })
 }
 
@@ -2092,6 +2164,7 @@ fn context_from_record(
         worktree,
         checkout: repo.checkout_id.clone(),
         session: Some(record),
+        gate_workspace: None,
     })
 }
 
@@ -2393,6 +2466,53 @@ fn gate_read_patch_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An edit of `xqua.toml` during a gate run reaches no part of the run.
+    #[test]
+    fn a_gate_run_keeps_the_workspace_it_was_prepared_with() {
+        let dir = xqua_test_support::scratch("gate-workspace");
+        let host = Host::real();
+        let env = xqua_home::MapEnv::new()
+            .with_var("XQUA_HOME", dir.join("home").to_str().expect("utf8"));
+        let home = Home::resolve(&env, &host).expect("home");
+        home.ensure(&host).expect("ensure home");
+        let ws = dir.join("ws");
+        Workspaces::new(&home, &host)
+            .init(Some(&ws), Some("w"))
+            .expect("init");
+        let head = "[workspace]\nschema = 1\nname = \"w\"\nmembers = []\n";
+        let strict = "[build]\nread_patch = \"require\"\n[test]\nstrict_ro_workspace = true\n\
+                      [prove]\nfail_on_unverified = true\n[remote]\nmode = \"off\"\n";
+        std::fs::write(ws.join("xqua.toml"), format!("{head}{strict}")).expect("toml");
+        let prepared = Workspaces::new(&home, &host).load("w").expect("load");
+        std::fs::write(ws.join("xqua.toml"), head).expect("edit");
+
+        let context = Context {
+            session: None,
+            repo_id: String::new(),
+            worktree: ws.clone(),
+            checkout: String::new(),
+            gate_workspace: Some(prepared.clone()),
+        };
+        let policy = crate::build::resolve_workspace_for_policy(&home, &host, Some(&context), &ws)
+            .expect("policy");
+        assert_eq!(policy.as_ref(), Some(&prepared));
+        assert_eq!(
+            resolve_workspace_build_read_patch(&home, &host, &context, &ws).expect("read patch"),
+            Some(ReadPatchMode::Require)
+        );
+        assert_eq!(
+            crate::remote::resolve_workspace_remote(&home, &host, Some(&context), &ws)
+                .expect("remote"),
+            Some(prepared.remote.clone())
+        );
+        let elsewhere = dir.join("worktree");
+        std::fs::create_dir_all(&elsewhere).expect("worktree");
+        let (prove, _) =
+            crate::prove::load_prove_and_scope(&home, &host, Some(&context), &elsewhere)
+                .expect("prove");
+        assert!(prove.fail_on_unverified);
+    }
 
     fn test_summary(
         suites_replayed: usize,
