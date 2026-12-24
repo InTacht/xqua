@@ -17,7 +17,7 @@ env:
   CARGO_TERM_COLOR: always
   # The archives build with the exact stable release CI tests with. Keep it
   # equal to RUST_STABLE in ci.yml; the install step refuses a mismatch.
-  RUST_STABLE: "1.100.1"
+  RUST_STABLE: "1.101.0"
 
 jobs:
   channel:
