@@ -228,6 +228,8 @@ Native `check`, `clippy`, `lint`, and `fix --affected` narrow on a parsed root `
 
 `xqua test --affected` exits `0` when files changed but no test was selected. It then prints `affected: N files changed, no test selected`, and `--json` contains `affected_empty: true` and `changed_files`. In a clean checkout both are absent.
 
+`ceiling: a Rust test that reads a file of another package, or of the repository root, at run time is not selected when only that file changes, revisit: when recorded read patches feed selection`. Files named by `include!`, `include_str!`, and `include_bytes!` are followed. Run `xqua test` without `--affected` before a merge; gates always do.
+
 ## Honest Limitations and Ceilings
 
 - **Toolchain & platform**: The native engine runs on Linux (`x86_64`, `aarch64`), macOS (Apple Silicon, `aarch64-apple-darwin`; Xcode `cc` and `xcrun` SDK probing; Intel macOS `x86_64-apple-darwin` is not supported), and Windows (MSVC `link.exe` and GNU `gcc.exe` probing), verified on CI against Rust `1.97.1`. Other host operating systems fail closed with `conformance.platform_unsupported` (exit `2`). Cross-compilation supports a single `--target <triple>` per invocation: `xqua check` and `xqua clippy` work for any installed `rust-std`, while `xqua build --target <triple>` is limited to `rust-lld` targets (such as `wasm32-unknown-unknown`) and host-linker targets without custom `target.<triple>.linker` or `RUSTFLAGS` (targets requiring external cross-GCC, NDK, or Apple SDK linkers stay on `--via cargo`). Executing cross tests without `--no-run` or with `--doc` is refused (`conformance.cross_test_unsupported`).

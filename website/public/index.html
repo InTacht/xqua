@@ -212,7 +212,7 @@ xqua session land <span class="t-s">&lt;session_id&gt;</span></code></pre>
           <g class="s"><rect class="n d" x="410" y="240" width="120" height="36" rx="6"/><text class="q" x="470" y="263" text-anchor="middle">skipped</text></g>
           <g class="s"><text class="m" x="30" y="28">crates in the workspace · arrows point to dependents</text></g>
         </svg>
-        <p class="fig-p"><code>check</code>, <code>lint</code>/<code>clippy</code>, <code>fix</code>, and <code>test --affected</code> skip unaffected crates cleanly. Conservative widening avoids false-negative test skips.</p>
+        <p class="fig-p"><code>check</code>, <code>lint</code>/<code>clippy</code>, <code>fix</code>, and <code>test --affected</code> skip unaffected crates cleanly. Conservative widening reduces false-negative test skips.</p>
       </figure>
       <figure class="fig" data-reveal>
         <figcaption class="mono">Hard truncation + CAS offload</figcaption>
@@ -265,7 +265,7 @@ xqua mcp --in <span class="t-s">&lt;session_id&gt;</span></code></pre>
         </div>
       </div>
     </div>
-    <div class="fn fn-free" data-reveal><span>8,192 B MCP catalog cap · 32,768 B compact result cap</span><span>Conservative widening avoids false-negative test skips</span></div>
+    <div class="fn fn-free" data-reveal><span>8,192 B MCP catalog cap · 32,768 B compact result cap</span><span>Conservative widening reduces false-negative test skips</span></div>
   </div>
 </section>
 

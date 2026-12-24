@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 - `xqua-cli`: `xqua test --affected` runs the JavaScript/TypeScript, Python, and Go tests after an edit of their sources. It looked only at the selected Cargo targets, so in most cases it reported `"skipped": "affected"` with exit `0` and ran no test. `xqua check --affected` and `xqua lint --affected` were not affected. Expect more tests to run, and failures that were hidden before. In a repository with several languages, a change in one of them can also run the tests of the others.
 - `xqua-cli`: when files changed but `xqua test --affected` selects no test, it now prints `affected: N files changed, no test selected` (also with `--quiet`), and `--json` and the MCP result contain `affected_empty: true` and `changed_files`. The exit code stays `0`, because an edit that no test depends on is a normal case.
+- Documentation: `xqua test --affected` does not select a Rust test that reads another package's file at run time when only that file changes. The docs said that it misses no test.
 
 ## [0.10.2] - 2026-12-24
 
