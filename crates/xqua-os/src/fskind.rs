@@ -65,6 +65,97 @@ fn unescape(field: &str) -> PathBuf {
     PathBuf::from(out)
 }
 
+/// Where a path lies in its own file system, whatever it is mounted as.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Coord {
+    /// Device of the file system, as `major:minor`.
+    pub(crate) dev: String,
+    /// The path from the root of that file system.
+    pub(crate) path: PathBuf,
+}
+
+/// The mounts of this process, from `/proc/self/mountinfo`.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug)]
+pub(crate) struct MountTable(std::collections::BTreeMap<u64, Mount>);
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug)]
+struct Mount {
+    parent: u64,
+    dev: String,
+    root: PathBuf,
+    point: PathBuf,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl MountTable {
+    /// `None` when a line does not have the expected form.
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        let mut mounts = std::collections::BTreeMap::new();
+        for line in text.lines() {
+            let (fields, _) = line.split_once(" - ")?;
+            let mut fields = fields.split(' ');
+            let id = fields.next()?.parse().ok()?;
+            let mount = Mount {
+                parent: fields.next()?.parse().ok()?,
+                dev: fields.next()?.to_string(),
+                root: unescape_octal(fields.next()?)?,
+                point: unescape_octal(fields.next()?)?,
+            };
+            fields.next()?;
+            if mounts.insert(id, mount).is_some() {
+                return None;
+            }
+        }
+        (!mounts.is_empty()).then_some(Self(mounts))
+    }
+
+    /// Where `path`, which lies on mount `id`, is in its file system.
+    pub(crate) fn coord(&self, id: u64, path: &Path) -> Option<Coord> {
+        let mount = self.0.get(&id)?;
+        let rest = path.strip_prefix(&mount.point).ok()?;
+        Some(Coord {
+            dev: mount.dev.clone(),
+            path: mount.root.join(rest),
+        })
+    }
+
+    /// Whether something is mounted at or below `place`, whatever path leads
+    /// there. `None` when the table does not tell.
+    pub(crate) fn mounted_inside(&self, place: &Coord) -> Option<bool> {
+        for mount in self.0.values() {
+            if mount.point == Path::new("/") {
+                continue;
+            }
+            let point = self.coord(mount.parent, &mount.point)?;
+            if point.dev == place.dev && point.path.starts_with(&place.path) {
+                return Some(true);
+            }
+        }
+        Some(false)
+    }
+}
+
+/// Decode the `\\ooo` escapes of `mountinfo`.
+#[cfg(any(target_os = "linux", test))]
+fn unescape_octal(field: &str) -> Option<PathBuf> {
+    let mut out = Vec::with_capacity(field.len());
+    let mut rest = field.as_bytes();
+    while let [first, tail @ ..] = rest {
+        rest = if *first == b'\\' {
+            let (code, tail) = tail.split_at_checked(3)?;
+            let code = std::str::from_utf8(code).ok()?;
+            out.push(u8::from_str_radix(code, 8).ok()?);
+            tail
+        } else {
+            out.push(*first);
+            tail
+        };
+    }
+    String::from_utf8(out).ok().map(PathBuf::from)
+}
+
 /// Classify the real filesystem holding `path`.
 pub fn fs_kind_real(path: &Path) -> std::io::Result<FsKind> {
     crate::sys::fs_kind_real(path)

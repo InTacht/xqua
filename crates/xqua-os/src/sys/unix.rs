@@ -186,7 +186,10 @@ impl SysChild {
         let tool_env = encode_env(spec.env)?;
         let supervisor = supervisorprogram(spec.supervisor)?;
         let prepared = match spec.sandbox {
-            Some(policy) => crate::sys::prepare_sandbox(policy, spec.tool_path, Some(&supervisor))?,
+            Some(policy) => {
+                crate::sys::prepare_sandbox(policy, spec.grants, spec.tool_path, Some(&supervisor))?
+            }
+            None if spec.grants.is_some() => return Err(crate::sys::grants_without_sandbox()),
             None => crate::sys::PreparedSandbox::inactive(),
         };
         let status = prepared.status();
@@ -1396,6 +1399,58 @@ pub fn file_stat(path: &Path) -> io::Result<Option<super::FileStat>> {
         }
         Err(error) => Err(error),
     }
+}
+
+/// Open `name` in `dir`, or `name` itself, only as a place in the file system. A
+/// link is opened itself and not followed.
+#[cfg(target_os = "linux")]
+pub(crate) fn open_component(dir: Option<&File>, name: &OsStr) -> io::Result<File> {
+    let name = CString::new(name.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "nul in path"))?;
+    let dir = dir.map_or(libc::AT_FDCWD, |dir| dir.as_raw_fd());
+    let flags = libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: `name` is a valid C string and `dir` is open during the call.
+    let fd = unsafe { libc::openat(dir, name.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the call succeeded, so `fd` is open and owned by nobody else.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+/// Whether `path` itself belongs to this user.
+pub(crate) fn owned_by_user(path: &Path) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: `geteuid` has no preconditions.
+    let user = unsafe { libc::geteuid() };
+    Ok(std::fs::symlink_metadata(path)?.uid() == user)
+}
+
+/// The home directory of this user in the user database.
+pub(crate) fn passwd_home() -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let mut buffer = vec![0; 16 * 1024];
+    // SAFETY: an all-zero `passwd` is a valid value for the call to fill.
+    let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut found = std::ptr::null_mut();
+    // SAFETY: every pointer is valid during the call and `buffer.len()` is the size
+    // of the buffer.
+    let rc = unsafe {
+        libc::getpwuid_r(
+            libc::geteuid(),
+            &mut entry,
+            buffer.as_mut_ptr(),
+            buffer.len(),
+            &mut found,
+        )
+    };
+    if rc != 0 || found.is_null() || entry.pw_dir.is_null() {
+        return None;
+    }
+    // SAFETY: on success `pw_dir` points to a C string in `buffer`.
+    let dir = unsafe { std::ffi::CStr::from_ptr(entry.pw_dir) };
+    let dir = PathBuf::from(OsString::from_vec(dir.to_bytes().to_vec()));
+    dir.is_absolute().then_some(dir)
 }
 
 /// Open `path` for reading without waiting: a FIFO without a writer opens at

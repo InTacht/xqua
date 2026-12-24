@@ -11,9 +11,10 @@ use std::{io, path::Path, process::Command};
 
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 use crate::sandbox::SandboxBackend;
-#[cfg(any(not(windows), test))]
-use crate::sandbox::SandboxMode;
-use crate::sandbox::{SandboxPolicy, SandboxStatus};
+use crate::{
+    grants::PathGrants,
+    sandbox::{SandboxMode, SandboxPolicy, SandboxStatus},
+};
 
 /// Decide the Linux Landlock status for `mode` given a probed ABI.
 /// `network` false on ABI below 4 cannot deny TCP, so `Require` fails.
@@ -115,6 +116,14 @@ pub(super) fn unsupported() -> io::Error {
     io::Error::new(io::ErrorKind::Unsupported, "sandbox.unsupported")
 }
 
+/// The caller asked for more access and for no limits at once.
+pub(crate) fn grants_without_sandbox() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "grant.no_sandbox: path grants need a sandbox",
+    )
+}
+
 #[cfg(target_os = "linux")]
 fn setup(error: io::Error) -> io::Error {
     io::Error::new(error.kind(), format!("sandbox.setup_failed: {error}"))
@@ -205,12 +214,17 @@ impl PreparedSandbox {
     }
 }
 
-/// Build a sandbox for `policy`, plus file rules for `tool_path` and `supervisor`.
+/// Build a sandbox for `policy` and the paths the user granted, plus file rules for
+/// `tool_path` and `supervisor`. Grants without a sandbox are refused.
 pub fn prepare_sandbox(
     policy: &SandboxPolicy,
+    grants: Option<&PathGrants>,
     tool_path: &Path,
     supervisor: Option<&Path>,
 ) -> io::Result<PreparedSandbox> {
+    if grants.is_some() && policy.mode == SandboxMode::Off {
+        return Err(grants_without_sandbox());
+    }
     #[cfg(target_os = "linux")]
     {
         let status = resolve_status(policy.mode, policy.network, probe_landlock_abi())?;
@@ -227,7 +241,7 @@ pub fn prepare_sandbox(
             } => abi,
             _ => 0,
         };
-        let (ruleset, granted) = build_ruleset(policy, tool_path, supervisor, abi)?;
+        let (ruleset, granted) = build_ruleset(policy, grants, tool_path, supervisor, abi)?;
         close_covered_homes(&granted)?;
         Ok(PreparedSandbox {
             status,
@@ -240,7 +254,7 @@ pub fn prepare_sandbox(
             return Ok(PreparedSandbox::inactive());
         }
         let Some(sup) = supervisor else {
-            return if policy.mode == SandboxMode::Require {
+            return if policy.mode == SandboxMode::Require || grants.is_some() {
                 Err(unsupported())
             } else {
                 Ok(PreparedSandbox {
@@ -249,7 +263,7 @@ pub fn prepare_sandbox(
                 })
             };
         };
-        let sbpl = super::seatbelt::prepare_sbpl(policy, tool_path, Some(sup))?;
+        let sbpl = super::seatbelt::prepare_sbpl(policy, grants, tool_path, Some(sup))?;
         Ok(PreparedSandbox {
             status: SandboxStatus::Enforced {
                 backend: SandboxBackend::Seatbelt,
@@ -261,7 +275,7 @@ pub fn prepare_sandbox(
     #[cfg(windows)]
     {
         let _ = (tool_path, supervisor);
-        super::windows_sandbox::prepare_sandbox(policy)
+        super::windows_sandbox::prepare_sandbox(policy, grants)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
@@ -307,6 +321,7 @@ fn probe_once() -> Option<u32> {
 #[cfg(target_os = "linux")]
 fn build_ruleset(
     policy: &SandboxPolicy,
+    grants: Option<&PathGrants>,
     tool_path: &Path,
     supervisor: Option<&Path>,
     abi: u32,
@@ -390,6 +405,16 @@ fn build_ruleset(
             &mut granted,
         )?;
     }
+    for (write, fd) in grants.into_iter().flat_map(PathGrants::descriptors) {
+        add_fd(
+            ruleset.as_raw_fd(),
+            fd,
+            write,
+            handled_fs,
+            LANDLOCK_RULE_PATH_BENEATH,
+            &mut granted,
+        )?;
+    }
     add_file(
         ruleset.as_raw_fd(),
         tool_path,
@@ -450,8 +475,9 @@ fn add_path(
     rule_type: u32,
     granted: &mut Granted,
 ) -> io::Result<()> {
+    use std::os::fd::AsFd;
     match open_path(path) {
-        Ok(fd) => add_fd(ruleset, fd, write, handled_fs, rule_type, granted),
+        Ok(fd) => add_fd(ruleset, fd.as_fd(), write, handled_fs, rule_type, granted),
         Err(error) if optional && is_missing(&error) => Ok(()),
         Err(error) => Err(setup(error)),
     }
@@ -466,14 +492,15 @@ fn add_file(
     rule_type: u32,
     granted: &mut Granted,
 ) -> io::Result<()> {
+    use std::os::fd::AsFd;
     let fd = open_path(path).map_err(setup)?;
-    add_fd(ruleset, fd, write, handled_fs, rule_type, granted)
+    add_fd(ruleset, fd.as_fd(), write, handled_fs, rule_type, granted)
 }
 
 #[cfg(target_os = "linux")]
 fn add_fd(
     ruleset: std::os::fd::RawFd,
-    fd: std::os::fd::OwnedFd,
+    fd: std::os::fd::BorrowedFd<'_>,
     write: bool,
     handled_fs: u64,
     rule_type: u32,
@@ -654,7 +681,7 @@ mod tests {
             network: false,
         };
         let tool = std::env::current_exe().unwrap();
-        let prepared = prepare_sandbox(&policy, &tool, None).expect("ruleset");
+        let prepared = prepare_sandbox(&policy, None, &tool, None).expect("ruleset");
         assert!(prepared.status().label().starts_with("landlock-v"));
     }
 
@@ -748,6 +775,7 @@ mod tests {
                 env: &std::collections::BTreeMap::new(),
                 inherit: &[&passed],
                 sandbox: Some(&policy),
+                grants: None,
                 stdio: crate::SupervisedStdio::PipedNullStdin,
             })
             .unwrap();
@@ -772,7 +800,7 @@ mod tests {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
-        let prepared = prepare_sandbox(policy, tool, None).expect("prepare");
+        let prepared = prepare_sandbox(policy, None, tool, None).expect("prepare");
         prepared.install(&mut cmd);
         let mut child = cmd.spawn().expect("spawn");
         drop(prepared);

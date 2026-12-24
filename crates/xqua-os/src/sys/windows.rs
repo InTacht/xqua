@@ -3006,6 +3006,7 @@ mod tests {
                         env: &env,
                         inherit: &[],
                         sandbox: Some(&policy),
+                        grants: None,
                         stdio: crate::process::SupervisedStdio::PipedNullStdin,
                     })
                     .expect("nested Auto spawn_direct");
@@ -3045,6 +3046,7 @@ mod tests {
                         env: &env,
                         inherit: &[],
                         sandbox: Some(&policy),
+                        grants: None,
                         stdio: crate::process::SupervisedStdio::PipedNullStdin,
                     })
                     .expect("spawn grandchild");
@@ -3126,6 +3128,7 @@ mod tests {
             env: &env,
             inherit,
             sandbox: Some(&policy),
+            grants: None,
             stdio: crate::process::SupervisedStdio::PipedNullStdin,
         })
         .expect("spawn_direct probe")
@@ -3463,6 +3466,7 @@ mod tests {
             env: &env,
             inherit: &[],
             sandbox: Some(&policy),
+            grants: None,
             stdio: crate::process::SupervisedStdio::PipedNullStdin,
         })
         .expect("spawn .cmd");
@@ -3489,6 +3493,7 @@ mod tests {
             env: &env,
             inherit: &[],
             sandbox: Some(&policy),
+            grants: None,
             stdio: crate::process::SupervisedStdio::PipedNullStdin,
         })
         .err()
@@ -3510,6 +3515,7 @@ mod tests {
             env: &BTreeMap::new(),
             inherit: &[],
             sandbox: Some(&policy),
+            grants: None,
             stdio: crate::process::SupervisedStdio::PipedNullStdin,
         })
         .err()

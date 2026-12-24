@@ -2168,3 +2168,204 @@ mod windows_sandbox {
         );
     }
 }
+
+/// Paths that a repository or a gate asks for.
+mod path_grants {
+    use serde_json::json;
+
+    use super::*;
+
+    /// Add `text` to the workspace of `fx`, in its `xqua.toml` or, for consent, in
+    /// the config of its home.
+    fn append(file: &Path, text: &str) {
+        let old = fs::read_to_string(file).expect("read");
+        fs::write(file, format!("{old}\n{text}\n")).expect("write");
+    }
+
+    fn workspace_file(fx: &Fixture) -> PathBuf {
+        let root = fx.home.parent().expect("scratch").join("ws");
+        fs::canonicalize(root)
+            .map(xqua_os::simplify_windows_verbatim)
+            .expect("workspace")
+            .join("xqua.toml")
+    }
+
+    fn allow(fx: &Fixture, path: &Path) {
+        let file = workspace_file(fx);
+        let root = file.parent().expect("root");
+        append(
+            &fx.home.join("config.toml"),
+            &format!(
+                "[[path_grants]]\nworkspace = {}\nro_paths = [{}]",
+                json!(root),
+                json!(path)
+            ),
+        );
+    }
+
+    fn run_task(fx: &Fixture, name: &str) -> (std::process::Output, Value) {
+        let args = ["task", "run", name, "--json", "--in", &fx.session];
+        let out = output(&fx.home, &fx.worktree, &args);
+        let value = json_stdout(&out);
+        (out, value)
+    }
+
+    #[test]
+    fn gate_refuses_grant_flags() {
+        let fx = fixture("gate-grant");
+        let file = workspace_file(&fx);
+        let text = fs::read_to_string(&file).expect("xqua.toml");
+        for flags in [
+            &["--ro-path", "/a/b"][..],
+            &["--ro-path=/a/b"],
+            &["--rw-path", "/a/b"],
+            &["--rw-path=/a/b"],
+        ] {
+            let argv = [&["xqua", "exec"], flags, &["--", "x"]].concat();
+            let gate = text.replace("[\"true\"]", &json!(argv).to_string());
+            assert_ne!(gate, text);
+            fs::write(&file, gate).expect("write");
+            let run = [
+                "run",
+                "--json",
+                "--in",
+                &fx.session,
+                "--gate",
+                "check",
+                "--",
+            ];
+            let out = output(&fx.home, &fx.worktree, &[&run[..], &argv].concat());
+            assert!(!out.status.success(), "{flags:?}");
+            let code = json_stdout(&out)["error"]["code"].clone();
+            assert_eq!(code, "gate.override_forbidden", "{flags:?}");
+        }
+    }
+
+    /// The program of a cached action could store what a grant let it read.
+    #[test]
+    fn granted_task_refused_inside_action() {
+        let fx = fixture("grant-nested");
+        let sdk = xqua_test_support::grantable("grant-nested-sdk");
+        let inner = json!([BIN, "--version"]);
+        let outer = json!([BIN, "task", "run", "inner"]);
+        append(
+            &workspace_file(&fx),
+            &format!(
+                "[[tasks]]\nname = \"inner\"\nargv = {inner}\nro_paths = [{}]\n\n\
+                 [[tasks]]\nname = \"outer\"\nargv = {outer}\ncache = true\nsandbox = \"off\"\nenv = {{ XQUA_HOME = {} }}",
+                json!(sdk),
+                json!(fx.home)
+            ),
+        );
+        allow(&fx, &sdk);
+        let (out, value) = run_task(&fx, "inner");
+        assert!(out.status.success(), "{value}");
+        let (out, value) = run_task(&fx, "outer");
+        assert!(!out.status.success(), "{value}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("grant.nested_action"),
+            "{out:?}"
+        );
+        let _ = fs::remove_dir_all(&sdk);
+    }
+
+    #[test]
+    fn session_grant_rejects_worktree_registered_root_and_members() {
+        let fx = fixture("grant-session");
+        let file = workspace_file(&fx);
+        let text = fs::read_to_string(&file).expect("xqua.toml");
+        let scratch = fx.home.parent().expect("scratch");
+        let canonical = |path: &Path| {
+            xqua_os::simplify_windows_verbatim(fs::canonicalize(path).expect("canonical"))
+        };
+        let member = canonical(&scratch.join("repo-a"));
+        let unrelated = xqua_test_support::grantable("grant-unrelated");
+        git(&unrelated, &["init", "-q", "-b", "main"]);
+        fs::write(unrelated.join("data"), "data").expect("data");
+        allow(&fx, &unrelated);
+
+        let run = |path: &Path| {
+            let task = format!(
+                "\n[[tasks]]\nname = \"t\"\nargv = {}\nro_paths = [{}]\n",
+                json!([BIN, "--version"]),
+                json!(path)
+            );
+            fs::write(&file, format!("{text}{task}")).expect("write");
+            run_task(&fx, "t").1
+        };
+        // The worktree lies in the xqua home, which is refused first.
+        let code = |path: &Path| run(path)["error"]["code"].clone();
+        assert_eq!(code(&canonical(&fx.worktree)), "grant.xqua_home");
+        for path in [&canonical(&scratch.join("ws")), &member] {
+            assert_eq!(code(path), "grant.workspace_overlap", "{path:?}");
+        }
+        let granted = run(&unrelated);
+        assert_eq!(granted["ok"], true, "{granted}");
+        let _ = fs::remove_dir_all(&unrelated);
+    }
+
+    /// Mounts can give a protected directory another name. This needs user
+    /// namespaces and must fail without them, so that it cannot pass by accident.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn grant_bind_mounts_rejected() {
+        let dir = xqua_test_support::grantable("grant-mounts");
+        let (home, ws) = (dir.join("home"), dir.join("ws"));
+        for name in [
+            "home/cas", "ws", "alias", "data/x", "secret", "plain", "plain2",
+        ] {
+            fs::create_dir_all(dir.join(name)).expect("dir");
+        }
+        let mut consent = String::from("[daemon]\nenabled = false\n[[path_grants]]\n");
+        consent.push_str(&format!("workspace = {}\n", json!(ws)));
+        consent.push_str(&format!("ro_paths = [{}]\n", json!(dir.join("plain"))));
+        fs::write(home.join("config.toml"), consent).expect("config");
+        let user = std::os::unix::fs::MetadataExt::uid(&fs::metadata(&dir).expect("dir"));
+        let run = |mounts: &[(&str, &str)], grant: &str| {
+            fs::write(
+                ws.join("xqua.toml"),
+                format!(
+                    "[workspace]\nschema = 1\nname = \"m\"\nmembers = []\n\n[[tasks]]\nname = \"t\"\nargv = [\"true\"]\nro_paths = [{}]\n",
+                    json!(dir.join(grant))
+                ),
+            )
+            .expect("xqua.toml");
+            let mut script = String::from("set -e\n");
+            for (from, to) in mounts {
+                script.push_str(&format!("mount --bind \"$0/{from}\" \"$0/{to}\"\n"));
+            }
+            // Mounting needs root in the namespace, and xqua the user's own id.
+            script.push_str("exec unshare -U --map-user=\"$2\" \"$1\" task run t --json");
+            let out = Command::new("unshare")
+                .args(["-Urm", "sh", "-c", &script])
+                .args([&dir, Path::new(BIN)])
+                .arg(user.to_string())
+                .current_dir(&ws)
+                .env("XQUA_HOME", &home)
+                .env_remove("XQUA_IN_ACTION")
+                .output()
+                .expect("unshare");
+            assert!(!out.stdout.is_empty(), "no user namespaces: {out:?}");
+            json_stdout(&out)
+        };
+        let ok = run(&[("home/cas", "alias")], "plain");
+        assert_eq!(ok["ok"], true, "{ok}");
+        // The home under another name, and a directory above such a mount.
+        let home_alias = run(&[("home/cas", "alias")], "alias");
+        assert_eq!(
+            home_alias["error"]["code"], "grant.mount_alias",
+            "{home_alias}"
+        );
+        // A part of the home that is mounted from elsewhere, by its other name.
+        let moved = run(&[("plain2", "home/cas")], "plain2");
+        assert_eq!(moved["error"]["code"], "grant.xqua_home", "{moved}");
+        for grant in ["alias", "data"] {
+            let nested = run(&[("data", "alias"), ("secret", "data/x")], grant);
+            assert_eq!(
+                nested["error"]["code"], "grant.mount_alias",
+                "{grant}: {nested}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

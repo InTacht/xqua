@@ -19,7 +19,7 @@ use xqua_home::{
     MIN_QUARANTINE_THRESHOLD, QuarantineMode, RemoteMode, TestCacheMode, TestConfinementMode,
     TestEnvIsolation, TestSandboxMode, invalid_test_env_allowlist_reason,
 };
-use xqua_os::{Error, ReadPatchMode, Result, SandboxMode};
+use xqua_os::{Error, GrantAccess, GrantSpec, MAX_GRANTS, ReadPatchMode, Result, SandboxMode};
 
 use crate::{
     model::{
@@ -67,6 +67,8 @@ const TASK_KEYS: &[&str] = &[
     "sandbox",
     "read_patch",
     "params",
+    "ro_paths",
+    "rw_paths",
 ];
 /// Param table keys accepted in `[[tasks.params]]`.
 const TASK_PARAM_KEYS: &[&str] = &["name", "type", "values", "default", "required"];
@@ -2292,6 +2294,15 @@ fn parse_task(table: &dyn TableLike, seen_names: &mut BTreeSet<String>) -> Resul
                 .ok_or_else(|| invalid_schema("task cache must be a boolean"))?,
         ),
     };
+    let ro_paths = task_grants(table.get("ro_paths"), &name, GrantAccess::ReadOnly)?;
+    let rw_paths = task_grants(table.get("rw_paths"), &name, GrantAccess::ReadWrite)?;
+    if ro_paths.len() + rw_paths.len() > MAX_GRANTS {
+        return Err(Error::operational(
+            "grant.bad_syntax",
+            format!("task {name} can have at most {MAX_GRANTS} paths in ro_paths and rw_paths"),
+        ));
+    }
+    let has_grants = !ro_paths.is_empty() || !rw_paths.is_empty();
     let cache = match explicit_cache {
         Some(true) if !secrets.is_empty() => {
             return Err(Error::operational(
@@ -2305,8 +2316,14 @@ fn parse_task(table: &dyn TableLike, seen_names: &mut BTreeSet<String>) -> Resul
                 format!("task {name} cannot enable cache with side_effect = true"),
             ));
         }
+        Some(true) if has_grants => {
+            return Err(Error::operational(
+                "workspace.task_path_grant_cache_forbidden",
+                format!("task {name} cannot enable cache with ro_paths or rw_paths"),
+            ));
+        }
         Some(val) => val,
-        None => secrets.is_empty() && !side_effect,
+        None => secrets.is_empty() && !side_effect && !has_grants,
     };
     let stage_inputs = optional_bool(table.get("stage_inputs"), "task stage_inputs")?;
     if stage_inputs && (!cache || side_effect || !secrets.is_empty()) {
@@ -2320,6 +2337,14 @@ fn parse_task(table: &dyn TableLike, seen_names: &mut BTreeSet<String>) -> Resul
 
     let network = optional_bool(table.get("network"), "task network")?;
     let sandbox = optional_sandbox(table.get("sandbox"), "task sandbox")?;
+    if has_grants && sandbox == SandboxMode::Off {
+        return Err(Error::operational(
+            "workspace.task_path_grant_sandbox_off",
+            format!(
+                "task {name} has ro_paths or rw_paths, which mean nothing with sandbox = \"off\""
+            ),
+        ));
+    }
     let read_patch = optional_read_patch_item(table.get("read_patch"), "task read_patch")?;
 
     let param_names: BTreeSet<&str> = params.iter().map(|p| p.name.as_str()).collect();
@@ -2350,7 +2375,19 @@ fn parse_task(table: &dyn TableLike, seen_names: &mut BTreeSet<String>) -> Resul
         sandbox,
         read_patch,
         params,
+        ro_paths,
+        rw_paths,
     })
+}
+
+fn task_grants(item: Option<&Item>, task: &str, access: GrantAccess) -> Result<Vec<GrantSpec>> {
+    optional_strings(item, &format!("task {}_paths", access.as_str()))?
+        .iter()
+        .map(|path| {
+            GrantSpec::parse(access, path)
+                .map_err(|e| Error::operational(e.code, format!("task {task}: {}", e.message)))
+        })
+        .collect()
 }
 
 fn parse_task_params(item: Option<&Item>) -> Result<Vec<TaskParamSpec>> {
@@ -2505,7 +2542,8 @@ mod tests {
     use crate::{
         model::{
             BuildConfig, GoWorkspaceConfig, JsWorkspaceConfig, PythonWorkspaceConfig,
-            QueueApprovals, RemoteWorkspaceConfig, TaskParamSpec, TaskParamType, Workspace,
+            QueueApprovals, RemoteWorkspaceConfig, TaskParamSpec, TaskParamType, TaskSpec,
+            Workspace,
         },
         scope::ScopePolicy,
     };
@@ -2892,6 +2930,83 @@ mod tests {
         ))
         .expect_err("env/secrets overlap");
         assert_eq!(env_overlap.code, "workspace.invalid_schema");
+    }
+
+    #[test]
+    fn task_grant_forbids_cache_and_stage() {
+        let task = |extra: &str| {
+            parse(&with_tasks(&format!(
+                "[[tasks]]\nname = \"t\"\nargv = [\"true\"]\n{extra}\n"
+            )))
+            .map(|config| config.tasks.into_iter().next().expect("task"))
+        };
+        let granted = task("ro_paths = [\"~/.cache/x\"]\nrw_paths = [\"$DATA/y\"]").unwrap();
+        assert!(!granted.cache && !granted.is_cacheable());
+        assert_eq!(granted.ro_paths[0].declared(), "~/.cache/x");
+        assert_eq!(granted.rw_paths[0].declared(), "$DATA/y");
+        // A spec that the parser did not make is not cached either.
+        let built = TaskSpec {
+            cache: true,
+            ..granted
+        };
+        assert!(!built.is_cacheable());
+        assert!(task("").unwrap().is_cacheable());
+        assert!(!task("cache = false").unwrap().is_cacheable());
+
+        for key in ["ro_paths", "rw_paths"] {
+            for (extra, code) in [
+                ("cache = true", "workspace.task_path_grant_cache_forbidden"),
+                (
+                    "stage_inputs = true",
+                    "workspace.task_stage_inputs_requires_cache",
+                ),
+                ("sandbox = \"off\"", "workspace.task_path_grant_sandbox_off"),
+            ] {
+                let error = task(&format!("{key} = [\"/a/b\"]\n{extra}")).unwrap_err();
+                assert_eq!((error.code.as_str(), error.exit), (code, 2));
+            }
+            for path in ["../x", "x", "/a/{{p}}", "/a/*"] {
+                let error = task(&format!("{key} = [\"{path}\"]")).unwrap_err();
+                assert_eq!((error.code.as_str(), error.exit), ("grant.bad_syntax", 2));
+            }
+        }
+        let many = vec!["\"/a/b\""; xqua_os::MAX_GRANTS + 1].join(",");
+        let error = task(&format!("ro_paths = [{many}]")).unwrap_err();
+        assert_eq!(error.code, "grant.bad_syntax");
+    }
+
+    #[test]
+    fn taskspec_json_unchanged_without_grants() {
+        let text = |extra: &str| {
+            let config = parse(&with_tasks(&format!(
+                "[[tasks]]\nname = \"t\"\nargv = [\"true\"]\ncache = false\n{extra}\n"
+            )))
+            .unwrap();
+            String::from_utf8(xqua_cas::canonical_json(&config.tasks[0]).unwrap()).unwrap()
+        };
+        assert_eq!(
+            text(""),
+            r#"{"argv":["true"],"cache":false,"cwd":null,"depends_on":[],"description":null,"env":{},"inputs":[],"name":"t","network":false,"outputs":[],"params":[],"sandbox":"auto","secrets":[],"side_effect":false}"#
+        );
+        assert!(text("ro_paths = [\"/a/b\"]").contains(r#","ro_paths":["/a/b"],"#));
+    }
+
+    /// Grants on gates are a separate change. Until then the keys stay unknown.
+    #[test]
+    fn gate_grant_keys_are_unknown() {
+        for key in ["ro_paths", "rw_paths"] {
+            for gate in [
+                format!("[[gates.checks]]\nname = \"g\"\nargv = [\"true\"]\n{key} = [\"/a/b\"]\n"),
+                format!(
+                    "[gates]\nchecks = [{{ name = \"g\", argv = [\"true\"], {key} = [\"/a/b\"] }}]\n"
+                ),
+            ] {
+                assert_eq!(
+                    parse(&with_tasks(&gate)).unwrap_err().code,
+                    "workspace.unknown_key"
+                );
+            }
+        }
     }
 
     #[test]

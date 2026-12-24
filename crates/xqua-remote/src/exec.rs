@@ -1289,6 +1289,7 @@ pub fn execute_request(
             supervisor: sup,
             inherit: &[],
             sandbox: Some(&policy),
+            grants: None,
             stdio: SupervisedStdio::PipedNullStdin,
             trace: trace_req,
         })
@@ -1302,6 +1303,7 @@ pub fn execute_request(
             env: &child_env,
             inherit: &[],
             sandbox: Some(&policy),
+            grants: None,
             stdio: SupervisedStdio::PipedNullStdin,
         })
         .map_err(map_spawn_error)?;

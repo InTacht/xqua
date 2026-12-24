@@ -82,6 +82,27 @@ pub fn scratch(tag: &str) -> PathBuf {
     dir
 }
 
+/// A fresh canonical directory below `~/.cache`, which a path grant may name. The
+/// caller removes it.
+pub fn grantable(tag: &str) -> PathBuf {
+    let user = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .map(PathBuf::from)
+        .expect("a user home");
+    let dir = user.join(".cache").join("xt").join(format!(
+        "{tag}-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create a directory to grant");
+    let dir = fs::canonicalize(&dir).expect("canonical directory");
+    // Windows canonical paths start with `\\?\`, which a grant cannot name.
+    match dir.to_str().and_then(|text| text.strip_prefix(r"\\?\")) {
+        Some(plain) => PathBuf::from(plain),
+        None => dir,
+    }
+}
+
 /// A fresh isolated home directory under the test scratch root.
 pub fn home(tag: &str) -> PathBuf {
     let dir = scratch(tag).join("home");

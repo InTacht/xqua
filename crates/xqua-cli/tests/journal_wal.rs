@@ -575,6 +575,58 @@ fn test_spawn_sites_enumerated() {
     );
 }
 
+/// The text of a path grant is for output only. A sandbox gets a grant as
+/// `PathGrants`, never as a path that someone put into a `SandboxPolicy`.
+#[test]
+fn test_declared_grant_text_never_feeds_policy() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let allow = [
+        "xqua-os/src/grants.rs",
+        "xqua-cli/src/grants.rs",
+        "xqua-workspace/src/model.rs",
+        "xqua-workspace/src/config.rs",
+    ];
+    let tests = [
+        "xqua-os/src/grants_tests.rs",
+        "xqua-home/src/path_grants.rs",
+    ];
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(&crates).expect("crates").flatten() {
+        let mut stack = vec![entry.path().join("src")];
+        while let Some(path) = stack.pop() {
+            if path.is_dir() {
+                let entries = std::fs::read_dir(&path).expect("dir").flatten();
+                stack.extend(entries.map(|e| e.path()));
+            } else if path.extension().is_some_and(|x| x == "rs") {
+                let norm = path.to_string_lossy().replace('\\', "/");
+                let mut text = std::fs::read_to_string(&path).expect("src");
+                if tests.iter().any(|file| norm.ends_with(file)) {
+                    let end = if norm.ends_with("grants_tests.rs") {
+                        0
+                    } else {
+                        text.find("#[cfg(test)]").expect("a test module")
+                    };
+                    text.truncate(end);
+                }
+                let reads = [".declared()", ".report()", "GrantSpec::declared"]
+                    .iter()
+                    .any(|name| text.contains(name));
+                if !reads {
+                    continue;
+                }
+                let name = allow.iter().find(|ok| norm.ends_with(*ok));
+                let name = name.unwrap_or_else(|| panic!("{norm} reads the text of a grant"));
+                assert!(
+                    !text.contains("SandboxPolicy"),
+                    "{norm} names SandboxPolicy"
+                );
+                found.push(*name);
+            }
+        }
+    }
+    assert!(found.contains(&"xqua-cli/src/grants.rs"), "{found:?}");
+}
+
 #[cfg(feature = "test-hooks")]
 #[test]
 fn test_dev_run_crash_views() {

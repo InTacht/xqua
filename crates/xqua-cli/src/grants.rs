@@ -1,0 +1,568 @@
+//! Path grants for sandboxed commands: what they are checked against, and whether
+//! the user allowed what a repository asks for.
+//!
+//! A path in the `xqua.toml` of a repository is a request. It counts only when the
+//! user listed it for that workspace in the `config.toml` of the active xqua home.
+//! A path that the user typed on `xqua exec` needs no entry.
+
+use std::{
+    ffi::{OsStr, OsString},
+    path::{Path, PathBuf},
+};
+
+use serde_json::{Value, json};
+use xqua_git::Git;
+use xqua_home::{Home, home_locations};
+use xqua_os::{
+    ConsentedPaths, EXIT_OPERATIONAL, EXIT_USAGE, Error, GrantAccess, GrantContext, GrantSpec,
+    Host, PathGrants, Result, UserHomes, path_lies_inside, user_homes,
+};
+use xqua_workspace::{CheckoutStore, Registry, TaskSpec, Workspaces};
+
+use crate::{
+    build::canon_simplified,
+    run::{Context, inside_git},
+};
+
+/// The directories that a command may already write to, which no grant may touch.
+pub(crate) struct Roots {
+    workspace: Vec<PathBuf>,
+    git: Vec<PathBuf>,
+}
+
+impl Roots {
+    /// The roots around `dirs`. In a session these are also every worktree of it, the
+    /// registered workspace, and every checkout of its repositories.
+    pub(crate) fn find(
+        home: &Home,
+        host: &Host<'_>,
+        context: &Context,
+        dirs: &[PathBuf],
+    ) -> Result<Self> {
+        let mut workspace = dirs.to_vec();
+        if let Some(session) = &context.session {
+            let mut repos = Vec::new();
+            for repo in &session.repos {
+                workspace.push(PathBuf::from(&repo.worktree));
+                repos.push(repo.repo_id.clone());
+            }
+            if !session.workspace.is_empty() {
+                let registered = Workspaces::new(home, host).load(&session.workspace)?;
+                workspace.push(registered.root);
+                repos.extend(registered.members.into_iter().map(|member| member.repo));
+            }
+            for checkout in CheckoutStore::new(home, host).list()? {
+                if repos.contains(&checkout.repo_id) {
+                    workspace.push(checkout.path);
+                }
+            }
+        } else {
+            for dir in dirs {
+                workspace.extend(config_dirs(host, dir)?.into_iter().next());
+            }
+        }
+        let git_client = Git::new(home, host);
+        let mut git = Vec::new();
+        for dir in workspace.clone() {
+            let exists = host.fs.metadata(&dir).is_ok();
+            if !exists || !inside_git(host, &dir) {
+                continue;
+            }
+            workspace.extend(git_client.toplevel(&dir)?);
+            git.push(git_client.git_common_dir(&dir)?);
+        }
+        for list in [&mut workspace, &mut git] {
+            list.sort();
+            list.dedup();
+        }
+        Ok(Self { workspace, git })
+    }
+
+    /// Add the target directory of a build.
+    pub(crate) fn with_target_dir(mut self, dir: &Path) -> Self {
+        self.workspace.push(dir.to_path_buf());
+        self
+    }
+}
+
+/// The directories at or above `dir` that hold an `xqua.toml`, nearest first.
+fn config_dirs(host: &Host<'_>, dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    for dir in dir.ancestors() {
+        let file = dir.join("xqua.toml");
+        match host.fs.file_stat(&file) {
+            Ok(None) => {}
+            Ok(Some(_)) => found.push(dir.to_path_buf()),
+            Err(error) => {
+                return Err(Error::operational(
+                    "grant.unverifiable",
+                    format!(
+                        "cannot check path grants against {}: {error}",
+                        file.display()
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(found)
+}
+
+fn read_env(name: &str) -> Option<OsString> {
+    std::env::var_os(name)
+}
+
+/// The rest of what grants are checked against.
+struct Surroundings<'a> {
+    users: UserHomes,
+    xqua_homes: Vec<PathBuf>,
+    path_dirs: Vec<PathBuf>,
+    roots: &'a Roots,
+}
+
+impl<'a> Surroundings<'a> {
+    fn find(home: &Home, host: &Host<'_>, roots: &'a Roots) -> Result<Self> {
+        let users = user_homes(host.fs, &read_env)?;
+        let mut homes = vec![home.root().to_path_buf()];
+        homes.extend(home.default_root().map(Path::to_path_buf));
+        homes.extend(users.all.iter().map(|dir| dir.join(".xqua")));
+        homes.sort();
+        homes.dedup();
+        let mut xqua_homes = Vec::new();
+        for dir in &homes {
+            xqua_homes.extend(home_locations(host.fs, dir)?);
+        }
+        let path_dirs = read_env("PATH")
+            .map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|dir| dir.is_absolute())
+            .collect();
+        Ok(Self {
+            users,
+            xqua_homes,
+            path_dirs,
+            roots,
+        })
+    }
+
+    fn context(&self) -> GrantContext<'_> {
+        GrantContext {
+            tilde_home: self.users.tilde.as_deref(),
+            user_homes: &self.users.all,
+            xqua_homes: &self.xqua_homes,
+            workspace_roots: &self.roots.workspace,
+            git_common_dirs: &self.roots.git,
+            path_dirs: &self.path_dirs,
+            env: &read_env,
+        }
+    }
+}
+
+/// The grants typed on the command line. Typing them is the user's consent.
+pub(crate) fn specs_from_flags(ro: &[OsString], rw: &[OsString]) -> Result<Vec<GrantSpec>> {
+    let mut specs = Vec::with_capacity(ro.len() + rw.len());
+    for (access, paths) in [(GrantAccess::ReadOnly, ro), (GrantAccess::ReadWrite, rw)] {
+        for path in paths {
+            let text = path.to_str().ok_or_else(|| {
+                Error::usage(
+                    "grant.non_utf8",
+                    format!("--{}-path {path:?} is not UTF-8", access.as_str()),
+                )
+            })?;
+            specs.push(GrantSpec::parse(access, text).map_err(as_usage)?);
+        }
+    }
+    Ok(specs)
+}
+
+/// A mistake in a flag is a usage error.
+fn as_usage(mut error: Error) -> Error {
+    if error.exit == EXIT_OPERATIONAL && error.code.starts_with("grant.") {
+        error.exit = EXIT_USAGE;
+    }
+    error
+}
+
+/// Check grants that the user typed.
+pub(crate) fn resolve_typed(
+    home: &Home,
+    host: &Host<'_>,
+    roots: &Roots,
+    specs: &[GrantSpec],
+) -> Result<Option<PathGrants>> {
+    let around = Surroundings::find(home, host, roots)?;
+    PathGrants::resolve(host.fs, specs, &around.context()).map_err(as_usage)
+}
+
+/// Check grants that the `xqua.toml` in `asked_by` requests, and that the user
+/// allowed each of them for exactly that directory.
+pub(crate) fn resolve_requested(
+    home: &Home,
+    host: &Host<'_>,
+    roots: &Roots,
+    asked_by: &Path,
+    specs: &[GrantSpec],
+) -> Result<Option<PathGrants>> {
+    let around = Surroundings::find(home, host, roots)?;
+    let context = around.context();
+    let Some(grants) = PathGrants::resolve(host.fs, specs, &context)? else {
+        return Ok(None);
+    };
+    check_consent_file(home, host, roots)?;
+    let asked_by = host
+        .fs
+        .canonicalize(asked_by)
+        .map(xqua_os::simplify_windows_verbatim)
+        .map_err(|error| Error::from_io("grant.unverifiable", error))?;
+    let listed = home.path_grant_consent(host, &asked_by)?;
+    let consent = ConsentedPaths::resolve(host.fs, &listed, &context).map_err(|error| {
+        Error::operational(
+            "grant.consent_invalid",
+            format!(
+                "[[path_grants]] for {} in {}: {} ({})",
+                asked_by.display(),
+                home.path("config.toml").display(),
+                error.message,
+                error.code
+            ),
+        )
+    })?;
+    let missing = grants.outside(&consent);
+    if missing.is_empty() {
+        return Ok(Some(grants));
+    }
+    let mut asks = Vec::new();
+    let mut entry = format!(
+        "[[path_grants]]\nworkspace = {}",
+        json!(asked_by.to_string_lossy())
+    );
+    for access in [GrantAccess::ReadOnly, GrantAccess::ReadWrite] {
+        let name = access.as_str();
+        let (declared, paths): (Vec<_>, Vec<_>) = missing
+            .iter()
+            .filter(|(wanted, ..)| *wanted == access)
+            .map(|(_, declared, path)| (format!("{declared:?}"), json!(path).to_string()))
+            .unzip();
+        if !paths.is_empty() {
+            asks.push(format!("{name} access to {}", declared.join(", ")));
+            entry.push_str(&format!("\n{name}_paths = [{}]", paths.join(", ")));
+        }
+    }
+    Err(Error::operational(
+        "grant.not_allowed",
+        format!(
+            "the xqua.toml in {} asks for {}, which you have not allowed. To allow it, add this to {}:\n\n{entry}",
+            asked_by.display(),
+            asks.join(" and "),
+            home.path("config.toml").display(),
+        ),
+    ))
+}
+
+/// Refuse to read consent from a file that a repository could have written.
+fn check_consent_file(home: &Home, host: &Host<'_>, roots: &Roots) -> Result<()> {
+    let refuse = |why: String| {
+        Err(Error::operational(
+            "grant.consent_untrusted",
+            format!(
+                "{} cannot allow path grants: {why}",
+                home.path("config.toml").display()
+            ),
+        ))
+    };
+    let mut workspaces = roots.workspace.clone();
+    for registered in Registry::new(home, host).list()? {
+        workspaces.push(registered.root);
+    }
+    if path_lies_inside(host.fs, home.root(), &workspaces)? {
+        return refuse("the xqua home lies inside a workspace".to_string());
+    }
+    for dir in [
+        home.root().to_path_buf(),
+        canon_simplified(host, home.root()),
+    ] {
+        if let Some(dir) = config_dirs(host, &dir)?.first() {
+            return refuse(format!(
+                "the xqua home lies below {}, which holds an xqua.toml",
+                dir.display()
+            ));
+        }
+    }
+    let file = home.path("config.toml");
+    let unreadable = |error| Error::from_io("grant.unverifiable", error);
+    if host.fs.file_stat(&file).map_err(unreadable)?.is_none() {
+        return Ok(());
+    }
+    if !host.fs.is_regular_file(&file).map_err(unreadable)?
+        || xqua_os::file_nlink(&file).map_err(unreadable)? != Some(1)
+    {
+        return refuse("it must be a regular file with a single link".to_string());
+    }
+    Ok(())
+}
+
+/// What a task requests for the command it starts.
+pub(crate) struct TaskGrants {
+    /// `ro_paths` and `rw_paths` of the task.
+    pub(crate) own: Vec<GrantSpec>,
+    /// The flags in its argv, when that is an `xqua exec` command. The text comes
+    /// from the repository, so the inner command must not take it for the user's.
+    pub(crate) typed: Vec<GrantSpec>,
+}
+
+impl TaskGrants {
+    /// Read the requests of `task`, whose argv and environment are rendered.
+    pub(crate) fn of(
+        task: &TaskSpec,
+        argv: &[String],
+        env: &std::collections::BTreeMap<String, String>,
+    ) -> Result<Self> {
+        let own = task
+            .ro_paths
+            .iter()
+            .chain(&task.rw_paths)
+            .cloned()
+            .collect();
+        let typed = specs_in_argv(argv)?;
+        for spec in &typed {
+            let variable = spec.variable();
+            // The inner command would expand the path from this environment, and the
+            // check here from the user's.
+            let names: &[&str] = if spec.declared().starts_with("~/") {
+                &["HOME", "USERPROFILE"]
+            } else {
+                variable.as_slice()
+            };
+            if let Some(name) = names
+                .iter()
+                .find(|name| xqua_os::env_get(env, name).is_some())
+            {
+                return Err(Error::operational(
+                    "grant.task_env",
+                    format!(
+                        "task {} sets {name} in its env, so its argv must not use {:?} as a path grant",
+                        task.name,
+                        spec.declared()
+                    ),
+                ));
+            }
+        }
+        if !typed.is_empty() && task.is_cacheable() {
+            return Err(Error::operational(
+                "grant.nested_action",
+                format!(
+                    "task {} runs xqua exec with path grants and must set cache = false",
+                    task.name
+                ),
+            ));
+        }
+        Ok(Self { own, typed })
+    }
+
+    /// Whether nothing is requested.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.own.is_empty() && self.typed.is_empty()
+    }
+}
+
+/// The grant flags of an `xqua exec` command. Other commands that start xqua are not
+/// recognized; an enforced sandbox around them still limits them.
+fn specs_in_argv(argv: &[String]) -> Result<Vec<GrantSpec>> {
+    let program = argv.first().map(|program| Path::new(program).file_stem());
+    if !program
+        .flatten()
+        .is_some_and(|stem| stem.eq_ignore_ascii_case(OsStr::new("xqua")))
+    {
+        return Ok(Vec::new());
+    }
+    match crate::exec_args(argv) {
+        Ok(Some(args)) => specs_from_flags(&args.ro_path, &args.rw_path).map_err(|mut error| {
+            error.exit = EXIT_OPERATIONAL;
+            error
+        }),
+        Ok(None) => Ok(Vec::new()),
+        // Another version might accept what this one does not understand.
+        Err(error) if names_a_grant_flag(argv) => Err(Error::operational(
+            "grant.bad_syntax",
+            format!("cannot read the path grants of {argv:?}: {error}"),
+        )),
+        Err(_) => Ok(Vec::new()),
+    }
+}
+
+fn names_a_grant_flag(argv: &[String]) -> bool {
+    argv.iter()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| arg.starts_with("--ro-path") || arg.starts_with("--rw-path"))
+}
+
+/// The `path_grants` entries of a finished command, whose sandbox was `label`.
+pub(crate) fn to_json(grants: &PathGrants, label: &str) -> Value {
+    finished(grants.report(), label)
+}
+
+fn finished(report: Vec<(GrantAccess, String, String)>, label: &str) -> Value {
+    entries(
+        report,
+        "enforced",
+        xqua_os::is_enforced_sandbox_label(label),
+    )
+}
+
+/// The `path_grants` entries of a command that a dry run did not start.
+pub(crate) fn predicted_json(grants: &PathGrants, enforced: bool) -> Value {
+    entries(grants.report(), "enforced_predicted", enforced)
+}
+
+fn entries(report: Vec<(GrantAccess, String, String)>, key: &str, enforced: bool) -> Value {
+    report
+        .into_iter()
+        .map(|(access, declared, path)| {
+            json!({
+                "access": access.as_str(),
+                "declared": declared,
+                "path": path,
+                key: enforced,
+            })
+        })
+        .collect()
+}
+
+/// The requests of one task as entries of the `task.requested` event.
+pub(crate) fn event_entries(task: &str, grants: &TaskGrants) -> Vec<Value> {
+    grants
+        .own
+        .iter()
+        .chain(&grants.typed)
+        .map(|spec| {
+            json!({
+                "task": task,
+                "access": spec.access().as_str(),
+                "declared": spec.declared(),
+            })
+        })
+        .collect()
+}
+
+/// The paths of one key as written.
+pub(crate) fn declared_json(specs: &[GrantSpec]) -> Value {
+    specs.iter().map(|spec| json!(spec.declared())).collect()
+}
+
+/// The tag of a task in `xqua task ls`, empty without grants.
+pub(crate) fn ls_tag(task: &TaskSpec) -> String {
+    [("ro", &task.ro_paths), ("rw", &task.rw_paths)]
+        .into_iter()
+        .filter(|(_, specs)| !specs.is_empty())
+        .map(|(access, specs)| {
+            let paths: Vec<&str> = specs.iter().map(GrantSpec::declared).collect();
+            format!("\t{access}=[{}]", paths.join(","))
+        })
+        .collect()
+}
+
+/// Say on stderr what `command` may use, before it starts.
+pub(crate) fn announce(command: &str, grants: &PathGrants) {
+    let paths: Vec<String> = grants
+        .report()
+        .into_iter()
+        .map(|(access, _, path)| format!("{} {path}", access.as_str()))
+        .collect();
+    eprintln!("note: {command}: path grants: {}", paths.join(", "));
+}
+
+/// Warn when the sandbox that ran limited no paths.
+pub(crate) fn warn_unenforced(command: &str, label: &str) {
+    if !xqua_os::is_enforced_sandbox_label(label) {
+        eprintln!(
+            "warning: {command}: the sandbox ({label}) does not limit paths on this system, so the path grants changed nothing"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn argv(words: &[&str]) -> Vec<String> {
+        words.iter().map(ToString::to_string).collect()
+    }
+
+    fn found(words: &[&str]) -> std::result::Result<Vec<String>, String> {
+        specs_in_argv(&argv(words))
+            .map(|specs| {
+                specs
+                    .iter()
+                    .map(|spec| format!("{} {}", spec.access().as_str(), spec.declared()))
+                    .collect()
+            })
+            .map_err(|error| error.code)
+    }
+
+    #[test]
+    fn task_argv_grants_are_found() {
+        let both = ["ro ~/a", "rw /b/c"];
+        for words in [
+            &["xqua", "exec", "--ro-path", "~/a", "--rw-path=/b/c"][..],
+            &[
+                "/opt/bin/xqua",
+                "exec",
+                "--rw-path=/b/c",
+                "--ro-path=~/a",
+                "--",
+                "x",
+            ],
+            &[
+                "xqua.exe",
+                "--lock-timeout",
+                "5",
+                "exec",
+                "--ro-path=~/a",
+                "--rw-path=/b/c",
+            ],
+        ] {
+            assert_eq!(found(words).unwrap(), both, "{words:?}");
+        }
+        for words in [
+            &["xqua", "exec", "-p", "tool", "--", "--ro-path", "/a/b"][..],
+            &["xqua", "build", "--release"],
+            &["xqua", "exec", "--unknown"],
+            &["tool", "exec", "--ro-path", "/a/b"],
+        ] {
+            assert!(found(words).unwrap().is_empty(), "{words:?}");
+        }
+        for words in [
+            &["xqua", "exec", "--unknown", "--ro-path", "/a/b"][..],
+            &["xqua", "exec", "--ro-path", "/a/../b"],
+        ] {
+            assert_eq!(found(words).unwrap_err(), "grant.bad_syntax", "{words:?}");
+        }
+    }
+
+    #[test]
+    fn grants_json_reports_injected_status() {
+        let report = || vec![(GrantAccess::ReadWrite, "~/a".into(), "/h/a".into())];
+        let entry = |key: &str, value: bool| json!([{"access": "rw", "declared": "~/a", "path": "/h/a", key: value}]);
+        for (label, enforced) in [
+            ("unsupported", false),
+            ("windows-restricted-v2", false),
+            ("off", false),
+            ("landlock-v7", true),
+            ("seatbelt-v1", true),
+        ] {
+            assert_eq!(finished(report(), label), entry("enforced", enforced));
+        }
+        for predicted in [false, true] {
+            assert_eq!(
+                entries(report(), "enforced_predicted", predicted),
+                entry("enforced_predicted", predicted)
+            );
+        }
+    }
+
+    #[test]
+    fn typed_mistakes_are_usage_errors() {
+        let error = specs_from_flags(&["a/../b".into()], &[]).unwrap_err();
+        assert_eq!((error.code.as_str(), error.exit), ("grant.bad_syntax", 1));
+    }
+}

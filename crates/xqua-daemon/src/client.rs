@@ -709,6 +709,25 @@ pub fn cancel_action(home: &Home, key: &str) -> Result<()> {
     Ok(())
 }
 
+fn submit_frame(spec: &ActionSpec, opts: &SubmitOptions<'_>) -> Value {
+    let wire = WireActionSpec::from(spec);
+    let mut frame = json!({
+        "type": "submit_action",
+        "spec": wire,
+        "workdir": opts.workdir.to_string_lossy(),
+        "session": opts.session,
+        "checkout": opts.checkout,
+        "no_cache": opts.no_cache,
+    });
+    if let Some(policy) = opts.sandbox {
+        frame["sandbox"] = crate::proto::sandbox_value(policy);
+    }
+    if let Some(mode) = opts.read_patch {
+        frame["read_patch"] = Value::String(mode.as_str().to_string());
+    }
+    frame
+}
+
 /// Submit one action and stream its output through `sink` until the result,
 /// preserving replay vs execution outcome and supporting [`CancelToken`].
 pub fn submit_outcome(
@@ -736,22 +755,7 @@ pub fn submit_outcome(
     stream
         .set_read_timeout(Some(read_timeout))
         .map_err(|e| Error::from_io("daemon.timeout", e))?;
-    let wire = WireActionSpec::from(spec);
-    let mut frame = json!({
-        "type": "submit_action",
-        "spec": wire,
-        "workdir": opts.workdir.to_string_lossy(),
-        "session": opts.session,
-        "checkout": opts.checkout,
-        "no_cache": opts.no_cache,
-    });
-    if let Some(policy) = opts.sandbox {
-        frame["sandbox"] = crate::proto::sandbox_value(policy);
-    }
-    if let Some(mode) = opts.read_patch {
-        frame["read_patch"] = Value::String(mode.as_str().to_string());
-    }
-    write_frame(&mut stream, &frame).map_err(connection)?;
+    write_frame(&mut stream, &submit_frame(spec, opts)).map_err(connection)?;
 
     let mut action_key: Option<String> = None;
     let mut cancel_sent_at: Option<Instant> = None;
@@ -1396,6 +1400,76 @@ mod tests {
         assert!(
             !lock_path(&home).exists(),
             "is_running must not create lock"
+        );
+    }
+
+    /// Actions with path grants never reach the daemon, so its request has no place
+    /// for them.
+    #[test]
+    fn test_submit_frame_has_no_path_grants() {
+        let spec = ActionSpec {
+            tool: xqua_build::ToolId {
+                invoked: "true".into(),
+                tool_path: "/bin/true".into(),
+                file_hash: String::new(),
+                version_hash: String::new(),
+            },
+            argv: vec!["true".into()],
+            cwd: xqua_build::RelPath::parse(".").unwrap(),
+            inputs: Default::default(),
+            env: Default::default(),
+            host: String::new(),
+            target: String::new(),
+            outputs: Vec::new(),
+        };
+        let policy = xqua_os::SandboxPolicy::default();
+        let opts = SubmitOptions {
+            workdir: Path::new("/w"),
+            session: "s",
+            checkout: "c",
+            no_cache: false,
+            sandbox: Some(&policy),
+            read_patch: Some(xqua_os::ReadPatchMode::Auto),
+            cancel: None,
+        };
+        let frame = submit_frame(&spec, &opts);
+        let keys = |value: &Value| {
+            value
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            keys(&frame),
+            [
+                "checkout",
+                "no_cache",
+                "read_patch",
+                "sandbox",
+                "session",
+                "spec",
+                "type",
+                "workdir"
+            ]
+        );
+        assert_eq!(
+            keys(&frame["sandbox"]),
+            [
+                "mode",
+                "network",
+                "optional_ro_paths",
+                "ro_paths",
+                "rw_files",
+                "rw_paths"
+            ]
+        );
+        assert_eq!(
+            keys(&frame["spec"]),
+            [
+                "argv", "cwd", "env", "host", "inputs", "outputs", "target", "tool"
+            ]
         );
     }
 
