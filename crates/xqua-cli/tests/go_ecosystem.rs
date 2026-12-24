@@ -766,6 +766,36 @@ fn test_affected_runs_tests_after_source_edit() {
     assert!(!edited.status.success(), "{body}");
 }
 
+/// Tests never see what an earlier run left in `TMPDIR`.
+#[cfg(unix)]
+#[test]
+fn test_runs_start_with_an_empty_temp_dir() {
+    let dir = unique("go-temp");
+    let home = init_home(&dir);
+    let ws = dir.join("ws");
+    module(&ws, "");
+    let shim = go_shim_bytes().replace(
+        "exit 0\nfi\nexit 0\n",
+        "exit 0\nfi\nif [ \"$1\" = \"test\" ]; then\nif [ -e \"$TMPDIR/left\" ]; then exit 1; fi\n: > \"$TMPDIR/left\" || exit 1\nfi\nexit 0\n",
+    );
+    assert!(shim.contains("left"));
+    let go_bin = install_bytes(&dir.join("tools"), shim_name(), &shim);
+    adopt(&home, &ws, &go_bin, "go");
+    git(&ws, &["init"]);
+    git(&ws, &["add", "-A"]);
+    git(&ws, &["commit", "-m", "init"]);
+    for body in [
+        "package main\n\nfunc main() {}\n",
+        "package main\n\nfunc a() {}\n\nfunc main() {}\n",
+    ] {
+        write(&ws.join("main.go"), body);
+        let run = xqua(&home, &ws, &["test", "--eco", "go", "--json"]);
+        let out = json_out(&run);
+        assert!(run.status.success(), "{out}");
+        assert_eq!(out["data"]["replayed"], false, "{out}");
+    }
+}
+
 #[test]
 fn fmt_check_passes_list_and_does_not_mutate() {
     let dir = unique("go-fmt-check");

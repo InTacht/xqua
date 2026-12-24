@@ -199,7 +199,10 @@ pub struct PyPrepared {
     env_key: String,
     buildkey: String,
     env_dir: PathBuf,
+    /// Tool caches, kept between runs.
     scratch_dir: PathBuf,
+    /// `TMPDIR`, emptied before each run.
+    tmp_dir: PathBuf,
     tool_path: PathBuf,
     argv: Vec<String>,
     env: BTreeMap<String, String>,
@@ -285,6 +288,10 @@ impl PyPrepared {
                 String::new(),
             ));
         }
+        // Reads in there are not recorded. The build lock keeps other runs out
+        // of it.
+        xqua_build::empty_dir(host.fs, &self.tmp_dir)
+            .map_err(|err| Error::from_io("py.materialize", err))?;
         let budget = Budget::from_config(&self.home.config(host)?);
         let mut scheduler = Scheduler::new(&self.home, host, budget);
         if let Some(supervisor) = &self.supervisor {
@@ -332,10 +339,10 @@ impl PyPrepared {
                     root: &self.worktree,
                     scratch_dir: &self.scratch_dir,
                     home_root: &self.home_root,
-                    exclude_under_root: &[],
+                    exclude_under_root: std::slice::from_ref(&self.tmp_dir),
                     record_output_reads: false,
                     allowed_external_ro: &self.read_patch.allowed_external_ro,
-                    allowed_rw_dirs: &[&self.scratch_dir],
+                    allowed_rw_dirs: &[&self.scratch_dir, &self.tmp_dir],
                     exempt_home_root: !self.read_patch.sense_impurities,
                     sense_impurities: self.read_patch.sense_impurities,
                     pre_output_parent_stats: &BTreeMap::new(),
@@ -577,6 +584,7 @@ pub fn prepare_py(
     let build_guard = acquire(host, home, &py_build_lock_path(home, &buildkey))?;
     let build_dir = home.path("build/py/dirs").join(&buildkey);
     let scratch_dir = build_dir.join("tmp");
+    let tmp_dir = build_dir.join("t");
     host.fs
         .create_dir_all(&scratch_dir)
         .map_err(|err| Error::from_io("py.materialize", err))?;
@@ -586,8 +594,15 @@ pub fn prepare_py(
     } else {
         build_argv(options, tool_kind, &tool_path, &scratch_dir, &worktree)
     };
-    let env_vars = hermetic_env(&scratch_dir, &site, &workspace, &worktree, &tool_path);
-    let policy = build_sandbox_policy(
+    let env_vars = hermetic_env(
+        &scratch_dir,
+        &tmp_dir,
+        &site,
+        &workspace,
+        &worktree,
+        &tool_path,
+    );
+    let mut policy = build_sandbox_policy(
         options,
         &worktree,
         &tool_path,
@@ -596,8 +611,11 @@ pub fn prepare_py(
         &selected,
         &scratch_dir,
     )?;
+    policy.rw_paths.push(tmp_dir.clone());
+    let mut allowed_external_ro = allowed_ro(&tool_path, &env_dir, home, &selected);
+    allowed_external_ro.push(tmp_dir.clone());
     let read_patch = PyReadPatch {
-        allowed_external_ro: allowed_ro(&tool_path, &env_dir, home, &selected),
+        allowed_external_ro,
         sense_impurities: options.mode.sense_impurities(),
     };
     let action = ActionSpec {
@@ -657,6 +675,7 @@ pub fn prepare_py(
         buildkey,
         env_dir,
         scratch_dir,
+        tmp_dir,
         tool_path,
         argv,
         env: env_vars,
@@ -1480,6 +1499,7 @@ fn editable_roots(workspace: &PyWorkspace, worktree: &Path) -> Vec<PathBuf> {
 
 fn hermetic_env(
     scratch: &Path,
+    tmp: &Path,
     site: &Path,
     workspace: &PyWorkspace,
     worktree: &Path,
@@ -1499,12 +1519,13 @@ fn hermetic_env(
     env.insert("UV_NO_SYNC".to_string(), "1".to_string());
     env.insert("UV_OFFLINE".to_string(), "1".to_string());
     env.insert("PYTHONPATH".to_string(), pythonpath);
-    env.insert("PYTHONPYCACHEPREFIX".to_string(), scratch_s.clone());
     env.insert("RUFF_CACHE_DIR".to_string(), format!("{scratch_s}/ruff"));
     env.insert("MYPY_CACHE_DIR".to_string(), format!("{scratch_s}/mypy"));
-    env.insert("TMPDIR".to_string(), scratch_s.clone());
-    env.insert("TEMP".to_string(), scratch_s.clone());
-    env.insert("TMP".to_string(), scratch_s);
+    env.insert("PYTHONPYCACHEPREFIX".to_string(), scratch_s);
+    let tmp_s = norm_path(tmp);
+    env.insert("TMPDIR".to_string(), tmp_s.clone());
+    env.insert("TEMP".to_string(), tmp_s.clone());
+    env.insert("TMP".to_string(), tmp_s);
     // EnvSpec::Exact does not inherit the parent PATH. Windows needs
     // SystemRoot plus System32 so cmd.exe shims resolve, and the tool
     // directory so a bare tool name next to the pinned binary resolves.

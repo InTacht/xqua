@@ -728,10 +728,22 @@ impl<'a> Scheduler<'a> {
                 (Some(dir), tmp)
             }
         };
-        self.host
-            .fs
-            .create_dir_all(&scratch)
-            .map_err(|e| Error::from_io("run.scratch", e))?;
+        // Reads in there are not recorded, so what another run left must be
+        // gone. The action lock passes to the process group, so no process of
+        // such a run is alive.
+        // ceiling: a caller's directory keeps its files, because compiles of
+        // one shared `<pre>` can use it at the same time, revisit: when each of
+        // them gets its own.
+        let emptied = owned_scratch
+            .as_deref()
+            .map_or(Ok(()), |dir| empty_dir(self.host.fs, dir));
+        if let Err(error) = emptied.and_then(|()| self.host.fs.create_dir_all(&scratch)) {
+            let _ = self.host.fs.remove_file(&marker);
+            return Err(Error::from_io(
+                "run.scratch",
+                std::io::Error::new(error.kind(), format!("{}: {error}", scratch.display())),
+            ));
+        }
         let canonical_scratch = std::fs::canonicalize(&scratch).unwrap_or_else(|_| scratch.clone());
         let t0 = capture_clock(&scratch, clock);
         let pre_output_parent_stats = collect_output_parent_stats(rp_root, &workdir, &spec.outputs);
@@ -789,7 +801,7 @@ impl<'a> Scheduler<'a> {
             sink,
         );
         if let Some(dir) = owned_scratch {
-            let _ = std::fs::remove_dir_all(dir);
+            let _ = self.host.fs.remove_dir_all(&dir);
         }
         let run = run?;
         // The group is reaped and both pipes reached EOF,
@@ -1666,6 +1678,17 @@ fn attach_notify(fs: &dyn Fs) {
 fn read_marker(fs: &dyn Fs, path: &Path) -> Option<u64> {
     let bytes = fs.read(path).ok()?;
     std::str::from_utf8(&bytes).ok()?.trim().parse().ok()
+}
+
+/// Make `path` an empty directory. Whatever is there is removed, read-only or
+/// not, without following a link.
+pub fn empty_dir(fs: &dyn Fs, path: &Path) -> std::io::Result<()> {
+    match fs.file_stat(path)? {
+        None => {}
+        Some(stat) if stat.is_dir || stat.is_symlink => fs.remove_dir_all(path)?,
+        Some(_) => fs.remove_file(path)?,
+    }
+    fs.create_dir_all(path)
 }
 
 fn capture_clock(scratch: &Path, clock: &dyn Clock) -> CaptureClock {
@@ -2897,6 +2920,51 @@ mod tests {
             read_patch_root: None,
             staged_snapshots: None,
         }
+    }
+
+    /// A killed run leaves files in the temporary directory. The next one never
+    /// sees them, also when they are read-only, and a link in there is removed
+    /// without what it leads to.
+    #[cfg(unix)]
+    #[test]
+    fn test_scratch_is_empty_at_start() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, home, spec) = test_home_and_spec("sched-scratch", "ls \"$TMPDIR\"");
+        let host = Host::real();
+        let sched = Scheduler::new(&home, &host, test_budget());
+        let key = sched.key(&spec).expect("key").key;
+        let kept = dir.join("kept");
+        std::fs::create_dir_all(&kept).expect("kept");
+        std::fs::write(kept.join("f"), "").expect("file");
+        let set_mode = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("mode");
+        };
+        set_mode(&kept.join("f"), 0o444);
+        let owned = home.path("build/scratch").join(&key);
+        let run = || {
+            let outcome = sched
+                .execute(run_req(spec.clone(), &dir, true))
+                .expect("run");
+            let out = BlobKey::parse(outcome.record().stdout_blob.clone()).expect("key");
+            let out = Cas::new(&home, &host).get_blob(&out).expect("stdout");
+            assert_eq!(String::from_utf8_lossy(&out), "");
+            assert!(!owned.exists());
+            let meta = std::fs::metadata(kept.join("f")).expect("the link was followed");
+            assert_eq!(meta.permissions().mode() & 0o777, 0o444);
+        };
+        for mode in [0o755, 0o555, 0o300, 0o000] {
+            let old = owned.join("tmp/old");
+            std::fs::create_dir_all(&old).expect("old");
+            std::fs::write(old.join("f"), "").expect("file");
+            std::fs::hard_link(kept.join("f"), old.join("hard")).expect("hard link");
+            std::os::unix::fs::symlink(&kept, old.join("link")).expect("link");
+            set_mode(&old, mode);
+            run();
+        }
+        // Something that is no directory is replaced as well.
+        std::fs::create_dir_all(&owned).expect("dir");
+        std::os::unix::fs::symlink(&kept, owned.join("tmp")).expect("link");
+        run();
     }
 
     #[test]

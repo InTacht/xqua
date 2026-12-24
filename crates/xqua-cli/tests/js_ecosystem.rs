@@ -877,6 +877,45 @@ fn test_affected_runs_tests_after_source_edit() {
     assert!(!edited.status.success(), "{body}");
 }
 
+/// Tests never see what an earlier run left in `TMPDIR`.
+#[cfg(unix)]
+#[test]
+fn test_runs_start_with_an_empty_temp_dir() {
+    let dir = unique("js-temp");
+    let home = init_home(&dir);
+    let ws = dir.join("ws");
+    write(
+        &ws.join("package.json"),
+        r#"{"name":"demo","version":"1.0.0"}"#,
+    );
+    write(&ws.join("package-lock.json"), &canonical_lock(3));
+    write(&ws.join("tsconfig.json"), r#"{"compilerOptions":{}}"#);
+    let version = "case \"$1\" in --version|-v|-V) echo 1.0.0; exit 0 ;; esac\n";
+    let tsgo = sh_shim(
+        &dir.join("tools/tsgo.sh"),
+        &format!("#!/bin/sh\n{version}exit 0\n"),
+    );
+    let node = sh_shim(
+        &dir.join("tools/node.sh"),
+        &format!(
+            "#!/bin/sh\n{version}if [ -e \"$TMPDIR/left\" ]; then exit 1; fi\n: > \"$TMPDIR/left\" || exit 1\n"
+        ),
+    );
+    adopt(&home, &ws, &tsgo, "tsgo");
+    adopt(&home, &ws, &node, "node");
+    write(&ws.join("app.ts"), "");
+    git(&ws, &["init"]);
+    git(&ws, &["add", "-A"]);
+    git(&ws, &["commit", "-m", "init"]);
+    for body in ["export const n = 1;\n", "export const n = 2;\n"] {
+        write(&ws.join("app.ts"), body);
+        let run = xqua(&home, &ws, &["test", "--eco", "js", "--json"]);
+        let out = json_out(&run);
+        assert!(run.status.success(), "{out}");
+        assert_eq!(out["data"]["replayed"], false, "{out}");
+    }
+}
+
 #[test]
 fn intel_prunes_unaffected_packages_and_widens_on_syntax_error() {
     let dir = unique("js-intel");

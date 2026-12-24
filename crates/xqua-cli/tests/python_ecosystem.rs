@@ -787,6 +787,38 @@ fn test_affected_runs_tests_after_source_edit() {
     assert!(!edited.status.success(), "{body}");
 }
 
+/// Tests never see what an earlier run left in `TMPDIR`.
+#[cfg(unix)]
+#[test]
+fn test_runs_start_with_an_empty_temp_dir() {
+    let dir = unique("py-temp");
+    let home = init_home(&dir);
+    let ws = dir.join("ws");
+    project(&ws, "");
+    uv_lock(&ws, "");
+    let shim = install_shim(&dir);
+    for tool in ["python", "ruff", "pyright"] {
+        adopt(&home, &ws, &shim, tool);
+    }
+    let pytest = install_shim(&dir.join("pytest"));
+    write(
+        &pytest,
+        "#!/bin/sh\ncase \"$1\" in --version|-V) echo tool 1.0.0; exit 0 ;; esac\n\
+         if [ -e \"$TMPDIR/left\" ]; then exit 1; fi\n: > \"$TMPDIR/left\" || exit 1\n",
+    );
+    adopt(&home, &ws, &pytest, "pytest");
+    git(&ws, &["init"]);
+    git(&ws, &["add", "-A"]);
+    git(&ws, &["commit", "-m", "init"]);
+    for body in ["A = 1\n", "A = 2\n"] {
+        write(&ws.join("app.py"), body);
+        let run = xqua(&home, &ws, &["test", "--eco", "python", "--json"]);
+        let out = json_out(&run);
+        assert!(run.status.success(), "{out}");
+        assert_eq!(out["data"]["replayed"], false, "{out}");
+    }
+}
+
 #[test]
 fn fmt_check_passes_check_and_does_not_mutate() {
     let dir = unique("py-fmt-check");

@@ -456,15 +456,14 @@ fn set_readonly_platform(p: &Path, on: bool) -> io::Result<()> {
     fs::set_permissions(p, perms)
 }
 
+/// Prepare the tree at `p` for its removal.
 fn clear_readonly_top_down(p: &Path) -> io::Result<()> {
     let meta = fs::symlink_metadata(p)?;
     let is_link = crate::file_stat(p)?.is_some_and(|s| s.is_symlink);
     if is_link || meta.file_type().is_symlink() {
         return Ok(());
     }
-    if meta.permissions().readonly() {
-        clear_readonly_entry(p, meta.file_type().is_dir(), &meta)?;
-    }
+    clear_readonly_entry(p, &meta)?;
     if meta.file_type().is_dir() {
         for entry in fs::read_dir(p)? {
             let entry = entry?;
@@ -474,17 +473,25 @@ fn clear_readonly_top_down(p: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// The owner needs all access to a directory to empty it. The mode of a file
+/// does not matter for its removal, and changing it would also change the file
+/// that a hard link shares with another directory.
 #[cfg(unix)]
-fn clear_readonly_entry(p: &Path, is_dir: bool, meta: &fs::Metadata) -> io::Result<()> {
+fn clear_readonly_entry(p: &Path, meta: &fs::Metadata) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let mode = meta.permissions().mode();
-    let updated = if is_dir { mode | 0o300 } else { mode | 0o200 };
-    fs::set_permissions(p, fs::Permissions::from_mode(updated))
+    if !meta.is_dir() || mode & 0o700 == 0o700 {
+        return Ok(());
+    }
+    fs::set_permissions(p, fs::Permissions::from_mode(mode | 0o700))
 }
 
 #[cfg(not(unix))]
-fn clear_readonly_entry(p: &Path, _is_dir: bool, meta: &fs::Metadata) -> io::Result<()> {
+fn clear_readonly_entry(p: &Path, meta: &fs::Metadata) -> io::Result<()> {
     let mut perms = meta.permissions();
+    if !perms.readonly() {
+        return Ok(());
+    }
     #[allow(clippy::permissions_set_readonly_false)]
     perms.set_readonly(false);
     fs::set_permissions(p, perms)
@@ -971,6 +978,32 @@ mod tests {
                 .readonly(),
             "a lost replace must not clear an already-published read-only blob"
         );
+    }
+
+    /// Removing a tree with locked directories changes no file that a hard link
+    /// shares with another directory.
+    #[cfg(unix)]
+    #[test]
+    fn test_remove_dir_all_keeps_the_mode_of_hard_linked_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = xqua_test_support::scratch("real-remove-hard-link");
+        let kept = dir.join("kept");
+        fs::write(&kept, b"x").expect("write");
+        let set_mode = |path: &Path, mode| {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("mode");
+        };
+        set_mode(&kept, 0o444);
+        let tree = dir.join("tree");
+        for mode in [0o755, 0o555, 0o300, 0o000] {
+            let locked = tree.join("locked");
+            fs::create_dir_all(&locked).expect("dir");
+            fs::hard_link(&kept, locked.join("link")).expect("hard link");
+            set_mode(&locked, mode);
+            RealFs.remove_dir_all(&tree).expect("remove");
+            assert!(!tree.exists());
+            let meta = fs::metadata(&kept).expect("kept");
+            assert_eq!(meta.permissions().mode() & 0o777, 0o444, "{mode:o}");
+        }
     }
 
     #[test]
