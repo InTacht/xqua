@@ -37,6 +37,7 @@ mod script;
 mod shared;
 mod statcache;
 mod test_cache;
+mod test_posture;
 mod test_run;
 #[cfg(test)]
 mod testkit;
@@ -101,6 +102,7 @@ pub use shared::{SharedPushItem, SharedReject, list_entries_for_push};
 pub use test_cache::{
     MAX_EVIDENCE_TEST_KEYS, TEST_RESULT_DOMAIN, TEST_RESULT_SCHEMA, TestResultRecord, TestSuiteKey,
 };
+pub use test_posture::{DEFAULT_TEST_NETWORK, PostureSource, TestPosture};
 pub use test_run::{TestCacheRoots, TestProofCounts, TestSuiteReport, TestSummary};
 
 /// Check, build, test, clippy, or rustc.

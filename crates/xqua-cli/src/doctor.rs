@@ -4,8 +4,9 @@ use clap::Args;
 use serde_json::{Value, json};
 use xqua_cas::{Cas, Journal, journal::Kind};
 use xqua_daemon::DaemonPolicy;
+use xqua_engine::{DEFAULT_TEST_NETWORK, PostureSource, TestPosture};
 use xqua_git::Git;
-use xqua_home::{HOME_VERSION, Home, RealEnv};
+use xqua_home::{HOME_VERSION, Home, RealEnv, TestConfig, TestSandboxMode};
 use xqua_intel::{IndexFreshness, index_status};
 use xqua_os::{FsKind, Host, LockMode, Result, lock_with, probe};
 use xqua_record::{JournalUpgrade, Receipts, legacy_after_base};
@@ -205,6 +206,7 @@ pub fn run_in(
             config.gc_budget_source.as_str()
         ),
     ));
+    checks.push(check("test_sandbox", true, test_sandbox(&config.test)));
     let auto_start = matches!(
         xqua_daemon::auto_start_policy(&config),
         DaemonPolicy::AutoStart
@@ -265,6 +267,32 @@ pub fn run_in(
     });
     let human = render(&checks, all_ok);
     Ok(Output::new(data, human))
+}
+
+/// The sandbox of `xqua test` in a workspace that sets nothing itself.
+fn test_sandbox(config: &TestConfig) -> String {
+    let posture = TestPosture::resolve(config, None, DEFAULT_TEST_NETWORK);
+    let source = |from, generated: &'static str| match from {
+        PostureSource::Default if config.generated_posture => generated,
+        PostureSource::Default => "default",
+        _ => "config.toml",
+    };
+    let network = if posture.network { "open" } else { "denied" };
+    let network = match posture.mode {
+        TestSandboxMode::Trace | TestSandboxMode::Off => "network not limited".to_string(),
+        TestSandboxMode::Auto | TestSandboxMode::Require => format!(
+            "network {network} ({})",
+            source(posture.network_from, "default")
+        ),
+    };
+    format!(
+        "{} ({}), {network}",
+        posture.mode.as_str(),
+        source(
+            posture.mode_from,
+            "default; config.toml has the generated trace"
+        ),
+    )
 }
 
 fn render(checks: &[Check], all_ok: bool) -> String {

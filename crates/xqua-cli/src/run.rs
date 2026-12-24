@@ -29,7 +29,7 @@ use xqua_record::{
 use xqua_session::{
     GateEvidenceBody, SessionId, SessionKind, SessionRecord, Sessions, repo_subject,
 };
-use xqua_workspace::{GateKind, GateSpec, Workspace, Workspaces};
+use xqua_workspace::{GateKind, GateSpec, RepoMay, Workspace, Workspaces};
 
 use crate::{
     fmt::TempDirGuard,
@@ -487,7 +487,7 @@ pub fn run_in_with_daemon(
         && engine.mode() == xqua_engine::Mode::Test
     {
         let config = home.config(host)?;
-        let test_cfg = gate.ws_test.resolve(&config.test);
+        let test_cfg = gate.ws_test.resolve(&config.test, None, RepoMay::Override);
         if test_cfg.env_isolation == xqua_home::TestEnvIsolation::Inherit {
             return Err(Error::operational(
                 "gate.env_inherit_forbidden",
@@ -2912,6 +2912,7 @@ mod tests {
             doctests_failed: 0,
             no_run: false,
             sandbox: String::new(),
+            sandbox_note: None,
             suites_executed: 0,
             suites_replayed,
             suites_replayed_confined,

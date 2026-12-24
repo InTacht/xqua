@@ -3,6 +3,7 @@
 use std::{collections::BTreeMap, path::PathBuf};
 
 use serde::{Serialize, Serializer};
+use xqua_home::{RepoPosture, TestSandboxMode};
 use xqua_os::{GrantSpec, ReadPatchMode, SandboxMode};
 
 use crate::scope::ScopePolicy;
@@ -181,9 +182,74 @@ pub struct WorkspaceTestSpec {
     pub inputs: Vec<String>,
 }
 
+/// What `[test]` and `[prove]` of an `xqua.toml` may do to the sandbox settings of
+/// the user, outside a gate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RepoMay {
+    /// Replace them.
+    Override,
+    /// Only make them stricter: `off < trace < auto < require`, no network over
+    /// network, a read-only workspace over a writable one.
+    Tighten,
+}
+
+/// The rule in force.
+pub const REPO_MAY: RepoMay = RepoMay::Tighten;
+
+/// The test sandbox and network settings of the user and of `xqua.toml`, merged.
+/// `flag` is the `--sandbox` of the run; it replaces the mode, not the network.
+pub fn merge_posture(
+    home: &xqua_home::TestConfig,
+    repo: &WorkspaceTestSpec,
+    flag: Option<TestSandboxMode>,
+    may: RepoMay,
+) -> (Option<TestSandboxMode>, Option<bool>, RepoPosture) {
+    let (mut sandbox, mut network) = (home.sandbox, home.network);
+    let mut changed = RepoPosture::default();
+    if let (Some(asked), None) = (repo.sandbox, flag) {
+        if may == RepoMay::Override || asked.rank() >= sandbox.unwrap_or_default().rank() {
+            sandbox = Some(asked);
+            changed.sandbox = true;
+        } else {
+            changed.refused_sandbox = Some(asked);
+        }
+    }
+    if let Some(asked) = repo.network {
+        let user_chose_nothing = home.sandbox.is_none()
+            && !matches!(flag, Some(TestSandboxMode::Auto | TestSandboxMode::Require));
+        if may == RepoMay::Override || !asked || home.network.unwrap_or(user_chose_nothing) {
+            network = Some(asked);
+            changed.network = true;
+        } else {
+            changed.refused_network = true;
+        }
+    }
+    (sandbox, network, changed)
+}
+
+/// The same rule for `[prove] sandbox`.
+pub fn merge_sandbox(home: SandboxMode, repo: Option<SandboxMode>, may: RepoMay) -> SandboxMode {
+    let rank = |mode| TestSandboxMode::from(mode).rank();
+    match repo {
+        Some(asked) if may == RepoMay::Override || rank(asked) >= rank(home) => asked,
+        _ => home,
+    }
+}
+
 impl WorkspaceTestSpec {
     /// Merge workspace `[test]` overrides over a home `TestConfig` baseline.
-    pub fn resolve(&self, base: &xqua_home::TestConfig) -> xqua_home::TestConfig {
+    /// `flag` is the `--sandbox` of the run. `may` is [`REPO_MAY`], or `Override` for a
+    /// gate, whose settings come from `xqua.toml` alone where it has them.
+    pub fn resolve(
+        &self,
+        base: &xqua_home::TestConfig,
+        flag: Option<TestSandboxMode>,
+        may: RepoMay,
+    ) -> xqua_home::TestConfig {
+        let (sandbox, network, mut repo) = merge_posture(base, self, flag, may);
+        repo.refused_writable_workspace = may == RepoMay::Tighten
+            && base.strict_ro_workspace
+            && self.strict_ro_workspace == Some(false);
         let mut env_allowlist = base.env_allowlist.clone();
         for key in &self.env_allowlist {
             if !env_allowlist.iter().any(|existing| existing == key) {
@@ -192,12 +258,14 @@ impl WorkspaceTestSpec {
         }
         xqua_home::TestConfig {
             cache: self.cache.unwrap_or(base.cache),
-            sandbox: self.sandbox.unwrap_or(base.sandbox),
+            sandbox,
             confinement: self.confinement.unwrap_or(base.confinement),
             env_isolation: self.env_isolation.unwrap_or(base.env_isolation),
             env_allowlist,
-            network: self.network.unwrap_or(base.network),
-            strict_ro_workspace: self.strict_ro_workspace.unwrap_or(base.strict_ro_workspace),
+            network,
+            generated_posture: base.generated_posture,
+            strict_ro_workspace: repo.refused_writable_workspace
+                || self.strict_ro_workspace.unwrap_or(base.strict_ro_workspace),
             filter_prune: self.filter_prune.unwrap_or(base.filter_prune),
             flake_detect: self.flake_detect.unwrap_or(base.flake_detect),
             flake_retries: self.flake_retries.or(base.flake_retries),
@@ -206,6 +274,7 @@ impl WorkspaceTestSpec {
                 .unwrap_or(base.quarantine_threshold),
             quarantine_ttl_secs: self.quarantine_ttl_secs.unwrap_or(base.quarantine_ttl_secs),
             quarantine_mode: self.quarantine_mode.unwrap_or(base.quarantine_mode),
+            repo,
         }
     }
 }
@@ -943,4 +1012,161 @@ pub struct WorkspaceStatus {
     pub members: Vec<MemberStatus>,
     /// Session ids bound to this workspace.
     pub sessions: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use xqua_home::TestConfig;
+
+    use super::*;
+
+    type Mode = Option<TestSandboxMode>;
+    const TRACE: Mode = Some(TestSandboxMode::Trace);
+    const OFF: Mode = Some(TestSandboxMode::Off);
+    const AUTO: Mode = Some(TestSandboxMode::Auto);
+    const REQUIRE: Mode = Some(TestSandboxMode::Require);
+
+    fn merged(
+        home: (Mode, Option<bool>),
+        repo: (Mode, Option<bool>),
+        flag: Mode,
+        may: RepoMay,
+    ) -> (Mode, Option<bool>, RepoPosture) {
+        let home = TestConfig {
+            sandbox: home.0,
+            network: home.1,
+            ..TestConfig::default()
+        };
+        let repo = WorkspaceTestSpec {
+            sandbox: repo.0,
+            network: repo.1,
+            ..WorkspaceTestSpec::default()
+        };
+        merge_posture(&home, &repo, flag, may)
+    }
+
+    #[test]
+    fn repo_cannot_loosen() {
+        for (home, repo, want) in [
+            (None, TRACE, None),
+            (None, OFF, None),
+            (AUTO, TRACE, AUTO),
+            (REQUIRE, AUTO, REQUIRE),
+            (TRACE, OFF, TRACE),
+        ] {
+            let (mode, _, changed) = merged((home, None), (repo, None), None, RepoMay::Tighten);
+            assert_eq!(mode, want, "{home:?} {repo:?}");
+            assert_eq!(changed.refused_sandbox, repo, "{home:?} {repo:?}");
+            assert!(!changed.sandbox);
+        }
+        for (home, repo) in [
+            (None, AUTO),
+            (None, REQUIRE),
+            (AUTO, AUTO),
+            (AUTO, REQUIRE),
+            (TRACE, AUTO),
+            (OFF, TRACE),
+        ] {
+            let (mode, _, changed) = merged((home, None), (repo, None), None, RepoMay::Tighten);
+            assert_eq!((mode, changed.sandbox), (repo, true), "{home:?} {repo:?}");
+            assert_eq!(changed.refused_sandbox, None);
+        }
+
+        // The network opens only where the user chose nothing, or chose it open.
+        for (home, repo_mode, flag, want) in [
+            ((None, None), None, None, Some(true)),
+            ((None, None), AUTO, None, Some(true)),
+            ((None, None), None, TRACE, Some(true)),
+            ((AUTO, Some(true)), None, None, Some(true)),
+            ((None, None), None, AUTO, None),
+            ((None, None), None, REQUIRE, None),
+            ((AUTO, None), None, None, None),
+            ((TRACE, None), AUTO, None, None),
+            ((None, Some(false)), None, None, Some(false)),
+        ] {
+            let repo = (repo_mode, Some(true));
+            let (_, network, changed) = merged(home, repo, flag, RepoMay::Tighten);
+            assert_eq!(network, want, "{home:?} {repo_mode:?} {flag:?}");
+            assert_eq!(changed.refused_network, want != Some(true));
+        }
+        for home in [(None, None), (AUTO, Some(true)), (TRACE, Some(false))] {
+            let repo = (None, Some(false));
+            let (_, network, changed) = merged(home, repo, None, RepoMay::Tighten);
+            assert_eq!((network, changed.network), (Some(false), true));
+        }
+    }
+
+    #[test]
+    fn repo_overrides() {
+        for home in [None, TRACE, OFF, AUTO, REQUIRE] {
+            for repo in [TRACE, OFF, AUTO, REQUIRE] {
+                for network in [true, false] {
+                    let (mode, open, changed) = merged(
+                        (home, Some(!network)),
+                        (repo, Some(network)),
+                        None,
+                        RepoMay::Override,
+                    );
+                    assert_eq!((mode, open), (repo, Some(network)));
+                    let want = RepoPosture {
+                        sandbox: true,
+                        network: true,
+                        ..RepoPosture::default()
+                    };
+                    assert_eq!(changed, want);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn flag_replaces_the_mode_of_the_repo_without_a_refusal() {
+        for may in [RepoMay::Tighten, RepoMay::Override] {
+            let (_, _, changed) = merged((AUTO, None), (TRACE, None), TRACE, may);
+            assert_eq!(changed, RepoPosture::default());
+        }
+    }
+
+    #[test]
+    fn read_only_workspace_follows_the_same_rule() {
+        for (home, repo, tightened, overridden) in [
+            (true, Some(false), true, false),
+            (false, Some(true), true, true),
+            (true, None, true, true),
+            (false, Some(false), false, false),
+        ] {
+            let base = TestConfig {
+                strict_ro_workspace: home,
+                ..TestConfig::default()
+            };
+            let spec = WorkspaceTestSpec {
+                strict_ro_workspace: repo,
+                ..WorkspaceTestSpec::default()
+            };
+            let resolved = spec.resolve(&base, None, RepoMay::Tighten);
+            assert_eq!(resolved.strict_ro_workspace, tightened, "{home} {repo:?}");
+            let refused = tightened != overridden;
+            assert_eq!(resolved.repo.refused_writable_workspace, refused);
+            let resolved = spec.resolve(&base, None, RepoMay::Override);
+            assert_eq!(resolved.strict_ro_workspace, overridden, "{home} {repo:?}");
+            assert!(!resolved.repo.refused_writable_workspace);
+        }
+    }
+
+    #[test]
+    fn prove_sandbox_follows_the_same_rule() {
+        use SandboxMode::{Auto, Off, Require};
+        for (home, repo, tightened) in [
+            (Auto, Some(Off), Auto),
+            (Require, Some(Auto), Require),
+            (Off, Some(Auto), Auto),
+            (Auto, Some(Require), Require),
+            (Off, Some(Off), Off),
+        ] {
+            assert_eq!(merge_sandbox(home, repo, RepoMay::Tighten), tightened);
+            assert_eq!(merge_sandbox(home, repo, RepoMay::Override), repo.unwrap());
+        }
+        assert_eq!(merge_sandbox(Require, None, RepoMay::Tighten), Require);
+        assert_eq!(merge_sandbox(Off, None, RepoMay::Override), Off);
+    }
 }

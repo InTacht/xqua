@@ -29,7 +29,8 @@ use xqua_cas::{
 };
 use xqua_eco_rust::HOST_TRIPLE;
 use xqua_home::{
-    FlakeDetectMode, Home, QuarantineMode, TestCacheMode, TestConfinementMode, TestSandboxMode,
+    FlakeDetectMode, Home, QuarantineMode, TestCacheMode, TestConfig, TestConfinementMode,
+    TestSandboxMode,
 };
 use xqua_os::{
     Error, Host, ReadPatchBackend, ReadPatchMode, ReadPatchStatus, Result, SandboxBackend,
@@ -51,6 +52,7 @@ use crate::{
         self, BinTestKeyInputs, CacheLookup, DoctestKeyInputs, MAX_EVIDENCE_TEST_KEYS,
         TEST_RESULT_SCHEMA, TestResultRecord, TestSuiteKey,
     },
+    test_posture::{DEFAULT_TEST_NETWORK, FailedSuite, TestPosture},
 };
 
 /// Per-suite or per-doctest execution/replay/prune report.
@@ -103,6 +105,10 @@ pub struct TestSummary {
     /// the build. Empty when none ran.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub sandbox: String,
+    /// What the sandbox may have to do with a failure, and settings of `xqua.toml`
+    /// that were not applied. One note per line, as on stderr.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_note: Option<String>,
     #[serde(default)]
     pub suites_executed: usize,
     #[serde(default)]
@@ -402,6 +408,8 @@ struct ExecutedCapture {
     temp: RunTempDir,
     outcome: EphemeralOutcome,
     sandbox_status: SandboxStatus,
+    /// The policy the suite ran with.
+    sandbox_policy: Option<SandboxPolicy>,
     trace: TraceOutcome,
     t0: CaptureClock,
     stale_reason: Option<(String, Option<String>)>,
@@ -1570,7 +1578,7 @@ fn evaluate_executed_capture(
     quarantined: bool,
     flaky: bool,
     no_cache_reason: Option<(&'static str, String)>,
-    test_sandbox_mode: TestSandboxMode,
+    posture: &TestPosture,
     test_cache_mode: TestCacheMode,
     effective_rp_mode: ReadPatchMode,
     parsed: &ParsedOutput,
@@ -1649,12 +1657,12 @@ fn evaluate_executed_capture(
         }
     );
 
-    if matches!(
-        test_sandbox_mode,
-        TestSandboxMode::Auto | TestSandboxMode::Require
-    ) && test_cache_mode == TestCacheMode::Require
+    // Gate records are portable, and those need an enforced network denial. Where
+    // others may use the network, the trace shows whether a suite did.
+    let net_unenforced = posture.confines()
         && !net_enforced
-    {
+        && (plan.ctx.purpose == Purpose::Gate || !posture.network);
+    if net_unenforced && test_cache_mode == TestCacheMode::Require {
         return Err(Error::operational(
             "sandbox.unsupported",
             "test cache = \"require\" with sandbox requires enforced network isolation",
@@ -1696,11 +1704,7 @@ fn evaluate_executed_capture(
             }
             _ => "readpatch_untraced".to_string(),
         });
-    } else if matches!(
-        test_sandbox_mode,
-        TestSandboxMode::Auto | TestSandboxMode::Require
-    ) && !net_enforced
-    {
+    } else if net_unenforced {
         why_code = "test_sandbox_net_unenforced";
         withheld_reason = Some("sandbox_net_unenforced".to_string());
     } else if let Some(patch) = &captured.patch {
@@ -1941,7 +1945,7 @@ fn execute_suite_traced(
         env: child_env,
         cancel: Some(cancel.clone()),
         sink,
-        sandbox: sandbox_policy,
+        sandbox: sandbox_policy.clone(),
         stdio: xqua_build::EphemeralStdio::PipedNullStdin,
         trace,
     })?;
@@ -1949,6 +1953,7 @@ fn execute_suite_traced(
         temp,
         outcome: traced.outcome,
         sandbox_status: traced.sandbox_status,
+        sandbox_policy,
         trace: traced.trace,
         t0,
         stale_reason: None,
@@ -1962,44 +1967,6 @@ pub(crate) fn os_sandbox_rank(mode: SandboxMode) -> u8 {
         SandboxMode::Auto => 1,
         SandboxMode::Require => 2,
     }
-}
-
-fn map_test_sandbox(mode: SandboxMode) -> TestSandboxMode {
-    match mode {
-        SandboxMode::Off => TestSandboxMode::Off,
-        SandboxMode::Auto => TestSandboxMode::Auto,
-        SandboxMode::Require => TestSandboxMode::Require,
-    }
-}
-
-/// Resolve the sandbox that actually runs test binaries.
-///
-/// Non-gate `xqua test` honors an explicit CLI `--sandbox` override and
-/// otherwise keeps `[test].sandbox`. A gate keeps the sandbox passed in with
-/// the gate spec. A CLI override that is weaker than that spec is
-/// `gate.override_forbidden`. A stronger CLI override is ignored.
-pub(crate) fn resolve_test_execution_sandbox(
-    is_gate: bool,
-    sandbox_mode: SandboxMode,
-    sandbox_network: bool,
-    test_cfg: &xqua_home::TestConfig,
-    cli_override: Option<SandboxMode>,
-) -> Result<(TestSandboxMode, bool)> {
-    if is_gate {
-        if let Some(cli) = cli_override
-            && os_sandbox_rank(cli) < os_sandbox_rank(sandbox_mode)
-        {
-            return Err(Error::usage(
-                "gate.override_forbidden",
-                "a gate run never accepts a --sandbox weaker than the gate sandbox",
-            ));
-        }
-        return Ok((map_test_sandbox(sandbox_mode), sandbox_network));
-    }
-    if let Some(cli) = cli_override {
-        return Ok((map_test_sandbox(cli), test_cfg.network));
-    }
-    Ok((test_cfg.sandbox, test_cfg.network))
 }
 
 /// Run compiled test binaries (parallel by default) and doctests sequentially
@@ -2040,13 +2007,13 @@ pub(crate) fn run(
 
     let is_gate = plan.ctx.purpose == Purpose::Gate;
     let test_cfg = &plan.test_policy.config;
-    let (test_sandbox_mode, test_network) = resolve_test_execution_sandbox(
-        is_gate,
-        sandbox_mode,
-        sandbox_network,
-        test_cfg,
-        plan.args.sandbox_override(),
-    )?;
+    let flag = plan.args.test_sandbox_override();
+    let posture = if is_gate {
+        TestPosture::of_gate(sandbox_mode, sandbox_network, flag)?
+    } else {
+        TestPosture::resolve(test_cfg, flag, DEFAULT_TEST_NETWORK)
+    };
+    let (test_sandbox_mode, test_network) = (posture.mode, posture.network);
     let effective_rp_mode = if test_sandbox_mode == TestSandboxMode::Off {
         ReadPatchMode::Off
     } else if test_cfg.cache == TestCacheMode::Require
@@ -2059,10 +2026,7 @@ pub(crate) fn run(
     };
     let replay_scope = if is_gate
         || (test_cfg.env_isolation == xqua_home::TestEnvIsolation::Strict
-            && matches!(
-                test_sandbox_mode,
-                TestSandboxMode::Auto | TestSandboxMode::Require
-            )
+            && posture.confines()
             && !test_network)
     {
         "portable"
@@ -2072,17 +2036,10 @@ pub(crate) fn run(
     let allow_confined = if is_gate {
         plan.test_policy.gate_test_cache == GateTestCacheMode::VerifiedOrConfined
     } else {
-        cfg!(target_os = "macos")
-            && matches!(
-                test_sandbox_mode,
-                TestSandboxMode::Auto | TestSandboxMode::Require
-            )
+        cfg!(target_os = "macos") && posture.confines()
     };
     let confined_candidate = cfg!(target_os = "macos")
-        && matches!(
-            test_sandbox_mode,
-            TestSandboxMode::Auto | TestSandboxMode::Require
-        )
+        && posture.confines()
         && !test_network
         && effective_rp_mode != ReadPatchMode::Off;
     let external_path_deps = confined_candidate && has_external_path_deps(host, plan);
@@ -2155,12 +2112,20 @@ pub(crate) fn run(
     }
 
     summary.sandbox = xqua_os::predict_status(&SandboxPolicy {
-        mode: SandboxMode::parse(test_sandbox_mode.as_str()).unwrap_or_default(),
+        mode: test_sandbox_mode.os_mode().unwrap_or(SandboxMode::Off),
         network: test_network,
         ..SandboxPolicy::default()
     })
     .map(|status| status.label())
     .unwrap_or_default();
+
+    let open_network_label = (!is_gate && test_network).then(|| summary.sandbox.clone());
+    let open_network_label = open_network_label.as_deref();
+    let mut sandbox_notes = if is_gate {
+        Vec::new()
+    } else {
+        posture.refusals(&test_cfg.repo)
+    };
 
     let now_ms = host.clock.wall_ms();
     let ws_key = quarantine::workspace_key(host, &plan.inputs.workspace_root);
@@ -2640,6 +2605,7 @@ pub(crate) fn run(
                         is_gate,
                         test_sandbox_mode,
                         allow_confined,
+                        open_network_label,
                     )?
                 } else {
                     CacheLookup::Miss {
@@ -2753,6 +2719,7 @@ pub(crate) fn run(
                 is_gate,
                 test_sandbox_mode,
                 allow_confined,
+                open_network_label,
                 effective_rp_mode,
                 test_cfg.quarantine_mode,
                 &tmp,
@@ -2977,6 +2944,9 @@ pub(crate) fn run(
                         ledger_dirty = true;
                     }
 
+                    if initial_failed_meta.is_some() && !flaky && !is_gate {
+                        add_sandbox_notes(&mut sandbox_notes, host, home, &posture, test_cfg, &cap);
+                    }
                     let evaluated = evaluate_executed_capture(
                         host,
                         plan,
@@ -2991,7 +2961,7 @@ pub(crate) fn run(
                         spec.quarantined,
                         flaky,
                         spec.no_cache_reason.clone(),
-                        test_sandbox_mode,
+                        &posture,
                         test_cfg.cache,
                         effective_rp_mode,
                         &parsed,
@@ -3151,6 +3121,7 @@ pub(crate) fn run(
                     is_gate,
                     test_sandbox_mode,
                     allow_confined,
+                    open_network_label,
                 )?
             } else {
                 CacheLookup::Miss {
@@ -3381,6 +3352,9 @@ pub(crate) fn run(
                         ledger_dirty = true;
                     }
 
+                    if initial_failed_meta.is_some() && !flaky && !is_gate {
+                        add_sandbox_notes(&mut sandbox_notes, host, home, &posture, test_cfg, &cap);
+                    }
                     let evaluated = evaluate_executed_capture(
                         host,
                         plan,
@@ -3395,7 +3369,7 @@ pub(crate) fn run(
                         spec.quarantined,
                         flaky,
                         spec.no_cache_reason.clone(),
-                        test_sandbox_mode,
+                        &posture,
                         test_cfg.cache,
                         effective_rp_mode,
                         &parsed,
@@ -3578,6 +3552,11 @@ pub(crate) fn run(
         build_bounded_cache_roots(root_records, root_blobs);
     summary.test_cache_roots = test_cache_roots;
     summary.test_witness_cap_exceeded = witness_cap_exceeded;
+    if !sandbox_notes.is_empty() {
+        let text = sandbox_notes.join("\n");
+        eprintln!("{text}");
+        summary.sandbox_note = Some(text);
+    }
     let (exit, state) = failure.unwrap_or((0, "exited"));
     if exit != 0
         && needs_tmp
@@ -3599,6 +3578,32 @@ pub(crate) fn run(
         witness_cap_exceeded: false,
         remote_stats,
     })
+}
+
+/// Add what the sandbox may have to do with the failure in `capture`, once per text.
+/// Gates get no such notes: the advice in them does not apply there.
+fn add_sandbox_notes(
+    notes: &mut Vec<String>,
+    host: &Host<'_>,
+    home: &Home,
+    posture: &TestPosture,
+    config: &TestConfig,
+    capture: &ExecutedCapture,
+) {
+    let Some(policy) = &capture.sandbox_policy else {
+        return;
+    };
+    let suite = FailedSuite {
+        policy,
+        status: &capture.sandbox_status,
+        trace: &capture.trace,
+    };
+    let config_toml = home.path("config.toml");
+    for note in suite.notes(host, posture, config.generated_posture, &config_toml) {
+        if !notes.contains(&note) {
+            notes.push(note);
+        }
+    }
 }
 
 enum LedgerOp {
@@ -3629,6 +3634,7 @@ fn run_parallel_suites(
     is_gate: bool,
     test_sandbox_mode: TestSandboxMode,
     allow_confined: bool,
+    open_network_label: Option<&str>,
     effective_rp_mode: ReadPatchMode,
     quarantine_mode: QuarantineMode,
     tmp: &Path,
@@ -3699,6 +3705,7 @@ fn run_parallel_suites(
                                 is_gate,
                                 test_sandbox_mode,
                                 allow_confined,
+                                open_network_label,
                             )
                         } else {
                             Ok(CacheLookup::Miss {
@@ -3922,65 +3929,6 @@ mod tests {
                 assert_eq!(captured.patch.expect("patch").outside_root, outside);
             }
         }
-    }
-
-    #[test]
-    fn non_gate_cli_sandbox_off_is_honored_and_gate_refuses_weakening() {
-        let cfg = xqua_home::TestConfig {
-            sandbox: TestSandboxMode::Require,
-            network: false,
-            ..xqua_home::TestConfig::default()
-        };
-        let (mode, network) = resolve_test_execution_sandbox(
-            false,
-            SandboxMode::Auto,
-            true,
-            &cfg,
-            Some(SandboxMode::Off),
-        )
-        .expect("dev off");
-        assert_eq!(mode, TestSandboxMode::Off);
-        assert!(!network);
-
-        let (mode, _) = resolve_test_execution_sandbox(
-            false,
-            SandboxMode::Auto,
-            true,
-            &cfg,
-            Some(SandboxMode::Require),
-        )
-        .expect("dev require");
-        assert_eq!(mode, TestSandboxMode::Require);
-
-        let (mode, _) = resolve_test_execution_sandbox(false, SandboxMode::Auto, true, &cfg, None)
-            .expect("dev config");
-        assert_eq!(mode, TestSandboxMode::Require);
-
-        let err = resolve_test_execution_sandbox(
-            true,
-            SandboxMode::Require,
-            false,
-            &cfg,
-            Some(SandboxMode::Off),
-        )
-        .expect_err("gate weaken");
-        assert_eq!(err.code, "gate.override_forbidden");
-
-        let (mode, network) =
-            resolve_test_execution_sandbox(true, SandboxMode::Require, false, &cfg, None)
-                .expect("gate spec");
-        assert_eq!(mode, TestSandboxMode::Require);
-        assert!(!network);
-
-        let (mode, _) = resolve_test_execution_sandbox(
-            true,
-            SandboxMode::Auto,
-            true,
-            &cfg,
-            Some(SandboxMode::Require),
-        )
-        .expect("gate ignores stronger override");
-        assert_eq!(mode, TestSandboxMode::Auto);
     }
 
     #[test]
@@ -4340,6 +4288,7 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
             doctests_failed: 0,
             no_run: false,
             sandbox: String::new(),
+            sandbox_note: None,
             suites_executed: 2,
             suites_replayed: 1,
             suites_replayed_confined: 0,
@@ -4456,6 +4405,7 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
             doctests_failed: 0,
             no_run: false,
             sandbox: String::new(),
+            sandbox_note: None,
             suites_executed: 1,
             suites_replayed: 0,
             suites_replayed_confined: 2,
