@@ -143,7 +143,8 @@ fn grant_spec_rejects_bad_syntax() {
 #[test]
 fn grant_expands_home_and_var_only_at_start() {
     let mut fx = Fixture::new("grant-expand");
-    let inside = fx.mkdir("user/.cache/tool");
+    // The report uses the separators of the host.
+    let inside: PathBuf = fx.mkdir("user/.cache/tool").components().collect();
     let grants = fx.resolve(&[(ReadOnly, "~/.cache/tool")]).unwrap();
     assert_eq!(
         grants.report(),
