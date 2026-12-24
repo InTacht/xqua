@@ -657,6 +657,8 @@ impl Mounts {
 struct Protected {
     /// The path, or its deepest ancestor that exists.
     place: Place,
+    /// Where `place` is, for messages.
+    path: PathBuf,
     exists: bool,
 }
 
@@ -694,6 +696,7 @@ impl Protected {
                 }
                 found.push(Self {
                     place,
+                    path: canonical,
                     exists: depth == 0,
                 });
                 break;
@@ -950,9 +953,12 @@ impl Rules {
         };
         let away_from = |all: &[Protected], code: &str, why: &str| match all
             .iter()
-            .find_map(|protected| protected.overlaps(place))
+            .find_map(|protected| Some((protected, protected.overlaps(place)?)))
         {
-            Some(alias) => Err(refuse(code, alias, why)),
+            Some((protected, alias)) => {
+                let why = format!("{why} (it overlaps {})", protected.path.display());
+                Err(refuse(code, alias, &why))
+            }
             None => Ok(()),
         };
 
@@ -962,12 +968,16 @@ impl Rules {
                 "the root of a file system and the directories directly in it are never granted",
             ));
         }
-        if let Some(alias) = self.user_homes.iter().find_map(|home| home.is_below(place)) {
-            return Err(refuse(
-                "grant.too_broad",
-                alias,
-                "a home directory and its parents are never granted",
-            ));
+        if let Some((home, alias)) = self
+            .user_homes
+            .iter()
+            .find_map(|home| Some((home, home.is_below(place)?)))
+        {
+            let why = format!(
+                "a home directory and its parents are never granted (it contains {})",
+                home.path.display()
+            );
+            return Err(refuse("grant.too_broad", alias, &why));
         }
         away_from(
             &self.xqua_homes,

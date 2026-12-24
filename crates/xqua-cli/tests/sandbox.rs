@@ -2294,10 +2294,13 @@ mod path_grants {
             run_task(&fx, "t").1
         };
         // The worktree lies in the xqua home, which is refused first.
-        let code = |path: &Path| run(path)["error"]["code"].clone();
-        assert_eq!(code(&canonical(&fx.worktree)), "grant.xqua_home");
+        let refused = |path: &Path, code: &str| {
+            let value = run(path);
+            assert_eq!(value["error"]["code"], code, "{path:?}: {value}");
+        };
+        refused(&canonical(&fx.worktree), "grant.xqua_home");
         for path in [&canonical(&scratch.join("ws")), &member] {
-            assert_eq!(code(path), "grant.workspace_overlap", "{path:?}");
+            refused(path, "grant.workspace_overlap");
         }
         let granted = run(&unrelated);
         assert_eq!(granted["ok"], true, "{granted}");
