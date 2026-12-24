@@ -109,3 +109,28 @@ pub fn home(tag: &str) -> PathBuf {
     fs::create_dir_all(&dir).expect("create isolated test home");
     dir
 }
+
+/// Shell code that nests directories in `$TMPDIR` until their path is too long for
+/// the system, with a file in the last one, which gets `mode`. With `555`, only
+/// [`unlock`] makes the tree removable.
+#[cfg(unix)]
+pub fn deep_tree(mode: &str) -> String {
+    format!(
+        "(cd \"$TMPDIR\" && n=$(printf '%0200d' 0) && i=0 && \
+         while [ $i -lt 25 ]; do mkdir $n && cd -P $n || exit 1; i=$((i+1)); done && \
+         : > f && chmod {mode} .)"
+    )
+}
+
+/// Give the owner access to every directory below `dir`, however deep.
+#[cfg(unix)]
+pub fn unlock(dir: &Path) {
+    let status = std::process::Command::new("find")
+        .arg(dir)
+        .args(["-type", "d", "!", "-perm", "-700"])
+        .args(["-execdir", "chmod", "u+rwx", "{}", ";"])
+        .env("PATH", "/usr/bin:/bin")
+        .status()
+        .expect("find");
+    assert!(status.success());
+}

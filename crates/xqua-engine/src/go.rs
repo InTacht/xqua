@@ -157,7 +157,7 @@ pub struct GoOwnerRecord {
     pub root: String,
 }
 
-/// Cached `cli-replay.json` body under `build/go/dirs/<buildkey>/`.
+/// Cached [`crate::REPLAY_STAMP_FILE`] body under `build/go/dirs/<buildkey>/`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GoReplayStamp {
     pub exit: i32,
@@ -340,7 +340,7 @@ impl GoPrepared {
         // Reads in there are not recorded. The build lock keeps other runs out
         // of it. The path stays the same, because `go test` reuses its own
         // results only with an unchanged `TMPDIR`.
-        xqua_build::empty_dir(host.fs, &self.tmp_dir)
+        xqua_build::renew_dir(host.fs, &self.tmp_dir)
             .map_err(|err| Error::from_io("go.materialize", err))?;
         let budget = Budget::from_config(&self.home.config(host)?);
         let mut scheduler = Scheduler::new(&self.home, host, budget);
@@ -1461,7 +1461,7 @@ fn write_replay_stamp(
         &home
             .path("build/go/dirs")
             .join(&prepared.buildkey)
-            .join("cli-replay.json"),
+            .join(crate::REPLAY_STAMP_FILE),
         &bytes,
         FileMode::Private,
     )

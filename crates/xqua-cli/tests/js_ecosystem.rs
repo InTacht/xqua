@@ -668,6 +668,31 @@ fn js_check_build_test_lint_fmt_clean_init_do_not_mutate_worktree() {
         assert_eq!(body["data"]["network"], false);
         assert!(!ws.join("node_modules").exists());
     }
+    // The stamp of 0.10.3, whose passes may be wrong, is not replayed.
+    let test = || {
+        let args = [
+            "test",
+            "--json",
+            "--sandbox",
+            sandbox,
+            "--read-patch",
+            "off",
+        ];
+        json_out(&xqua(&home, &ws, &args))
+    };
+    let current = test();
+    assert_eq!(current["data"]["replayed"], true, "{current}");
+    let stamps = home
+        .join("build/js/dirs")
+        .join(current["data"]["buildkey"].as_str().unwrap());
+    fs::rename(
+        stamps.join(xqua_engine::REPLAY_STAMP_FILE),
+        stamps.join("cli-replay.json"),
+    )
+    .unwrap();
+    let upgraded = test();
+    assert_eq!(upgraded["data"]["exit"], 0, "{upgraded}");
+    assert_eq!(upgraded["data"]["replayed"], false, "{upgraded}");
     let fmt = xqua(
         &home,
         &ws,
@@ -877,7 +902,8 @@ fn test_affected_runs_tests_after_source_edit() {
     assert!(!edited.status.success(), "{body}");
 }
 
-/// Tests never see what an earlier run left in `TMPDIR`.
+/// Tests never see what an earlier run left in `TMPDIR`, and are not blocked by it
+/// when it cannot be removed.
 #[cfg(unix)]
 #[test]
 fn test_runs_start_with_an_empty_temp_dir() {
@@ -898,7 +924,8 @@ fn test_runs_start_with_an_empty_temp_dir() {
     let node = sh_shim(
         &dir.join("tools/node.sh"),
         &format!(
-            "#!/bin/sh\n{version}if [ -e \"$TMPDIR/left\" ]; then exit 1; fi\n: > \"$TMPDIR/left\" || exit 1\n"
+            "#!/bin/sh\n{version}[ -z \"$(ls \"$TMPDIR\")\" ] || exit 1\n{} || exit 1\n",
+            xqua_test_support::deep_tree("555")
         ),
     );
     adopt(&home, &ws, &tsgo, "tsgo");
@@ -914,6 +941,7 @@ fn test_runs_start_with_an_empty_temp_dir() {
         assert!(run.status.success(), "{out}");
         assert_eq!(out["data"]["replayed"], false, "{out}");
     }
+    xqua_test_support::unlock(&home.join("build"));
 }
 
 #[test]

@@ -1707,7 +1707,7 @@ fn run_js_bridge_inner(
     let stamp_path = home
         .path("build/js/dirs")
         .join(&buildkey)
-        .join("cli-replay.json");
+        .join(xqua_engine::REPLAY_STAMP_FILE);
     let stored = host
         .fs
         .read(&stamp_path)
@@ -1922,7 +1922,7 @@ fn trailing_argv(argv: &[String]) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Replay gate for `build/py/dirs/<buildkey>/cli-replay.json`.
+/// Replay gate for `build/py/dirs/<buildkey>/cli-replay-v2.json`.
 ///
 /// The digest is `xqua/py-source/v1`. A `verified` stamp is replayed only when
 /// [`xqua_engine::verify_stored_read_patch`] still reports fresh.
@@ -2061,7 +2061,7 @@ fn run_py_bridge_inner(
     let stamp_path = home
         .path("build/py/dirs")
         .join(&buildkey)
-        .join("cli-replay.json");
+        .join(xqua_engine::REPLAY_STAMP_FILE);
     let stored = host
         .fs
         .read(&stamp_path)
@@ -2229,7 +2229,7 @@ fn go_mode_from_sub(sub: &str) -> Result<xqua_engine::GoMode> {
     }
 }
 
-/// Replay gate for `build/go/dirs/<buildkey>/cli-replay.json`.
+/// Replay gate for `build/go/dirs/<buildkey>/cli-replay-v2.json`.
 ///
 /// The digest is `xqua/go-source/v1`. A `verified` stamp is replayed only when
 /// [`xqua_engine::verify_stored_read_patch`] still reports fresh. Test stamps
@@ -2375,7 +2375,7 @@ fn run_go_bridge_inner(
     let stamp_path = home
         .path("build/go/dirs")
         .join(&buildkey)
-        .join("cli-replay.json");
+        .join(xqua_engine::REPLAY_STAMP_FILE);
     let stored = host
         .fs
         .read(&stamp_path)

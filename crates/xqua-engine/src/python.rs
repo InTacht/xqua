@@ -136,7 +136,7 @@ pub struct PyOwnerRecord {
     pub root: String,
 }
 
-/// Cached `cli-replay.json` body under `build/py/dirs/<buildkey>/`.
+/// Cached [`crate::REPLAY_STAMP_FILE`] body under `build/py/dirs/<buildkey>/`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PyReplayStamp {
     pub exit: i32,
@@ -290,7 +290,7 @@ impl PyPrepared {
         }
         // Reads in there are not recorded. The build lock keeps other runs out
         // of it.
-        xqua_build::empty_dir(host.fs, &self.tmp_dir)
+        xqua_build::renew_dir(host.fs, &self.tmp_dir)
             .map_err(|err| Error::from_io("py.materialize", err))?;
         let budget = Budget::from_config(&self.home.config(host)?);
         let mut scheduler = Scheduler::new(&self.home, host, budget);
@@ -1060,7 +1060,7 @@ fn write_replay_stamp(
         &home
             .path("build/py/dirs")
             .join(&prepared.buildkey)
-            .join("cli-replay.json"),
+            .join(crate::REPLAY_STAMP_FILE),
         &bytes,
         FileMode::Private,
     )

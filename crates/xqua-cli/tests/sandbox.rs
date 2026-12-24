@@ -706,6 +706,40 @@ open('made', 'w').write(open('README.md').read())
     std::os::unix::net::UnixStream::connect(fx.home.join("run/xquad.sock")).expect("connect");
 }
 
+/// The sandbox and the trace follow the temp directory that a run gets when the
+/// usual one cannot be emptied.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn test_run_after_a_temp_dir_that_cannot_be_removed() {
+    let fx = fixture("deep-temp");
+    let script = "[ -z \"$(ls \"$TMPDIR\")\" ] && echo x > \"$TMPDIR/f\" && cat \"$TMPDIR/f\"";
+    let read_patch = if cfg!(target_os = "linux") {
+        "require"
+    } else {
+        "off"
+    };
+    let run = || {
+        let args = ["--no-cache", "--sandbox", "require", "--read-patch"];
+        let tool = [read_patch, "--", "sh", "-c", script];
+        let (output, value) = run_json(&fx, &[&args[..], &tool].concat());
+        assert!(output.status.success(), "{value}");
+        assert_enforced_sandbox(value["data"]["sandbox"].as_str().unwrap_or(""), &value);
+        value["data"]["key"].as_str().expect("key").to_string()
+    };
+    let key = run();
+    let usual = fx.home.join("build/scratch").join(&key);
+    fs::create_dir_all(&usual).expect("usual");
+    let made = Command::new("sh")
+        .args(["-c", &xqua_test_support::deep_tree("555")])
+        .env("TMPDIR", &usual)
+        .status()
+        .expect("sh");
+    assert!(made.success());
+    assert_eq!(run(), key);
+    assert!(usual.exists());
+    xqua_test_support::unlock(&fx.home.join("build/scratch"));
+}
+
 /// An action's tool keeps only the action lock, on purpose: it stays held until
 /// the last process of the action is gone, even if `xqua` is killed. Shared
 /// build units keep the claim of their store entry in the same way. A file that
