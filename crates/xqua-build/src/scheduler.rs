@@ -138,8 +138,10 @@ pub struct RunRequest {
     /// never the key or the record (the native engine forwards the caller's
     /// environment to rustc as cargo does).
     pub base_env: BTreeMap<String, String>,
-    /// A fixed `TMPDIR` replacing the key-derived scratch (a shared engine
-    /// unit's `<store>/scratch/<pre>`). Outside the key, like the default.
+    /// A `TMPDIR` replacing the key-derived scratch (a shared engine unit's
+    /// `<store>/scratch/<name>`). Outside the key, like the default. It is
+    /// emptied before the run, so the caller makes sure that no other run
+    /// uses it.
     pub scratch: Option<PathBuf>,
     /// Extra lock descriptors the supervisor group inherits beside the action
     /// lock (a shared-store claim), so the OS holds them until every member
@@ -732,10 +734,19 @@ impl<'a> Scheduler<'a> {
                 (Some(dir), tmp)
             }
         };
-        self.host
-            .fs
-            .create_dir_all(&scratch)
-            .map_err(|e| Error::from_io("run.scratch", e))?;
+        // Reads in there are not recorded, so what another run left must be
+        // gone. The action lock, or the caller's for its own directory, passes
+        // to the process group, so no process of such a run is alive.
+        let used = owned_scratch.as_deref().unwrap_or(&scratch);
+        if let Err(error) =
+            remove_any(self.host.fs, used).and_then(|()| self.host.fs.create_dir_all(&scratch))
+        {
+            let _ = self.host.fs.remove_file(&marker);
+            return Err(Error::from_io(
+                "run.scratch",
+                std::io::Error::new(error.kind(), format!("{}: {error}", used.display())),
+            ));
+        }
         let canonical_scratch = std::fs::canonicalize(&scratch).unwrap_or_else(|_| scratch.clone());
         let t0 = capture_clock(&scratch, clock);
         let pre_output_parent_stats = collect_output_parent_stats(rp_root, &workdir, &spec.outputs);
@@ -793,7 +804,7 @@ impl<'a> Scheduler<'a> {
             sink,
         );
         if let Some(dir) = owned_scratch {
-            let _ = std::fs::remove_dir_all(dir);
+            let _ = remove_any(self.host.fs, &dir);
         }
         let run = run?;
         // The group is reaped and both pipes reached EOF,
@@ -1671,6 +1682,15 @@ fn attach_notify(fs: &dyn Fs) {
 fn read_marker(fs: &dyn Fs, path: &Path) -> Option<u64> {
     let bytes = fs.read(path).ok()?;
     std::str::from_utf8(&bytes).ok()?.trim().parse().ok()
+}
+
+/// Remove whatever is at `path`, read-only or not, without following a link.
+fn remove_any(fs: &dyn xqua_os::Fs, path: &Path) -> std::io::Result<()> {
+    match fs.file_stat(path)? {
+        None => Ok(()),
+        Some(stat) if stat.is_dir || stat.is_symlink => fs.remove_dir_all(path),
+        Some(_) => fs.remove_file(path),
+    }
 }
 
 fn capture_clock(scratch: &Path, clock: &dyn Clock) -> CaptureClock {
@@ -2905,6 +2925,49 @@ mod tests {
             crate_reads: None,
             staged_snapshots: None,
         }
+    }
+
+    /// A killed run leaves files in the temporary directory. The next one never
+    /// sees them, also when they are read-only, and a link in there is removed
+    /// without what it leads to.
+    #[cfg(unix)]
+    #[test]
+    fn test_scratch_is_empty_at_start() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, home, spec) = test_home_and_spec("sched-scratch", "ls \"$TMPDIR\"");
+        let host = Host::real();
+        let sched = Scheduler::new(&home, &host, test_budget());
+        let key = sched.key(&spec).expect("key").key;
+        let kept = dir.join("kept");
+        std::fs::create_dir_all(&kept).expect("kept");
+        std::fs::write(kept.join("f"), "").expect("file");
+        let owned = home.path("build/scratch").join(&key).join("tmp");
+        let fixed = home.path("build/shared/scratch/fixed");
+        for (scratch, path) in [(None, &owned), (Some(fixed.clone()), &fixed)] {
+            for mode in [0o755, 0o555, 0o300, 0o000] {
+                let old = path.join("old");
+                std::fs::create_dir_all(&old).expect("old");
+                std::fs::write(old.join("f"), "").expect("file");
+                std::os::unix::fs::symlink(&kept, old.join("link")).expect("link");
+                let mode = std::fs::Permissions::from_mode(mode);
+                std::fs::set_permissions(&old, mode).expect("mode");
+                let mut request = run_req(spec.clone(), &dir, true);
+                request.scratch = scratch.clone();
+                let outcome = sched.execute(request).expect("run");
+                let out = BlobKey::parse(outcome.record().stdout_blob.clone()).expect("key");
+                let out = Cas::new(&home, &host).get_blob(&out).expect("stdout");
+                assert_eq!(String::from_utf8_lossy(&out), "", "{path:?}");
+                assert!(kept.join("f").exists(), "the link was followed");
+            }
+        }
+        // Something that is no directory is replaced as well.
+        std::fs::remove_dir_all(&fixed).expect("remove");
+        std::os::unix::fs::symlink(&kept, &fixed).expect("link");
+        let mut request = run_req(spec, &dir, true);
+        request.scratch = Some(fixed.clone());
+        sched.execute(request).expect("run");
+        assert!(kept.join("f").exists());
+        assert!(!std::fs::symlink_metadata(&fixed).expect("dir").is_symlink());
     }
 
     #[test]

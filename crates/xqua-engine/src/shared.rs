@@ -564,16 +564,26 @@ impl Store {
         self.pre_dir(Kind::Run, bs_pre).join("root")
     }
 
-    /// The fixed `TMPDIR` of a shared unit.
+    /// The fixed `TMPDIR` of a shared run, which can write the path into its
+    /// `OUT_DIR`. Only the holder of the claim on `pre` uses it.
     pub(crate) fn scratch(&self, pre: &str) -> PathBuf {
         self.root.join("scratch").join(pre)
     }
 
-    /// The scratch of a shared unit about to execute. What it leaves there
+    /// The scratch of a shared run about to execute. What it leaves there
     /// is never ledgered, so the next run does a full pass.
     pub(crate) fn use_scratch(&self, pre: &str) -> PathBuf {
         self.mark_pending();
         self.scratch(pre)
+    }
+
+    /// A `TMPDIR` for one execution of a shared compile. It cannot be fixed:
+    /// compiles of one `pre` can run at the same time, from two package trees
+    /// or after the wait for a claim ended.
+    pub(crate) fn new_scratch(&self) -> Result<PathBuf> {
+        let name = xqua_os::random_16_hex().map_err(io("build.store_write"))?;
+        self.mark_pending();
+        Ok(self.root.join("scratch").join(name))
     }
 
     fn ledger_path(&self) -> PathBuf {
@@ -3044,6 +3054,16 @@ mod tests {
             assert!(!path.exists(), "{marker} trashed");
             assert!(!store.pending_path().exists());
         }
+    }
+
+    #[test]
+    fn test_shared_compiles_never_share_a_scratch() {
+        let (_dir, store) = store("scratch");
+        let (one, two) = (store.new_scratch().unwrap(), store.new_scratch().unwrap());
+        assert_ne!(one, two);
+        // The next cleanup of the store finds both.
+        assert_eq!(one.parent(), store.scratch("x").parent());
+        assert!(store.pending_path().exists());
     }
 
     #[test]

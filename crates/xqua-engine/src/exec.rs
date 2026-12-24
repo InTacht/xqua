@@ -595,7 +595,7 @@ struct ExecJob {
     /// The caller's environment for a checkout rustc unit (empty for a
     /// script run and for every portable unit).
     base_env: BTreeMap<String, String>,
-    /// The fixed `TMPDIR` of a shared unit.
+    /// The `TMPDIR` of a shared unit.
     scratch: Option<PathBuf>,
     /// A duplicate of the unit's claim, inherited by the supervisor group.
     inherit: Vec<std::fs::File>,
@@ -609,12 +609,14 @@ struct ExecJob {
     read_patch_root: Option<PathBuf>,
     /// The crate directories a registry unit may read.
     crate_reads: Option<CrateReads>,
-    /// The directory of [`Coordinator::make_links`], removed after the run.
-    links: Option<PathBuf>,
+    /// Directories made for this one run, removed after it: that of
+    /// [`Coordinator::make_links`] and the scratch of a shared compile.
+    /// Whatever stays goes with the next cleanup of the store.
+    temporary: Vec<PathBuf>,
 }
 
-/// Remove a directory of links, if it is there.
-fn remove_links(dir: &Path) -> std::io::Result<()> {
+/// Remove a directory, if it is there.
+fn remove_dir(dir: &Path) -> std::io::Result<()> {
     match std::fs::remove_dir_all(dir) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
@@ -1829,8 +1831,8 @@ fn run_job(
                     staged_snapshots: None,
                 })
                 .map(|outcome| outcome.record().clone());
-            if let Some(dir) = &job.links {
-                let _ = remove_links(dir);
+            for dir in &job.temporary {
+                let _ = remove_dir(dir);
             }
             Event::Finished {
                 unit: job.unit,
@@ -3083,7 +3085,7 @@ impl Coordinator<'_> {
     #[cfg(target_os = "linux")]
     fn make_links(&self, unit: usize) -> std::io::Result<PathBuf> {
         let dir = self.links_dir(unit);
-        remove_links(&dir)?;
+        remove_dir(&dir)?;
         std::fs::create_dir_all(&dir)?;
         for file in self.closure_files(unit) {
             if let Some(name) = file.file_name() {
@@ -5414,15 +5416,23 @@ impl Coordinator<'_> {
         let mut argv = invocation.argv.clone();
         #[allow(unused_mut)]
         let mut sandbox = self.unit_policy(unit, is_run);
-        #[allow(unused_mut)]
-        let mut links = None;
+        let mut temporary = Vec::new();
+        let scratch = match (shared, is_run) {
+            (false, _) => None,
+            (true, true) => Some(self.store.use_scratch(&self.pre[unit])),
+            (true, false) => {
+                let dir = self.store.new_scratch()?;
+                temporary.push(dir.clone());
+                Some(dir)
+            }
+        };
         // Only Linux has a trace.
         #[cfg(target_os = "linux")]
         if crate_reads.is_some() && !is_run {
             let dir = self.make_links(unit).map_err(io("engine.links_dir"))?;
             rustc_args::search_only(&mut argv, &self.layout, &dir);
             sandbox.ro_paths.push(dir.clone());
-            links = Some(dir);
+            temporary.push(dir);
         }
         Ok(Job::Exec(Box::new(ExecJob {
             unit,
@@ -5447,10 +5457,10 @@ impl Coordinator<'_> {
                 xqua_os::env_remove(&mut env, "OLDPWD");
                 env
             },
-            scratch: shared.then(|| self.store.use_scratch(&self.pre[unit])),
+            scratch,
             inherit,
             sandbox,
-            links,
+            temporary,
             read_patch,
             read_patch_allowed_ro,
             read_patch_root,

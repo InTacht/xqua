@@ -1140,3 +1140,95 @@ fn test_crate_home_is_named_to_tests() {
     let second = test("another");
     assert_eq!(second["executed"], 0, "{second}");
 }
+
+/// A build of another project that stays in its build script, so that the
+/// store is in use, until this is dropped.
+struct Busy {
+    go: PathBuf,
+    child: std::process::Child,
+}
+
+impl Busy {
+    fn start(world: &World) -> Busy {
+        let ws = world.checkout("busy", &[], &["1"]);
+        let (at, go) = (world.dir.join("at"), world.dir.join("go"));
+        write(
+            &ws.join("build.rs"),
+            &format!(
+                "fn main() {{\n    std::fs::write({at:?}, \"\").unwrap();\n    for _ in 0..6000 {{\n        if std::path::Path::new({go:?}).exists() {{\n            return;\n        }}\n        std::thread::sleep(std::time::Duration::from_millis(20));\n    }}\n}}\n"
+            ),
+        );
+        let mut child = common::command(&world.home, &ws)
+            .args(["build", "--json"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("busy build");
+        while !at.exists() {
+            assert!(child.try_wait().expect("child").is_none(), "busy ended");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Busy { go, child }
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        let _ = fs::write(&self.go, "");
+        let _ = self.child.wait();
+    }
+}
+
+/// A macro that keeps the sum of `file` in its temporary directory and takes
+/// it from there the next time.
+fn caching_macro(file: &Path) -> [Krate; 2] {
+    let value = format!(
+        "{{ let cache = std::env::temp_dir().join(\"xq-cache\"); std::fs::read_to_string(&cache).unwrap_or_else(|_| {{ let v: String = {}; std::fs::write(&cache, &v).unwrap(); v }}) }}",
+        sum_of(file)
+    );
+    macro_pair("cachemac", "cacheuser", &value)
+}
+
+/// While another build uses the store, nothing cleans it. A compile still
+/// starts with an empty temporary directory.
+#[test]
+fn test_crate_temp_dir_is_empty_again() {
+    let mut world = World::new("ck-temp", chain());
+    sandbox(&world, "off");
+    let ws = world.checkout("ws", &[("leaf", "1.0.0")], &["leaf::v()"]);
+    let lock = ws.join("Cargo.lock");
+    for krate in caching_macro(&lock) {
+        world.publish(krate);
+    }
+    app_files(&ws, &["cacheuser::seen()"]);
+    let _busy = Busy::start(&world);
+    for leaf in ["1.0.0", "1.0.1"] {
+        world.relock(&ws, "0.1.0", &[("cacheuser", "1.0.0"), ("leaf", leaf)]);
+        let build = world.build(&ws, &[]);
+        assert_eq!(run_app(&ws), [sum(&lock)], "leaf {leaf}");
+        let label = "cacheuser 1.0.0 (lib)";
+        assert_eq!(build.shared(label), "withheld:outside_root", "leaf {leaf}");
+    }
+    let left = fs::read_dir(world.home.join("build/shared/scratch")).expect("scratch");
+    assert_eq!(left.count(), 0, "each compile removes its own");
+}
+
+/// The same for the same unit in two checkouts.
+#[test]
+fn test_crate_temp_dir_is_not_shared_by_checkouts() {
+    let mut world = World::new("ck-temp-two", chain());
+    sandbox(&world, "off");
+    let file = world.dir.join("input");
+    for krate in caching_macro(&file) {
+        world.publish(krate);
+    }
+    let deps = [("cacheuser", "1.0.0")];
+    let one = world.checkout("one", &deps, &["cacheuser::seen()"]);
+    let two = world.checkout("two", &deps, &["cacheuser::seen()"]);
+    let _busy = Busy::start(&world);
+    for (ws, text) in [(&one, "a"), (&two, "b"), (&one, "c")] {
+        fs::write(&file, text).expect("input");
+        world.build(ws, &[]);
+        assert_eq!(run_app(ws), [sum(&file)], "{}", ws.display());
+    }
+}

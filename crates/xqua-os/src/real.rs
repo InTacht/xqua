@@ -462,7 +462,7 @@ fn clear_readonly_top_down(p: &Path) -> io::Result<()> {
     if is_link || meta.file_type().is_symlink() {
         return Ok(());
     }
-    if meta.permissions().readonly() {
+    if is_locked(&meta) {
         clear_readonly_entry(p, meta.file_type().is_dir(), &meta)?;
     }
     if meta.file_type().is_dir() {
@@ -474,11 +474,27 @@ fn clear_readonly_top_down(p: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// True when the owner cannot empty a directory or change a file.
+#[cfg(unix)]
+fn is_locked(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    if meta.is_dir() {
+        meta.permissions().mode() & 0o700 != 0o700
+    } else {
+        meta.permissions().readonly()
+    }
+}
+
+#[cfg(not(unix))]
+fn is_locked(meta: &fs::Metadata) -> bool {
+    meta.permissions().readonly()
+}
+
 #[cfg(unix)]
 fn clear_readonly_entry(p: &Path, is_dir: bool, meta: &fs::Metadata) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let mode = meta.permissions().mode();
-    let updated = if is_dir { mode | 0o300 } else { mode | 0o200 };
+    let updated = if is_dir { mode | 0o700 } else { mode | 0o200 };
     fs::set_permissions(p, fs::Permissions::from_mode(updated))
 }
 
