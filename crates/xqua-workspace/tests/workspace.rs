@@ -114,6 +114,73 @@ fn test_workspace_shared_repo() {
     );
 }
 
+/// The files in the registry with their content.
+fn registrations(home: &Home) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut files: Vec<_> = fs::read_dir(home.path("workspaces"))
+        .into_iter()
+        .flatten()
+        .map(|entry| entry.expect("entry").path())
+        .map(|path| (path.clone(), fs::read(path).expect("registration")))
+        .collect();
+    files.sort();
+    files
+}
+
+#[test]
+fn test_workspace_register_existing() {
+    let dir = scratch("existing");
+    let home = open_home(&dir);
+    let host = Host::real();
+    let workspaces = Workspaces::new(&home, &host);
+    // The directories are not named after the workspace, and one name is invalid.
+    let clone = dir.join("a clone");
+    let other = dir.join("other");
+    fs::create_dir_all(&clone).expect("clone");
+    fs::create_dir_all(&other).expect("other");
+    let register = |at: &Path, name| workspaces.register_existing(Some(at), name);
+    assert!(register(&clone, None).expect("no file").is_none());
+
+    let toml = clone.join("xqua.toml");
+    let text = format!("# kept\n{}", base_document("[]", ""));
+    fs::write(&toml, "[workspace]\nschema = 1\n").expect("write");
+    let error = register(&clone, None).expect_err("an invalid file");
+    assert_eq!(error.code, "workspace.invalid_schema");
+    fs::write(&toml, &text).expect("write");
+    let error = register(&clone, Some("x")).expect_err("another name");
+    assert_eq!(error.code, "workspace.already_initialized");
+    assert!(registrations(&home).is_empty());
+
+    let workspace = register(&clone, None).expect("register").expect("file");
+    assert_eq!(workspace.name, "g");
+    let before = registrations(&home);
+    assert_eq!(before.len(), 1);
+    assert!(home.path("state/roots/workspace-g").exists());
+    // Again, also with the name that the file has.
+    register(&clone, None).expect("again");
+    register(&clone, Some("g")).expect("again by name");
+
+    fs::write(other.join("xqua.toml"), &text).expect("write");
+    let error = register(&other, None).expect_err("the name is taken");
+    assert_eq!(error.code, "workspace.name_conflict");
+    fs::write(&toml, text.replace("\"g\"", "\"renamed\"")).expect("write");
+    let error = register(&clone, None).expect_err("the directory is taken");
+    assert_eq!(error.code, "workspace.root_conflict");
+    fs::write(&toml, &text).expect("write");
+    assert_eq!(registrations(&home), before);
+    assert_eq!(fs::read_to_string(&toml).expect("read"), text);
+
+    #[cfg(unix)]
+    {
+        let linked = dir.join("linked");
+        fs::create_dir_all(&linked).expect("linked");
+        std::os::unix::fs::symlink(&toml, linked.join("xqua.toml")).expect("symlink");
+        let error = register(&linked, None).expect_err("a symlink");
+        assert_eq!(error.code, "workspace.invalid_schema");
+        assert!(error.message.contains("symlink"), "{}", error.message);
+        assert_eq!(registrations(&home), before);
+    }
+}
+
 #[test]
 fn test_workspace_duplicate_name() {
     let dir = scratch("duplicate");
@@ -270,6 +337,11 @@ fn test_workspace_members_required_and_validated() {
          members = [{ repo = \"../../../../etc\", pin = \"main\" }]\n";
     let error = xqua_workspace::parse_toml(hostile_repo).expect_err("a path repo is refused");
     assert_eq!(error.code, "repo.bad_id");
+    assert!(
+        error.message.contains("xqua workspace add"),
+        "{}",
+        error.message
+    );
 
     let repo = "0".repeat(32);
     let hostile_pin = format!(

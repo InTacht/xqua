@@ -79,10 +79,67 @@ impl<'a> Workspaces<'a> {
             FileMode::Private,
         )
         .map_err(|error| Error::from_io("workspace.init", error))?;
-        self.registry().register(&name, &dir)?;
+        self.register(&name, &dir)
+    }
+
+    /// Register the workspace whose `xqua.toml` is already in `dir`, under the
+    /// name in that file, which stays as it is. `None` when there is no file.
+    pub fn register_existing(
+        &self,
+        dir: Option<&Path>,
+        name: Option<&str>,
+    ) -> Result<Option<Workspace>> {
+        let dir = absolute(dir.unwrap_or_else(|| Path::new(".")))?;
+        let toml_path = dir.join("xqua.toml");
+        let Some(bytes) = self.read_config(&toml_path)? else {
+            return Ok(None);
+        };
+        let declared = parse_workspace_bytes(&bytes, &dir)?.name;
+        if let Some(name) = name.filter(|name| *name != declared) {
+            return Err(Error::usage(
+                "workspace.already_initialized",
+                format!(
+                    "{} already exists and names the workspace {declared:?}, not {name:?}; \
+                     leave out --name to register it",
+                    toml_path.display()
+                ),
+            ));
+        }
+        self.register(&declared, &dir).map(Some)
+    }
+
+    fn register(&self, name: &str, dir: &Path) -> Result<Workspace> {
+        self.registry().register(name, dir)?;
         let root = RootId::parse(format!("workspace-{name}"))?;
         Cas::new(self.home, self.host).retain(&root, &[])?;
-        self.load(&name)
+        self.load(name)
+    }
+
+    /// Read an `xqua.toml`, which must not be a symlink. `None` when it is absent.
+    fn read_config(&self, path: &Path) -> Result<Option<Vec<u8>>> {
+        if self
+            .host
+            .fs
+            .is_symlink(path)
+            .map_err(|error| Error::from_io("workspace.read", error))?
+        {
+            return Err(Error::operational(
+                "workspace.invalid_schema",
+                format!("{} must not be a symlink", path.display()),
+            ));
+        }
+        match self.host.fs.read(path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(Error::from_io("workspace.read", error)),
+        }
     }
 
     /// Load a registered workspace.
@@ -115,34 +172,12 @@ impl<'a> Workspaces<'a> {
         let abs = absolute(start)?;
         let mut dir = self.host.fs.canonicalize(&abs).unwrap_or(abs);
         loop {
-            let candidate = dir.join("xqua.toml");
-            if self
-                .host
-                .fs
-                .is_symlink(&candidate)
-                .map_err(|error| Error::from_io("workspace.read", error))?
-            {
-                return Err(Error::operational(
-                    "workspace.invalid_schema",
-                    format!("{} must not be a symlink", candidate.display()),
-                ));
+            if let Some(bytes) = self.read_config(&dir.join("xqua.toml"))? {
+                let root = self.host.fs.canonicalize(&dir).unwrap_or(dir);
+                return Ok(Some(parse_workspace_bytes(&bytes, &root)?));
             }
-            match self.host.fs.read(&candidate) {
-                Ok(bytes) => {
-                    let root = self.host.fs.canonicalize(&dir).unwrap_or(dir);
-                    return Ok(Some(parse_workspace_bytes(&bytes, &root)?));
-                }
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                    ) =>
-                {
-                    if !dir.pop() {
-                        return Ok(None);
-                    }
-                }
-                Err(error) => return Err(Error::from_io("workspace.read", error)),
+            if !dir.pop() {
+                return Ok(None);
             }
         }
     }

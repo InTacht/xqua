@@ -1456,7 +1456,19 @@ impl<'a> Sessions<'a> {
         let mut used: BTreeSet<String> = BTreeSet::new();
         for member in &workspace.members {
             let member_id = RepoId::parse(member.repo.clone())?;
-            let meta = git.open_meta(&member_id)?;
+            let meta = git.open_meta(&member_id).map_err(|mut error| {
+                if error.code == "repo.not_found" {
+                    error.message = format!(
+                        "{}, but it is a member of workspace {}; run \
+                         `xqua workspace add <path or URL> --pin <pin>` in {} (its pin is {:?})",
+                        error.message,
+                        workspace.name,
+                        workspace.root.display(),
+                        member.pin
+                    );
+                }
+                error
+            })?;
             let label = repo_label(&meta, &used);
             used.insert(label.clone());
             labelled.push((member.clone(), meta, label));

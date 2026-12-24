@@ -22,11 +22,13 @@ pub struct WorkspaceArgs {
 /// `xqua workspace` subcommands.
 #[derive(Subcommand, Debug)]
 pub enum WorkspaceCmd {
-    /// Create a minimal xqua.toml and register the workspace.
+    /// Create a minimal xqua.toml and register the workspace. An xqua.toml that is
+    /// already there is registered as it is.
     Init {
         /// Directory to initialize; defaults to the current directory.
         dir: Option<PathBuf>,
-        /// Workspace name; defaults to the directory name.
+        /// Workspace name; defaults to the name in an existing xqua.toml, else to
+        /// the directory name.
         #[arg(long)]
         name: Option<String>,
         /// Print the JSON envelope.
@@ -109,21 +111,34 @@ fn init(
 ) -> Result<Output> {
     let events = EventLog::new(home, host);
     events::begin(&events, "workspace.init")?;
-    let result = Workspaces::new(home, host).init(dir, name);
-    let workspace = match result {
-        Ok(workspace) => workspace,
+    let workspaces = Workspaces::new(home, host);
+    let result = match workspaces.register_existing(dir, name) {
+        Ok(Some(workspace)) => Ok((workspace, true)),
+        Ok(None) => workspaces
+            .init(dir, name)
+            .map(|workspace| (workspace, false)),
+        Err(error) => Err(error),
+    };
+    let (workspace, existing) = match result {
+        Ok(done) => done,
         Err(error) => {
             events::fail_note(&events, "workspace.init");
             return Err(error);
         }
     };
     events::complete(&events, "workspace.init")?;
-    let data = workspace_json(&workspace)?;
+    let mut data = workspace_json(&workspace)?;
+    data["existing_file"] = json!(existing);
     let human = format!(
-        "{} at {} ({} members)",
+        "{} at {} ({} members{})",
         workspace.name,
         workspace.root.display(),
-        workspace.members.len()
+        workspace.members.len(),
+        if existing {
+            ", from the existing xqua.toml"
+        } else {
+            ""
+        }
     );
     Ok(Output::new(data, human))
 }

@@ -139,6 +139,34 @@ impl World {
         self.ok(&self.workspace, &args)
     }
 
+    /// Commit a crate without dependencies and its toolchain pin.
+    fn commit_crate(&self) {
+        let repo = &self.worktree;
+        write(&repo.join(".gitignore"), "/target\n");
+        write(
+            &repo.join("Cargo.toml"),
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write(&repo.join("src/lib.rs"), "#[test]\nfn t() {}\n");
+        write(
+            &repo.join("Cargo.lock"),
+            "version = 4\n\n[[package]]\nname = \"a\"\nversion = \"0.1.0\"\n",
+        );
+        let sysroot = std::process::Command::new("rustc")
+            .args(["--print", "sysroot"])
+            .output()
+            .expect("rustc");
+        write(
+            &repo.join("rust-toolchain.toml"),
+            &format!(
+                "[toolchain]\npath = \"{}\"\n",
+                String::from_utf8_lossy(&sysroot.stdout).trim()
+            ),
+        );
+        self.ok(repo, &["toolchain", "resolve", "--json"]);
+        commit_all(repo, "crate");
+    }
+
     fn gate_args<'a>(&'a self, argv: &[&'a str]) -> Vec<&'a str> {
         let mut args = vec!["run", "--in", &self.id, "--gate", "check", "--json", "--"];
         args.extend(argv);
@@ -234,6 +262,89 @@ fn task_gate_pass_belongs_to_the_task_definition() {
     assert_eq!(world.session_code("gate"), "ok");
     world.configure(&task_gate("exit 7"));
     assert_eq!(world.session_code("land"), "land.gates_changed");
+}
+
+/// Run the gate `check`, which declares `argv`, without a command and with it.
+fn assert_bare_matches_typed(world: &World, argv: &[&str]) {
+    // The key of a prove run is the id of its evidence, so compare what is sealed.
+    let sealed = |output: Output| {
+        ok_json(&output, &format!("{argv:?}"));
+        let gate = world.bodies("gate").pop().expect("gate record");
+        // The bridge seals the cargo command that it ran.
+        if !argv.contains(&"--via") {
+            assert_eq!(gate["command"]["argv"], serde_json::json!(argv));
+        }
+        assert!(gate["body"]["argv_digest"].is_string());
+        assert!(gate["body"]["gate_digest"].is_string());
+        [
+            gate["command"].clone(),
+            gate["body"]["argv_digest"].clone(),
+            gate["body"]["gate_digest"].clone(),
+        ]
+    };
+    let before = world.gate_ids().len();
+    let bare = ["run", "--in", &world.id, "--gate", "check", "--json"];
+    let bare = sealed(world.xqua(&world.worktree, &bare));
+    assert_eq!(world.gate_ids().len(), before + 1, "{argv:?}");
+    assert_eq!(bare, sealed(world.run_gate(argv)), "{argv:?}");
+    assert_eq!(world.gate_ids().len(), before + 2, "{argv:?}");
+}
+
+/// Without a command, the gate takes the path of its declared argv: the same
+/// checks and the same evidence.
+#[test]
+fn gate_without_a_command_runs_the_declared_argv() {
+    let world = World::new("gs-bare", TRUE_GATE);
+    let bare = ["run", "--in", &world.id, "--gate", "check", "--json"];
+    let run = || world.xqua(&world.worktree, &bare);
+    for argv in [
+        &["sh", "-c", "exit 0"][..],
+        &["xqua", "task", "run", "verify"],
+        &["xqua", "prove", "sim"],
+    ] {
+        world.configure(&format!(
+            "argv = {}\nsandbox = \"off\"\nread_patch = \"off\"\n\n\
+             [[tasks]]\nname = \"verify\"\nargv = [\"true\"]\n\n{}",
+            serde_json::json!(argv),
+            sim_table(1)
+        ));
+        assert_bare_matches_typed(&world, argv);
+        assert_eq!(
+            code(&world.run_gate(&["true"])),
+            "gate.argv_mismatch",
+            "{argv:?}"
+        );
+    }
+
+    // The native engine and the cargo bridge see the declared argv too: both
+    // look for a manifest, which this repository does not have.
+    for argv in [&["xqua", "check"][..], &["xqua", "check", "--via", "cargo"]] {
+        world.configure(&format!("argv = {}\n", serde_json::json!(argv)));
+        let refused = code(&run());
+        assert!(refused.starts_with("manifest."), "{argv:?}: {refused}");
+        assert_eq!(refused, code(&world.run_gate(argv)), "{argv:?}");
+    }
+
+    // With a crate they build it.
+    world.commit_crate();
+    for argv in [&["xqua", "check"][..], &["xqua", "check", "--via", "cargo"]] {
+        world.configure(&format!("argv = {}\n", serde_json::json!(argv)));
+        assert_bare_matches_typed(&world, argv);
+    }
+
+    // Consent is asked for the declared gate, and nothing runs without it.
+    world.configure(&format!("{TRUE_GATE}sandbox = \"off\"\n"));
+    write(
+        &world.home.join("config.toml"),
+        "[daemon]\nenabled = false\n",
+    );
+    let before = world.gate_ids();
+    assert_eq!(code(&run()), "grant.not_allowed");
+    assert_eq!(world.gate_ids(), before);
+
+    let no_gate = world.xqua(&world.worktree, &["run", "--in", &world.id]);
+    assert_eq!(no_gate.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&no_gate.stderr).contains("<CMD>"));
 }
 
 /// `--no-cache` still attaches to a run in progress, here one that started
@@ -421,29 +532,7 @@ fn a_gate_run_applies_the_workspace_it_was_checked_with() {
     let argv = ["xqua", "test"];
     let world = World::new("gs-pin", "argv = [\"xqua\", \"test\"]\nsandbox = \"off\"\n");
     let repo = &world.worktree;
-    write(&repo.join(".gitignore"), "/target\n");
-    write(
-        &repo.join("Cargo.toml"),
-        "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-    );
-    write(&repo.join("src/lib.rs"), "#[test]\nfn t() {}\n");
-    write(
-        &repo.join("Cargo.lock"),
-        "version = 4\n\n[[package]]\nname = \"a\"\nversion = \"0.1.0\"\n",
-    );
-    let sysroot = std::process::Command::new("rustc")
-        .args(["--print", "sysroot"])
-        .output()
-        .expect("rustc");
-    write(
-        &repo.join("rust-toolchain.toml"),
-        &format!(
-            "[toolchain]\npath = \"{}\"\n",
-            String::from_utf8_lossy(&sysroot.stdout).trim()
-        ),
-    );
-    world.ok(repo, &["toolchain", "resolve", "--json"]);
-    commit_all(repo, "crate");
+    world.commit_crate();
 
     // xqua asks `git check-ignore` right after it checked the gate.
     let bin = world.root.join("bin");
