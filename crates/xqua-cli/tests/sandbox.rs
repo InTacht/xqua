@@ -713,14 +713,10 @@ open('made', 'w').write(open('README.md').read())
 fn test_run_after_a_temp_dir_that_cannot_be_removed() {
     let fx = fixture("deep-temp");
     let script = "[ -z \"$(ls \"$TMPDIR\")\" ] && echo x > \"$TMPDIR/f\" && cat \"$TMPDIR/f\"";
-    let read_patch = if cfg!(target_os = "linux") {
-        "require"
-    } else {
-        "off"
-    };
     let run = || {
+        // `auto` traces on Linux, unless this test itself runs under a trace.
         let args = ["--no-cache", "--sandbox", "require", "--read-patch"];
-        let tool = [read_patch, "--", "sh", "-c", script];
+        let tool = ["auto", "--", "sh", "-c", script];
         let (output, value) = run_json(&fx, &[&args[..], &tool].concat());
         assert!(output.status.success(), "{value}");
         assert_enforced_sandbox(value["data"]["sandbox"].as_str().unwrap_or(""), &value);
