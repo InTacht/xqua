@@ -27,6 +27,7 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 - `xqua-os`: a granted path is checked before the command starts. Credentials, the xqua home, the workspace, git directories, system locations, symbolic links, and bind mounts that lead to any of them are refused. On Linux the sandbox rules are made from the checked file descriptors.
 - `xqua-cli`: a repository cannot widen its own access. Requests in `xqua.toml`, and `--ro-path` or `--rw-path` in the `argv` of a task that runs `xqua exec`, need the user's entry; `config.toml` is not trusted for this when a workspace could have written it. [SECURITY.md](SECURITY.md) lists the limits.
 - `xqua-cli`: gates refuse `--ro-path` and `--rw-path` in the `argv` of `xqua exec` with `gate.override_forbidden`.
+- `install.sh` no longer ends with an error after a successful install when `SHELL` is not set, as in many containers.
 
 ### Release Compatibility & Home Adoption
 
