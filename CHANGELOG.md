@@ -15,9 +15,9 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ### Release Compatibility & Home Adoption
 
-- `HOME_VERSION`, the cache keys, and the entry formats are unchanged from `v0.10.2`. An existing `~/.xqua` is adopted in place without migration, and nothing that was fresh is rebuilt.
+- `HOME_VERSION` and the cache keys are unchanged from `v0.10.2`; a read patch with facts about the directories above the workspace has version `3`. An existing `~/.xqua` is adopted in place without migration, and nothing that was fresh is rebuilt.
 - **Once after the upgrade**: on Linux, units whose last record says that they read outside the root run once more, as they did on every build before. Those that looked up only the recorded paths are then fresh, together with the units that depend on them.
-- **Rollback**: run `xqua daemon stop && xqua upgrade --version 0.10.2`. 0.10.2 reads the same home; it runs the units that hold facts about the directories above the workspace on every build again. Its `xqua remote push --all` does not know to leave out their action records, so use `--key` there if absolute paths must not reach your remote cache.
+- **Rollback**: run `xqua daemon stop && xqua upgrade --version 0.10.2`. 0.10.2 reads the same home; it runs the units that hold facts about the directories above the workspace on every build again. Its `xqua remote push --all` does not know to leave out their action records, so use `--shared` or `--key` there if absolute paths must not reach your remote cache.
 
 ## [0.10.2] - 2026-12-24
 
