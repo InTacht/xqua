@@ -21,13 +21,13 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 - `xqua-cli`: `xqua test --affected` runs the JavaScript/TypeScript, Python, and Go tests after an edit of their sources. It looked only at the selected Cargo targets, so in most cases it reported `"skipped": "affected"` with exit `0` and ran no test. `xqua check --affected` and `xqua lint --affected` were not affected. Expect more tests to run, and failures that were hidden before. In a repository with several languages, a change in one of them can also run the tests of the others.
 - `xqua-cli`: when files changed but `xqua test --affected` selects no test, it now prints `affected: N files changed, no test selected` (also with `--quiet`), and `--json` and the MCP result contain `affected_empty: true` and `changed_files`. The exit code stays `0`, because an edit that no test depends on is a normal case.
 - Documentation: `xqua test --affected` does not select a Rust test that reads another package's file at run time when only that file changes. The docs said that it misses no test.
+- `install.sh` no longer ends with an error after a successful install when `SHELL` is not set, as in many containers.
 
 ### Security
 
 - `xqua-os`: a granted path is checked before the command starts. Credentials, the xqua home, the workspace, git directories, system locations, symbolic links, and bind mounts that lead to any of them are refused. On Linux the sandbox rules are made from the checked file descriptors.
 - `xqua-cli`: a repository cannot widen its own access. Requests in `xqua.toml`, and `--ro-path` or `--rw-path` in the `argv` of a task that runs `xqua exec`, need the user's entry; `config.toml` is not trusted for this when a workspace could have written it. [SECURITY.md](SECURITY.md) lists the limits.
 - `xqua-cli`: gates refuse `--ro-path` and `--rw-path` in the `argv` of `xqua exec` with `gate.override_forbidden`.
-- `install.sh` no longer ends with an error after a successful install when `SHELL` is not set, as in many containers.
 
 ### Release Compatibility & Home Adoption
 
