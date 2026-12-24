@@ -836,6 +836,8 @@ mod tests {
         assert!(err.to_string().starts_with("sandbox.setup_failed:"));
     }
 
+    // Uses Unix paths; only macOS applies these rules.
+    #[cfg(unix)]
     #[test]
     fn test_spec_covers_home_secrets() {
         let secret = Path::new("/h/u/.xqua/run/xquad.secret");
