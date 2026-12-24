@@ -860,6 +860,15 @@ fn test_affected_runs_tests_after_source_edit() {
     let clean = xqua(&home, &ws, &args);
     assert!(clean.status.success());
     assert_eq!(json_out(&clean)["data"]["skipped"], "affected");
+    assert!(json_out(&clean)["data"].get("affected_empty").is_none());
+
+    write(&ws.join(".github/ci.yml"), "name: ci\n");
+    let empty = xqua(&home, &ws, &args);
+    assert!(empty.status.success());
+    let body = json_out(&empty);
+    assert_eq!(body["data"]["skipped"], "affected", "{body}");
+    assert_eq!(body["data"]["affected_empty"], true, "{body}");
+    assert_eq!(body["data"]["changed_files"], 1, "{body}");
 
     write(&app, "export const broken = 1;\n");
     let edited = xqua(&home, &ws, &args);

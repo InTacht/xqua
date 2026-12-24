@@ -995,6 +995,7 @@ fn test_affected_e2e_native_via_cargo_session_and_gate_refusal() {
     assert_eq!(clean_val["data"]["tests"]["suites"], 0);
     assert_eq!(clean_val["data"]["affected"]["skipped_all"], true);
     assert_eq!(clean_val["data"]["affected"]["granularity"], "target");
+    assert!(clean_val["data"].get("affected_empty").is_none());
 
     // R10: Empty diff MUST still fail on nonexistent --test and invalid flags!
     let bad_target = xqua(
@@ -1043,6 +1044,14 @@ fn test_affected_e2e_native_via_cargo_session_and_gate_refusal() {
     let disjoint = xqua(&home, &ws, &["test", "--affected", "-p", "c", "--json"]);
     ok(&disjoint, "disjoint -p c");
     assert_eq!(json(&disjoint)["data"]["affected"]["skipped_all"], true);
+    assert_eq!(json(&disjoint)["data"]["affected_empty"], true);
+    let human = xqua(&home, &ws, &["test", "--affected", "-p", "c"]);
+    ok(&human, "human disjoint -p c");
+    let stderr = String::from_utf8_lossy(&human.stderr);
+    assert!(
+        stderr.contains("affected: 1 files changed, no test selected"),
+        "{stderr}"
+    );
 
     // 5. Fix `b` so both `a` and `b` pass cleanly.
     write(
@@ -1564,6 +1573,7 @@ fn test_affected_via_cargo_subset_law_defaults_exclude_and_symlink_cwd() {
     );
     ok(&sym_c, "via cargo symlinked cwd unaffected member c");
     assert_eq!(json(&sym_c)["data"]["affected"]["skipped_all"], true);
+    assert_eq!(json(&sym_c)["data"]["affected_empty"], true);
 }
 
 /// 10. End-to-end `xqua check --affected` and `xqua clippy --affected` (native + `--via cargo`):
@@ -2751,4 +2761,35 @@ fn affected_c1_recorded_readpatch_reader_widens_check() {
             .any(|v| v.as_str() == Some("lockfile_readpatch_reader")),
         "{wide_aff}"
     );
+}
+
+/// A repository with several languages reports `affected_empty` once, for all of them.
+#[test]
+fn affected_empty_covers_every_language_of_a_polyglot_run() {
+    let dir = xqua_test_support::scratch("intel-affected-empty-polyglot");
+    let home = fresh_home(&dir, "[daemon]\nenabled = false\n");
+    let ws = dir.join("ws");
+    write_lock_workspace(&ws, &sum64('a'));
+    write(
+        &ws.join("package.json"),
+        "{\"name\":\"web\",\"version\":\"1.0.0\"}\n",
+    );
+    write(
+        &ws.join("package-lock.json"),
+        "{\"name\":\"web\",\"version\":\"1.0.0\",\"lockfileVersion\":3,\"packages\":{\"\":{\"name\":\"web\",\"version\":\"1.0.0\"}}}\n",
+    );
+    git(&ws, &["init", "-q", "-b", "main"]);
+    commit_all(&ws, "init");
+    let args = ["test", "--eco", "all", "--affected", "--json"];
+    let clean = xqua(&home, &ws, &args);
+    ok(&clean, "clean polyglot test --affected");
+    assert!(json(&clean)["data"].get("affected_empty").is_none());
+
+    write(&ws.join(".github/ci.yml"), "name: ci\n");
+    let empty = xqua(&home, &ws, &args);
+    ok(&empty, "polyglot test --affected without a selected test");
+    let data = &json(&empty)["data"];
+    assert_eq!(data["ecosystem"], "polyglot", "{data}");
+    assert_eq!(data["affected_empty"], true, "{data}");
+    assert_eq!(data["changed_files"], 1, "{data}");
 }
