@@ -2634,7 +2634,7 @@ mod tests {
     #[test]
     fn test_crate_reads_rule() {
         let dir = xqua_test_support::scratch("rp-crate-reads");
-        let dir = fs::canonicalize(&dir).expect("canonical");
+        let dir = canonicalize_lenient(&dir);
         let home = dir.join("home");
         let root = home.join("build/vendor/c");
         let (own, other) = ("a".repeat(32), "b".repeat(32));
