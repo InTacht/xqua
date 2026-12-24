@@ -1777,77 +1777,78 @@ fn test_build_and_test_alternate_fresh_with_cdylib() {
     );
 }
 
+/// A suite that shows whether `other` runs at the same time, without a time
+/// limit that a busy machine can miss. In mode `meet` it waits for the other
+/// one to start; in mode `alone` it fails when it sees the other one running.
+fn overlap_suite(name: &str, other: &str) -> String {
+    let upper = name.to_uppercase();
+    format!(
+        r#"#[test]
+fn overlap() {{
+    use std::time::{{Duration, Instant}};
+    let dir = std::path::PathBuf::from(std::env::var("OVERLAP_DIR").unwrap());
+    let (mine, other) = (dir.join("{name}"), dir.join("{other}"));
+    std::fs::write(&mine, "").unwrap();
+    if std::env::var("OVERLAP_MODE").unwrap() == "meet" {{
+        let start = Instant::now();
+        while !other.exists() {{
+            assert!(start.elapsed() < Duration::from_secs(60), "{other} never started");
+            std::thread::sleep(Duration::from_millis(5));
+        }}
+    }} else {{
+        for _ in 0..30 {{
+            assert!(!other.exists(), "{other} runs at the same time");
+            std::thread::sleep(Duration::from_millis(10));
+        }}
+        std::fs::remove_file(&mine).unwrap();
+        std::fs::write(dir.join("{name}.done"), "").unwrap();
+    }}
+    for i in 0..5 {{
+        println!("{upper}_OUT_{{i}}");
+        eprintln!("{upper}_ERR_{{i}}");
+    }}
+}}
+"#
+    )
+}
+
 #[test]
-fn test_parallel_test_speedup_and_non_interleaved_output() {
-    let (_dir, home, ws) = local_ws_fixture(
-        "native-par-speed",
-        &[
-            (
-                "suite_a",
-                r#"#[test]
-fn slow_a() {
-    std::thread::sleep(std::time::Duration::from_millis(800));
-    for i in 0..5 {
-        println!("SUITE_A_OUT_{i}");
-        eprintln!("SUITE_A_ERR_{i}");
-    }
-}
-"#,
-            ),
-            (
-                "suite_b",
-                r#"#[test]
-fn slow_b() {
-    std::thread::sleep(std::time::Duration::from_millis(800));
-    for i in 0..5 {
-        println!("SUITE_B_OUT_{i}");
-        eprintln!("SUITE_B_ERR_{i}");
-    }
-}
-"#,
-            ),
-        ],
+fn test_parallel_suites_overlap_and_do_not_interleave_output() {
+    let (suite_a, suite_b) = (
+        overlap_suite("suite_a", "suite_b"),
+        overlap_suite("suite_b", "suite_a"),
+    );
+    let (dir, home, ws) = local_ws_fixture(
+        "native-par-overlap",
+        &[("suite_a", &suite_a), ("suite_b", &suite_b)],
     );
     ok(
         &xqua(&home, &ws, &["test", "--workspace", "--no-run", "--json"]),
-        "precompile parallel speedup",
+        "precompile parallel overlap",
     );
+    let run = |mode: &str, flags: &[&str]| {
+        let marks = dir.join(mode);
+        std::fs::create_dir(&marks).expect("marks");
+        let mut args = vec!["test", "--workspace", "-j", "2"];
+        args.extend_from_slice(flags);
+        args.extend_from_slice(&["--", "--nocapture"]);
+        let envs = [
+            ("OVERLAP_MODE", mode),
+            ("OVERLAP_DIR", marks.to_str().expect("utf-8")),
+        ];
+        let out = xqua_env(&home, &ws, &args, &envs);
+        ok(&out, mode);
+        (out, marks)
+    };
 
-    let par_start = Instant::now();
-    let par = xqua(
-        &home,
-        &ws,
-        &["test", "--workspace", "-j", "2", "--", "--nocapture"],
-    );
-    let par_elapsed = par_start.elapsed();
-    ok(&par, "parallel -j 2");
-    assert!(
-        par_elapsed < Duration::from_millis(1500),
-        "expected parallel -j 2 < 1.5s, got {par_elapsed:?}"
-    );
+    let (par, _) = run("meet", &[]);
     assert_lines_contiguous(&stdout(&par), "SUITE_A_OUT_", "SUITE_B_OUT_", 5);
     assert_lines_contiguous(&stderr(&par), "SUITE_A_ERR_", "SUITE_B_ERR_", 5);
 
-    let seq_start = Instant::now();
-    let seq = xqua(
-        &home,
-        &ws,
-        &[
-            "test",
-            "--workspace",
-            "--sequential",
-            "-j",
-            "2",
-            "--",
-            "--nocapture",
-        ],
-    );
-    let seq_elapsed = seq_start.elapsed();
-    ok(&seq, "sequential");
-    assert!(
-        seq_elapsed >= Duration::from_millis(1500),
-        "expected --sequential >= 1.5s, got {seq_elapsed:?}"
-    );
+    let (_, marks) = run("alone", &["--sequential"]);
+    for name in ["suite_a.done", "suite_b.done"] {
+        assert!(marks.join(name).is_file(), "{name}: the suite did not run");
+    }
 }
 
 #[test]
