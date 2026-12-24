@@ -1497,6 +1497,7 @@ fn test_mcp_task_run_for_a_gate_executes_once() {
             runs.display()
         ),
     );
+    common::allow(&home, &ws, "sandbox_off = [\"t\"]");
     let count = || std::fs::read_to_string(&runs).unwrap().lines().count();
     for _ in 0..2 {
         ok(&xqua(&home, &ws, &["task", "run", "t"]), "task run");
