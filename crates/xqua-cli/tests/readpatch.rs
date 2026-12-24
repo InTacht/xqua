@@ -2472,6 +2472,124 @@ read_patch = "off"
         assert_eq!(again["executed"], 0, "{again}");
     }
 
+    /// The label of a sandbox does not say what it opened. A path dependency on
+    /// the directory above opens the paths that the unit of `app` looked up, so
+    /// that unit runs once, although its own key and its facts are the same.
+    #[test]
+    fn test_engine_sandbox_roots_change_runs_once() {
+        require_live_seccomp();
+        let up = unique("rp-parents-roots").join("up");
+        let home = up.join("home");
+        write_home_config(&home, "");
+        let ws = up.join("ws");
+        let package = |name: &str| format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n");
+        write_file(&up.join("Cargo.toml"), &package("up"));
+        write_file(&up.join("src/lib.rs"), "");
+        write_file(
+            &ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"app\", \"macros\", \"other\"]\nresolver = \"2\"\n",
+        );
+        let app = format!(
+            "{}[dependencies]\nmacros = {{ path = \"../macros\" }}\n",
+            package("app")
+        );
+        write_file(&ws.join("app/Cargo.toml"), &app);
+        write_file(&ws.join("app/src/lib.rs"), "macros::probe!();\n");
+        let macros = format!("{}[lib]\nproc-macro = true\n", package("macros"));
+        write_file(&ws.join("macros/Cargo.toml"), &macros);
+        write_file(
+            &ws.join("macros/src/lib.rs"),
+            &format!(
+                "extern crate proc_macro;\n\
+                 #[proc_macro]\n\
+                 pub fn probe(_: proc_macro::TokenStream) -> proc_macro::TokenStream {{\n    \
+                     let _ = std::path::Path::new({:?}).exists();\n    \
+                     proc_macro::TokenStream::new()\n\
+                 }}\n",
+                up.join("Cargo.toml")
+            ),
+        );
+        write_file(&ws.join("other/Cargo.toml"), &package("other"));
+        write_file(&ws.join("other/src/lib.rs"), "");
+        let lock = |other: &str| {
+            format!(
+                "version = 4\n\n\
+                 [[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\n \"macros\",\n]\n\n\
+                 [[package]]\nname = \"macros\"\nversion = \"0.1.0\"\n\n\
+                 [[package]]\nname = \"other\"\nversion = \"0.1.0\"\n{other}"
+            )
+        };
+        write_file(&ws.join("Cargo.lock"), &lock(""));
+        adopt_toolchain(&home, &ws);
+        settle();
+        let build = || {
+            let out = xqua(
+                &home,
+                &ws,
+                &["build", "--workspace", "--why-rerun", "--json"],
+            );
+            ok(&out, "xqua build");
+            json_stdout(&out)["data"].clone()
+        };
+        build();
+        settle();
+        let before = build();
+        assert_eq!(before["executed"], 0, "{before}");
+
+        write_file(
+            &ws.join("other/Cargo.toml"),
+            &format!(
+                "{}[dependencies]\nup = {{ path = \"../..\" }}\n",
+                package("other")
+            ),
+        );
+        let up_lock = "dependencies = [\n \"up\",\n]\n\n\
+                       [[package]]\nname = \"up\"\nversion = \"0.1.0\"\n";
+        write_file(&ws.join("Cargo.lock"), &lock(up_lock));
+        settle();
+        let opened = build();
+        assert_eq!(
+            opened["receipt"]["sandbox"], before["receipt"]["sandbox"],
+            "{opened}"
+        );
+        let units = opened["receipt"]["units"].as_array().expect("units");
+        let app = unit_named(units, "app ");
+        assert_eq!(
+            app["rerun_reason"],
+            json!({ "code": "read_patch_stale", "details": ["sandbox_changed"] }),
+            "{app}"
+        );
+        let again = build();
+        assert_eq!(again["executed"], 0, "{again}");
+    }
+
+    /// `--sandbox` keeps its results under keys of their own, and the facts of
+    /// each run name the sandbox they were learned in.
+    #[test]
+    fn test_engine_parent_facts_follow_the_sandbox_option() {
+        require_live_seccomp();
+        let fx = ParentFixture::new("rp-parents-option", "");
+        let plain = fx.build();
+        settle();
+        assert_eq!(fx.executed(), 0);
+        let off = || {
+            let out = xqua(&fx.home, &fx.ws, &["build", "--sandbox", "off", "--json"]);
+            ok(&out, "xqua build --sandbox off");
+            json_stdout(&out)["data"].clone()
+        };
+        let labels = || -> Vec<Value> {
+            let bound = fx.slot_patches().into_iter().filter(|p| p["v"] == 3);
+            bound.map(|patch| patch["sandbox"].clone()).collect()
+        };
+        assert_eq!(labels(), [plain["receipt"]["sandbox"].clone()]);
+        let first = off();
+        assert_eq!(first["executed"], plain["executed"], "{first}");
+        assert!(labels().contains(&json!("off")), "{:?}", labels());
+        settle();
+        let again = off();
+        assert_eq!(again["executed"], 0, "{again}");
+    }
+
     /// Any other read outside the root keeps the unit stale.
     #[test]
     fn test_engine_other_outside_read_stays_stale() {

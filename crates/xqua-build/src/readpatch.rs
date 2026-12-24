@@ -544,7 +544,8 @@ pub fn materialize_read_patch_tracked(
 /// [`materialize_read_patch`] for a native engine unit that ran under the
 /// `sandbox`. What cargo looks up in the directories above the root becomes
 /// entries with absolute paths instead of `outside_root`, and so does the
-/// absence of the well-known certificate directories and of the compiler directories in `HOST_PATHS`.
+/// absence of the well-known certificate directories and of the compiler
+/// directories in `HOST_PATHS`.
 ///
 /// `ceiling: eligible lookups that an exemption covers (such as ~/.cargo when
 /// ~/.cargo/bin is on PATH), and links outside the root that lead into the root
@@ -3457,6 +3458,7 @@ mod tests {
         std::os::unix::fs::symlink(target, at).expect("symlink");
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_parent_lookup_names() {
         let root = Path::new("/a/b/ws");

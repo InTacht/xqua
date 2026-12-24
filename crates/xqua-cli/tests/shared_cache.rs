@@ -986,9 +986,12 @@ fn test_shared_store_takes_no_parent_facts() {
     for entry in entries {
         let patch = &entry["read_patch"];
         for read in patch["entries"].as_array().into_iter().flatten() {
-            let read = read["path"].as_str().expect("path");
-            let host = read == "/opt/rh" || read == "/include";
-            assert!(host || !Path::new(read).is_absolute(), "{read} in {entry}");
+            let path = read["path"].as_str().expect("path");
+            if Path::new(path).is_absolute() {
+                let known = path == "/opt/rh" || path == "/include";
+                assert!(known && read["kind"] == "absent", "{read} in {entry}");
+                assert_eq!(patch["v"], 2, "{entry}");
+            }
         }
         assert!(patch["root"].is_null(), "{patch}");
     }
