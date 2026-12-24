@@ -34,6 +34,8 @@ pub struct Workspace {
     pub test: WorkspaceTestSpec,
     /// Workspace-wide gate test-cache policy declared under `[gates].test_cache`.
     pub gates_test_cache: GateTestCachePolicy,
+    /// Verification lanes declared under `[prove]`.
+    pub prove: ProveSpec,
     /// JS/TS ecosystem configuration declared under `[js]`.
     pub js: JsWorkspaceConfig,
     /// Python ecosystem configuration declared under `[python]`.

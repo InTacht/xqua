@@ -152,6 +152,7 @@ Canonical JSON (`canonical_json`) encodes UTF-8 with lexicographically sorted ke
 | `xqua/journal-sealed/v1` | 16 | Journal `.sealed` sidecar integrity check |
 | `xqua/evidence/v1` | 64 | Sealed `EvidenceBody` ID |
 | `xqua/argv/v1` | 64 | Gate check `argv_digest` |
+| `xqua/gate/v1` | 64 | Settings a gate's evidence is bound to (`gate_digest`) |
 | `xqua/path/v1` | 64 | `PATH` digest in action platform keys |
 | `xqua/repo/v1` | 32 | Canonical repository ID (`repo_id`) |
 | `xqua/source/v1` | 16 | Repository source ID (`source_id`) |

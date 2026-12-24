@@ -17,6 +17,8 @@ pub const DOMAIN_PACK_HEADER: &str = "xqua/pack-header/v1";
 pub const DOMAIN_EVIDENCE: &str = "xqua/evidence/v1";
 /// Domain for argv digests.
 pub const DOMAIN_ARGV: &str = "xqua/argv/v1";
+/// Domain for gate digests. A new, dropped, or reordered field needs `v2`.
+pub const DOMAIN_GATE: &str = "xqua/gate/v1";
 /// Domain for path digests.
 pub const DOMAIN_PATH: &str = "xqua/path/v1";
 /// Domain for repository ids.
@@ -174,6 +176,12 @@ pub fn evidence_id(body: &[u8]) -> String {
 pub fn argv_digest(args: &[String]) -> String {
     let fields: Vec<&[u8]> = args.iter().map(|a| a.as_bytes()).collect();
     hex_encode(&hash(DOMAIN_ARGV, &fields))
+}
+
+/// The digest of a gate's settings, over their fields in the documented order.
+pub fn gate_digest(fields: &[&str]) -> String {
+    let fields: Vec<&[u8]> = fields.iter().map(|field| field.as_bytes()).collect();
+    hex_encode(&hash(DOMAIN_GATE, &fields))
 }
 
 /// A PATH value digest.

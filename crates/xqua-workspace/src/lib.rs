@@ -8,6 +8,7 @@
 //! store and one checkout record.
 
 mod config;
+mod gate;
 mod model;
 mod registry;
 mod scope;
@@ -17,6 +18,7 @@ pub use config::{
     RESERVED_TABLES, WorkspaceConfig, init_text, insert_member, parse as parse_toml,
     parse_document, render_task_template, validate_task_param_value,
 };
+pub use gate::GateKind;
 pub use model::{
     BuildConfig, CheckoutKind, CheckoutRecord, DEFAULT_PROVE_ALLOWED_AXIOMS, GateSpec,
     GateTestCachePolicy, Member, MemberStatus, ProveFormalSpec, ProveFuzzEngine, ProveFuzzSpec,

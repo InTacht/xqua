@@ -7,7 +7,7 @@ use serde_json::json;
 use xqua_home::Home;
 use xqua_os::{Error, Host, Result};
 use xqua_record::EventLog;
-use xqua_workspace::{GateSpec, Member, Workspace, Workspaces};
+use xqua_workspace::{Member, Workspace, Workspaces};
 
 use crate::{events, output::Output};
 
@@ -118,7 +118,7 @@ fn init(
         }
     };
     events::complete(&events, "workspace.init")?;
-    let data = workspace_json(&workspace);
+    let data = workspace_json(&workspace)?;
     let human = format!(
         "{} at {} ({} members)",
         workspace.name,
@@ -148,7 +148,10 @@ fn add(home: &Home, host: &Host<'_>, repo: &str, pin: Option<&str>) -> Result<Ou
 
 fn list(home: &Home, host: &Host<'_>) -> Result<Output> {
     let workspaces = Workspaces::new(home, host).list()?;
-    let rows: Vec<serde_json::Value> = workspaces.iter().map(workspace_json).collect();
+    let rows: Vec<serde_json::Value> = workspaces
+        .iter()
+        .map(workspace_json)
+        .collect::<Result<_>>()?;
     let human = workspaces
         .iter()
         .map(|workspace| {
@@ -231,18 +234,26 @@ fn workspace_from_cwd(
     ))
 }
 
-fn workspace_json(workspace: &Workspace) -> serde_json::Value {
-    json!({
+fn workspace_json(workspace: &Workspace) -> Result<serde_json::Value> {
+    let gates = workspace
+        .gates
+        .iter()
+        .map(|gate| {
+            Ok(json!({
+                "name": gate.name,
+                "argv": gate.argv,
+                "argv_digest": gate.argv_digest,
+                "gate_digest": workspace.gate_digest(&gate.name)?,
+            }))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(json!({
         "name": workspace.name,
         "root": workspace.root.to_string_lossy(),
         "members": workspace.members,
-        "gates": workspace.gates.iter().map(gate_json).collect::<Vec<_>>(),
+        "gates": gates,
         "required": workspace.required,
-    })
-}
-
-fn gate_json(gate: &GateSpec) -> serde_json::Value {
-    json!({"name": gate.name, "argv": gate.argv, "argv_digest": gate.argv_digest})
+    }))
 }
 
 fn member_json(member: &Member) -> serde_json::Value {

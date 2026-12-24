@@ -25,7 +25,7 @@ use xqua_record::{
 };
 use xqua_workspace::{
     ProveFuzzSpec, ProveSimKind, ProveSimSpec, ProveSpec, ProveTargetKind, RustFormalBackend,
-    ScopePolicy, Workspace, Workspaces, glob_match, parse_toml,
+    ScopePolicy, Workspace, glob_match, parse_toml,
 };
 
 use crate::{build, run};
@@ -473,7 +473,7 @@ fn execute_in_dir_with(
     argv: &[String],
     allow_auto_start: bool,
 ) -> Result<ProveOutput> {
-    let purpose = if request.in_gate {
+    let purpose = if request.in_gate || run::is_gate_command() {
         Purpose::Gate
     } else {
         Purpose::Dev
@@ -549,7 +549,7 @@ pub(crate) fn run_gate_prove(
     let request = parse_prove_argv(argv, true)?;
     let ws_root = build::canon_simplified(host, &context.worktree);
     let (prove_spec, scope) = load_prove_and_scope(home, host, Some(context), &ws_root)?;
-    let reg_ws = load_registered_workspace(home, host, Some(context), &ws_root)?;
+    let reg_ws = build::resolve_workspace_for_policy(home, host, Some(context), &ws_root)?;
     let resolved = ResolvedProveContext {
         ws_root,
         reg_ws,
@@ -587,22 +587,6 @@ struct ResolvedProveContext {
     scope: ScopePolicy,
 }
 
-fn load_registered_workspace(
-    home: &Home,
-    host: &Host<'_>,
-    context: Option<&run::Context>,
-    ws_root: &Path,
-) -> Result<Option<Workspace>> {
-    let workspaces = Workspaces::new(home, host);
-    if let Some(ctx) = context
-        && let Some(rec) = &ctx.session
-        && !rec.workspace.is_empty()
-    {
-        return Ok(Some(workspaces.load(&rec.workspace)?));
-    }
-    workspaces.find_nearest(ws_root)
-}
-
 fn read_xqua_toml_spec(
     host: &Host<'_>,
     root: &Path,
@@ -629,22 +613,33 @@ fn read_xqua_toml_spec(
     Ok(Some(cfg))
 }
 
-fn load_prove_and_scope(
+pub(crate) fn load_prove_and_scope(
     home: &Home,
     host: &Host<'_>,
     context: Option<&run::Context>,
     ws_root: &Path,
 ) -> Result<(ProveSpec, ScopePolicy)> {
-    let wt_cfg = read_xqua_toml_spec(host, ws_root)?;
-    let reg_ws = load_registered_workspace(home, host, context, ws_root)?;
-    let cfg = match wt_cfg {
-        Some(cfg) => Some(cfg),
-        None => match &reg_ws {
-            Some(ws) if ws.root != ws_root => read_xqua_toml_spec(host, &ws.root)?,
-            _ => None,
-        },
+    // In a gate, only the commit can replace the registered table: git may ignore
+    // the file in the worktree, and then neither digest nor reviewer sees it.
+    let in_gate = context.is_some_and(|ctx| ctx.gate_workspace.is_some()) || run::is_gate_command();
+    let git = Git::new(home, host);
+    let wt_cfg = if in_gate
+        && fs_exists(host, &ws_root.join("xqua.toml"))
+        && git
+            .tree_file(ws_root, &git.head(ws_root)?.0, "xqua.toml")?
+            .is_none()
+    {
+        None
+    } else {
+        read_xqua_toml_spec(host, ws_root)?
     };
-    let prove_spec = cfg.as_ref().map(|c| c.prove.clone()).unwrap_or_default();
+    let reg_ws = build::resolve_workspace_for_policy(home, host, context, ws_root)?;
+    // Without an own `xqua.toml`, the registered one governs.
+    let (prove_spec, declared_scope) = match (wt_cfg, reg_ws) {
+        (Some(cfg), _) => (cfg.prove, cfg.scope),
+        (None, Some(ws)) => (ws.prove, ws.scope),
+        (None, None) => Default::default(),
+    };
     let scope = if let Some(ctx) = context
         && let Some(rec) = &ctx.session
     {
@@ -654,12 +649,8 @@ fn load_prove_and_scope(
             protected: rec.protected_globs.clone(),
             high_risk: rec.high_risk_globs.clone(),
         }
-    } else if let Some(cfg) = cfg {
-        cfg.scope
-    } else if let Some(ws) = reg_ws {
-        ws.scope
     } else {
-        ScopePolicy::default()
+        declared_scope
     };
     Ok((prove_spec, scope))
 }
@@ -714,7 +705,7 @@ fn resolve_prove_context(
         },
         (None, _) => discover_non_cargo_root(host, cwd),
     };
-    let reg_ws = load_registered_workspace(home, host, context.as_ref(), &ws_root)?;
+    let reg_ws = build::resolve_workspace_for_policy(home, host, context.as_ref(), &ws_root)?;
     let (prove_spec, scope) = load_prove_and_scope(home, host, context.as_ref(), &ws_root)?;
     Ok(ResolvedProveContext {
         ws_root,

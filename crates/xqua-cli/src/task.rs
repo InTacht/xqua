@@ -937,6 +937,12 @@ pub fn run_task_in(
     req: TaskRunRequest<'_>,
     cwd: &Path,
 ) -> Result<TaskRunDetail> {
+    let req = TaskRunRequest {
+        // The key of a task does not cover `stage_inputs` or its sandbox: for a
+        // gate, every task executes.
+        no_cache: req.no_cache || crate::run::is_gate_command(),
+        ..req
+    };
     let tc = resolve_task_workspace(home, host, req.in_session, cwd)?;
     let waves = build_waves(&tc.tasks, req.name)?;
     let closure: Vec<&TaskSpec> = waves.iter().flat_map(|w| w.iter().copied()).collect();
@@ -1340,27 +1346,34 @@ fn run_worker_guarded(
             armed: true,
             cancel,
         };
-        let res = execute_single_task(
-            home,
-            host,
-            tc,
-            task,
-            rendered,
-            wave_len,
-            req,
-            budget,
-            config_read_patch,
-            session_id,
-            actor,
-            subject,
-            secret_map,
-            redact_values,
-            dep_output_trees,
-            dep_no_output_tree,
-            cancel,
-            use_daemon,
-            remote_adapter,
-        );
+        // `ceiling: no limit on the attempts, as for the gate itself, revisit: a
+        // no-attach mode in the scheduler`.
+        let res = loop {
+            let attempt = execute_single_task(
+                home,
+                host,
+                tc,
+                task,
+                rendered,
+                wave_len,
+                req,
+                budget,
+                config_read_patch,
+                session_id,
+                actor,
+                subject,
+                secret_map,
+                redact_values,
+                dep_output_trees,
+                dep_no_output_tree,
+                cancel,
+                use_daemon,
+                remote_adapter.clone(),
+            );
+            if let Some(res) = attempt.transpose() {
+                break res;
+            }
+        };
         guard.armed = false;
         res
     }));
@@ -1376,6 +1389,8 @@ fn run_worker_guarded(
     }
 }
 
+/// Run one task once. `None`: a gate attached to a run that is not its own, and
+/// has to try again.
 #[allow(clippy::too_many_arguments)]
 fn execute_single_task(
     home: &Home,
@@ -1397,7 +1412,7 @@ fn execute_single_task(
     cancel: &CancelToken,
     use_daemon: bool,
     remote_adapter: Option<Arc<crate::remote::CliRemoteAdapter>>,
-) -> Result<TaskExecutionResult> {
+) -> Result<Option<TaskExecutionResult>> {
     let use_cache = task.is_cacheable();
     let buffer_output = wave_len > 1 || req.json || !task.secrets.is_empty();
     let cwd_abs = tc.ws_root.join(rendered.cwd_rel.as_str());
@@ -1587,6 +1602,13 @@ fn execute_single_task(
 
         let (mut redacted_stdout, mut redacted_stderr) = finish_sink_state(sink_state);
         let replayed = outcome.is_replayed();
+        // With `no_cache`, only a run in progress can be replayed. A gate does not
+        // take over the run of another requester.
+        if replayed && req.no_cache && crate::run::is_gate_command() {
+            drop(held_lock);
+            drop(staged_guard);
+            return Ok(None);
+        }
         let remote_origin = outcome.remote_origin().map(str::to_string);
         let record = outcome.record().clone();
         let exit = record.outcome.exit_code();
@@ -1774,7 +1796,7 @@ fn execute_single_task(
             map.insert("remote_origin".to_string(), json!(origin));
         }
 
-        return Ok(TaskExecutionResult {
+        return Ok(Some(TaskExecutionResult {
             name: task.name.clone(),
             json_entry,
             exit,
@@ -1785,7 +1807,7 @@ fn execute_single_task(
             redacted_stderr,
             streamed_live: !buffer_output,
             why_rerun,
-        });
+        }));
     }
 
     // Ephemeral path: the task is not cacheable.
@@ -1895,7 +1917,7 @@ fn execute_single_task(
         }
     }
 
-    Ok(TaskExecutionResult {
+    Ok(Some(TaskExecutionResult {
         name: task.name.clone(),
         json_entry: Value::Object(entry),
         exit,
@@ -1906,7 +1928,7 @@ fn execute_single_task(
         redacted_stderr,
         streamed_live: !buffer_output,
         why_rerun: None,
-    })
+    }))
 }
 
 fn finish_sink_state(state: Option<Arc<Mutex<RedactingBufferState>>>) -> (Vec<u8>, Vec<u8>) {

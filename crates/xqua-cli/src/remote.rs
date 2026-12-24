@@ -341,20 +341,18 @@ pub(crate) fn resolve_workspace_remote(
     context: Option<&Context>,
     cwd: &Path,
 ) -> Result<Option<RemoteWorkspaceConfig>> {
-    let workspaces = Workspaces::new(home, host);
-    if let Some(ctx) = context {
-        if let Some(rec) = &ctx.session
-            && !rec.workspace.is_empty()
-        {
-            return Ok(Some(workspaces.load(&rec.workspace)?.remote));
-        }
-    } else if let Ok(ctx) = crate::run::resolve_context(home, host, None, cwd)
-        && let Some(rec) = &ctx.session
-        && !rec.workspace.is_empty()
-    {
-        return Ok(Some(workspaces.load(&rec.workspace)?.remote));
-    }
-    Ok(workspaces.find_nearest(cwd)?.map(|ws| ws.remote))
+    let session_workspace = match context {
+        Some(ctx) => ctx.session_workspace(home, host)?,
+        None => match crate::run::resolve_context(home, host, None, cwd) {
+            Ok(ctx) => ctx.session_workspace(home, host)?,
+            Err(_) => None,
+        },
+    };
+    let workspace = match session_workspace {
+        Some(workspace) => Some(workspace),
+        None => Workspaces::new(home, host).find_nearest(cwd)?,
+    };
+    Ok(workspace.map(|ws| ws.remote))
 }
 
 /// Resolve effective remote configuration following precedence:

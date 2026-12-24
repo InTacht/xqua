@@ -1477,6 +1477,53 @@ argv = ["sh", "-c", "printf 'STDERR_SECRET=%s\n' \"$MCP_API_TOKEN\" >&2; exit 6"
     );
 }
 
+/// `XQUA_GATE_COMMAND` in the server's environment: a stored result is ignored,
+/// and is not mistaken for a run in progress that has to be waited out.
+#[cfg(unix)]
+#[test]
+fn test_mcp_task_run_for_a_gate_executes_once() {
+    let dir = xqua_test_support::scratch("mcp-task-gate");
+    let home = fresh_home(&dir);
+    let ws = dir.join("ws");
+    let runs = dir.join("runs");
+    write(
+        &ws.join("xqua.toml"),
+        &format!(
+            "[workspace]\nschema = 1\nname = \"w\"\nmembers = []\n\n\
+             [[tasks]]\nname = \"t\"\nargv = [\"sh\", \"-c\", \"echo x >> {}\"]\n\
+             sandbox = \"off\"\nread_patch = \"off\"\ncache = true\n",
+            runs.display()
+        ),
+    );
+    let count = || std::fs::read_to_string(&runs).unwrap().lines().count();
+    for _ in 0..2 {
+        ok(&xqua(&home, &ws, &["task", "run", "t"]), "task run");
+        assert_eq!(count(), 1, "the second run replays");
+    }
+
+    let mut client = McpClient::spawn_env(
+        &home,
+        &ws,
+        &["--cwd", ws.to_str().unwrap()],
+        &[("XQUA_GATE_COMMAND", "1")],
+    );
+    client.initialize();
+    // End a server that never answers, so that the test fails instead of hanging.
+    let pid = client.child.id().to_string();
+    let (answered, wait) = std::sync::mpsc::channel::<()>();
+    let watchdog = std::thread::spawn(move || {
+        if wait.recv_timeout(Duration::from_secs(60)).is_err() {
+            let _ = Command::new("kill").args(["-9", &pid]).status();
+        }
+    });
+    let resp = client.call_tool("xqua_workspace", json!({ "op": "task_run", "task": "t" }));
+    answered.send(()).unwrap();
+    watchdog.join().unwrap();
+    assert_ne!(resp["result"]["isError"], true, "{resp}");
+    assert_eq!(count(), 2, "the stored result does not count: {resp}");
+    client.close_and_wait();
+}
+
 #[test]
 fn test_mcp_gate_signed_approval_and_sign_key_guard() {
     let dir = xqua_test_support::scratch("mcp-gate-signing");

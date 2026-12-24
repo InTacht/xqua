@@ -2686,14 +2686,12 @@ pub(crate) fn resolve_workspace_for_policy(
     context: Option<&Context>,
     policy_dir: &Path,
 ) -> Result<Option<xqua_workspace::Workspace>> {
-    let workspaces = xqua_workspace::Workspaces::new(home, host);
     if let Some(ctx) = context
-        && let Some(rec) = &ctx.session
-        && !rec.workspace.is_empty()
+        && let Some(workspace) = ctx.session_workspace(home, host)?
     {
-        return Ok(Some(workspaces.load(&rec.workspace)?));
+        return Ok(Some(workspace));
     }
-    workspaces.find_nearest(policy_dir)
+    xqua_workspace::Workspaces::new(home, host).find_nearest(policy_dir)
 }
 
 fn apply_dev_filter_prune(

@@ -391,6 +391,10 @@ pub struct GateExpectation<'a> {
     pub gate_name: &'a str,
     /// Declared argv digest.
     pub argv_digest: &'a str,
+    /// Digest of the gate's current settings.
+    pub gate_digest: &'a str,
+    /// The current settings for records without a digest.
+    pub legacy: Option<LegacyGate<'a>>,
     /// The session repository's HEAD tree.
     pub commit_tree: &'a str,
     /// The session that must have authored the gate evidence.
@@ -402,14 +406,35 @@ pub struct GateExpectation<'a> {
     pub carried: Option<CarriedGate<'a>>,
 }
 
+/// The current settings of a gate, as far as a record that an earlier version
+/// sealed without a gate digest can prove them. `None` in place of this value
+/// means that such a record proves too little and never counts.
+#[derive(Clone, Copy, Debug)]
+pub struct LegacyGate<'a> {
+    /// Declared sandbox mode.
+    pub sandbox: &'a str,
+    /// Declared network access.
+    pub network: bool,
+    /// The gate or its workspace requires verified input tracing.
+    pub read_patch_required: bool,
+    /// Whether results of earlier test runs may stand in, verified or confined.
+    pub replays: bool,
+    /// Whether results replayed from confined runs may stand in.
+    pub confined_replays: bool,
+    /// Whether quarantined suites may be skipped over.
+    pub quarantined: bool,
+}
+
 /// The origin side of a carried approval: a passing gate record by the same
-/// session for the same gate name and argv digest, at this subject and tree.
+/// session for the same gate and settings, at this subject and tree.
 #[derive(Clone, Copy, Debug)]
 pub struct CarriedGate<'a> {
     /// The subject the origin gate and its approvals were recorded over.
     pub subject: &'a Subject,
     /// The origin repository's HEAD tree.
     pub commit_tree: &'a str,
+    /// As [`GateExpectation::legacy`], for records of the origin commit.
+    pub legacy: Option<LegacyGate<'a>>,
 }
 
 /// Verify report for the evidence chain.
@@ -1343,30 +1368,24 @@ impl<'a> EvidenceLog<'a> {
         Ok(rebuilt)
     }
 
-    /// The argv digest sealed in the gate evidence for one gate and subject, if
-    /// any. Used to detect an argv edited in `xqua.toml` after gating.
-    pub fn gate_argv_digest(
+    /// The first expected gate that passed on its subject, but never under the
+    /// current settings: `xqua.toml` changed after the gate ran.
+    pub fn superseded_gate<'e>(
         &self,
-        gate_name: &str,
-        session: &str,
-        subject: &Subject,
-    ) -> Result<Option<String>> {
-        for record in self.records()? {
-            if record.body.kind != "gate" || record.body.exit != 0 {
-                continue;
-            }
-            if &record.body.subject != subject || record.body.actor.session != session {
-                continue;
-            }
-            let body = &record.body.body;
-            if body.get("gate_name").and_then(Value::as_str) != Some(gate_name) {
-                continue;
-            }
-            if let Some(digest) = body.get("argv_digest").and_then(Value::as_str) {
-                return Ok(Some(digest.to_string()));
-            }
-        }
-        Ok(None)
+        expectations: &[GateExpectation<'e>],
+    ) -> Result<Option<&'e str>> {
+        let records = self.records()?;
+        Ok(expectations
+            .iter()
+            .find(|expectation| {
+                records
+                    .iter()
+                    .any(|record| gate_passed(record, expectation))
+                    && !records
+                        .iter()
+                        .any(|record| gate_matches(record, expectation, &records))
+            })
+            .map(|expectation| expectation.gate_name))
     }
 
     /// Verify the slice-B gate binding with one distinct approval per expectation.
@@ -1397,6 +1416,10 @@ impl<'a> EvidenceLog<'a> {
     /// Verify each expectation has `min_approvals` distinct approver sessions,
     /// and when `trusted_keys` is `Some`, distinct trusted signing keys paired
     /// 1-to-1 with distinct sessions.
+    ///
+    /// A gate can have several passing records. One of them alone has to meet the
+    /// floor: approvals of different records are never added up. Otherwise the
+    /// error is that of the record with the most approvers, the oldest if equal.
     pub fn verify_gate_bindings_with_signing(
         &self,
         expectations: &[GateExpectation<'_>],
@@ -1406,173 +1429,78 @@ impl<'a> EvidenceLog<'a> {
         let records = self.records()?;
         let mut count = 0;
         for expectation in expectations {
-            let gate = records
+            let gates: Vec<&Evidence> = records
                 .iter()
-                .find(|record| gate_matches(record, expectation));
-            let Some(gate) = gate else {
+                .filter(|record| gate_matches(record, expectation, &records))
+                .collect();
+            if gates.is_empty() {
+                let reason = if records
+                    .iter()
+                    .any(|record| gate_passed(record, expectation))
+                {
+                    "; its earlier pass was made under other settings, so run it again"
+                } else {
+                    ""
+                };
                 return Err(Error::invariant(
                     "record.gate_missing",
                     format!(
-                        "gate {} has no bound evidence in session {}",
+                        "gate {} has no bound evidence in session {}{reason}",
                         expectation.gate_name, expectation.session
                     ),
                 ));
-            };
+            }
             let origin = expectation.carried.map(|carried| GateExpectation {
                 subject: carried.subject,
                 commit_tree: carried.commit_tree,
+                legacy: carried.legacy,
                 carried: None,
                 ..*expectation
             });
             let origin_gates: Vec<&Evidence> = match &origin {
                 Some(origin) => records
                     .iter()
-                    .filter(|record| gate_matches(record, origin))
+                    .filter(|record| gate_matches(record, origin, &records))
                     .collect(),
                 None => Vec::new(),
             };
-            let counts = |record: &&Evidence| {
-                approval_matches(record, gate, expectation)
-                    || origin.as_ref().is_some_and(|origin| {
-                        origin_gates
-                            .iter()
-                            .any(|origin_gate| approval_matches(record, origin_gate, origin))
+            let mut closest: Option<(usize, Error)> = None;
+            for gate in gates {
+                let approvals: Vec<&Evidence> = records
+                    .iter()
+                    .filter(|record| {
+                        approval_matches(record, gate, expectation)
+                            || origin.as_ref().is_some_and(|origin| {
+                                origin_gates.iter().any(|origin_gate| {
+                                    approval_matches(record, origin_gate, origin)
+                                })
+                            })
                     })
-            };
-            match trusted_keys {
-                None => {
-                    let mut approvers = BTreeSet::new();
-                    for record in records.iter().filter(counts) {
-                        if let Some((gate_id, sig)) = parse_record_signature(record)? {
-                            verify_approval_signature(
-                                &gate_id,
-                                &record.body.actor.session,
-                                &record.body.subject,
-                                &sig,
-                            )?;
+                    .collect();
+                match check_approvals(
+                    expectation.gate_name,
+                    &approvals,
+                    min_approvals,
+                    trusted_keys,
+                ) {
+                    Ok(()) => {
+                        closest = None;
+                        break;
+                    }
+                    Err(error) => {
+                        let approvers = approvals
+                            .iter()
+                            .map(|record| record.body.actor.session.as_str())
+                            .collect::<BTreeSet<_>>()
+                            .len();
+                        if closest.as_ref().is_none_or(|(most, _)| approvers > *most) {
+                            closest = Some((approvers, error));
                         }
-                        approvers.insert(record.body.actor.session.as_str());
-                    }
-                    let distinct = approvers.len();
-                    if distinct == 0 {
-                        return Err(Error::invariant(
-                            "record.approval_missing",
-                            format!("gate {} has no verified approval", expectation.gate_name),
-                        ));
-                    }
-                    if distinct < min_approvals {
-                        return Err(Error::invariant(
-                            "record.approvals_insufficient",
-                            format!(
-                                "gate {} has {distinct} distinct approval(s); {min_approvals} required",
-                                expectation.gate_name
-                            ),
-                        ));
                     }
                 }
-                Some(trusted) => {
-                    let mut total_matches = 0usize;
-                    let mut saw_unsigned = false;
-                    let mut saw_untrusted = false;
-                    let mut valid_pairs: Vec<(&str, String)> = Vec::new();
-                    let mut distinct_sessions = BTreeSet::new();
-                    let mut distinct_key_ids = BTreeSet::new();
-
-                    for record in records.iter().filter(counts) {
-                        total_matches += 1;
-                        let Some((gate_id, sig)) = parse_record_signature(record)? else {
-                            saw_unsigned = true;
-                            continue;
-                        };
-                        verify_approval_signature(
-                            &gate_id,
-                            &record.body.actor.session,
-                            &record.body.subject,
-                            &sig,
-                        )?;
-                        let Some(tk) = trusted.iter().find(|k| k.id == sig.key_id) else {
-                            saw_untrusted = true;
-                            continue;
-                        };
-                        if tk.public != sig.public {
-                            return Err(Error::invariant(
-                                "record.signature_key_mismatch",
-                                format!("trusted key {} public key mismatch", sig.key_id),
-                            ));
-                        }
-                        let session = record.body.actor.session.as_str();
-                        distinct_sessions.insert(session);
-                        distinct_key_ids.insert(sig.key_id.clone());
-                        valid_pairs.push((session, sig.key_id));
-                    }
-
-                    if total_matches == 0 {
-                        return Err(Error::invariant(
-                            "record.approval_missing",
-                            format!("gate {} has no verified approval", expectation.gate_name),
-                        ));
-                    }
-                    if valid_pairs.is_empty() {
-                        if saw_untrusted {
-                            return Err(Error::invariant(
-                                "record.signature_untrusted",
-                                format!(
-                                    "gate {} approvals are signed only by untrusted keys",
-                                    expectation.gate_name
-                                ),
-                            ));
-                        }
-                        return Err(Error::invariant(
-                            "record.signature_missing",
-                            format!("gate {} requires signed approvals", expectation.gate_name),
-                        ));
-                    }
-                    if distinct_sessions.len() >= min_approvals
-                        && distinct_key_ids.len() < min_approvals
-                    {
-                        return Err(Error::invariant(
-                            "record.signature_duplicate_key",
-                            format!(
-                                "gate {} has {} distinct session(s) but only {} distinct trusted key(s); {min_approvals} required",
-                                expectation.gate_name,
-                                distinct_sessions.len(),
-                                distinct_key_ids.len()
-                            ),
-                        ));
-                    }
-                    let matched = max_disjoint_session_key_pairs(
-                        &distinct_sessions,
-                        &distinct_key_ids,
-                        &valid_pairs,
-                    );
-                    if matched < min_approvals {
-                        if saw_untrusted && !saw_unsigned {
-                            return Err(Error::invariant(
-                                "record.signature_untrusted",
-                                format!(
-                                    "gate {} needs {min_approvals} trusted signed approval(s); found untrusted signature(s)",
-                                    expectation.gate_name
-                                ),
-                            ));
-                        }
-                        if saw_unsigned && total_matches >= min_approvals {
-                            return Err(Error::invariant(
-                                "record.signature_missing",
-                                format!(
-                                    "gate {} needs {min_approvals} signed approval(s); found unsigned approval(s)",
-                                    expectation.gate_name
-                                ),
-                            ));
-                        }
-                        return Err(Error::invariant(
-                            "record.approvals_insufficient",
-                            format!(
-                                "gate {} has {matched} distinct trusted signed approval(s); {min_approvals} required",
-                                expectation.gate_name
-                            ),
-                        ));
-                    }
-                }
+            }
+            if let Some((_, error)) = closest {
+                return Err(error);
             }
             count += 1;
         }
@@ -1627,22 +1555,216 @@ fn body_exit(body: &Value) -> Option<i64> {
     body.get("exit").and_then(Value::as_i64)
 }
 
-fn gate_matches(record: &Evidence, expectation: &GateExpectation<'_>) -> bool {
-    if record.body.kind != "gate" || record.body.exit != 0 {
-        return false;
-    }
-    if &record.body.subject != expectation.subject {
-        return false;
-    }
-    if record.body.actor.session != expectation.session {
-        return false;
-    }
+/// A passing run of the expected gate on the expected subject, whatever its
+/// command and settings were.
+fn gate_passed(record: &Evidence, expectation: &GateExpectation<'_>) -> bool {
     let body = &record.body.body;
-    body_field(body, "gate_name") == Some(expectation.gate_name)
+    record.body.kind == "gate"
+        && record.body.exit == 0
+        && body_exit(body).is_none_or(|exit| exit == 0)
+        && &record.body.subject == expectation.subject
+        && record.body.actor.session == expectation.session
+        && body_field(body, "gate_name") == Some(expectation.gate_name)
+}
+
+fn gate_matches(
+    record: &Evidence,
+    expectation: &GateExpectation<'_>,
+    records: &[Evidence],
+) -> bool {
+    let body = &record.body.body;
+    gate_passed(record, expectation)
+        && body_exit(body) == Some(0)
         && body_field(body, "argv_digest") == Some(expectation.argv_digest)
         && body_field(body, "commit_tree") == Some(expectation.commit_tree)
         && body_field(body, "input_tree") == Some(expectation.commit_tree)
-        && body_exit(body) == Some(0)
+        && match body.get("gate_digest") {
+            Some(digest) => digest.as_str() == Some(expectation.gate_digest),
+            None => expectation
+                .legacy
+                .is_some_and(|live| legacy_matches(record, &live, records)),
+        }
+}
+
+/// Whether a record that has no gate digest proves the current settings.
+fn legacy_matches(record: &Evidence, live: &LegacyGate<'_>, records: &[Evidence]) -> bool {
+    let Some(proof) = &record.body.proof else {
+        return false;
+    };
+    // The declared values come first; an engine run adds the ones it observed.
+    let declared = |key: &str| {
+        proof
+            .assumptions
+            .iter()
+            .find_map(|entry| entry.strip_prefix(key))
+    };
+    let network = if live.network { "true" } else { "false" };
+    let replayed = |prefix: &str| {
+        proof
+            .replayed_verified
+            .iter()
+            .chain(&proof.assumptions)
+            .any(|entry| entry.starts_with(prefix))
+    };
+    declared("sandbox:") == Some(live.sandbox)
+        && declared("network:") == Some(network)
+        && (!live.read_patch_required || inputs_verified(record, proof, records))
+        && (live.replays || !replayed("tests:replayed_"))
+        && (live.confined_replays || !replayed("tests:replayed_confined"))
+        && (live.quarantined
+            || !proof
+                .unverified
+                .iter()
+                .any(|entry| entry.starts_with("tests:quarantined")))
+}
+
+/// Whether the gate required verified inputs, or its action turned out to have
+/// them.
+fn inputs_verified(gate: &Evidence, proof: &VerificationSummary, records: &[Evidence]) -> bool {
+    proof
+        .assumptions
+        .iter()
+        .any(|entry| entry == "readpatch:require")
+        || body_field(&gate.body.body, "action_evidence").is_some_and(|id| {
+            records.iter().any(|record| {
+                record.id == id
+                    && record.body.kind == "action"
+                    && body_field(&record.body.body, "read_patch_status") == Some("verified")
+            })
+        })
+}
+
+/// Whether `approvals` of one gate record meet the floor, with distinct trusted
+/// keys when signing is required.
+fn check_approvals(
+    gate_name: &str,
+    approvals: &[&Evidence],
+    min_approvals: usize,
+    trusted_keys: Option<&[TrustedPublicKey]>,
+) -> Result<()> {
+    match trusted_keys {
+        None => {
+            let mut approvers = BTreeSet::new();
+            for record in approvals {
+                if let Some((gate_id, sig)) = parse_record_signature(record)? {
+                    verify_approval_signature(
+                        &gate_id,
+                        &record.body.actor.session,
+                        &record.body.subject,
+                        &sig,
+                    )?;
+                }
+                approvers.insert(record.body.actor.session.as_str());
+            }
+            let distinct = approvers.len();
+            if distinct == 0 {
+                return Err(Error::invariant(
+                    "record.approval_missing",
+                    format!("gate {gate_name} has no verified approval"),
+                ));
+            }
+            if distinct < min_approvals {
+                return Err(Error::invariant(
+                    "record.approvals_insufficient",
+                    format!(
+                        "gate {gate_name} has {distinct} distinct approval(s); {min_approvals} required"
+                    ),
+                ));
+            }
+        }
+        Some(trusted) => {
+            let mut total_matches = 0usize;
+            let mut saw_unsigned = false;
+            let mut saw_untrusted = false;
+            let mut valid_pairs: Vec<(&str, String)> = Vec::new();
+            let mut distinct_sessions = BTreeSet::new();
+            let mut distinct_key_ids = BTreeSet::new();
+
+            for record in approvals {
+                total_matches += 1;
+                let Some((gate_id, sig)) = parse_record_signature(record)? else {
+                    saw_unsigned = true;
+                    continue;
+                };
+                verify_approval_signature(
+                    &gate_id,
+                    &record.body.actor.session,
+                    &record.body.subject,
+                    &sig,
+                )?;
+                let Some(tk) = trusted.iter().find(|k| k.id == sig.key_id) else {
+                    saw_untrusted = true;
+                    continue;
+                };
+                if tk.public != sig.public {
+                    return Err(Error::invariant(
+                        "record.signature_key_mismatch",
+                        format!("trusted key {} public key mismatch", sig.key_id),
+                    ));
+                }
+                let session = record.body.actor.session.as_str();
+                distinct_sessions.insert(session);
+                distinct_key_ids.insert(sig.key_id.clone());
+                valid_pairs.push((session, sig.key_id));
+            }
+
+            if total_matches == 0 {
+                return Err(Error::invariant(
+                    "record.approval_missing",
+                    format!("gate {gate_name} has no verified approval"),
+                ));
+            }
+            if valid_pairs.is_empty() {
+                if saw_untrusted {
+                    return Err(Error::invariant(
+                        "record.signature_untrusted",
+                        format!("gate {gate_name} approvals are signed only by untrusted keys"),
+                    ));
+                }
+                return Err(Error::invariant(
+                    "record.signature_missing",
+                    format!("gate {gate_name} requires signed approvals"),
+                ));
+            }
+            if distinct_sessions.len() >= min_approvals && distinct_key_ids.len() < min_approvals {
+                return Err(Error::invariant(
+                    "record.signature_duplicate_key",
+                    format!(
+                        "gate {gate_name} has {} distinct session(s) but only {} distinct trusted key(s); {min_approvals} required",
+                        distinct_sessions.len(),
+                        distinct_key_ids.len()
+                    ),
+                ));
+            }
+            let matched =
+                max_disjoint_session_key_pairs(&distinct_sessions, &distinct_key_ids, &valid_pairs);
+            if matched < min_approvals {
+                if saw_untrusted && !saw_unsigned {
+                    return Err(Error::invariant(
+                        "record.signature_untrusted",
+                        format!(
+                            "gate {gate_name} needs {min_approvals} trusted signed approval(s); found untrusted signature(s)"
+                        ),
+                    ));
+                }
+                if saw_unsigned && total_matches >= min_approvals {
+                    return Err(Error::invariant(
+                        "record.signature_missing",
+                        format!(
+                            "gate {gate_name} needs {min_approvals} signed approval(s); found unsigned approval(s)"
+                        ),
+                    ));
+                }
+                return Err(Error::invariant(
+                    "record.approvals_insufficient",
+                    format!(
+                        "gate {gate_name} has {matched} distinct trusted signed approval(s); {min_approvals} required"
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn approval_matches(record: &Evidence, gate: &Evidence, expectation: &GateExpectation<'_>) -> bool {

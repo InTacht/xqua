@@ -20,6 +20,7 @@ use xqua_workspace::{
 };
 
 use crate::{
+    gate::legacy_gate,
     model::{
         Alloc, AllocEntry, Effect, ForkOrigin, ForkRequest, Pending, ReconcileMode, RepoReconcile,
         RepoRecord, RepoSnapshot, SessionId, SessionKind, SessionNamespace, SessionRecord,
@@ -1781,23 +1782,36 @@ impl<'a> Sessions<'a> {
                 }],
             });
         }
-        let mut expectations: Vec<GateExpectation<'_>> = Vec::new();
+        let mut digests = Vec::with_capacity(record.required_gates.len());
         for gate_name in &record.required_gates {
-            let spec = workspace
+            let gate = workspace
                 .gate(gate_name)
                 .ok_or_else(|| gates_changed(gate_name))?;
+            digests.push((gate, workspace.gate_digest(gate_name)?));
+        }
+        let git = self.git();
+        let mut expectations: Vec<GateExpectation<'_>> = Vec::new();
+        for (gate, digest) in &digests {
             for (index, repo) in record.repos.iter().enumerate() {
-                let carried_gate = carried[index].as_ref().map(|(subject, tree)| CarriedGate {
-                    subject,
-                    commit_tree: tree.as_str(),
-                });
+                let legacy =
+                    |commit: &str| legacy_gate(&git, workspace, gate, &repo.repo_id, commit);
+                let carried = match &carried[index] {
+                    Some((subject, tree)) => Some(CarriedGate {
+                        subject,
+                        commit_tree: tree.as_str(),
+                        legacy: legacy(&subject.repos[0].commit)?,
+                    }),
+                    None => None,
+                };
                 expectations.push(GateExpectation {
-                    gate_name: gate_name.as_str(),
-                    argv_digest: spec.argv_digest.as_str(),
+                    gate_name: gate.name.as_str(),
+                    argv_digest: gate.argv_digest.as_str(),
+                    gate_digest: digest.as_str(),
+                    legacy: legacy(&repo.commit)?,
                     commit_tree: repo.tree.as_str(),
                     session: record.id.as_str(),
                     subject: &subjects[index],
-                    carried: carried_gate,
+                    carried,
                 });
             }
         }
@@ -1811,25 +1825,14 @@ impl<'a> Sessions<'a> {
             self.host.clock,
         )?;
         let evidence = self.evidence();
-        // Once gated, the sealed digest is the declaration that was approved.
-        // If the live argv digest differs, xqua.toml changed after gating and
-        // the change is refused. During the active -> gated transition there is
-        // no sealed digest yet, so a forged digest falls through to the normal
-        // `record.gate_missing` refusal.
-        if record.state == SessionState::Gated {
-            for gate_name in &record.required_gates {
-                let spec = workspace
-                    .gate(gate_name)
-                    .ok_or_else(|| gates_changed(gate_name))?;
-                for subject in &subjects {
-                    if let Some(gated) =
-                        evidence.gate_argv_digest(gate_name, record.id.as_str(), subject)?
-                        && gated != spec.argv_digest
-                    {
-                        return Err(gates_changed(gate_name));
-                    }
-                }
-            }
+        // Once gated, every gate has a pass. If none of them matches the live
+        // settings, xqua.toml changed after gating and the change is refused.
+        // During the active -> gated transition such a pass falls through to the
+        // normal `record.gate_missing` refusal.
+        if record.state == SessionState::Gated
+            && let Some(gate_name) = evidence.superseded_gate(&expectations)?
+        {
+            return Err(gates_changed(gate_name));
         }
         let trusted_public: Vec<TrustedPublicKey> = record
             .trusted_keys
@@ -3051,7 +3054,9 @@ pub(crate) fn not_found(id: impl std::fmt::Display) -> Error {
 fn gates_changed(gate: &str) -> Error {
     Error::usage(
         "land.gates_changed",
-        format!("required gate {gate} no longer matches the gated declaration"),
+        format!(
+            "required gate {gate} no longer matches the gated declaration; restore its settings, or run and approve it again"
+        ),
     )
 }
 

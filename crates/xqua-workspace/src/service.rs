@@ -305,7 +305,7 @@ impl<'a> Workspaces<'a> {
     }
 }
 
-fn parse_workspace_bytes(bytes: &[u8], root: &Path) -> Result<Workspace> {
+pub(crate) fn parse_workspace_bytes(bytes: &[u8], root: &Path) -> Result<Workspace> {
     let text = std::str::from_utf8(bytes)
         .map_err(|_| Error::operational("workspace.utf8", "xqua.toml is not valid UTF-8"))?;
     let doc = DocumentMut::from_str(text)
@@ -324,6 +324,7 @@ fn parse_workspace_bytes(bytes: &[u8], root: &Path) -> Result<Workspace> {
         remote: config.remote,
         test: config.test,
         gates_test_cache: config.gates_test_cache,
+        prove: config.prove,
         js: config.js,
         python: config.python,
         go: config.go,
