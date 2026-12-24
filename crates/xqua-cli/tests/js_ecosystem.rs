@@ -668,6 +668,31 @@ fn js_check_build_test_lint_fmt_clean_init_do_not_mutate_worktree() {
         assert_eq!(body["data"]["network"], false);
         assert!(!ws.join("node_modules").exists());
     }
+    // The stamp of 0.10.3, whose passes may be wrong, is not replayed.
+    let test = || {
+        let args = [
+            "test",
+            "--json",
+            "--sandbox",
+            sandbox,
+            "--read-patch",
+            "off",
+        ];
+        json_out(&xqua(&home, &ws, &args))
+    };
+    let current = test();
+    assert_eq!(current["data"]["replayed"], true, "{current}");
+    let stamps = home
+        .join("build/js/dirs")
+        .join(current["data"]["buildkey"].as_str().unwrap());
+    fs::rename(
+        stamps.join(xqua_engine::REPLAY_STAMP_FILE),
+        stamps.join("cli-replay.json"),
+    )
+    .unwrap();
+    let upgraded = test();
+    assert_eq!(upgraded["data"]["exit"], 0, "{upgraded}");
+    assert_eq!(upgraded["data"]["replayed"], false, "{upgraded}");
     let fmt = xqua(
         &home,
         &ws,
@@ -875,6 +900,48 @@ fn test_affected_runs_tests_after_source_edit() {
     let body = json_out(&edited);
     assert!(body["data"].get("skipped").is_none(), "{body}");
     assert!(!edited.status.success(), "{body}");
+}
+
+/// Tests never see what an earlier run left in `TMPDIR`, and are not blocked by it
+/// when it cannot be removed.
+#[cfg(unix)]
+#[test]
+fn test_runs_start_with_an_empty_temp_dir() {
+    let dir = unique("js-temp");
+    let home = init_home(&dir);
+    let ws = dir.join("ws");
+    write(
+        &ws.join("package.json"),
+        r#"{"name":"demo","version":"1.0.0"}"#,
+    );
+    write(&ws.join("package-lock.json"), &canonical_lock(3));
+    write(&ws.join("tsconfig.json"), r#"{"compilerOptions":{}}"#);
+    let version = "case \"$1\" in --version|-v|-V) echo 1.0.0; exit 0 ;; esac\n";
+    let tsgo = sh_shim(
+        &dir.join("tools/tsgo.sh"),
+        &format!("#!/bin/sh\n{version}exit 0\n"),
+    );
+    let node = sh_shim(
+        &dir.join("tools/node.sh"),
+        &format!(
+            "#!/bin/sh\n{version}[ -z \"$(ls \"$TMPDIR\")\" ] || exit 1\n{} || exit 1\n",
+            xqua_test_support::deep_tree("555")
+        ),
+    );
+    adopt(&home, &ws, &tsgo, "tsgo");
+    adopt(&home, &ws, &node, "node");
+    write(&ws.join("app.ts"), "");
+    git(&ws, &["init"]);
+    git(&ws, &["add", "-A"]);
+    git(&ws, &["commit", "-m", "init"]);
+    for body in ["export const n = 1;\n", "export const n = 2;\n"] {
+        write(&ws.join("app.ts"), body);
+        let run = xqua(&home, &ws, &["test", "--eco", "js", "--json"]);
+        let out = json_out(&run);
+        assert!(run.status.success(), "{out}");
+        assert_eq!(out["data"]["replayed"], false, "{out}");
+    }
+    xqua_test_support::unlock(&home.join("build"));
 }
 
 #[test]

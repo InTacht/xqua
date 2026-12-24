@@ -869,18 +869,17 @@ impl<'a> RevDepGraph<'a> {
     }
 }
 
-/// Add every runnable test target of `pkg` (`LibTest`, `Doctest`, `BinTest`, `Test`).
+/// Add every test target of `pkg` (`LibTest`, `Doctest`, `BinTest`, `Test`), also
+/// those with `test = false`; [`evaluate_impact`] reports them separately.
 pub fn add_all_pkg_test_targets(pkg: &IndexedPackage, out: &mut BTreeSet<AffectedTarget>) {
     for target in &pkg.targets {
         match target.kind {
             TargetKind::Lib => {
-                if target.test {
-                    out.insert(AffectedTarget {
-                        package: pkg.name.clone(),
-                        kind: AffectedTargetKind::Lib,
-                        name: target.name.clone(),
-                    });
-                }
+                out.insert(AffectedTarget {
+                    package: pkg.name.clone(),
+                    kind: AffectedTargetKind::Lib,
+                    name: target.name.clone(),
+                });
                 if target.doctest && target.rust_linkable {
                     out.insert(AffectedTarget {
                         package: pkg.name.clone(),
@@ -890,22 +889,20 @@ pub fn add_all_pkg_test_targets(pkg: &IndexedPackage, out: &mut BTreeSet<Affecte
                 }
             }
             TargetKind::Bin => {
-                if target.test {
-                    out.insert(AffectedTarget {
-                        package: pkg.name.clone(),
-                        kind: AffectedTargetKind::Bin,
-                        name: target.name.clone(),
-                    });
-                }
+                out.insert(AffectedTarget {
+                    package: pkg.name.clone(),
+                    kind: AffectedTargetKind::Bin,
+                    name: target.name.clone(),
+                });
             }
-            TargetKind::Test if target.test => {
+            TargetKind::Test => {
                 out.insert(AffectedTarget {
                     package: pkg.name.clone(),
                     kind: AffectedTargetKind::Test,
                     name: target.name.clone(),
                 });
             }
-            TargetKind::Test | TargetKind::BuildScript => {}
+            TargetKind::BuildScript => {}
         }
     }
 }
@@ -917,14 +914,14 @@ fn add_bin_and_integration_tests(
 ) {
     for target in &pkg.targets {
         match target.kind {
-            TargetKind::Bin if target.name == bin_name && target.test => {
+            TargetKind::Bin if target.name == bin_name => {
                 out.insert(AffectedTarget {
                     package: pkg.name.clone(),
                     kind: AffectedTargetKind::Bin,
                     name: target.name.clone(),
                 });
             }
-            TargetKind::Test if target.test => {
+            TargetKind::Test => {
                 out.insert(AffectedTarget {
                     package: pkg.name.clone(),
                     kind: AffectedTargetKind::Test,
@@ -968,14 +965,14 @@ pub fn add_all_pkg_check_targets(pkg: &IndexedPackage, out: &mut BTreeSet<Affect
                     });
                 }
             }
-            TargetKind::Test if target.test => {
+            TargetKind::Test => {
                 out.insert(AffectedCheckTarget {
                     package: pkg.name.clone(),
                     kind: CheckTargetKind::Test,
                     name: target.name.clone(),
                 });
             }
-            TargetKind::Test | TargetKind::BuildScript => {}
+            TargetKind::BuildScript => {}
         }
     }
 }
@@ -998,7 +995,7 @@ pub fn add_pkg_test_check_targets(pkg: &IndexedPackage, out: &mut BTreeSet<Affec
                     name: target.name.clone(),
                 });
             }
-            TargetKind::Test if target.test => {
+            TargetKind::Test => {
                 out.insert(AffectedCheckTarget {
                     package: pkg.name.clone(),
                     kind: CheckTargetKind::Test,
@@ -1031,7 +1028,7 @@ fn add_bin_and_integration_check_targets(
                     });
                 }
             }
-            TargetKind::Test if target.test => {
+            TargetKind::Test => {
                 out.insert(AffectedCheckTarget {
                     package: pkg.name.clone(),
                     kind: CheckTargetKind::Test,
@@ -1068,7 +1065,7 @@ fn add_single_check_target_test(
                     name: target.name.clone(),
                 });
             }
-            TargetKind::Test if target.test => {
+            TargetKind::Test => {
                 out.insert(AffectedCheckTarget {
                     package: pkg.name.clone(),
                     kind: CheckTargetKind::Test,
@@ -1091,30 +1088,46 @@ fn add_single_target_test(
             continue;
         }
         match kind {
-            TargetKind::Lib if target.test => {
+            TargetKind::Lib => {
                 out.insert(AffectedTarget {
                     package: pkg.name.clone(),
                     kind: AffectedTargetKind::Lib,
                     name: target.name.clone(),
                 });
             }
-            TargetKind::Bin if target.test => {
+            TargetKind::Bin => {
                 out.insert(AffectedTarget {
                     package: pkg.name.clone(),
                     kind: AffectedTargetKind::Bin,
                     name: target.name.clone(),
                 });
             }
-            TargetKind::Test if target.test => {
+            TargetKind::Test => {
                 out.insert(AffectedTarget {
                     package: pkg.name.clone(),
                     kind: AffectedTargetKind::Test,
                     name: target.name.clone(),
                 });
             }
-            _ => {}
+            TargetKind::BuildScript => {}
         }
     }
+}
+
+/// Whether `affected` is a target with `test = false`.
+fn has_disabled_tests(payload: &BaseIndexPayload, affected: &AffectedTarget) -> bool {
+    let kind = match affected.kind {
+        AffectedTargetKind::Lib => TargetKind::Lib,
+        AffectedTargetKind::Bin => TargetKind::Bin,
+        AffectedTargetKind::Test => TargetKind::Test,
+        AffectedTargetKind::Doctest => return false,
+    };
+    payload
+        .packages
+        .iter()
+        .filter(|pkg| pkg.name == affected.package)
+        .flat_map(|pkg| &pkg.targets)
+        .any(|target| target.kind == kind && target.name == affected.name && !target.test)
 }
 
 fn build_owner_map(payload: &BaseIndexPayload) -> BTreeMap<String, BTreeSet<OwnerRef>> {
@@ -3923,8 +3936,20 @@ pub(crate) fn evaluate_impact(
         });
     }
 
-    let mut affected_packages: BTreeSet<String> =
-        affected_targets.iter().map(|t| t.package.clone()).collect();
+    // A target with `test = false` is affected like any other, but it runs only
+    // when a command names it.
+    let (disabled_targets, affected_targets): (Vec<_>, Vec<_>) = affected_targets
+        .into_iter()
+        .partition(|affected| has_disabled_tests(current, affected));
+    let mut affected_packages: BTreeSet<String> = affected_targets
+        .iter()
+        .chain(
+            disabled_targets
+                .iter()
+                .filter(|t| t.kind == AffectedTargetKind::Test),
+        )
+        .map(|t| t.package.clone())
+        .collect();
     if widened == WideningScope::Workspace {
         for pkg in &current.py_packages {
             js_test_pkgs.insert(pkg.name.clone());
@@ -3954,7 +3979,8 @@ pub(crate) fn evaluate_impact(
         changed_files,
         changed_symbols: changed_symbols.into_iter().collect(),
         affected_packages: affected_packages.into_iter().collect(),
-        affected_targets: affected_targets.into_iter().collect(),
+        affected_targets,
+        disabled_targets,
         affected_check_packages: affected_check_packages.into_iter().collect(),
         affected_check_targets: affected_check_targets.into_iter().collect(),
     }

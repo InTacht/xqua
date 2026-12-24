@@ -24,6 +24,7 @@ use xqua_eco_rust::{
     HOST_TRIPLE, LockSource,
     build_manifest::{self, BuildDepKind, BuildManifest, FeatureValue},
     cfg::{Cfg, Platform, parse_cfg_list},
+    manifest::Member,
 };
 use xqua_home::{Config, Home};
 use xqua_os::{Error, Host, ReadPatchMode, Result, replace_unsynced};
@@ -836,8 +837,9 @@ pub(crate) fn resolve(host: &Host<'_>, home: &Home, plan: &mut EnginePlan) -> Re
             &packages,
             args,
             &selection,
+            &inputs.workspace.members,
             &canon_ws_root,
-            root.default_members.is_some(),
+            &root.default_members,
         )
     {
         eprintln!("{note}");
@@ -1552,32 +1554,42 @@ pub(crate) fn match_lock_dep(
     }
 }
 
-/// The note for a run without package flags that selects only the root package
-/// although the workspace has more members. `default-members` are a choice of
-/// the project and get none.
+/// The note for a run without package flags that selects only the root package,
+/// or a path dependency that `members` does not list, although the workspace has
+/// more members. `default-members` are a choice of the project and get none.
 fn left_out_note(
     host: &Host<'_>,
     packages: &[Package],
     args: &EngineArgs,
     selection: &[(usize, Request)],
+    members: &[Member],
     ws_root: &Path,
-    has_default_members: bool,
+    default_members: &Option<Vec<PathBuf>>,
 ) -> Option<String> {
     let [(only, _)] = selection else { return None };
-    let root = &packages[*only].manifest;
+    let only = &packages[*only].manifest;
     let others = packages.iter().filter(|pkg| pkg.member).count() - 1;
-    if has_default_members
-        || args.workspace
-        || !args.packages.is_empty()
-        || others == 0
-        || canon_simplified(host, &root.dir) != ws_root
-    {
+    let dir = canon_simplified(host, &only.dir);
+    let is_default = default_members
+        .iter()
+        .flatten()
+        .any(|default| canon_simplified(host, default) == dir);
+    if is_default || args.workspace || !args.packages.is_empty() || others == 0 {
         return None;
     }
+    let selected = if dir == ws_root {
+        format!("the root package `{}`", only.name)
+    } else if members.iter().any(|m| m.name == only.name && !m.listed) {
+        format!(
+            "`{}`, a path dependency that `members` does not list",
+            only.name
+        )
+    } else {
+        return None;
+    };
     let plural = if others == 1 { "" } else { "s" };
     Some(format!(
-        "note: selected only the root package `{}`, not {others} other workspace member{plural}; use --workspace to select all",
-        root.name
+        "note: selected only {selected}, not {others} other workspace member{plural}; use --workspace to select all"
     ))
 }
 
@@ -1919,17 +1931,35 @@ mod tests {
         );
         let not_root = Some(vec![root.join("b"), root.join("c")]);
         assert_eq!(at_root("xqua check", "a", &not_root), ["b", "c"]);
-        // Only the selection of the root package by that rule prints a note.
+        // Only the selection of the root package by that rule, or of a member
+        // that is not listed, prints a note.
+        let members: Vec<Member> = pkgs
+            .iter()
+            .filter(|pkg| pkg.member)
+            .map(|pkg| Member {
+                name: pkg.manifest.name.clone(),
+                version: pkg.manifest.version.clone(),
+                dir: pkg.manifest.dir.clone(),
+                manifest_path: pkg.manifest.dir.join("Cargo.toml"),
+                dependencies: Vec::new(),
+                listed: pkg.manifest.name != "c",
+            })
+            .collect();
         let note = |text: &str, cwd: &str, defaults: &Option<Vec<PathBuf>>| {
             let args = args(text);
             let picked = select(&host, &pkgs, &args, &root.join(cwd), &ws_root, defaults).unwrap();
-            left_out_note(&host, &pkgs, &args, &picked, &ws_root, defaults.is_some())
+            left_out_note(&host, &pkgs, &args, &picked, &members, &ws_root, defaults)
         };
         assert_eq!(
             note("xqua check", "a", &None).unwrap(),
             "note: selected only the root package `a`, not 2 other workspace members; use --workspace to select all"
         );
         assert_eq!(note("xqua check", "b", &None), None);
+        assert_eq!(
+            note("xqua check", "c", &Some(vec![root.join("a")])).unwrap(),
+            "note: selected only `c`, a path dependency that `members` does not list, not 2 other workspace members; use --workspace to select all"
+        );
+        assert_eq!(note("xqua check", "c", &Some(vec![root.join("c")])), None);
         assert_eq!(note("xqua check -p a", "a", &None), None);
         assert_eq!(note("xqua check --workspace", "a", &None), None);
         assert_eq!(

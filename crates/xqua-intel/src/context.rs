@@ -1440,6 +1440,7 @@ pub fn mod_fn() -> i32 { helper() }
             ],
             affected_packages: Vec::new(),
             affected_targets: Vec::new(),
+            disabled_targets: Vec::new(),
             affected_check_packages: Vec::new(),
             affected_check_targets: Vec::new(),
         };

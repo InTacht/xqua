@@ -1707,7 +1707,7 @@ fn run_js_bridge_inner(
     let stamp_path = home
         .path("build/js/dirs")
         .join(&buildkey)
-        .join("cli-replay.json");
+        .join(xqua_engine::REPLAY_STAMP_FILE);
     let stored = host
         .fs
         .read(&stamp_path)
@@ -1922,7 +1922,7 @@ fn trailing_argv(argv: &[String]) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Replay gate for `build/py/dirs/<buildkey>/cli-replay.json`.
+/// Replay gate for `build/py/dirs/<buildkey>/cli-replay-v2.json`.
 ///
 /// The digest is `xqua/py-source/v1`. A `verified` stamp is replayed only when
 /// [`xqua_engine::verify_stored_read_patch`] still reports fresh.
@@ -2061,7 +2061,7 @@ fn run_py_bridge_inner(
     let stamp_path = home
         .path("build/py/dirs")
         .join(&buildkey)
-        .join("cli-replay.json");
+        .join(xqua_engine::REPLAY_STAMP_FILE);
     let stored = host
         .fs
         .read(&stamp_path)
@@ -2229,7 +2229,7 @@ fn go_mode_from_sub(sub: &str) -> Result<xqua_engine::GoMode> {
     }
 }
 
-/// Replay gate for `build/go/dirs/<buildkey>/cli-replay.json`.
+/// Replay gate for `build/go/dirs/<buildkey>/cli-replay-v2.json`.
 ///
 /// The digest is `xqua/go-source/v1`. A `verified` stamp is replayed only when
 /// [`xqua_engine::verify_stored_read_patch`] still reports fresh. Test stamps
@@ -2375,7 +2375,7 @@ fn run_go_bridge_inner(
     let stamp_path = home
         .path("build/go/dirs")
         .join(&buildkey)
-        .join("cli-replay.json");
+        .join(xqua_engine::REPLAY_STAMP_FILE);
     let stored = host
         .fs
         .read(&stamp_path)
@@ -4080,6 +4080,30 @@ pub(crate) fn relevant_engine_check_targets(
         .collect()
 }
 
+/// Add the affected targets with `test = false` when `argv` names targets, since
+/// `test = false` only takes them out of the default selection. Which of them the
+/// flags select is up to the engine or cargo.
+fn include_named_targets(impact: &mut xqua_intel::ImpactReport, argv: &[String]) {
+    let names_targets = argv.iter().take_while(|t| *t != "--").any(|t| {
+        matches!(
+            t.as_str(),
+            "--lib" | "--bin" | "--bins" | "--test" | "--all-targets"
+        ) || t.starts_with("--bin=")
+            || t.starts_with("--test=")
+    });
+    if !names_targets {
+        return;
+    }
+    let named = std::mem::take(&mut impact.disabled_targets);
+    impact
+        .affected_packages
+        .extend(named.iter().map(|t| t.package.clone()));
+    impact.affected_packages.sort();
+    impact.affected_packages.dedup();
+    impact.affected_targets.extend(named);
+    impact.affected_targets.sort();
+}
+
 /// Run `xqua check|clippy|test --affected` on the native engine (R8, R10).
 fn run_engine_affected(
     home: &Home,
@@ -4147,6 +4171,7 @@ fn run_engine_affected(
             relevant_engine_check_targets(args.argv(), &impact.affected_check_targets).len();
         (count == 0, count)
     } else {
+        include_named_targets(&mut impact, args.argv());
         args.affected_filter = Some(to_engine_affected_filter(&impact.affected_targets));
         let count = impact.affected_targets.len();
         (count == 0, count)
@@ -4319,7 +4344,7 @@ fn run_bridge_affected(
     } else {
         None
     };
-    let impact = crate::intel::compute_impact_auto(
+    let mut impact = crate::intel::compute_impact_auto(
         home,
         host,
         &cwd,
@@ -4330,6 +4355,9 @@ fn run_bridge_affected(
         },
         cli.allow_daemon_auto_start,
     )?;
+    if !is_check_mode {
+        include_named_targets(&mut impact, args.cargo_args());
+    }
 
     let skipped_json = |impact: &xqua_intel::ImpactReport| -> Value {
         let selected = if is_check_mode {

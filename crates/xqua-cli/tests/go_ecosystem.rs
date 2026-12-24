@@ -646,6 +646,20 @@ fn commands_replay_clean_and_affected() {
         String::from_utf8_lossy(&second.stderr)
     );
     assert_eq!(json_out(&second)["data"]["replayed"], true);
+    // The stamp of 0.10.3, whose passes may be wrong, is not replayed.
+    let stamps = home
+        .join("build/go/dirs")
+        .join(json_out(&second)["data"]["buildkey"].as_str().unwrap());
+    fs::rename(
+        stamps.join(xqua_engine::REPLAY_STAMP_FILE),
+        stamps.join("cli-replay.json"),
+    )
+    .unwrap();
+    let mut args = vec!["check"];
+    args.extend_from_slice(&flags);
+    let upgraded = json_out(&xqua(&home, &ws, &args));
+    assert_eq!(upgraded["data"]["exit"], 0, "{upgraded}");
+    assert_eq!(upgraded["data"]["replayed"], false, "{upgraded}");
     let digest = json_out(&second)["data"]["source_digest"]
         .as_str()
         .unwrap()
@@ -679,7 +693,7 @@ fn commands_replay_clean_and_affected() {
     let stamp = home
         .join("build/go/dirs")
         .join(&buildkey)
-        .join("cli-replay.json");
+        .join(xqua_engine::REPLAY_STAMP_FILE);
     let mut stamp_body: serde_json::Value =
         serde_json::from_slice(&fs::read(&stamp).expect("stamp")).unwrap();
     assert!(stamp_body.get("source_digest").is_some());
@@ -824,6 +838,41 @@ fn test_affected_runs_tests_after_source_edit() {
     let body = json_out(&edited);
     assert!(body["data"].get("skipped").is_none(), "{body}");
     assert!(!edited.status.success(), "{body}");
+}
+
+/// Tests never see what an earlier run left in `TMPDIR`, and are not blocked by it
+/// when it cannot be removed.
+#[cfg(unix)]
+#[test]
+fn test_runs_start_with_an_empty_temp_dir() {
+    let dir = unique("go-temp");
+    let home = init_home(&dir);
+    let ws = dir.join("ws");
+    module(&ws, "");
+    let shim = go_shim_bytes().replace(
+        "exit 0\nfi\nexit 0\n",
+        &format!(
+            "exit 0\nfi\nif [ \"$1\" = \"test\" ]; then\n[ -z \"$(ls \"$TMPDIR\")\" ] || exit 1\n{} || exit 1\nfi\nexit 0\n",
+            xqua_test_support::deep_tree("555")
+        ),
+    );
+    assert!(shim.contains("TMPDIR"));
+    let go_bin = install_bytes(&dir.join("tools"), shim_name(), &shim);
+    adopt(&home, &ws, &go_bin, "go");
+    git(&ws, &["init"]);
+    git(&ws, &["add", "-A"]);
+    git(&ws, &["commit", "-m", "init"]);
+    for body in [
+        "package main\n\nfunc main() {}\n",
+        "package main\n\nfunc a() {}\n\nfunc main() {}\n",
+    ] {
+        write(&ws.join("main.go"), body);
+        let run = xqua(&home, &ws, &["test", "--eco", "go", "--json"]);
+        let out = json_out(&run);
+        assert!(run.status.success(), "{out}");
+        assert_eq!(out["data"]["replayed"], false, "{out}");
+    }
+    xqua_test_support::unlock(&home.join("build"));
 }
 
 #[test]

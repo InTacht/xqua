@@ -495,12 +495,14 @@ fn test_lock_members_path_packages() {
     );
     // A missing member is refused.
     let missing = lock(vec![path_package("gpui-host", "0.2.0")]);
-    assert_eq!(
-        workspace
-            .validate_lock(&host, &missing)
-            .expect_err("member")
-            .code,
-        "lock.stale"
+    let stale = workspace
+        .validate_lock(&host, &missing)
+        .expect_err("member");
+    assert_eq!(stale.code, "lock.stale");
+    assert!(
+        stale.message.contains("run `xqua lock --update`"),
+        "{}",
+        stale.message
     );
 }
 
