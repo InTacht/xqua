@@ -434,6 +434,19 @@ fn marker_library(fx: &Fixture) -> PathBuf {
     library
 }
 
+/// macOS without System Integrity Protection, as on hosted runners, passes the
+/// variable on to Apple's own arm64e tools. They abort because the library is
+/// arm64, so there a failure counts only if the loader gave that reason.
+fn ok_unless_loader_refused(output: &std::process::Output, what: &str) {
+    let text = String::from_utf8_lossy(&output.stderr);
+    let refused = cfg!(target_os = "macos")
+        && text.contains("terminating because inserted dylib")
+        && text.contains("incompatible architecture");
+    if !refused {
+        ok(output, what);
+    }
+}
+
 #[test]
 fn test_task_env_reaches_only_the_confined_tool() {
     let fx = fixture("escape-task-loader");
@@ -448,7 +461,7 @@ fn test_task_env_reaches_only_the_confined_tool() {
     );
     let out = xqua(&fx.home, &fx.ws, &["task", "run", "t"]);
     fx.assert_not_run("a task-declared loader variable");
-    ok(&out, "task run");
+    ok_unless_loader_refused(&out, "task run");
     if cfg!(target_os = "linux") {
         let seen = fs::read_to_string(fx.ws.join("out.txt")).expect("out.txt");
         assert_eq!(
@@ -473,7 +486,7 @@ fn test_cargo_env_reaches_only_confined_tools() {
     write(&fx.ws.join("build.rs"), "fn main() {}\n");
     let out = xqua(&fx.home, &fx.ws, &["build", "--sandbox", "auto"]);
     fx.assert_not_run("a loader variable from [env]");
-    ok(&out, "build with [env]");
+    ok_unless_loader_refused(&out, "build with [env]");
 }
 
 /// A sandboxed task can write to an `xqua` built inside the workspace, so the
