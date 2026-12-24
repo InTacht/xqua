@@ -17,6 +17,7 @@ use std::{
 };
 
 use serde_json::Value;
+use xqua_remote::RemoteCas;
 
 const BIN: &str = env!("CARGO_BIN_EXE_xqua");
 
@@ -128,6 +129,64 @@ fn plant_portable_test_record(home_dir: &Path, key: &str, read_patch: &[u8]) -> 
         host: "test".to_string(),
     };
     let payload = xqua_cas::canonical_json(&record).expect("canonical record");
+    cas.put_record(&key, &payload).expect("put record");
+    key
+}
+
+/// The key, read patch blob, and bytes of a successful action record.
+fn action_record(key: &str, read_patch: &[u8]) -> (String, xqua_cas::BlobKey, Vec<u8>, Vec<u8>) {
+    let key = key.repeat(32);
+    let hash = xqua_cas::hash::hash_bytes(xqua_cas::hash::DOMAIN_BLOB, read_patch);
+    let blob = xqua_cas::BlobKey::parse(xqua_cas::hash::hex_encode(&hash)).expect("blob key");
+    let record = serde_json::json!({
+        "key": key,
+        "platform_key": "p".repeat(64),
+        "task_key": "t".repeat(64),
+        "tool": {
+            "invoked": "rustc",
+            "tool_path": "/usr/bin/rustc",
+            "file_hash": "0".repeat(64),
+            "version_hash": "1".repeat(64),
+        },
+        "argv": ["rustc"],
+        "cwd": ".",
+        "env": {},
+        "inputs": {},
+        "outputs": [],
+        "output_tree": "",
+        "outcome": { "state": "exited", "exit": 0 },
+        "stdout_blob": "",
+        "stderr_blob": "",
+        "stdout_truncated": false,
+        "stderr_truncated": false,
+        "started_at": 1,
+        "ended_at": 1,
+        "duration_ms": 0,
+        "session": "s",
+        "checkout": "c",
+        "host": "h",
+        "sandbox": "landlock-v4",
+        "network": false,
+        "read_patch_status": "verified",
+        "read_patch_backend": "seccomp-trace-v1",
+        "read_patch_blob": blob.as_str(),
+        "read_patch_entries": 1,
+    });
+    let record: xqua_build::ResultRecord = serde_json::from_value(record).expect("record");
+    let payload = xqua_cas::canonical_json(&record).expect("canonical record");
+    (key, blob, read_patch.to_vec(), payload)
+}
+
+fn plant_action_record(home_dir: &Path, key: &str, read_patch: &[u8]) -> String {
+    let host = xqua_os::Host::real();
+    let env = xqua_home::MapEnv::new()
+        .with_temp_dir(home_dir.join("unused-temp"))
+        .with_var("XQUA_HOME", home_dir.to_string_lossy().as_ref());
+    let home = xqua_home::Home::resolve(&env, &host).expect("resolve home");
+    home.ensure(&host).expect("ensure home");
+    let cas = xqua_cas::Cas::new(&home, &host);
+    let (key, _, patch, payload) = action_record(key, read_patch);
+    cas.put_blob(&patch).expect("read patch blob");
     cas.put_record(&key, &payload).expect("put record");
     key
 }
@@ -1639,4 +1698,147 @@ fn test_remote_attested_push_pull_and_untrusted_rejection() {
         "unpinned pull strips attestation",
     );
     assert_eq!(unpinned_pull["data"]["key"], key);
+}
+
+/// The record of an engine unit whose read patch holds facts about one root on
+/// one machine does not leave it, and is not taken from a remote either.
+#[test]
+fn remote_refuses_root_bound_action_records() {
+    let dir = xqua_test_support::scratch("rcas-root-bound");
+    let home = dir.join("home");
+    let home_b = dir.join("home-b");
+    let ws = dir.join("ws");
+    let remote = dir.join("remote");
+    std::fs::create_dir_all(&remote).unwrap();
+    for home in [&home, &home_b] {
+        write(
+            &home.join("config.toml"),
+            "[gc]\ngrace_secs = 0\n\n[daemon]\nenabled = false\n",
+        );
+    }
+    write(
+        &ws.join("xqua.toml"),
+        "[workspace]\nschema = 1\nname = \"ws\"\nmembers = []\n",
+    );
+    let read_patch = |v: u32| {
+        xqua_cas::canonical_json(&serde_json::json!({
+            "v": v,
+            "backend": "seccomp-trace-v1",
+            "entries": [{ "kind": "absent", "path": dir.join("Cargo.toml") }],
+            "root": ws,
+            "sandbox": "landlock-v4",
+        }))
+        .unwrap()
+    };
+    let task = plant_action_record(
+        &home,
+        "ab",
+        &read_patch(xqua_build::READ_PATCH_TRACKED_VERSION),
+    );
+    let unit = plant_action_record(
+        &home,
+        "cd",
+        &read_patch(xqua_build::READ_PATCH_PARENTS_VERSION),
+    );
+
+    let url = file_url(&remote);
+    let run = |home: &Path, args: &[&str]| {
+        xqua_env(
+            home,
+            &ws,
+            args,
+            &[
+                ("XQUA_REMOTE_URL", url.as_str()),
+                ("XQUA_REMOTE_MODE", "read-write"),
+            ],
+        )
+    };
+    let pushed = ok_json(
+        &run(&home, &["remote", "push", "--all", "--json"]),
+        "push --all",
+    );
+    assert_eq!(pushed["data"]["records_pushed"], 1, "{pushed}");
+    assert_eq!(pushed["data"]["skipped_missing"], 0, "{pushed}");
+    let refused = run(&home, &["remote", "push", "--key", &unit, "--json"]);
+    assert_eq!(err_code(&refused), "remote.push_non_portable");
+    let pull = |home: &Path, key: &str| run(home, &["remote", "pull", "--key", key, "--json"]);
+    ok_json(&pull(&home_b, &task), "pull the task record");
+    assert_eq!(err_code(&pull(&home_b, &unit)), "remote.not_found");
+
+    // A remote that holds such a record all the same is not believed.
+    let client = xqua_remote::FileTransport::new(remote, &xqua_remote::ClientConfig::default());
+    let forged = action_record("ef", &read_patch(xqua_build::READ_PATCH_PARENTS_VERSION));
+    client.put_blob(&forged.1, &forged.2).expect("put blob");
+    client.put_record(&forged.0, &forged.3).expect("put record");
+    let refused = pull(&home_b, &forged.0);
+    assert_eq!(err_code(&refused), "remote.pull_non_portable");
+}
+
+/// A record whose read patch is gone cannot be judged, so `--all` leaves it
+/// out, counts it, and pushes the rest. Asked for by key, it is an error.
+#[test]
+fn remote_push_all_skips_records_without_their_read_patch() {
+    let dir = xqua_test_support::scratch("rcas-missing-patch");
+    let home = dir.join("home");
+    let ws = dir.join("ws");
+    let remote = dir.join("remote");
+    std::fs::create_dir_all(&remote).unwrap();
+    write(
+        &home.join("config.toml"),
+        "[gc]\ngrace_secs = 0\n\n[daemon]\nenabled = false\n",
+    );
+    write(
+        &ws.join("xqua.toml"),
+        "[workspace]\nschema = 1\nname = \"ws\"\nmembers = []\n",
+    );
+    let patch = |name: &str| {
+        xqua_cas::canonical_json(&serde_json::json!({
+            "v": 1,
+            "backend": "seccomp-trace-v1",
+            "entries": [{ "kind": "absent", "path": name }],
+        }))
+        .unwrap()
+    };
+    let gone = plant_action_record(&home, "ab", &patch("gone"));
+    plant_action_record(&home, "cd", &patch("kept"));
+    let hash = xqua_cas::hash::hash_bytes(xqua_cas::hash::DOMAIN_BLOB, &patch("gone"));
+    let blob = xqua_cas::hash::hex_encode(&hash);
+    remove_named(&home.join("cas"), &blob);
+
+    let url = file_url(&remote);
+    let push = |args: &[&str]| {
+        let args = [&["remote", "push"], args].concat();
+        let env = [
+            ("XQUA_REMOTE_URL", url.as_str()),
+            ("XQUA_REMOTE_MODE", "read-write"),
+        ];
+        xqua_env(&home, &ws, &args, &env)
+    };
+    let pushed = ok_json(&push(&["--all", "--json"]), "push --all");
+    assert_eq!(pushed["data"]["records_pushed"], 1, "{pushed}");
+    assert_eq!(pushed["data"]["skipped_missing"], 1, "{pushed}");
+    let human = push(&["--all"]);
+    let text = String::from_utf8_lossy(&human.stdout).into_owned();
+    // The two objects of the kept record are there by now.
+    assert!(text.contains(" skipped=3 "), "{text}");
+    let refused = push(&["--key", &gone, "--json"]);
+    assert_eq!(err_code(&refused), "cas.missing");
+}
+
+/// Remove the CAS object `hex` below `dir`, wherever its shards put it.
+fn remove_named(dir: &Path, hex: &str) {
+    let mut removed = false;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).expect("read cas") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.to_string_lossy().replace('/', "").ends_with(hex) {
+                std::fs::remove_file(&path).expect("remove blob");
+                removed = true;
+            }
+        }
+    }
+    assert!(removed, "no object {hex}");
 }

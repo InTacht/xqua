@@ -394,6 +394,7 @@ mod tests {
             vendor_dir: PathBuf::from("/home/vendor"),
             target_dir: PathBuf::from("/ws/target"),
             target_dir_source: crate::TargetDirSource::WorkspaceDefault,
+            withheld_target_dir: None,
             jobs: 1,
             unpinned: false,
             clippy: None,

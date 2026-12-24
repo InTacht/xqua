@@ -58,8 +58,8 @@ pub use plan::{
 };
 pub use receipt::{Prepared, Receipt, prepare};
 pub use target_dir::{
-    ResolvedTargetDir, TargetDirEnv, TargetDirRequest, TargetDirSource, resolve_target_dir,
-    validate_target_dir_chain, validate_target_dir_raw,
+    CargoHome, ResolvedTargetDir, TargetDirEnv, TargetDirRequest, TargetDirSource,
+    WithheldTargetDir, resolve_target_dir, validate_target_dir_chain, validate_target_dir_raw,
 };
 pub use trash::{purge_trash, remove_tree, trash_now, tree_bytes};
 pub use vendor::{

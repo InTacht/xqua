@@ -9,9 +9,44 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ### Fixed
 
+- `xqua-engine` and `xqua-build`: as long as cargo does not look up your git config files (cargo 1.97.1 does when `HOME` is set, and then nothing changes), a unit on Linux whose macro runs `cargo locate-project` (for example through `proc-macro-crate`) no longer runs on every build together with everything that depends on it. The `Cargo.toml` and `.cargo` files that cargo looks for in the directories above the workspace, and the absence of two certificate directories, are now recorded inputs, so the unit runs again only when one of them changes. Such a unit stays in its checkout: it is not published to `build/shared`, and `xqua remote push` and `pull` leave out its action record. It still runs every time when a symlink is on the way. Older versions refuse the record of such a unit and run it on every build, as before.
+- `xqua-engine` and `xqua-build`: on Linux hosts where the compiler looks for `/opt/rh` or `/include` (seen with clang as `cc` on Ubuntu 24.04), build scripts, macros, and binaries that call it no longer run on every build. The absence of these two directories is now a recorded input, and units from a registry with it are still published to `build/shared`. When one of them exists, such units run on every build as before. 0.10.2 and 0.10.3 check and reuse such an entry; versions up to 0.10.1 refuse it and run the unit themselves.
+- `xqua-cli`: `xqua remote push --all` no longer stops at a record whose read patch is missing from the local store. It leaves the record out and counts it in `skipped_missing` and in `skipped=`; `--key` still fails with `cas.missing`.
 - `xqua-cli`: `xqua test --affected` runs the JavaScript/TypeScript, Python, and Go tests after an edit of their sources. It looked only at the selected Cargo targets, so in most cases it reported `"skipped": "affected"` with exit `0` and ran no test. `xqua check --affected` and `xqua lint --affected` were not affected. Expect more tests to run, and failures that were hidden before. In a repository with several languages, a change in one of them can also run the tests of the others.
 - `xqua-cli`: when files changed but `xqua test --affected` selects no test, it now prints `affected: N files changed, no test selected` (also with `--quiet`), and `--json` and the MCP result contain `affected_empty: true` and `changed_files`. The exit code stays `0`, because an edit that no test depends on is a normal case.
 - Documentation: `xqua test --affected` does not select a Rust test that reads another package's file at run time when only that file changes. The docs said that it misses no test.
+
+### Release Compatibility & Home Adoption
+
+- `HOME_VERSION` and the cache keys are unchanged from `v0.10.3`; a read patch with facts about the directories above the workspace has version `3`. An existing `~/.xqua` is adopted in place without migration, and nothing that was fresh is rebuilt.
+- **Once after the upgrade**: on Linux, units whose last record says that they read outside the root run once more, as they did on every build before. Those that looked up only the recorded paths are then fresh, together with the units that depend on them.
+- **Rollback**: run `xqua daemon stop && xqua upgrade --version 0.10.3`. 0.10.3 reads the same home; it runs the units that hold facts about the directories above the workspace on every build again. Its `xqua remote push --all` does not know to leave out their action records, so use `--shared` or `--key` there if absolute paths must not reach your remote cache.
+
+## [0.10.3] - 2026-12-24
+
+### Breaking Changes
+
+- `xqua-cli` and `xqua-engine`: sandboxed programs cannot read or write a target directory outside the workspace that a project's `.cargo/config.toml` chose, except the binaries they start.
+  - **Impact**: this concerns `build.target-dir` in a config file in or above the project that names a directory outside both the Cargo workspace and the registered checkout or session worktree. Programs started by `xqua exec`, `xqua xtask`, or `xqua prove`, integration tests with `[test] sandbox` set to `auto` or `require`, and proc macros in integration tests can no longer read or write there, except the binaries they start. An xtask that packages `<target>/release/*` fails, and so does a program or test that loads or links a shared library from beside its binary, such as a `cdylib` of the workspace. `--via cargo` exits `2` with `target_dir.untrusted_config`. Building still works, and output still goes to that directory. A target directory inside the workspace, one set in the config of your cargo home (`CARGO_HOME`, else `~/.cargo`), and runs where no sandbox is enforced (`off`, Windows) are unaffected. A cargo home inside the project, or inside a repository that contains it, counts as part of the project. A passed test result that 0.10.2 stored is still reused, even if the test would now fail because it wrote to `<target>/tmp`; `xqua test --no-test-cache` runs it again.
+  - **Mitigation / Migration**: pass `--target-dir`, set `CARGO_TARGET_DIR`, or move the setting to the config of your cargo home (`CARGO_HOME`, else `~/.cargo`). For a target directory elsewhere in a monorepo, `xqua repo add <checkout>` also allows it. That opens the whole checkout to sandboxed programs.
+  - **Rollback**: run `xqua daemon stop && xqua upgrade --version 0.10.2`. No stored data changes.
+- `xqua-bridge`: the default home `~/.xqua` is refused as a target directory also when `XQUA_HOME` names another home.
+  - **Impact**: a target directory that is `~/.xqua`, contains it, or lies inside it exits `2` with `target_dir.unsafe_root`, whatever chose it. A session worktree of that home can still use its own target directory.
+  - **Mitigation / Migration**: choose a directory next to `~/.xqua` instead.
+  - **Rollback**: run `xqua daemon stop && xqua upgrade --version 0.10.2`. No stored data changes.
+
+### Changed
+
+- `xqua-cli` and `xqua-engine`: when a sandboxed program fails and had no access to the target directory, a note names the directory, the config file that chose it, and how to allow it. It also says when your cargo home does not count because a repository contains it, for example when `$HOME` is one. `xqua exec --json` also reports it as `data.note`.
+
+### Security
+
+- `xqua-bridge`: only the user's own settings open a target directory outside the workspace to sandboxed programs. When a project's config chose it, they can read only the binaries they need. This covers `xqua exec`, `xqua xtask`, `xqua test`, `xqua prove`, native compile steps, and `--via cargo`. The path of the default home is compared after resolving symbolic links, also when it does not exist yet.
+
+### Release Compatibility & Home Adoption
+
+- `HOME_VERSION`, the cache keys, and all stored formats are unchanged from `v0.10.2`. An existing `~/.xqua` is adopted in place, and upgrading alone invalidates no stored result. A changed `PATH`, as with the setup action, or a newly registered checkout can cause one rebuild.
+- **Rollback**: run `xqua daemon stop && xqua upgrade --version 0.10.2`. No stored data changes.
 
 ## [0.10.2] - 2026-12-24
 

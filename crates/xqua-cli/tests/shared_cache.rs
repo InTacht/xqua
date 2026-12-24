@@ -915,6 +915,213 @@ fn test_shared_window_rule() {
     );
 }
 
+/// A build script that looks for a `Cargo.toml` above its package learns
+/// something about this machine, so its run stays out of the store. One that
+/// only looks at a cargo home on `PATH` is published as before.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn test_shared_store_takes_no_parent_facts() {
+    let dir = xqua_test_support::scratch("shared-parent-facts");
+    let cargo_home = dir.join(".cargo");
+    std::fs::create_dir_all(cargo_home.join("bin")).expect("cargo home");
+    let manifest = dir.join("Cargo.toml");
+    let looks_at = |path: &Path| format!("std::path::Path::new({path:?}).exists().to_string()");
+    let host = Path::new("/opt/rh");
+    let with_host = |path: &Path| format!("{{ let _ = {}; {} }}", looks_at(host), looks_at(path));
+    let rerun = "cargo:rerun-if-changed=build.rs";
+    let fx = Fx::new(
+        dir.clone(),
+        dir.join("ctl"),
+        vec![
+            RegCrate::script_lib("homereg", rerun, &looks_at(&cargo_home)),
+            RegCrate::script_lib("upreg", rerun, &looks_at(&manifest)),
+            RegCrate::script_lib("hosthome", rerun, &with_host(&cargo_home)),
+            RegCrate::script_lib("hostup", rerun, &with_host(&manifest)),
+        ],
+        "fn main() {\n    println!(\"{} {}\", homereg::get(), upreg::get());\n}\n",
+        None,
+    );
+    let ws = fx.checkout("co/ws", "");
+    settle();
+    let path = std::env::var_os("PATH").expect("PATH");
+    let path = std::env::join_paths(
+        std::iter::once(cargo_home.join("bin")).chain(std::env::split_paths(&path)),
+    )
+    .expect("join PATH");
+    let out = command(&fx.home, &ws)
+        .args(["build", "--json"])
+        .env("PATH", path)
+        .output()
+        .expect("run xqua");
+    ok(&out, "build");
+    let data = json(&out)["data"].clone();
+
+    let home_run = unit(&data, "homereg 0.1.0 (build-script run)");
+    assert_eq!(home_run["shared"], "published", "{home_run}");
+    let up_run = unit(&data, "upreg 0.1.0 (build-script run)");
+    assert_eq!(up_run["shared"], "withheld:outside_pkg", "{up_run}");
+    assert_eq!(
+        up_run["shared_withheld_path"].as_str(),
+        manifest.to_str(),
+        "{up_run}"
+    );
+    if !host.exists() {
+        let home_run = unit(&data, "hosthome 0.1.0 (build-script run)");
+        assert_eq!(home_run["shared"], "published", "{home_run}");
+        let up_run = unit(&data, "hostup 0.1.0 (build-script run)");
+        assert_eq!(up_run["shared"], "withheld:outside_pkg", "{up_run}");
+        assert_eq!(
+            up_run["shared_withheld_path"].as_str(),
+            manifest.to_str(),
+            "{up_run}"
+        );
+    }
+    assert_eq!(run_bin(&ws, "debug"), "true false");
+
+    let entries = store_entries(&fx.home);
+    assert!(!entries.is_empty());
+    for entry in entries {
+        let patch = &entry["read_patch"];
+        for read in patch["entries"].as_array().into_iter().flatten() {
+            let path = read["path"].as_str().expect("path");
+            if Path::new(path).is_absolute() {
+                let known = path == "/opt/rh" || path == "/include";
+                assert!(known && read["kind"] == "absent", "{read} in {entry}");
+                assert_eq!(patch["v"], 2, "{entry}");
+            }
+        }
+        assert!(patch["root"].is_null(), "{patch}");
+    }
+}
+
+/// `xqua build` where `/opt/rh` exists: in a mount namespace of its own, under
+/// the user it had before. `None` when the kernel allows no such namespace.
+#[cfg(target_os = "linux")]
+fn build_with_opt_rh(home: &Path, ws: &Path) -> Option<Value> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(ws).expect("checkout");
+    let run = |program: &str, args: &[&str]| {
+        let script = "mount -t tmpfs none /opt && mkdir /opt/rh && exec unshare --user \
+                      --map-user=\"$1\" --map-group=\"$2\" \"$0\" \"$3\" \"$4\"";
+        let base = command(home, ws);
+        let mut command = Command::new("unshare");
+        command.current_dir(ws).args(["-rm", "sh", "-c", script]);
+        command.args([program, &meta.uid().to_string(), &meta.gid().to_string()]);
+        for (name, value) in base.get_envs() {
+            match value {
+                Some(value) => command.env(name, value),
+                None => command.env_remove(name),
+            };
+        }
+        command.args(args).output()
+    };
+    if !run("test", &["-d", "/opt/rh"]).is_ok_and(|out| out.status.success()) {
+        eprintln!("skipped: no unprivileged mount namespace here");
+        return None;
+    }
+    let out = run(BIN, &["build", "--json"]).expect("run xqua");
+    ok(&out, "build with /opt/rh");
+    Some(json(&out)["data"].clone())
+}
+
+/// A build script whose compiler looks for `/opt/rh`, as clang does, learns
+/// nothing about this machine: its run is shared and stays fresh until the
+/// directory appears.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn test_shared_run_keeps_host_facts() {
+    if Path::new("/opt/rh").exists() || !Path::new("/opt").is_dir() {
+        eprintln!("skipped: needs /opt without /opt/rh");
+        return;
+    }
+    let dir = xqua_test_support::scratch("shared-host-facts");
+    let looks = "std::path::Path::new(\"/opt/rh\").exists().to_string()";
+    let rerun = "cargo:rerun-if-changed=build.rs";
+    let fx = Fx::new(
+        dir.clone(),
+        dir.join("ctl"),
+        vec![RegCrate::script_lib("hostreg", rerun, looks)],
+        "fn main() {\n    println!(\"{}\", hostreg::get());\n}\n",
+        None,
+    );
+    const RUN: &str = "hostreg 0.1.0 (build-script run)";
+    let build = |ws: &Path| {
+        let out = xqua(&fx.home, ws, &["build", "--json"]);
+        ok(&out, "build");
+        json(&out)["data"].clone()
+    };
+    let first = fx.checkout("one/ws", "");
+    settle();
+    let data = build(&first);
+    let run = unit(&data, RUN);
+    assert_eq!(run["shared"], "published", "{run}");
+    let patches: Vec<Value> = store_entries(&fx.home)
+        .into_iter()
+        .filter(|entry| entry["unit"] == RUN)
+        .map(|entry| entry["read_patch"].clone())
+        .collect();
+    let [patch] = &patches[..] else {
+        panic!("one entry expected: {patches:?}");
+    };
+    assert_eq!(patch["v"], 2, "{patch}");
+    let absent = serde_json::json!({ "kind": "absent", "path": "/opt/rh" });
+    assert!(patch["entries"].as_array().unwrap().contains(&absent));
+    assert!(patch["root"].is_null() && patch["sandbox"].is_null());
+
+    settle();
+    let again = build(&first);
+    assert_eq!(again["executed"], 0, "{again}");
+    let second = fx.checkout("two/ws", "");
+    settle();
+    let data = build(&second);
+    assert_eq!(unit(&data, RUN)["shared"], "hit", "{data}");
+
+    // The slot of a known checkout and the entry for a new one are both stale.
+    let third = fx.checkout("three/ws", "");
+    settle();
+    let Some(data) = build_with_opt_rh(&fx.home, &first) else {
+        return;
+    };
+    assert!(executed(&data, RUN), "{data}");
+    assert_eq!(run_bin(&first, "debug"), "true");
+    let data = build_with_opt_rh(&fx.home, &third).expect("namespace");
+    let run = unit(&data, RUN);
+    assert!(executed(&data, RUN), "{run}");
+    assert_eq!(run["shared_reject"]["reason"], "absent_created", "{run}");
+    assert_eq!(run_bin(&third, "debug"), "true");
+
+    for ws in [&first, &third] {
+        let data = build(ws);
+        let run = unit(&data, RUN);
+        assert_eq!(run["shared"], "hit", "{run}");
+        assert_eq!(run_bin(ws, "debug"), "false");
+    }
+}
+
+/// Every `entry.json` in the shared store.
+fn store_entries(home: &Path) -> Vec<Value> {
+    let mut entries = Vec::new();
+    let mut stack = vec![home.join("build/shared")];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).expect("read store") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() && !path.is_symlink() {
+                stack.push(path);
+            } else if path.ends_with("entry.json") {
+                let bytes = std::fs::read(&path).expect("entry");
+                entries.push(serde_json::from_slice(&bytes).expect("json"));
+            }
+        }
+    }
+    entries
+}
+
 /// The preflight shared GC reaches the receipt's `shared_gc`, not only the
 /// event log.
 #[test]

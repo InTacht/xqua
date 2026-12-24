@@ -708,6 +708,16 @@ pub fn execute_bridge(
     let checkout_id = ctx.checkout_id.clone();
     let cas = Cas::new(home, host);
     let plan = xqua_bridge::plan_with_cwd(host, home, &cas, &ctx, args, cwd)?;
+    // Cargo and the build scripts share one sandbox, so cargo cannot get write
+    // access here without them.
+    if let Some(withheld) = &plan.withheld_target_dir
+        && sandbox_enforced(sandbox_mode, network)
+    {
+        return Err(Error::operational(
+            "target_dir.untrusted_config",
+            withheld.to_string(),
+        ));
+    }
 
     let actor = actor_for(context);
     let subject = subject_for(context);
@@ -2546,6 +2556,8 @@ pub struct EngineDone {
     pub workspace_root: PathBuf,
     /// Effective target directory resolved for this run.
     pub target_dir: PathBuf,
+    /// Set when no sandbox may open `target_dir` to the programs it runs.
+    pub withheld_target_dir: Option<xqua_bridge::WithheldTargetDir>,
     /// Runnable test targets selected in the unit graph (for `xqua test --affected`).
     pub selected_test_targets: Vec<xqua_engine::AffectedTarget>,
     /// Checkable targets selected in the unit graph (for `xqua check|clippy --affected`).
@@ -2955,6 +2967,7 @@ pub fn execute_engine_with_opts(
     let plan = xqua_engine::plan_with_cwd(host, home, &cas, &ctx, args, &config, cwd)?;
     let workspace_root = plan.workspace_root().to_path_buf();
     let target_dir = plan.target_dir().to_path_buf();
+    let withheld_target_dir = plan.withheld_target_dir();
     let enginekey = plan.enginekey().to_string();
     let actor = actor_for(context);
     let subject = subject_for(context);
@@ -3157,6 +3170,7 @@ pub fn execute_engine_with_opts(
         root,
         workspace_root,
         target_dir,
+        withheld_target_dir,
         selected_test_targets,
         selected_check_targets,
         network,
@@ -3627,6 +3641,17 @@ pub fn engine_value(done: &EngineDone, evidence: &str) -> Value {
     }
     insert_failure_context(&mut data, done.failure_context.as_ref());
     data
+}
+
+/// Whether this system limits which paths a program in a sandbox of `mode` can
+/// use.
+pub(crate) fn sandbox_enforced(mode: xqua_os::SandboxMode, network: bool) -> bool {
+    xqua_os::predict_status(&xqua_os::SandboxPolicy {
+        mode,
+        network,
+        ..xqua_os::SandboxPolicy::default()
+    })
+    .is_ok_and(|status| status.is_enforced())
 }
 
 fn bridge_sandbox(

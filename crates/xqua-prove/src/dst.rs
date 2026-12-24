@@ -20,7 +20,8 @@ use crate::{
     model::{
         BuiltinSimOutcome, BuiltinSimQuery, MAX_PROVE_SIM_NODES, MAX_PROVE_SIM_SEEDS,
         MAX_PROVE_SIM_TICKS, ProveEnv, SimSeedFailure, SimTargetReport, SplitMix64,
-        format_seed_hex, materialize_prove_read_patch, parse_seed_u64, run_traced_with_timeout,
+        binary_ro_paths, format_seed_hex, materialize_prove_read_patch, parse_seed_u64,
+        run_traced_with_timeout,
     },
 };
 
@@ -52,19 +53,6 @@ fn target_argv(spec: &ProveSimSpec, binary: &Path) -> Vec<String> {
         }
     }
     argv
-}
-
-fn dst_ro_paths(env: &ProveEnv, binary: &Path) -> Vec<PathBuf> {
-    let mut ro = vec![env.ws_root.clone()];
-    if let Some(parent) = binary.parent() {
-        ro.push(parent.to_path_buf());
-    }
-    if let Ok(canon) = std::fs::canonicalize(binary)
-        && let Some(parent) = canon.parent()
-    {
-        ro.push(parent.to_path_buf());
-    }
-    ro
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -236,7 +224,7 @@ pub fn run_workspace_dst_target(
         .join(format!("prove-sim-{}-{slug}", env.ws_key));
     let cas = Cas::new(home, host);
     let argv = target_argv(spec, binary);
-    let ro_paths = dst_ro_paths(env, binary);
+    let ro_paths = binary_ro_paths(env, binary);
     let timeout_ms = env.prove_config.fuzz_timeout_ms.max(DEFAULT_DST_TIMEOUT_MS);
 
     let mut report = SimTargetReport {
