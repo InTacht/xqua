@@ -2068,6 +2068,68 @@ fn strict_ro_workspace_applies_under_the_default() {
     write_home_config(&suites.home, "[test]\nstrict_ro_workspace = true\n");
     suites.failing_note(&["--no-test-cache"]);
     suites.passes(&["--no-test-cache", "--sandbox", "trace"]);
+
+    // A repository cannot make it writable again.
+    suites.repo_table("strict_ro_workspace = false");
+    let note = suites.failing_note(&["--no-test-cache"]);
+    assert!(note.contains("The workspace stays read-only"), "{note}");
+}
+
+/// The lookup of `first` succeeds, the read of `second` does not.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn note_names_lookups_and_reads_without_calling_them_denied() {
+    let body = r#"assert!(std::path::Path::new("{outside}/first").exists());
+    assert!(std::fs::read_dir("{outside}/..").is_err(), "above the workspace");
+    std::fs::read("{outside}/second").unwrap();"#;
+    let suites = Suites::new("tc-note-reads", "", &[("reads", body)]);
+    for name in ["first", "second"] {
+        write_file(&suites.outside.join(name), "x");
+    }
+    let note = suites.failing_note(&[]);
+    assert!(note.contains("looked up or read paths"), "{note}");
+    for name in ["first", "second"] {
+        let path = suites.outside.join(name).display().to_string();
+        assert!(note.contains(&path), "{note}");
+    }
+}
+
+/// `git` stops when it may not read a global config that exists.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn note_for_git_names_what_helps() {
+    let git = |env: &str| {
+        format!(
+            r#"let out = std::process::Command::new("git")
+        .args(["init", "-q"]).arg(std::env::temp_dir().join("repo"))
+        .env("HOME", "{{outside}}").env_remove("GIT_CONFIG_GLOBAL"){env}
+        .output().unwrap();
+    assert!(out.status.success(), "{{:?}}", out);"#
+        )
+    };
+    for (tag, env, helped) in [
+        ("tc-note-git", "", false),
+        (
+            "tc-note-git-null",
+            r#".env("GIT_CONFIG_GLOBAL", "/dev/null")"#,
+            true,
+        ),
+    ] {
+        let suites = Suites::new(tag, "", &[("git", &git(env))]);
+        write_file(&suites.outside.join(".gitconfig"), "[user]\nname = x\n");
+        if helped {
+            suites.passes(&[]);
+        } else {
+            let note = suites.failing_note(&[]);
+            assert!(note.contains("Set GIT_CONFIG_GLOBAL=/dev/null"), "{note}");
+        }
+    }
 }
 
 #[cfg(all(
@@ -2118,6 +2180,7 @@ fn socket_suite_never_stores() {
 }
 
 /// Gate results are always portable, and a portable result needs a denied network.
+/// `strict_ro_workspace` of the repository replaces that of the home in a gate.
 #[cfg(unix)]
 #[test]
 fn gate_with_network_passes_and_stores_nothing() {
@@ -2131,18 +2194,27 @@ fn gate_with_network_passes_and_stores_nothing() {
         &|repo_id| {
             format!(
                 "[workspace]\nschema = 1\nname = \"g-net-ws\"\nmembers = [{{ repo = \"{repo_id}\", pin = \"main\" }}]\n\n\
-                 [gates]\nrequired = [\"t\"]\n\
+                 [test]\nstrict_ro_workspace = false\n\n[gates]\nrequired = [\"t\"]\n\
                  [[gates.checks]]\nname = \"t\"\nargv = [\"xqua\", \"test\", \"--workspace\"]\n\
                  network = true\ntest_cache = \"verified_only\"\n"
             )
         },
-        &create_simple_ws,
+        &|ws| {
+            create_simple_ws(ws);
+            let body = r#"let made = concat!(env!("CARGO_MANIFEST_DIR"), "/made");
+    std::fs::write(made, "x").unwrap();
+    std::fs::remove_file(made).unwrap();"#;
+            let text = format!("#[test]\nfn t() {{\n    {body}\n}}\n");
+            write_file(&ws.join("a/tests/writes.rs"), &text);
+        },
     );
     let ws_root = fs::canonicalize(root.join("g-net-ws")).expect("canonical");
     let ws_root = serde_json::json!(ws_root);
     write_home_config(
         &home,
-        &format!("[[grants]]\nworkspace = {ws_root}\nnetwork = [\"gate:t\"]\n"),
+        &format!(
+            "[test]\nstrict_ro_workspace = true\n\n[[grants]]\nworkspace = {ws_root}\nnetwork = [\"gate:t\"]\n"
+        ),
     );
     settle();
     for _ in 0..2 {

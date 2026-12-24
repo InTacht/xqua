@@ -183,13 +183,13 @@ pub struct WorkspaceTestSpec {
 }
 
 /// What `[test]` and `[prove]` of an `xqua.toml` may do to the sandbox settings of
-/// the user.
+/// the user, outside a gate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RepoMay {
     /// Replace them.
     Override,
     /// Only make them stricter: `off < trace < auto < require`, no network over
-    /// network.
+    /// network, a read-only workspace over a writable one.
     Tighten,
 }
 
@@ -238,13 +238,18 @@ pub fn merge_sandbox(home: SandboxMode, repo: Option<SandboxMode>, may: RepoMay)
 
 impl WorkspaceTestSpec {
     /// Merge workspace `[test]` overrides over a home `TestConfig` baseline.
-    /// `flag` is the `--sandbox` of the run.
+    /// `flag` is the `--sandbox` of the run. `may` is [`REPO_MAY`], or `Override` for a
+    /// gate, whose settings come from `xqua.toml` alone where it has them.
     pub fn resolve(
         &self,
         base: &xqua_home::TestConfig,
         flag: Option<TestSandboxMode>,
+        may: RepoMay,
     ) -> xqua_home::TestConfig {
-        let (sandbox, network, repo) = merge_posture(base, self, flag, REPO_MAY);
+        let (sandbox, network, mut repo) = merge_posture(base, self, flag, may);
+        repo.refused_writable_workspace = may == RepoMay::Tighten
+            && base.strict_ro_workspace
+            && self.strict_ro_workspace == Some(false);
         let mut env_allowlist = base.env_allowlist.clone();
         for key in &self.env_allowlist {
             if !env_allowlist.iter().any(|existing| existing == key) {
@@ -259,8 +264,8 @@ impl WorkspaceTestSpec {
             env_allowlist,
             network,
             generated_posture: base.generated_posture,
-            repo,
-            strict_ro_workspace: self.strict_ro_workspace.unwrap_or(base.strict_ro_workspace),
+            strict_ro_workspace: repo.refused_writable_workspace
+                || self.strict_ro_workspace.unwrap_or(base.strict_ro_workspace),
             filter_prune: self.filter_prune.unwrap_or(base.filter_prune),
             flake_detect: self.flake_detect.unwrap_or(base.flake_detect),
             flake_retries: self.flake_retries.or(base.flake_retries),
@@ -269,6 +274,7 @@ impl WorkspaceTestSpec {
                 .unwrap_or(base.quarantine_threshold),
             quarantine_ttl_secs: self.quarantine_ttl_secs.unwrap_or(base.quarantine_ttl_secs),
             quarantine_mode: self.quarantine_mode.unwrap_or(base.quarantine_mode),
+            repo,
         }
     }
 }
@@ -1118,6 +1124,32 @@ mod tests {
         for may in [RepoMay::Tighten, RepoMay::Override] {
             let (_, _, changed) = merged((AUTO, None), (TRACE, None), TRACE, may);
             assert_eq!(changed, RepoPosture::default());
+        }
+    }
+
+    #[test]
+    fn read_only_workspace_follows_the_same_rule() {
+        for (home, repo, tightened, overridden) in [
+            (true, Some(false), true, false),
+            (false, Some(true), true, true),
+            (true, None, true, true),
+            (false, Some(false), false, false),
+        ] {
+            let base = TestConfig {
+                strict_ro_workspace: home,
+                ..TestConfig::default()
+            };
+            let spec = WorkspaceTestSpec {
+                strict_ro_workspace: repo,
+                ..WorkspaceTestSpec::default()
+            };
+            let resolved = spec.resolve(&base, None, RepoMay::Tighten);
+            assert_eq!(resolved.strict_ro_workspace, tightened, "{home} {repo:?}");
+            let refused = tightened != overridden;
+            assert_eq!(resolved.repo.refused_writable_workspace, refused);
+            let resolved = spec.resolve(&base, None, RepoMay::Override);
+            assert_eq!(resolved.strict_ro_workspace, overridden, "{home} {repo:?}");
+            assert!(!resolved.repo.refused_writable_workspace);
         }
     }
 

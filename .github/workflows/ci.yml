@@ -34,7 +34,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   # The exact stable release that builds, lints, and tests the workspace.
-  RUST_STABLE: "1.100.1"
+  RUST_STABLE: "1.101.0"
   # rustfmt.toml uses unstable options (import grouping), so formatting runs
   # on this exact nightly.
   RUST_NIGHTLY: "nightly-2026-11-29"

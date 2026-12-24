@@ -1,7 +1,10 @@
 //! The sandbox and network of the test binaries: who decided them, and what to tell
 //! the user when a sandboxed suite fails.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
 
 use xqua_home::{RepoPosture, TestConfig, TestSandboxMode};
 use xqua_os::{
@@ -112,6 +115,12 @@ impl TestPosture {
                 "note: xqua.toml asks for [test] network = true; {rule}. The network stays closed."
             ));
         }
+        if repo.refused_writable_workspace && self.confines() {
+            notes.push(format!(
+                "note: xqua.toml asks for [test] strict_ro_workspace = false; {rule}. The \
+                 workspace stays read-only."
+            ));
+        }
         notes
     }
 }
@@ -141,12 +150,23 @@ impl FailedSuite<'_> {
             _ => &[],
         };
         let mut notes = Vec::new();
-        if let Some((verb, path)) = denied_path(host, self.policy, events) {
+        let outside = Outside::of(host, self.policy, events);
+        if outside.write.is_some() || !outside.reads.is_empty() {
+            let what = match &outside.write {
+                Some(path) => format!(
+                    "tried to write {}, which it does not allow. This may be why they failed.",
+                    path.display()
+                ),
+                None => outside.describe_reads(),
+            };
+            let instead = if outside.write.is_none() && outside.git_config {
+                "Set GIT_CONFIG_GLOBAL=/dev/null for git in the tests"
+            } else {
+                "Use the temp directory"
+            };
             let mut note = format!(
-                "note: tests ran in a sandbox and tried to {verb} {}, which it does not allow. \
-                 This may be why they failed. Use the temp directory, or run once with \
-                 --sandbox trace.",
-                path.display()
+                "note: tests ran in a sandbox and {what} {instead}, or run once with \
+                 --sandbox trace."
             );
             // The user's file cannot loosen what the repository asks for.
             if posture.mode_from != PostureSource::Repo {
@@ -207,55 +227,99 @@ fn internet_socket(event: &RawTraceEvent) -> Option<&str> {
     .then_some(label)
 }
 
-/// The first write that `policy` does not allow, else the first such read, with
-/// links resolved. The trace has attempts, not results.
-fn denied_path(
-    host: &Host<'_>,
-    policy: &SandboxPolicy,
-    events: &[RawTraceEvent],
-) -> Option<(&'static str, PathBuf)> {
-    let resolve_all = |paths: &[PathBuf]| -> Vec<PathBuf> {
-        paths.iter().map(|path| resolve(host, path).0).collect()
-    };
-    let mut writable = resolve_all(&policy.rw_paths);
-    writable.extend(resolve_all(&policy.rw_files));
-    let mut readable = resolve_all(&policy.ro_paths);
-    readable.extend(resolve_all(&policy.optional_ro_paths));
-    readable.extend(writable.iter().cloned());
-    let inside = |path: &Path, roots: &[PathBuf]| roots.iter().any(|root| path.starts_with(root));
-    // Only absolute paths: the others are labels such as `fd:3`.
-    let absolute = |event: &RawTraceEvent| {
-        let path = PathBuf::from(std::str::from_utf8(&event.abs_path).ok()?);
-        path.is_absolute().then(|| resolve(host, &path))
-    };
+/// What a suite did outside the paths that its policy allows, links resolved.
+struct Outside {
+    /// The first write.
+    write: Option<PathBuf>,
+    /// Distinct paths that were looked up or read, the user's git config first. The
+    /// trace does not tell the two apart, and a lookup succeeds in the sandbox.
+    reads: Vec<PathBuf>,
+    /// `reads` has the user's git config.
+    git_config: bool,
+}
 
-    let write = events
-        .iter()
-        .filter(|event| event.kind == RawTraceKind::WriteMutation)
-        .filter_map(absolute)
-        .find(|(path, _)| !inside(path, &writable));
-    if let Some((path, _)) = write {
-        return Some(("write", path));
-    }
-    events
-        .iter()
-        .filter(|event| {
-            matches!(
-                event.kind,
-                RawTraceKind::Path | RawTraceKind::Content | RawTraceKind::Dir
-            )
-        })
-        .filter_map(absolute)
-        .find(|(path, exists)| {
+impl Outside {
+    const NAMED_READS: usize = 3;
+
+    fn of(host: &Host<'_>, policy: &SandboxPolicy, events: &[RawTraceEvent]) -> Self {
+        let resolve_all = |paths: &[PathBuf]| -> Vec<PathBuf> {
+            paths.iter().map(|path| resolve(host, path).0).collect()
+        };
+        let mut writable = resolve_all(&policy.rw_paths);
+        writable.extend(resolve_all(&policy.rw_files));
+        let mut readable = resolve_all(&policy.ro_paths);
+        readable.extend(resolve_all(&policy.optional_ro_paths));
+        readable.extend(writable.iter().cloned());
+        let inside =
+            |path: &Path, roots: &[PathBuf]| roots.iter().any(|root| path.starts_with(root));
+        // Only absolute paths: the others are labels such as `fd:3`.
+        let paths_of = |kinds: &'static [RawTraceKind]| {
+            events
+                .iter()
+                .filter(|event| kinds.contains(&event.kind))
+                .filter_map(|event| std::str::from_utf8(&event.abs_path).ok())
+                .map(Path::new)
+                .filter(|path| path.is_absolute())
+        };
+
+        let write = paths_of(&[RawTraceKind::WriteMutation])
+            .map(|path| resolve(host, path).0)
+            .find(|path| !inside(path, &writable));
+        let (mut git, mut other) = (Vec::new(), Vec::new());
+        let mut seen = BTreeSet::new();
+        for named in paths_of(&[RawTraceKind::Path, RawTraceKind::Content]) {
+            let (path, exists) = resolve(host, named);
             // A missing file is missing without a sandbox too. The directories above
             // an allowed path are looked at on the way to it, and the runtime of any
             // program probes the kernel's own trees.
-            *exists
-                && !inside(path, &readable)
-                && !readable.iter().any(|root| root.starts_with(path))
-                && !is_probed_by_any_program(path)
-        })
-        .map(|(path, _)| ("read", path))
+            if exists
+                && !inside(&path, &readable)
+                && !readable.iter().any(|root| root.starts_with(&path))
+                && !is_probed_by_any_program(&path)
+                && seen.insert(path.clone())
+            {
+                // By the name that was used, which is often a link into a dotfiles
+                // repository.
+                match is_git_config(named) {
+                    true => git.push(path),
+                    false => other.push(path),
+                }
+            }
+        }
+        let git_config = !git.is_empty();
+        git.append(&mut other);
+        Self {
+            write,
+            reads: git,
+            git_config,
+        }
+    }
+
+    fn describe_reads(&self) -> String {
+        let named: Vec<String> = self
+            .reads
+            .iter()
+            .take(Self::NAMED_READS)
+            .map(|path| path.display().to_string())
+            .collect();
+        let more = match self.reads.len() - named.len() {
+            0 => String::new(),
+            more => format!(" and {more} more"),
+        };
+        format!(
+            "looked up or read paths outside what they may read: {}{more}. Looking up works, \
+             reading does not, so this may be why they failed.",
+            named.join(", ")
+        )
+    }
+}
+
+/// `~/.gitconfig`, or a file in `~/.config/git`.
+fn is_git_config(path: &Path) -> bool {
+    path.ends_with(".gitconfig")
+        || path
+            .parent()
+            .is_some_and(|dir| dir.ends_with(".config/git"))
 }
 
 fn is_probed_by_any_program(path: &Path) -> bool {
@@ -368,15 +432,20 @@ mod tests {
         let repo = RepoPosture {
             refused_sandbox: TRACE,
             refused_network: true,
+            refused_writable_workspace: true,
             ..RepoPosture::default()
         };
         let auto = TestPosture::resolve(&config(AUTO, None), None, true);
         let notes = auto.refusals(&repo);
-        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert_eq!(notes.len(), 3, "{notes:?}");
         assert!(notes[0].contains("asks for [test] sandbox = \"trace\""));
         assert!(notes[0].ends_with("Using auto."), "{notes:?}");
         assert!(notes[1].contains("network = true"), "{notes:?}");
-        // Nothing closes the network of a run without a sandbox.
+        assert!(
+            notes[2].contains("strict_ro_workspace = false"),
+            "{notes:?}"
+        );
+        // Without a sandbox, nothing is closed.
         let trace = TestPosture::resolve(&config(None, None), TRACE, true);
         assert_eq!(trace.refusals(&repo).len(), 1);
     }
@@ -472,7 +541,7 @@ mod tests {
             "{inside:?}"
         );
 
-        let denied = dir.0.join("other/new/x");
+        let denied = dir.0.join("other").join("new").join("x");
         events.push(event(WriteMutation, &denied));
         let named = notes(&policy, enforced(false), Some(events), &by_default(), false);
         assert_eq!(named.len(), 1, "{named:?}");
@@ -482,29 +551,76 @@ mod tests {
         assert!(!named[0].contains("network = false"), "{named:?}");
     }
 
+    fn reads(policy: &SandboxPolicy, paths: &[PathBuf]) -> String {
+        let events = paths.iter().map(|path| event(RawTraceKind::Path, path));
+        let events = Some(events.collect());
+        let mut notes = notes(policy, enforced(false), events, &by_default(), false);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        notes.remove(0)
+    }
+
     #[test]
-    fn denied_read_is_named_only_if_it_exists() {
+    fn outside_read_is_named_only_if_it_exists() {
         let (dir, policy) = dirs("note-read");
-        let mut events = vec![
-            event(RawTraceKind::Path, dir.0.join("ws/there")),
-            event(RawTraceKind::Content, dir.0.join("lib/there")),
-            event(RawTraceKind::Path, dir.0.join("other/missing")),
+        let file = |parent: &str, name: &str| dir.0.join(parent).join(name);
+        let mut paths = vec![
+            file("ws", "there"),
+            file("lib", "there"),
+            file("other", "missing"),
             // On the way to the workspace.
-            event(RawTraceKind::Path, &dir.0),
+            dir.0.clone(),
         ];
-        let quiet = notes(
-            &policy,
-            enforced(false),
-            Some(events.clone()),
-            &by_default(),
-            false,
+        let quiet = reads(&policy, &paths);
+        assert!(!quiet.contains("looked up"), "{quiet}");
+        paths.push(file("other", "there"));
+        let named = reads(&policy, &paths);
+        // The trace does not say that the read failed, so the note does not either.
+        let want = format!(
+            "looked up or read paths outside what they may read: {}. ",
+            file("other", "there").display()
         );
-        assert!(!quiet[0].contains("tried to"), "{quiet:?}");
-        let denied = dir.0.join("other/there");
-        events.push(event(RawTraceKind::Path, &denied));
-        let named = notes(&policy, enforced(false), Some(events), &by_default(), false);
-        let want = format!("tried to read {},", denied.display());
-        assert!(named[0].contains(&want), "{named:?}");
+        assert!(named.contains(&want), "{named}");
+        assert!(!named.contains("tried to"), "{named}");
+    }
+
+    #[test]
+    fn up_to_three_distinct_reads_are_named() {
+        let (dir, policy) = dirs("note-reads");
+        let paths: Vec<PathBuf> = (0..5)
+            .map(|n| dir.0.join("other").join(format!("f{n}")))
+            .collect();
+        for path in &paths {
+            std::fs::write(path, "x").expect("file");
+        }
+        let list = |paths: &[PathBuf]| {
+            let names: Vec<_> = paths.iter().map(|p| p.display().to_string()).collect();
+            names.join(", ")
+        };
+        let repeated = [&paths[..1], &paths[..2]].concat();
+        let two = reads(&policy, &repeated);
+        assert!(two.contains(&format!(": {}. ", list(&paths[..2]))), "{two}");
+        let all = reads(&policy, &paths);
+        let want = format!(": {} and 2 more. ", list(&paths[..3]));
+        assert!(all.contains(&want), "{all}");
+    }
+
+    #[test]
+    fn git_config_comes_first_and_gets_its_own_advice() {
+        let (dir, policy) = dirs("note-git");
+        let other = dir.0.join("other");
+        let xdg = other.join(".config").join("git");
+        std::fs::create_dir_all(&xdg).expect("dir");
+        for path in [other.join(".gitconfig"), xdg.join("ignore")] {
+            std::fs::write(&path, "").expect("file");
+            let named = reads(&policy, &[other.join("there"), path.clone()]);
+            assert!(
+                named.contains(&format!(": {}, ", path.display())),
+                "{named}"
+            );
+            assert!(named.contains("Set GIT_CONFIG_GLOBAL=/dev/null"), "{named}");
+        }
+        let plain = reads(&policy, &[other.join("there")]);
+        assert!(plain.contains("Use the temp directory"), "{plain}");
     }
 
     #[cfg(unix)]

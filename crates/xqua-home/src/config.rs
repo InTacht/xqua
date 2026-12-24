@@ -438,6 +438,8 @@ pub struct RepoPosture {
     pub refused_sandbox: Option<TestSandboxMode>,
     /// It asks for network access that the user's setting denies.
     pub refused_network: bool,
+    /// It asks for a writable workspace, and the user's `strict_ro_workspace` is true.
+    pub refused_writable_workspace: bool,
 }
 
 /// Test environment isolation mode (`[test].env_isolation`).

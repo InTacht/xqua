@@ -34,7 +34,7 @@ use xqua_os::{Error, Host, ReadPatchMode, Result, SandboxMode};
 use xqua_record::{
     Actor, CommandSpec, EventLog, EvidenceBody, EvidenceLog, Receipts, Subject, VerificationSummary,
 };
-use xqua_workspace::CheckoutStore;
+use xqua_workspace::{CheckoutStore, REPO_MAY, RepoMay};
 
 use crate::run::{
     CliSink, Context, actor_for, list_files, path_contains, resolve_context, seal_action,
@@ -2981,7 +2981,12 @@ pub fn execute_engine_with_opts(
     let config = home.config(host)?;
     let ws_policy = resolve_workspace_for_policy(home, host, Some(context), policy_dir)?;
     if let Some(ws) = &ws_policy {
-        let resolved_test = ws.test.resolve(&config.test, args.test_sandbox_override());
+        let may = match purpose {
+            Purpose::Gate => RepoMay::Override,
+            Purpose::Dev => REPO_MAY,
+        };
+        let flag = args.test_sandbox_override();
+        let resolved_test = ws.test.resolve(&config.test, flag, may);
         effective_args.set_test_config_override(resolved_test);
         effective_args.set_pinned_quarantine(ws.test.quarantine.iter().cloned().collect());
         if effective_args.test_inputs().is_empty() {
@@ -3084,12 +3089,12 @@ pub fn execute_engine_with_opts(
         });
         (prepared, hashed)
     });
-    let mut prepared = prepared.map_err(&failed)?;
+    let mut prepared = prepared.map_err(failed)?;
     if args.read_patch().is_none() {
         let effective = match read_patch_override {
             Some(mode) => Some(mode),
             None => crate::run::resolve_workspace_build_read_patch(home, host, context, policy_dir)
-                .map_err(&failed)?,
+                .map_err(failed)?,
         };
         if let Some(mode) = effective {
             prepared.set_read_patch(mode);
@@ -3114,7 +3119,7 @@ pub fn execute_engine_with_opts(
         (Some(inputs), _) => inputs,
         (None, Some(tree)) => {
             let mut inputs = BTreeMap::new();
-            inputs.insert(Mount::parse("worktree")?, tree.map_err(&failed)?);
+            inputs.insert(Mount::parse("worktree")?, tree.map_err(failed)?);
             inputs
         }
         (None, None) => {
@@ -3142,7 +3147,7 @@ pub fn execute_engine_with_opts(
             sandbox_mode,
             network,
         )
-        .map_err(&failed)?;
+        .map_err(failed)?;
     // The build may have outlasted `--lock-timeout`; it bounds each wait.
     let home = &home.renew_lock_deadline(host.clock.mono_ns());
     let events = EventLog::new(home, host);
@@ -3174,7 +3179,7 @@ pub fn execute_engine_with_opts(
         } else {
             receipts.append(&run.confirmed, &run.receipt_path, &run.receipt)
         };
-        receipt_append.map_err(&failed)?;
+        receipt_append.map_err(failed)?;
     }
     if run.exit == 0 && !batch {
         emit_engine_event(
