@@ -1,6 +1,7 @@
 //! Platform code. This is the only module tree allowed `unsafe`.
 
 mod landlock;
+pub(crate) use landlock::grants_without_sandbox;
 pub(crate) mod seatbelt;
 pub(crate) mod trace;
 pub(crate) mod windows_sandbox;

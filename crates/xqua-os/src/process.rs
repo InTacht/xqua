@@ -45,6 +45,8 @@ pub struct SupervisedCommand<'a> {
     /// OS sandbox policy applied to the supervisor and the command. `None`
     /// spawns without a sandbox.
     pub sandbox: Option<&'a crate::sandbox::SandboxPolicy>,
+    /// Paths the user granted on top of `sandbox`, which must then be active.
+    pub grants: Option<&'a crate::PathGrants>,
     /// Standard I/O and foreground process-group mode.
     pub stdio: SupervisedStdio,
     /// Optional ReadPatch syscall tracing request. `None` runs without tracing.
@@ -68,6 +70,8 @@ pub struct DirectCommand<'a> {
     pub inherit: &'a [&'a std::fs::File],
     /// OS sandbox policy; `None` spawns without sandbox (`SandboxStatus::Off`).
     pub sandbox: Option<&'a crate::sandbox::SandboxPolicy>,
+    /// Paths the user granted on top of `sandbox`, which must then be active.
+    pub grants: Option<&'a crate::PathGrants>,
     /// Standard I/O and foreground process-group mode.
     pub stdio: SupervisedStdio,
 }
@@ -96,7 +100,7 @@ impl ProcessTree {
         tool_path: &Path,
         sandbox: Option<&crate::sandbox::SandboxPolicy>,
     ) -> io::Result<Self> {
-        Self::spawn_inner(cmd, tool_path, sandbox, &[], false)
+        Self::spawn_inner(cmd, tool_path, sandbox, None, &[], false)
     }
 
     /// Spawn `cmd` under `sandbox`, letting the child inherit `inherit`.
@@ -111,7 +115,7 @@ impl ProcessTree {
         sandbox: Option<&crate::sandbox::SandboxPolicy>,
         inherit: &[&std::fs::File],
     ) -> io::Result<Self> {
-        Self::spawn_inner(cmd, tool_path, sandbox, inherit, false)
+        Self::spawn_inner(cmd, tool_path, sandbox, None, inherit, false)
     }
 
     /// Spawn `cmd` in the caller's foreground process group under `sandbox`,
@@ -125,7 +129,7 @@ impl ProcessTree {
         tool_path: &Path,
         sandbox: Option<&crate::sandbox::SandboxPolicy>,
     ) -> io::Result<Self> {
-        Self::spawn_inner(cmd, tool_path, sandbox, &[], true)
+        Self::spawn_inner(cmd, tool_path, sandbox, None, &[], true)
     }
 
     /// Spawn `cmd` in the caller's foreground process group under `sandbox`,
@@ -139,18 +143,20 @@ impl ProcessTree {
         sandbox: Option<&crate::sandbox::SandboxPolicy>,
         inherit: &[&std::fs::File],
     ) -> io::Result<Self> {
-        Self::spawn_inner(cmd, tool_path, sandbox, inherit, true)
+        Self::spawn_inner(cmd, tool_path, sandbox, None, inherit, true)
     }
 
     fn spawn_inner(
         cmd: &mut Command,
         tool_path: &Path,
         sandbox: Option<&crate::sandbox::SandboxPolicy>,
+        grants: Option<&crate::PathGrants>,
         inherit: &[&std::fs::File],
         foreground: bool,
     ) -> io::Result<Self> {
         let prepared = match sandbox {
-            Some(policy) => crate::sys::prepare_sandbox(policy, tool_path, None)?,
+            Some(policy) => crate::sys::prepare_sandbox(policy, grants, tool_path, None)?,
+            None if grants.is_some() => return Err(crate::sys::grants_without_sandbox()),
             None => crate::sys::PreparedSandbox::inactive(),
         };
         let status = prepared.status();
@@ -224,6 +230,7 @@ impl ProcessTree {
                 &mut cmd,
                 spec.tool_path,
                 spec.sandbox,
+                spec.grants,
                 spec.inherit,
                 spec.stdio == SupervisedStdio::InheritForeground,
             )
@@ -231,7 +238,10 @@ impl ProcessTree {
         #[cfg(windows)]
         {
             let prepared = match spec.sandbox {
-                Some(policy) => crate::sys::prepare_sandbox(policy, spec.tool_path, None)?,
+                Some(policy) => {
+                    crate::sys::prepare_sandbox(policy, spec.grants, spec.tool_path, None)?
+                }
+                None if spec.grants.is_some() => return Err(crate::sys::grants_without_sandbox()),
                 None => crate::sys::PreparedSandbox::inactive(),
             };
             let status = prepared.status();
@@ -308,6 +318,7 @@ impl ProcessTree {
                 env: spec.env,
                 inherit: spec.inherit,
                 sandbox: spec.sandbox,
+                grants: spec.grants,
                 stdio: spec.stdio,
             })?;
             let status = tree.sandbox_status().clone();

@@ -15,7 +15,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use crate::sandbox::SandboxPolicy;
+use crate::{grants::PathGrants, sandbox::SandboxPolicy};
 
 /// Maximum rendered SBPL profile size accepted by the Seatbelt supervisor.
 pub(crate) const MAX_SBPL_BYTES: usize = 4 * 1024 * 1024;
@@ -258,6 +258,7 @@ fn write_deny_rule(out: &mut String, rule: &PathRule) -> io::Result<()> {
 
 pub(crate) fn collect_sbpl_spec(
     policy: &SandboxPolicy,
+    grants: Option<&PathGrants>,
     tool_path: &Path,
     supervisor: Option<&Path>,
 ) -> io::Result<SbplSpec> {
@@ -294,6 +295,22 @@ pub(crate) fn collect_sbpl_spec(
     for path in &policy.rw_files {
         if let Some(rules) = resolve_entry(path, false, false)? {
             rw_files.extend(rules.into_iter().map(|rule| rule.path));
+        }
+    }
+    // The checked path itself is granted. Resolving it again could follow a link that
+    // was put there after the check.
+    for (writable, is_dir, path) in grants.into_iter().flat_map(PathGrants::paths) {
+        let kind = if is_dir {
+            RuleKind::Dir
+        } else {
+            RuleKind::File
+        };
+        let names = expand_macos_variants(&validate_path_str(path)?, None);
+        let rules = names.into_iter().map(|path| PathRule { path, kind });
+        if writable {
+            rw.extend(rules);
+        } else {
+            ro.extend(rules);
         }
     }
     if let Some(rules) = resolve_entry(tool_path, false, false)? {
@@ -484,7 +501,7 @@ pub(crate) fn render_sbpl(spec: &SbplSpec) -> io::Result<String> {
 
 /// Whether a rule of `spec` lets the process read `path`, going by the same path
 /// strings that the profile contains.
-fn spec_covers(spec: &SbplSpec, path: &Path) -> bool {
+pub(crate) fn spec_covers(spec: &SbplSpec, path: &Path) -> bool {
     let Ok(raw) = absolutize_and_validate(path) else {
         return true;
     };
@@ -505,10 +522,12 @@ fn spec_covers(spec: &SbplSpec, path: &Path) -> bool {
 
 pub(crate) fn prepare_sbpl(
     policy: &SandboxPolicy,
+    grants: Option<&PathGrants>,
     tool_path: &Path,
     supervisor: Option<&Path>,
 ) -> io::Result<String> {
-    let spec = collect_sbpl_spec(policy, tool_path, supervisor)?;
+    grants.map_or(Ok(()), PathGrants::recheck)?;
+    let spec = collect_sbpl_spec(policy, grants, tool_path, supervisor)?;
     crate::exposure::close_covered_homes(|secret| spec_covers(&spec, secret)).map_err(setup)?;
     render_sbpl(&spec)
 }
@@ -672,7 +691,7 @@ mod tests {
             rw_files: vec![rw_file.clone()],
             ..SandboxPolicy::default()
         };
-        let spec = collect_sbpl_spec(&policy, &tool, None).unwrap();
+        let spec = collect_sbpl_spec(&policy, None, &tool, None).unwrap();
         assert!(!spec.ro.is_empty());
         assert!(!spec.rw.is_empty());
         assert!(!spec.rw_files.is_empty());
@@ -682,14 +701,14 @@ mod tests {
             rw_paths: vec![dir.join("missing-rw")],
             ..SandboxPolicy::default()
         };
-        let err = collect_sbpl_spec(&missing_rw, &tool, None).unwrap_err();
+        let err = collect_sbpl_spec(&missing_rw, None, &tool, None).unwrap_err();
         assert!(err.to_string().starts_with("sandbox.setup_failed:"));
 
         let dir_as_rw_file = SandboxPolicy {
             rw_files: vec![rw_dir],
             ..SandboxPolicy::default()
         };
-        let err = collect_sbpl_spec(&dir_as_rw_file, &tool, None).unwrap_err();
+        let err = collect_sbpl_spec(&dir_as_rw_file, None, &tool, None).unwrap_err();
         assert!(err.to_string().starts_with("sandbox.setup_failed:"));
     }
 
@@ -792,7 +811,7 @@ mod tests {
             ro_override_paths: vec![deps_dir.clone()],
             ..SandboxPolicy::default()
         };
-        let spec = collect_sbpl_spec(&ok_policy, &tool, None).unwrap();
+        let spec = collect_sbpl_spec(&ok_policy, None, &tool, None).unwrap();
         assert!(!spec.deny_read.is_empty());
         assert!(!spec.ro_override.is_empty());
         let rendered = render_sbpl(&spec).unwrap();
@@ -803,7 +822,7 @@ mod tests {
             deny_ro_paths: vec![dir.join("does-not-exist")],
             ..SandboxPolicy::default()
         };
-        let err = collect_sbpl_spec(&missing_policy, &tool, None).unwrap_err();
+        let err = collect_sbpl_spec(&missing_policy, None, &tool, None).unwrap_err();
         assert!(err.to_string().starts_with("sandbox.setup_failed:"));
 
         #[cfg(unix)]
@@ -814,7 +833,7 @@ mod tests {
                 deny_ro_paths: vec![dangling],
                 ..SandboxPolicy::default()
             };
-            let err = collect_sbpl_spec(&dangling_policy, &tool, None).unwrap_err();
+            let err = collect_sbpl_spec(&dangling_policy, None, &tool, None).unwrap_err();
             assert!(err.to_string().starts_with("sandbox.setup_failed:"));
         }
     }
@@ -915,7 +934,7 @@ mod tests {
                     network,
                     ..SandboxPolicy::default()
                 };
-                let profile = prepare_sbpl(&policy, Path::new(tool), None).unwrap();
+                let profile = prepare_sbpl(&policy, None, Path::new(tool), None).unwrap();
                 let out = Command::new("/usr/bin/sandbox-exec")
                     .args(["-p", &profile, tool])
                     .args(args)

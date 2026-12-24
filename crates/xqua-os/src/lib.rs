@@ -14,6 +14,7 @@ mod atomic;
 mod error;
 mod exposure;
 mod fskind;
+mod grants;
 mod iostat;
 mod ipc;
 mod jobserver;
@@ -40,6 +41,10 @@ pub use exposure::{
     home_exposed, protect_home,
 };
 pub use fskind::{NETWORK_FS_TYPES, classify_mounts, fs_kind_real, is_network_fs};
+pub use grants::{
+    ConsentedPaths, GrantAccess, GrantContext, GrantSpec, MAX_GRANTS, PathGrant, PathGrants,
+    UserHomes, path_lies_inside, user_homes,
+};
 pub use iostat::{IoStats, io_stats, read_dir_counted, sync_dir_path, sync_handle};
 pub use ipc::{IpcEndpoint, LocalIpcListener, LocalIpcStream, MAX_UNIX_SOCKET_PATH};
 pub use jobserver::Jobserver;

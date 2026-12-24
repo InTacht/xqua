@@ -15,7 +15,8 @@ use xqua_build::{
 };
 use xqua_home::{Home, MapEnv};
 use xqua_os::{
-    Host, LockMode, NoFailpoints, RealClock, RealFs, SandboxMode, SandboxPolicy, WalFs, WriteAhead,
+    Fs as _, Host, LockMode, NoFailpoints, RealClock, RealFs, SandboxMode, SandboxPolicy, WalFs,
+    WriteAhead,
 };
 
 struct CaptureSink {
@@ -497,4 +498,95 @@ fn test_run_ephemeral_sandbox_and_stdio() {
         .expect("inherit foreground cancel");
     killer.join().expect("killer");
     assert_eq!(res.outcome, ProcessOutcome::Cancelled);
+}
+
+/// Grants need an active sandbox, and one that denies no paths. An accepted grant
+/// leaves the secrets of the xqua home alone.
+#[test]
+fn test_run_ephemeral_granted_contract() {
+    use xqua_os::{GrantAccess, GrantContext, GrantSpec, PathGrants};
+
+    let dir = xqua_test_support::scratch("run-granted");
+    let dir = RealFs.canonicalize(&dir).expect("canonical scratch");
+    for name in ["home", "ws", "data"] {
+        std::fs::create_dir_all(dir.join(name)).expect("dir");
+    }
+    let env = MapEnv::new().with_var("XQUA_HOME", dir.join("home").to_string_lossy().into_owned());
+    let host = Host::real();
+    let home = Home::resolve(&env, &host).expect("resolve home");
+    home.ensure(&host).expect("ensure home");
+    let secret = home.path("run").join(xqua_os::DAEMON_SECRET);
+    xqua_os::create_private_file(&secret, "0".repeat(64).as_bytes()).expect("secret");
+    let file = dir.join("data/file");
+    std::fs::write(&file, "granted").expect("data");
+
+    let spec = GrantSpec::parse(GrantAccess::ReadOnly, &dir.join("data").to_string_lossy());
+    let grants = PathGrants::resolve(
+        &RealFs,
+        &[spec.expect("syntax")],
+        &GrantContext {
+            tilde_home: None,
+            user_homes: &[],
+            xqua_homes: &[home.root().to_path_buf()],
+            workspace_roots: &[dir.join("ws")],
+            git_common_dirs: &[],
+            path_dirs: &[],
+            env: &|_| None,
+        },
+    )
+    .expect("resolve")
+    .expect("one grant");
+
+    let sh = resolve_tool("sh", &std::env::var("PATH").unwrap_or_default()).expect("sh");
+    let budget = Budget {
+        cpu: 1,
+        mem_bytes: 1 << 30,
+        mem_per_job: 1 << 30,
+        output_bytes: 64,
+    };
+    let scheduler = Scheduler::new(&home, &host, budget)
+        .with_supervisor(std::env::current_exe().expect("test binary"));
+    let run = |sandbox: Option<SandboxPolicy>, grants: Option<&PathGrants>| {
+        scheduler.run_ephemeral_granted(
+            EphemeralRequest {
+                program: sh.tool_path.clone(),
+                argv: ["sh", "-c", "read -r a < \"$1\"; printf %s \"$a\"", "sh"]
+                    .map(String::from)
+                    .into_iter()
+                    .chain([file.to_string_lossy().into_owned()])
+                    .collect(),
+                workdir: dir.join("ws"),
+                env: default_env(&BTreeMap::new()),
+                cancel: None,
+                sink: Box::new(CaptureSink {
+                    stdout: Arc::default(),
+                    stderr: Arc::default(),
+                }),
+                sandbox,
+                stdio: EphemeralStdio::PipedNullStdin,
+            },
+            grants,
+        )
+    };
+    let policy = |mode| SandboxPolicy {
+        mode,
+        rw_paths: vec![dir.join("ws")],
+        optional_ro_paths: xqua_os::system_optional_ro(false),
+        rw_files: vec![xqua_os::dev_null()],
+        ..SandboxPolicy::default()
+    };
+    let refused = |sandbox| run(sandbox, Some(&grants)).expect_err("refused").code;
+    assert_eq!(refused(None), "grant.no_sandbox");
+    assert_eq!(refused(Some(policy(SandboxMode::Off))), "grant.no_sandbox");
+    let mut denying = policy(SandboxMode::Auto);
+    denying.deny_ro_paths = vec![dir.join("data")];
+    assert_eq!(refused(Some(denying)), "grant.denied_paths");
+
+    if cfg!(target_os = "linux") {
+        let plain = run(Some(policy(SandboxMode::Require)), None).expect("run");
+        assert_ne!(plain.stdout, b"granted", "not readable without the grant");
+        let granted = run(Some(policy(SandboxMode::Require)), Some(&grants)).expect("run");
+        assert_eq!(granted.stdout, b"granted");
+        assert!(secret.exists() && !xqua_os::home_exposed(home.root()));
+    }
 }

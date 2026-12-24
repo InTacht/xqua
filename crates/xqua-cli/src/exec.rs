@@ -4,6 +4,7 @@
 
 use std::{
     collections::BTreeMap,
+    ffi::OsString,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -19,9 +20,9 @@ use xqua_build::{
     Scheduler, Sink, Stream,
 };
 use xqua_home::Home;
-use xqua_os::{Error, Host, ReadPatchMode, Result, SandboxMode, SandboxPolicy};
+use xqua_os::{Error, Host, PathGrants, ReadPatchMode, Result, SandboxMode, SandboxPolicy};
 
-use crate::{build, fmt::TempDirGuard, output::ProgressArg};
+use crate::{build, fmt::TempDirGuard, grants, output::ProgressArg, run::Context};
 
 /// `xqua exec` arguments.
 #[derive(Args, Debug)]
@@ -66,6 +67,13 @@ pub struct ExecArgs {
     /// Allow TCP bind and connect during Phase 2 execution.
     #[arg(long)]
     pub network: bool,
+    /// Let the binary read and execute PATH. Repeatable. The build never sees it.
+    #[arg(long = "ro-path", value_name = "PATH")]
+    pub ro_path: Vec<OsString>,
+    /// Let the binary read, write, and execute PATH. Repeatable. The build never
+    /// sees it.
+    #[arg(long = "rw-path", value_name = "PATH")]
+    pub rw_path: Vec<OsString>,
     /// Progress output mode: auto, plain, or off.
     #[arg(long, value_enum, default_value_t = ProgressArg::Auto)]
     pub progress: ProgressArg,
@@ -149,6 +157,8 @@ impl XtaskArgs {
             sandbox: self.sandbox,
             read_patch: self.read_patch,
             network: self.network,
+            ro_path: Vec::new(),
+            rw_path: Vec::new(),
             progress: self.progress,
             quiet: self.quiet,
             json: self.json,
@@ -179,10 +189,12 @@ pub(crate) fn parse_gate_argv(argv: &[String]) -> Result<Option<ExecArgs>> {
         || args.sandbox.is_some()
         || args.read_patch.is_some()
         || args.network
+        || !args.ro_path.is_empty()
+        || !args.rw_path.is_empty()
     {
         return Err(Error::usage(
             "gate.override_forbidden",
-            "a gate argv never accepts --in, --sandbox, --read-patch, or --network on xqua exec; set sandbox and network on the gate",
+            "a gate argv never accepts --in, --sandbox, --read-patch, --network, --ro-path, or --rw-path on xqua exec; set sandbox and network on the gate",
         ));
     }
     Ok(Some(args))
@@ -260,6 +272,26 @@ pub fn run(home: &Home, host: &Host<'_>, args: &ExecArgs) -> Result<(Value, i32)
         engine_args.set_manifest_path(mp);
     }
 
+    let specs = grants::specs_from_flags(&args.ro_path, &args.rw_path)?;
+    if !specs.is_empty() {
+        if sandbox_mode == SandboxMode::Off {
+            return Err(Error::usage(
+                "grant.sandbox_off",
+                "--ro-path and --rw-path have no meaning without a sandbox; use --sandbox auto or require",
+            ));
+        }
+        xqua_os::predict_status(&SandboxPolicy {
+            mode: sandbox_mode,
+            network: args.network,
+            ..SandboxPolicy::default()
+        })
+        .map_err(|error| Error::from_io("sandbox.unsupported", error))?;
+        // A mistake must show before the build runs anything. The result is dropped:
+        // the build can change what the paths lead to.
+        let roots = roots_before_build(home, host, &context, &engine_args, &cwd)?;
+        grants::resolve_typed(home, host, &roots, &specs)?;
+    }
+
     // Phase 1: native build with network = false; flushes WAL barrier and drops
     // all engine locks before returning.
     let built = build::run_engine_exec(
@@ -282,6 +314,19 @@ pub fn run(home: &Home, host: &Host<'_>, args: &ExecArgs) -> Result<(Value, i32)
     }
 
     let root_bin = sole_bin(&built.done.run)?;
+    let path_grants = if specs.is_empty() {
+        None
+    } else {
+        let done = &built.done;
+        let dirs = [done.root.clone(), done.workspace_root.clone()];
+        let roots =
+            grants::Roots::find(home, host, &context, &dirs)?.with_target_dir(&done.target_dir);
+        grants::resolve_typed(home, host, &roots, &specs)?
+    };
+    let command = format!("xqua exec {}", root_bin.name);
+    if let Some(path_grants) = path_grants.as_ref().filter(|_| !args.json) {
+        grants::announce(&command, path_grants);
+    }
 
     // Phase 2: lock-free execution from caller `cwd` with caller env minus
     // `XQUA_IN_ACTION`.
@@ -311,6 +356,7 @@ pub fn run(home: &Home, host: &Host<'_>, args: &ExecArgs) -> Result<(Value, i32)
             stdio,
             sink: Box::new(NullSink),
             kill_leftovers: false,
+            grants: path_grants.as_ref(),
         },
     )?;
     let exit = outcome.outcome.exit_code();
@@ -341,7 +387,58 @@ pub fn run(home: &Home, host: &Host<'_>, args: &ExecArgs) -> Result<(Value, i32)
     if let Some(note) = note {
         data["note"] = json!(note);
     }
+    if let Some(path_grants) = &path_grants {
+        grants::warn_unenforced(&command, &outcome.sandbox);
+        data["path_grants"] = grants::to_json(path_grants, &outcome.sandbox);
+    }
     Ok((data, exit))
+}
+
+/// The directories that the build of `args` will use, found without running it.
+fn roots_before_build(
+    home: &Home,
+    host: &Host<'_>,
+    context: &Context,
+    args: &xqua_engine::EngineArgs,
+    cwd: &Path,
+) -> Result<grants::Roots> {
+    let cwd = build::canon_simplified(host, cwd);
+    let start = args.manifest_path().and_then(Path::parent).unwrap_or(&cwd);
+    let (root, _) = build::root_and_checkout(home, host, context, start)?;
+    let (workspace_root, _) = xqua_eco_rust::manifest::discover_root(host, Some(start))?;
+    let workspace_root = build::canon_simplified(host, &workspace_root);
+    let env: BTreeMap<String, String> = std::env::vars_os()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+        .collect();
+    let cargo_home = xqua_bridge::CargoHome::from_env(&env);
+    let configs = xqua_bridge::scan_for_dir(
+        host,
+        start,
+        cargo_home.as_ref().map(xqua_bridge::CargoHome::dir),
+    )?;
+    let in_session = context.session.is_some();
+    let target_dir = xqua_bridge::resolve_target_dir(
+        host,
+        &xqua_bridge::TargetDirRequest {
+            cli_target_dir: args.target_dir(),
+            env: xqua_bridge::TargetDirEnv::Dev(&env),
+            configs: &configs,
+            caller_cwd: &cwd,
+            workspace_root: &workspace_root,
+            ctx_root: &root,
+            home_root: home.root(),
+            default_home: home.default_root(),
+            cargo_home: cargo_home.as_ref(),
+            policy: if in_session {
+                xqua_bridge::PathPolicy::ContainmentRoot
+            } else {
+                xqua_bridge::PathPolicy::AllowExternalDeps
+            },
+            in_session_or_gate: in_session,
+        },
+    )?;
+    let dirs = [root, workspace_root];
+    Ok(grants::Roots::find(home, host, context, &dirs)?.with_target_dir(target_dir.path()))
 }
 
 /// The one binary a successful Phase 1 build selected.
@@ -386,6 +483,8 @@ pub(crate) struct BinRun<'a> {
     pub(crate) sink: Box<dyn Sink>,
     /// Kill background children once the binary exits.
     pub(crate) kill_leftovers: bool,
+    /// Paths that the user opened to the binary.
+    pub(crate) grants: Option<&'a PathGrants>,
 }
 
 /// Phase 2: run the built binary lock-free and uncached.
@@ -465,16 +564,19 @@ pub(crate) fn run_bin(
     if run.kill_leftovers {
         scheduler = scheduler.with_leftovers_killed();
     }
-    let outcome = scheduler.run_ephemeral(EphemeralRequest {
-        program: bin.path.clone(),
-        argv,
-        workdir: run.cwd,
-        env,
-        cancel: Some(cancel),
-        sandbox,
-        stdio: run.stdio,
-        sink: run.sink,
-    });
+    let outcome = scheduler.run_ephemeral_granted(
+        EphemeralRequest {
+            program: bin.path.clone(),
+            argv,
+            workdir: run.cwd,
+            env,
+            cancel: Some(cancel),
+            sandbox,
+            stdio: run.stdio,
+            sink: run.sink,
+        },
+        run.grants,
+    );
 
     stop_poll.store(true, Ordering::SeqCst);
     let _ = poll_handle.join();

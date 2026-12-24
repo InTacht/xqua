@@ -1210,7 +1210,7 @@ fn main() {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 mod portable_toolchain {
     use std::time::Duration;
 
@@ -1703,5 +1703,214 @@ mod windows_sandbox {
             off_body["data"]["stdout"].as_str().unwrap_or("").trim(),
             "HELLO_WIN"
         );
+    }
+}
+
+/// `--ro-path` and `--rw-path`.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+mod path_grants {
+    use super::{portable_toolchain::*, *};
+
+    struct Fx {
+        dir: PathBuf,
+        home: PathBuf,
+        ws: PathBuf,
+    }
+
+    impl Fx {
+        /// A program that tries each `read PATH` and `write PATH` in its arguments,
+        /// and `sdk/data` and `other/data` outside the workspace.
+        fn new(tag: &str) -> Self {
+            let dir = xqua_test_support::grantable(tag);
+            let home = init_home(&dir);
+            let ws = dir.join("ws");
+            write_file(
+                &ws.join("Cargo.toml"),
+                "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            );
+            write_lock(&ws, &[("probe", "0.1.0")]);
+            write_file(
+                &ws.join("src/main.rs"),
+                r#"fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    for pair in args.chunks(2) {
+        let ok = match pair[0].as_str() {
+            "read" => std::fs::read(&pair[1]).is_ok(),
+            _ => std::fs::write(&pair[1], "new").is_ok(),
+        };
+        print!("{}={ok} ", pair[0]);
+    }
+}
+"#,
+            );
+            adopt_toolchain(&home, &ws);
+            write_file(&dir.join("sdk/data"), "sdk");
+            write_file(&dir.join("other/data"), "other");
+            settle();
+            Self { dir, home, ws }
+        }
+
+        fn path(&self, name: &str) -> String {
+            self.dir.join(name).to_string_lossy().into_owned()
+        }
+
+        fn exec(&self, args: &[&str]) -> Output {
+            command(&self.home, &self.ws)
+                .arg("exec")
+                .args(args)
+                .output()
+                .expect("xqua exec")
+        }
+
+        /// The JSON data of a run that must succeed.
+        #[cfg(unix)]
+        fn data(&self, args: &[&str]) -> Value {
+            let out = self.exec(&[&["--json"], args].concat());
+            assert!(out.status.success(), "{args:?}: {out:?}");
+            json_stdout(&out)["data"].clone()
+        }
+
+        /// A refusal must come before the build.
+        fn refused(&self, args: &[&str], exit: i32, code: &str) {
+            let out = self.exec(&[&["--json"], args].concat());
+            assert_eq!(out.status.code(), Some(exit), "{args:?}: {out:?}");
+            assert_eq!(json_stdout(&out)["error"]["code"], code, "{args:?}");
+            assert!(!self.ws.join("target").exists(), "{args:?} was built");
+        }
+    }
+
+    impl Drop for Fx {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exec_ro_grant_reads_not_writes() {
+        let fx = Fx::new("exec-ro");
+        let (sdk, file, other) = (fx.path("sdk"), fx.path("sdk/data"), fx.path("other/data"));
+        let plain = fx.data(&["--sandbox", "require", "--", "read", &file]);
+        assert_eq!(plain["stdout"], "read=false ", "{plain}");
+        assert!(plain.get("path_grants").is_none(), "{plain}");
+
+        let run = ["--", "read", &file, "write", &file, "read", &other];
+        let granted = fx.data(&[&["--sandbox", "require", "--ro-path", &sdk], &run[..]].concat());
+        assert_eq!(
+            granted["stdout"], "read=true write=false read=false ",
+            "{granted}"
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), "sdk");
+        let entry = serde_json::json!([
+            {"access": "ro", "declared": sdk, "path": sdk, "enforced": true}
+        ]);
+        assert_eq!(granted["path_grants"], entry);
+
+        // The build does not know about grants. `exec` reports no units, so a build
+        // with the same option shows under which keys its results went.
+        let build = command(&fx.home, &fx.ws)
+            .args(["build", "--sandbox", "require", "--json"])
+            .output()
+            .expect("xqua build");
+        assert!(build.status.success(), "{build:?}");
+        let build = json_stdout(&build)["data"].clone();
+        assert_eq!(build["executed"], 0, "{build}");
+        for run in [&plain, &granted] {
+            assert_eq!(run["build"]["enginekey"], build["enginekey"], "{run}");
+        }
+        assert_eq!(granted["build"]["executed"], 0, "{granted}");
+
+        let text = fx.exec(&["--ro-path", &sdk, "--", "read", &file]);
+        assert_eq!(String::from_utf8_lossy(&text.stdout), "read=true ");
+        let stderr = String::from_utf8_lossy(&text.stderr);
+        assert!(stderr.contains(&format!("ro {sdk}")), "{stderr}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exec_rw_grant_writes() {
+        let fx = Fx::new("exec-rw");
+        let (sdk, new, other) = (fx.path("sdk"), fx.path("sdk/new"), fx.path("other/data"));
+        let grant = format!("--rw-path={sdk}");
+        let run = [
+            &grant, "--", "write", &new, "read", &new, "write", &other, "read", &other,
+        ];
+        let data = fx.data(&run);
+        assert_eq!(
+            data["stdout"], "write=true read=true write=false read=false ",
+            "{data}"
+        );
+        assert_eq!(fs::read_to_string(&other).unwrap(), "other");
+        assert_eq!(data["path_grants"][0]["access"], "rw");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exec_symlink_inside_grant_stays_denied() {
+        let fx = Fx::new("exec-link");
+        let (sdk, file, link) = (fx.path("sdk"), fx.path("sdk/data"), fx.path("sdk/link"));
+        std::os::unix::fs::symlink(fx.path("other/data"), &link).unwrap();
+        for flag in ["--ro-path", "--rw-path"] {
+            let data = fx.data(&[flag, &sdk, "--", "read", &file, "read", &link]);
+            assert_eq!(data["stdout"], "read=true read=false ", "{data}");
+        }
+    }
+
+    #[test]
+    fn exec_grant_errors_come_before_the_build() {
+        let fx = Fx::new("exec-early");
+        let (sdk, missing) = (fx.path("sdk"), fx.path("missing"));
+        let ws = fx.ws.to_string_lossy().into_owned();
+        fx.refused(&["--ro-path", &missing], 1, "grant.missing");
+        fx.refused(&["--rw-path", "sdk"], 1, "grant.bad_syntax");
+        fx.refused(&["--ro-path", &ws], 1, "grant.workspace_overlap");
+        fx.refused(
+            &["--ro-path", &sdk, "--target-dir", &sdk],
+            1,
+            "grant.workspace_overlap",
+        );
+        let home = fx.home.to_string_lossy().into_owned();
+        fx.refused(&["--ro-path", &home], 1, "grant.xqua_home");
+        fx.refused(&["--ro-path", &sdk, "--rw-path", &sdk], 1, "grant.conflict");
+        // Outside a session the target directory can come from the cargo config.
+        let config = fx.ws.join(".cargo/config.toml");
+        write_file(
+            &config,
+            &format!("[build]\ntarget-dir = {}\n", serde_json::json!(sdk)),
+        );
+        fx.refused(&["--ro-path", &sdk], 1, "grant.workspace_overlap");
+    }
+
+    #[test]
+    fn grant_with_sandbox_off_refused() {
+        let fx = Fx::new("exec-grant-off");
+        let sdk = fx.path("sdk");
+        fx.refused(
+            &["--sandbox", "off", "--ro-path", &sdk],
+            1,
+            "grant.sandbox_off",
+        );
+        let config = fx.home.join("config.toml");
+        let text = fs::read_to_string(&config).unwrap();
+        fs::write(&config, format!("{text}\n[build]\nsandbox = \"off\"\n")).unwrap();
+        fx.refused(&["--rw-path", &sdk], 1, "grant.sandbox_off");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn exec_grant_windows_reports_unenforced() {
+        let fx = Fx::new("exec-win-grant");
+        let (sdk, file) = (fx.path("sdk"), fx.path("sdk\\data"));
+        fx.refused(
+            &["--sandbox", "require", "--ro-path", &sdk],
+            2,
+            "sandbox.unsupported",
+        );
+        let out = fx.exec(&["--json", "--ro-path", &sdk, "--", "read", &file]);
+        assert!(out.status.success(), "{out:?}");
+        let data = json_stdout(&out)["data"].clone();
+        assert_eq!(data["path_grants"][0]["enforced"], false, "{data}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("does not limit paths"), "{stderr}");
     }
 }

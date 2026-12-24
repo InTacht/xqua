@@ -1507,6 +1507,7 @@ fn spawn_js_tool(
             supervisor,
             inherit: &[],
             sandbox: Some(policy),
+            grants: None,
             stdio: SupervisedStdio::PipedNullStdin,
             trace: trace.cloned(),
         };
@@ -1522,6 +1523,7 @@ fn spawn_js_tool(
             env: &prepared.env,
             inherit: &[],
             sandbox: Some(policy),
+            grants: None,
             stdio: SupervisedStdio::PipedNullStdin,
         };
         let tree = xqua_os::ProcessTree::spawn_direct(&spec).map_err(|e| map_spawn(policy, e))?;

@@ -1237,6 +1237,7 @@ fn run_gate_binary(
                 Box::new(CliSink)
             },
             kill_leftovers: true,
+            grants: None,
         },
     )?;
     let ended_at = host.clock.wall_ms();
@@ -2106,7 +2107,7 @@ pub(crate) fn list_files(home: &Home, host: &Host<'_>, worktree: &Path) -> Vec<S
         .unwrap_or_default()
 }
 
-fn inside_git(host: &Host<'_>, start: &Path) -> bool {
+pub(crate) fn inside_git(host: &Host<'_>, start: &Path) -> bool {
     let mut dir = Some(start);
     while let Some(current) = dir {
         if host.fs.metadata(&current.join(".git")).is_ok() {

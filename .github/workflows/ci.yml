@@ -290,6 +290,11 @@ jobs:
           echo "XQUA_HOME=$XQUA_HOME" >> "$GITHUB_ENV"
           mkdir -p "$XQUA_HOME"
           xqua fetch
+      - name: Allow user namespaces
+        # The sandbox suite makes bind mounts in one, and Ubuntu 24.04 restricts
+        # them for programs without an AppArmor profile.
+        if: needs.changes.outputs.rust == 'true'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Test xqua-cli integration suites
         if: needs.changes.outputs.rust == 'true'
         run: |
@@ -466,10 +471,15 @@ jobs:
         run: |
           xqua test -p xqua-cas --test concurrency
           xqua test -p xqua-rs -p xqua-sim -p xqua-sim-packs -p xqua-os -p xqua-home -p xqua-intel -p xqua-daemon -p xqua-eco-rust -p xqua-build -p xqua-bridge -p xqua-engine -p xqua-remote -p xqua-prove
+      - name: Allow user namespaces
+        # The sandbox suite makes bind mounts in one, and Ubuntu 24.04 restricts
+        # them for programs without an AppArmor profile.
+        if: needs.changes.outputs.rust == 'true' && runner.os == 'Linux'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Test portable native engine CLI
         if: needs.changes.outputs.rust == 'true'
         shell: bash
-        run: xqua test -p xqua-cli --read-patch off --test init --test engine_portable --test exec --test sandbox --test readpatch --test daemon_autostart --test warm_intel_daemon --test remote_cas --test remote_exec --test test_cache --test prove --test lock_update --test shim --test js_ecosystem --test js_tsgo_flow --test python_ecosystem --test go_ecosystem --test untrusted_repo
+        run: xqua test -p xqua-cli --no-fail-fast --read-patch off --test init --test engine_portable --test exec --test sandbox --test readpatch --test daemon_autostart --test warm_intel_daemon --test remote_cas --test remote_exec --test test_cache --test prove --test lock_update --test shim --test js_ecosystem --test js_tsgo_flow --test python_ecosystem --test go_ecosystem --test untrusted_repo
       - name: Simulation smoke
         if: needs.changes.outputs.rust == 'true'
         shell: bash

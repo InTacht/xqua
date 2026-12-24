@@ -130,13 +130,16 @@ main() {
     *)
       # The startup file of the login shell, and the line that puts $dest on
       # PATH there. Nothing is written; the user adds the line.
-      case "${SHELL##*/}" in
+      # SHELL is unset in many containers.
+      shell="${SHELL:-}"
+      shell="${shell##*/}"
+      case "$shell" in
         zsh) rc="${ZDOTDIR:-$HOME}/.zshrc" ;;
         bash) if [ "$os" = Darwin ]; then rc="$HOME/.bash_profile"; else rc="$HOME/.bashrc"; fi ;;
         fish) rc="$HOME/.config/fish/config.fish" ;;
         *) rc="$HOME/.profile" ;;
       esac
-      if [ "${SHELL##*/}" = fish ]; then
+      if [ "$shell" = fish ]; then
         line="fish_add_path \"$dest\""
       else
         line="export PATH=\"$dest:\$PATH\""

@@ -21,6 +21,7 @@ mod exec;
 mod fetch;
 mod fix;
 mod fmt;
+mod grants;
 mod home;
 mod init;
 mod intel;
@@ -162,6 +163,14 @@ enum Cmd {
 }
 
 const XQUA_SHIM_BINARY_MARKER: &[u8] = b"XQUA_MULTICALL_SHIM_V1_SENTINEL";
+
+/// The arguments of `argv` if it is an `xqua exec` command line.
+fn exec_args(argv: &[String]) -> std::result::Result<Option<exec::ExecArgs>, clap::Error> {
+    Ok(match Cli::try_parse_from(argv)?.cmd {
+        Cmd::Exec(args) => Some(args),
+        _ => None,
+    })
+}
 
 fn main() -> anyhow::Result<()> {
     std::hint::black_box(XQUA_SHIM_BINARY_MARKER);

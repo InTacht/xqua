@@ -391,7 +391,8 @@ impl Drop for RealLock {
 
 /// Strip a trailing `/` or `\` so Win32 `GetFileAttributes` does not return
 /// `ERROR_INVALID_NAME` (123) for untracked nested paths such as `sub/`.
-/// A root path (`/` or `\`) is left unchanged.
+/// A root path (`/`, `\`, or `C:\`) is left unchanged: on Windows `C:` means the
+/// current directory of that drive.
 fn strip_trailing_path_sep(path: &Path) -> Option<PathBuf> {
     #[cfg(unix)]
     {
@@ -413,7 +414,7 @@ fn strip_trailing_path_sep(path: &Path) -> Option<PathBuf> {
             return None;
         }
         let trimmed = text.trim_end_matches(['/', '\\']);
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || trimmed.ends_with(':') {
             return None;
         }
         Some(PathBuf::from(trimmed))
@@ -882,6 +883,18 @@ mod tests {
     use std::process::Command;
 
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn test_drive_root_keeps_its_separator() {
+        for root in ["C:\\", "C:/", "\\\\?\\C:\\", "\\"] {
+            assert_eq!(strip_trailing_path_sep(Path::new(root)), None, "{root}");
+        }
+        assert_eq!(
+            strip_trailing_path_sep(Path::new("C:\\sub\\")),
+            Some(PathBuf::from("C:\\sub"))
+        );
+    }
 
     #[test]
     fn test_windows_replace_backoff_budget() {

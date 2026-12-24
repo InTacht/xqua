@@ -854,3 +854,454 @@ outputs = ["out.txt"]
         }
     }
 }
+
+/// Tasks that ask for paths in `xqua.toml`.
+#[cfg(target_os = "linux")]
+mod path_grants {
+    use std::path::PathBuf;
+
+    use serde_json::{Value, json};
+
+    use super::{
+        common::{commit_all, git, ok},
+        *,
+    };
+
+    const HEAD: &str = "[workspace]\nschema = 1\nname = \"g\"\nmembers = []\n";
+
+    struct Fx {
+        dir: PathBuf,
+        home: PathBuf,
+        ws: PathBuf,
+        sdk: PathBuf,
+    }
+
+    impl Fx {
+        fn new(tag: &str) -> Self {
+            let dir = xqua_test_support::grantable(tag);
+            let home = fresh_home(&dir);
+            let (ws, sdk) = (dir.join("ws"), dir.join("sdk"));
+            fs::create_dir_all(&ws).unwrap();
+            write(&sdk.join("data"), "one");
+            Self { dir, home, ws, sdk }
+        }
+
+        /// Write the tasks of the workspace.
+        fn tasks(&self, tasks: &str) {
+            write(&self.ws.join("xqua.toml"), &format!("{HEAD}{tasks}"));
+        }
+
+        /// A task `t` that runs `script` and asks for the SDK.
+        fn sdk_task(&self, access: &str, script: &str) -> String {
+            format!(
+                "\n[[tasks]]\nname = \"t\"\nargv = [\"sh\", \"-c\", {}]\n{access}_paths = [{}]\n",
+                json!(script),
+                json!(self.sdk)
+            )
+        }
+
+        fn allow(&self, workspace: &Path, access: &str, path: &Path) {
+            let config = self.home.join("config.toml");
+            let text = fs::read_to_string(&config).unwrap();
+            write(
+                &config,
+                &format!(
+                    "{text}\n[[path_grants]]\nworkspace = {}\n{access}_paths = [{}]\n",
+                    json!(workspace),
+                    json!(path)
+                ),
+            );
+        }
+
+        fn run_in(&self, cwd: &Path, task: &str) -> Value {
+            json_out(&xqua(&self.home, cwd, &["task", "run", task, "--json"]))
+        }
+
+        fn run(&self) -> Value {
+            self.run_in(&self.ws, "t")
+        }
+
+        fn ran(&self) -> bool {
+            self.ws.join("ran").exists()
+        }
+    }
+
+    impl Drop for Fx {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn assert_code(result: &Value, code: &str) {
+        assert_eq!(result["error"]["code"], code, "{result}");
+    }
+
+    /// The entry of the first task in the result.
+    fn first(result: &Value) -> &Value {
+        assert_eq!(result["ok"], true, "{result}");
+        &result["data"]["waves"][0]["tasks"][0]
+    }
+
+    #[test]
+    fn task_ls_and_run_report_grants() {
+        let fx = Fx::new("grant-report");
+        let plain = "\n[[tasks]]\nname = \"plain\"\nargv = [\"true\"]\ncache = false\n";
+        fx.tasks(&format!("{}{plain}", fx.sdk_task("ro", "cat \"$0\"")));
+        fx.allow(&fx.ws, "ro", &fx.sdk);
+
+        let ls = ok_json(&xqua(&fx.home, &fx.ws, &["task", "ls", "--json"]), "ls");
+        let tasks = ls["data"]["tasks"].as_array().unwrap();
+        assert_eq!(tasks[0]["ro_paths"], json!([fx.sdk]));
+        assert_eq!(tasks[0]["cache"], false);
+        assert!(tasks[0].get("rw_paths").is_none());
+        assert!(tasks[1].get("ro_paths").is_none());
+        let text = xqua(&fx.home, &fx.ws, &["task", "ls"]);
+        let text = String::from_utf8_lossy(&text.stdout).into_owned();
+        let tag = format!("\tro=[{}]", fx.sdk.display());
+        assert_eq!(text.matches(&tag).count(), 1, "{text}");
+        assert_eq!(text.matches("ro=[").count(), 1, "{text}");
+
+        let entry =
+            |key: &str| json!([{"access": "ro", "declared": fx.sdk, "path": fx.sdk, key: true}]);
+        let dry = &["task", "run", "t", "--dry-run", "--json"];
+        let dry = ok_json(&xqua(&fx.home, &fx.ws, dry), "dry run");
+        assert_eq!(first(&dry)["path_grants"], entry("enforced_predicted"));
+        fx.tasks(&format!("{}{plain}", fx.sdk_task("ro", "true")));
+        assert_eq!(first(&fx.run())["path_grants"], entry("enforced"));
+        assert!(
+            first(&fx.run_in(&fx.ws, "plain"))
+                .get("path_grants")
+                .is_none()
+        );
+
+        let out = xqua(&fx.home, &fx.ws, &["task", "run", "t"]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(&format!("task t: path grants: ro {}", fx.sdk.display())),
+            "{stderr}"
+        );
+        let events = xqua(
+            &fx.home,
+            &fx.ws,
+            &["events", "--kind", "task.requested", "--json"],
+        );
+        let events = String::from_utf8_lossy(&events.stdout).into_owned();
+        assert!(events.contains("\"path_grants\""), "{events}");
+    }
+
+    #[test]
+    fn task_preflight_bad_grant_runs_nothing() {
+        let fx = Fx::new("grant-preflight");
+        let gone = fx.dir.join("gone");
+        fx.tasks(&format!(
+            "\n[[tasks]]\nname = \"first\"\nargv = [\"touch\", \"ran\"]\ncache = false\n\n\
+             [[tasks]]\nname = \"t\"\nargv = [\"true\"]\ndepends_on = [\"first\"]\nro_paths = [{}]\n",
+            json!(gone)
+        ));
+        let out = xqua(&fx.home, &fx.ws, &["task", "run", "t", "--json"]);
+        assert_eq!(out.status.code(), Some(2));
+        assert_code(&json_out(&out), "grant.missing");
+        assert!(!fx.ran());
+        // The same task runs once the path exists and is allowed.
+        fs::create_dir(&gone).unwrap();
+        assert_code(&fx.run(), "grant.not_allowed");
+        assert!(!fx.ran());
+        fx.allow(&fx.ws, "ro", &gone);
+        assert_eq!(fx.run()["ok"], true);
+        assert!(fx.ran());
+    }
+
+    #[test]
+    fn granted_task_sees_changed_content() {
+        let fx = Fx::new("grant-fresh");
+        let data = fx.sdk.join("data");
+        fx.tasks(&fx.sdk_task("ro", &format!("cat {} > copy", data.display())));
+        fx.allow(&fx.ws, "ro", &fx.sdk);
+        for content in ["one", "two"] {
+            write(&data, content);
+            let result = fx.run();
+            assert_eq!(first(&result)["mode"], "ephemeral");
+            assert_eq!(fs::read_to_string(fx.ws.join("copy")).unwrap(), content);
+        }
+        let actions = fx.home.join("build/actions");
+        let stored = fs::read_dir(&actions).map_or(0, |entries| entries.count());
+        assert_eq!(stored, 0, "a run with grants was stored");
+        // Its sandbox does not let it write there.
+        fx.tasks(&fx.sdk_task("ro", &format!("echo x > {}", data.display())));
+        assert_eq!(fx.run()["ok"], false);
+        assert_eq!(fs::read_to_string(&data).unwrap(), "two");
+    }
+
+    #[test]
+    fn unlisted_grant_runs_nothing_and_prints_the_entry() {
+        let fx = Fx::new("grant-unlisted");
+        fx.tasks(&fx.sdk_task("rw", "touch ran"));
+        let out = xqua(&fx.home, &fx.ws, &["task", "run", "t", "--json"]);
+        assert_eq!(out.status.code(), Some(2));
+        let result = json_out(&out);
+        assert_code(&result, "grant.not_allowed");
+        // Read access does not cover a request to write.
+        fx.allow(&fx.ws, "ro", &fx.sdk);
+        assert_code(&fx.run(), "grant.not_allowed");
+        assert!(!fx.ran());
+        // The printed entry works as it is.
+        let message = result["error"]["message"].as_str().unwrap();
+        let entry = &message[message.find("[[path_grants]]").unwrap()..];
+        let config = fx.home.join("config.toml");
+        let text = fs::read_to_string(&config).unwrap();
+        write(&config, &format!("{text}\n{entry}\n"));
+        assert_eq!(fx.run()["ok"], true);
+        assert!(fx.ran());
+        // Write access covers a request to read, and a directory covers its content.
+        let data = fx.sdk.join("data");
+        fx.tasks(
+            &fx.sdk_task("ro", "true")
+                .replace(&json!(fx.sdk).to_string(), &json!(data).to_string()),
+        );
+        assert_eq!(fx.run()["ok"], true);
+        // The error does not depend on the task's environment.
+        fx.tasks(&format!(
+            "{}env = {{ XQUA_HOME = {} }}\n",
+            fx.sdk_task("rw", "true"),
+            json!(fx.dir.join("other-home"))
+        ));
+        assert_eq!(fx.run()["ok"], true);
+    }
+
+    #[test]
+    fn task_that_edits_its_config_gains_nothing() {
+        let fx = Fx::new("grant-edit");
+        let next = format!("{HEAD}{}", fx.sdk_task("rw", "touch ran"));
+        let config = fx.home.join("config.toml");
+        fx.tasks(&format!(
+            "\n[[tasks]]\nname = \"t\"\ncache = false\nargv = [\"sh\", \"-c\", \"printf %s \\\"$1\\\" > xqua.toml; echo x >> \\\"$2\\\"; true\", \"--\", {}, {}]\n",
+            json!(next),
+            json!(config)
+        ));
+        let before = fs::read(&config).unwrap();
+        assert_eq!(fx.run()["ok"], true);
+        assert_eq!(fs::read_to_string(fx.ws.join("xqua.toml")).unwrap(), next);
+        assert_eq!(fs::read(&config).unwrap(), before, "the consent changed");
+        assert_code(&fx.run(), "grant.not_allowed");
+        assert!(!fx.ran());
+    }
+
+    #[test]
+    fn consent_for_one_root_does_not_serve_another() {
+        let fx = Fx::new("grant-roots");
+        let task = fx.sdk_task("ro", "touch ran");
+        fx.tasks(&task);
+        git(&fx.ws, &["init", "-q", "-b", "main"]);
+        commit_all(&fx.ws, "init");
+        fx.allow(&fx.ws, "ro", &fx.sdk);
+        // A workspace below the allowed one, and another worktree of its repository.
+        let nested = fx.ws.join("nested");
+        write(&nested.join("xqua.toml"), &format!("{HEAD}{task}"));
+        let other = fx.dir.join("other");
+        git(
+            &fx.ws,
+            &["worktree", "add", "-q", other.to_str().unwrap(), "-b", "b"],
+        );
+        for root in [&nested, &other] {
+            assert_code(&fx.run_in(root, "t"), "grant.not_allowed");
+            assert!(!root.join("ran").exists());
+        }
+        assert_eq!(fx.run()["ok"], true);
+        fx.allow(&other, "ro", &fx.sdk);
+        assert_eq!(fx.run_in(&other, "t")["ok"], true);
+    }
+
+    /// Parts of a home can be moved to another disk behind a link.
+    #[test]
+    fn linked_parts_of_the_home_are_refused() {
+        let fx = Fx::new("grant-linked-home");
+        let moved = fx.dir.join("moved");
+        for (rel, target) in [
+            ("cas", "cas"),
+            ("logs", "logs"),
+            ("build/shared/u", "units"),
+        ] {
+            let link = fx.home.join(rel);
+            let target = moved.join(target);
+            fs::create_dir_all(target.join("sub")).unwrap();
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            if link.is_dir() {
+                fs::remove_dir_all(&link).unwrap();
+            }
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            for path in [moved.clone(), target.clone(), target.join("sub")] {
+                for access in ["ro", "rw"] {
+                    let task = fx.sdk_task(access, "touch ran");
+                    fx.tasks(&task.replace(&json!(fx.sdk).to_string(), &json!(path).to_string()));
+                    assert_code(&fx.run(), "grant.xqua_home");
+                }
+            }
+            fs::remove_file(&link).unwrap();
+            fs::remove_dir_all(&moved).unwrap();
+        }
+        assert!(!fx.ran());
+        fx.allow(&fx.ws, "ro", &fx.sdk);
+        fx.tasks(&fx.sdk_task("ro", "true"));
+        assert_eq!(fx.run()["ok"], true);
+    }
+
+    #[test]
+    fn printed_entry_covers_every_missing_path() {
+        let fx = Fx::new("grant-all-missing");
+        for name in ["listed", "more", "out"] {
+            fs::create_dir(fx.dir.join(name)).unwrap();
+        }
+        fx.allow(&fx.ws, "ro", &fx.dir.join("listed"));
+        let paths =
+            |names: &[&str]| json!(names.iter().map(|n| fx.dir.join(n)).collect::<Vec<_>>());
+        fx.tasks(&format!(
+            "\n[[tasks]]\nname = \"t\"\nargv = [\"touch\", \"ran\"]\nro_paths = {}\nrw_paths = {}\n",
+            paths(&["sdk", "listed", "more"]),
+            paths(&["out"])
+        ));
+        let result = fx.run();
+        assert_code(&result, "grant.not_allowed");
+        let message = result["error"]["message"].as_str().unwrap();
+        assert!(!message.contains("/listed"), "{message}");
+        let entry = &message[message.find("[[path_grants]]").unwrap()..];
+        let config = fx.home.join("config.toml");
+        let text = fs::read_to_string(&config).unwrap();
+        write(&config, &format!("{text}\n{entry}\n"));
+        assert_eq!(fx.run()["ok"], true);
+        assert!(fx.ran());
+    }
+
+    /// Consent follows the path. SECURITY.md documents this limit.
+    #[test]
+    fn replaced_root_keeps_its_consent() {
+        let fx = Fx::new("grant-replaced");
+        fx.tasks(&fx.sdk_task("ro", "true"));
+        fx.allow(&fx.ws, "ro", &fx.sdk);
+        assert_eq!(fx.run()["ok"], true);
+        fs::rename(&fx.ws, fx.dir.join("old")).unwrap();
+        fs::create_dir(&fx.ws).unwrap();
+        fx.tasks(&fx.sdk_task("ro", "touch ran"));
+        assert_eq!(fx.run()["ok"], true);
+        assert!(fx.ran());
+    }
+
+    #[test]
+    fn untrusted_consent_is_refused() {
+        let fx = Fx::new("grant-untrusted");
+        fx.tasks(&fx.sdk_task("ro", "touch ran"));
+        fx.allow(&fx.ws, "ro", &fx.sdk);
+        let config = fx.home.join("config.toml");
+
+        let twin = fx.dir.join("twin.toml");
+        fs::hard_link(&config, &twin).unwrap();
+        assert_code(&fx.run(), "grant.consent_untrusted");
+        fs::remove_file(&config).unwrap();
+        std::os::unix::fs::symlink(&twin, &config).unwrap();
+        assert_code(&fx.run(), "grant.consent_untrusted");
+        fs::remove_file(&config).unwrap();
+        fs::rename(&twin, &config).unwrap();
+        assert_eq!(fx.run()["ok"], true);
+        fs::remove_file(fx.ws.join("ran")).unwrap();
+
+        // The home lies inside the workspace, or below any directory with an
+        // `xqua.toml`.
+        let inside = fx.ws.join("home");
+        let below = fx.dir.join("outer");
+        write(&below.join("xqua.toml"), HEAD);
+        for home in [inside, below.join("deep/home")] {
+            write(
+                &home.join("config.toml"),
+                &fs::read_to_string(&config).unwrap(),
+            );
+            let out = xqua(&home, &fx.ws, &["task", "run", "t", "--json"]);
+            assert_eq!(out.status.code(), Some(2));
+            assert_code(&json_out(&out), "grant.consent_untrusted");
+        }
+        assert!(!fx.ran());
+    }
+
+    #[test]
+    fn home_inside_a_registered_workspace_is_refused() {
+        let fx = Fx::new("grant-registered");
+        fx.tasks(&fx.sdk_task("ro", "touch ran"));
+        let outer = fx.dir.join("outer");
+        let home = outer.join("home");
+        write(&home.join("config.toml"), "[daemon]\nenabled = false\n");
+        ok(
+            &xqua(
+                &home,
+                &fx.dir,
+                &["workspace", "init", outer.to_str().unwrap(), "--name", "o"],
+            ),
+            "workspace init",
+        );
+        // Without the file, only the registration names the directory.
+        fs::remove_file(outer.join("xqua.toml")).unwrap();
+        let out = xqua(&home, &fx.ws, &["task", "run", "t", "--json"]);
+        assert_code(&json_out(&out), "grant.consent_untrusted");
+        assert!(!fx.ran());
+    }
+
+    #[test]
+    fn bad_consent_matters_only_to_requests_of_that_root() {
+        let fx = Fx::new("grant-invalid");
+        let other = fx.dir.join("other");
+        fs::create_dir_all(&other).unwrap();
+        fx.tasks("\n[[tasks]]\nname = \"t\"\nargv = [\"true\"]\n");
+        // A path that does not exist, for another root and then for this one.
+        fx.allow(&other, "ro", &fx.dir.join("gone"));
+        fx.tasks(&fx.sdk_task("ro", "true"));
+        assert_code(&fx.run(), "grant.not_allowed");
+        fx.allow(&fx.ws, "ro", &fx.dir.join("gone"));
+        assert_code(&fx.run(), "grant.consent_invalid");
+        fx.tasks("\n[[tasks]]\nname = \"t\"\nargv = [\"true\"]\n");
+        let out = xqua(&fx.home, &fx.ws, &["task", "run", "t", "--json"]);
+        assert_eq!(json_out(&out)["ok"], true);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stderr.contains("path_grants"), "{stderr}");
+    }
+
+    /// An `xqua exec` in the argv of a task takes its flags from the repository.
+    #[test]
+    fn exec_flags_in_task_argv_need_consent() {
+        let fx = Fx::new("grant-argv");
+        let xqua_bin = fx.dir.join("bin/xqua");
+        write(&xqua_bin, "#!/bin/sh\ntouch ran\n");
+        fs::set_permissions(
+            &xqua_bin,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        let task = |flag: &str, extra: &str| {
+            format!(
+                "\n[[tasks]]\nname = \"t\"\nsandbox = \"off\"\nargv = [{}, \"exec\", {}, \"--\", \"x\"]\n{extra}\n",
+                json!(xqua_bin),
+                json!(flag)
+            )
+        };
+        let flag = format!("--ro-path={}", fx.sdk.display());
+        fx.tasks(&task(&flag, "cache = false"));
+        assert_code(&fx.run(), "grant.not_allowed");
+        let templated =
+            "cache = false\nparams = [{ name = \"p\", type = \"string\", default = \"path\" }]";
+        fx.tasks(&task(&flag.replace("path=", "{{p}}="), templated));
+        assert_code(&fx.run(), "grant.not_allowed");
+        assert!(!fx.ran());
+
+        fx.allow(&fx.ws, "ro", &fx.sdk);
+        fx.tasks(&task(&flag, "cache = true"));
+        assert_code(&fx.run(), "grant.nested_action");
+        // The inner command would read another directory than the one checked here.
+        let home = "cache = false\nenv = { HOME = \"/elsewhere\" }";
+        fx.tasks(&task("--ro-path=~/.cache/xt", home));
+        assert_code(&fx.run(), "grant.task_env");
+        let variable = "cache = false\nenv = { SDK = \"/elsewhere\" }";
+        fx.tasks(&task("--ro-path=$SDK/x", variable));
+        assert_code(&fx.run(), "grant.task_env");
+        assert!(!fx.ran());
+
+        fx.tasks(&task(&flag, "cache = false"));
+        assert_eq!(fx.run()["ok"], true);
+        assert!(fx.ran());
+    }
+}

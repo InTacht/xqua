@@ -281,7 +281,11 @@ mod win {
         }
     }
 
-    pub(crate) fn prepare_sandbox(policy: &SandboxPolicy) -> io::Result<PreparedSandbox> {
+    pub(crate) fn prepare_sandbox(
+        policy: &SandboxPolicy,
+        grants: Option<&crate::PathGrants>,
+    ) -> io::Result<PreparedSandbox> {
+        grants.map_or(Ok(()), crate::PathGrants::recheck)?;
         let status = predict_status(policy)?;
         let restrict_job = matches!(status, SandboxStatus::Fallback { .. });
         Ok(PreparedSandbox::with_windows(status, restrict_job))

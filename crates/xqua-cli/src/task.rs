@@ -23,14 +23,18 @@ use xqua_build::{
 use xqua_cas::{BlobKey, Cas, TreeHash, validate_tree_entry_path};
 use xqua_home::Home;
 use xqua_mcp::truncate_utf8;
-use xqua_os::{Error, Host, ReadPatchMode, Result, SandboxMode, SandboxPolicy, Sharing};
+use xqua_os::{
+    Error, Host, PathGrants, ReadPatchMode, Result, SandboxMode, SandboxPolicy, Sharing,
+};
 use xqua_record::EventLog;
 use xqua_workspace::{
     TaskSpec, Workspaces, glob_match, render_task_template, validate_task_param_value,
 };
 
 use crate::{
+    build::sandbox_enforced,
     fmt::TempDirGuard,
+    grants::{self, TaskGrants},
     output::Output,
     run::{
         Context, action_sandbox, actor_for, list_files, resolve_action_tool, resolve_context,
@@ -170,6 +174,8 @@ pub struct TaskRunDetail {
 struct TaskContext {
     workspace_name: String,
     ws_root: PathBuf,
+    /// The directory of the `xqua.toml` that the tasks come from.
+    config_root: PathBuf,
     tasks: Vec<TaskSpec>,
     protected_globs: Vec<String>,
     ws_build_read_patch: Option<ReadPatchMode>,
@@ -259,7 +265,7 @@ pub fn run_ls_in(
         .tasks
         .iter()
         .map(|t| {
-            json!({
+            let mut entry = json!({
                 "name": t.name,
                 "description": t.description,
                 "depends_on": t.depends_on,
@@ -272,7 +278,13 @@ pub fn run_ls_in(
                 "network": t.network,
                 "sandbox": t.sandbox.as_str(),
                 "params": t.params,
-            })
+            });
+            for (key, paths) in [("ro_paths", &t.ro_paths), ("rw_paths", &t.rw_paths)] {
+                if !paths.is_empty() {
+                    entry[key] = grants::declared_json(paths);
+                }
+            }
+            entry
         })
         .collect();
     let data = json!({
@@ -297,11 +309,12 @@ pub fn run_ls_in(
                 } else {
                     ""
                 };
+                let tags = format!("{stage_tag}{}", grants::ls_tag(t));
                 if desc.is_empty() {
-                    format!("{}\tdeps=[{}]\tcache={}{stage_tag}", t.name, deps, t.cache)
+                    format!("{}\tdeps=[{}]\tcache={}{tags}", t.name, deps, t.cache)
                 } else {
                     format!(
-                        "{}\tdeps=[{}]\tcache={}{stage_tag}\t{}",
+                        "{}\tdeps=[{}]\tcache={}{tags}\t{}",
                         t.name, deps, t.cache, desc
                     )
                 }
@@ -334,6 +347,7 @@ fn resolve_task_workspace(
         return Ok(TaskContext {
             workspace_name: ws.name,
             ws_root,
+            config_root: ws.root,
             tasks: ws.tasks,
             protected_globs: rec.protected_globs.clone(),
             ws_build_read_patch: ws.build.read_patch,
@@ -365,7 +379,8 @@ fn resolve_task_workspace(
                 let cfg = xqua_workspace::parse_toml(text)?;
                 return Ok(TaskContext {
                     workspace_name: cfg.name,
-                    ws_root: dir,
+                    ws_root: dir.clone(),
+                    config_root: dir,
                     tasks: cfg.tasks,
                     protected_globs: cfg.scope.protected,
                     ws_build_read_patch: cfg.build.read_patch,
@@ -927,6 +942,18 @@ pub fn run_task_in(
     let closure: Vec<&TaskSpec> = waves.iter().flat_map(|w| w.iter().copied()).collect();
     let rendered = resolve_closure_params(&closure, &req.params)?;
     check_declared_protected_outputs(&closure, &tc.protected_globs)?;
+    // Every request in the closure is checked before the first task starts. A task
+    // that has one is checked again just before it starts.
+    let mut requested = Vec::new();
+    let mut granted: BTreeMap<&str, PathGrants> = BTreeMap::new();
+    for &task in &closure {
+        let r = &rendered[&task.name];
+        let asks = TaskGrants::of(task, &r.argv, &r.env)?;
+        requested.extend(grants::event_entries(&task.name, &asks));
+        if let Some(found) = check_task_grants(home, host, &tc, &asks)? {
+            granted.insert(&task.name, found);
+        }
+    }
     let (secret_map, redact_values) = collect_closure_secrets(&closure)?;
 
     let config = home.config(host)?;
@@ -951,8 +978,8 @@ pub fn run_task_in(
             let mut tasks_json = Vec::with_capacity(wave.len());
             for &t in wave {
                 let r = &rendered[&t.name];
-                let cached = t.secrets.is_empty() && t.cache && !t.side_effect;
-                tasks_json.push(json!({
+                let cached = t.is_cacheable();
+                let mut entry = json!({
                     "name": t.name,
                     "mode": if cached { "cached" } else { "ephemeral" },
                     "argv": r.argv,
@@ -964,7 +991,12 @@ pub fn run_task_in(
                     "network": t.network,
                     "read_patch": req.read_patch.or(t.read_patch).or(tc.ws_build_read_patch).unwrap_or(config.build_read_patch).as_str(),
                     "state": "dry_run",
-                }));
+                });
+                if let Some(found) = granted.get(t.name.as_str()) {
+                    let predicted = sandbox_enforced(t.sandbox, t.network);
+                    entry["path_grants"] = grants::predicted_json(found, predicted);
+                }
+                tasks_json.push(entry);
             }
             wave_json.push(json!({
                 "wave": w_idx,
@@ -990,6 +1022,7 @@ pub fn run_task_in(
         });
     }
 
+    drop(granted);
     xqua_os::install_termination_flag();
     let cancel = CancelToken::new();
     let _signal_bridge = SignalBridge::new(cancel.clone());
@@ -998,13 +1031,12 @@ pub fn run_task_in(
     let subject = subject_for(&tc.context);
     let home_req = home.renew_lock_deadline(host.clock.mono_ns());
     let events = EventLog::new(&home_req, host);
+    let mut body = json!({"task": req.name, "waves": waves.len()});
+    if !requested.is_empty() {
+        body["path_grants"] = Value::Array(requested);
+    }
     events
-        .append(
-            "task.requested",
-            actor.clone(),
-            subject.clone(),
-            json!({"task": req.name, "waves": waves.len()}),
-        )
+        .append("task.requested", actor.clone(), subject.clone(), body)
         .map_err(|error| {
             Error::operational(
                 "event.append_failed",
@@ -1026,9 +1058,7 @@ pub fn run_task_in(
     let mut primary_excerpt: Option<(String, usize)> = None;
     let mut fatal_err: Option<Error> = None;
 
-    let has_cacheable = closure
-        .iter()
-        .any(|t| t.secrets.is_empty() && t.cache && !t.side_effect);
+    let has_cacheable = closure.iter().any(|t| t.is_cacheable());
     let use_daemon = if remote_adapter.is_some() {
         false
     } else if has_cacheable {
@@ -1266,6 +1296,23 @@ pub fn run_task_in(
     })
 }
 
+/// Check everything that one task requests, and return the grants for its own
+/// sandbox.
+fn check_task_grants(
+    home: &Home,
+    host: &Host<'_>,
+    tc: &TaskContext,
+    asks: &TaskGrants,
+) -> Result<Option<PathGrants>> {
+    if asks.is_empty() {
+        return Ok(None);
+    }
+    let dirs = [tc.ws_root.clone(), tc.config_root.clone()];
+    let roots = grants::Roots::find(home, host, &tc.context, &dirs)?;
+    grants::resolve_requested(home, host, &roots, &tc.config_root, &asks.typed)?;
+    grants::resolve_requested(home, host, &roots, &tc.config_root, &asks.own)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_worker_guarded(
     home: &Home,
@@ -1351,7 +1398,7 @@ fn execute_single_task(
     use_daemon: bool,
     remote_adapter: Option<Arc<crate::remote::CliRemoteAdapter>>,
 ) -> Result<TaskExecutionResult> {
-    let use_cache = task.secrets.is_empty() && task.cache && !task.side_effect;
+    let use_cache = task.is_cacheable();
     let buffer_output = wave_len > 1 || req.json || !task.secrets.is_empty();
     let cwd_abs = tc.ws_root.join(rendered.cwd_rel.as_str());
 
@@ -1741,7 +1788,7 @@ fn execute_single_task(
         });
     }
 
-    // Ephemeral path: `!task.secrets.is_empty() || !task.cache || task.side_effect`.
+    // Ephemeral path: the task is not cacheable.
     for secret_name in &task.secrets {
         if let Some(secret_val) = secret_map.get(secret_name) {
             xqua_os::env_upsert(&mut env, secret_name, secret_val.clone());
@@ -1761,16 +1808,26 @@ fn execute_single_task(
         sb.rw_paths.push(temp_dir.path().to_path_buf());
     }
 
-    let eph_res = scheduler.run_ephemeral(EphemeralRequest {
-        program: tool.tool_path,
-        argv: rendered.argv.clone(),
-        workdir: cwd_abs,
-        env,
-        cancel: Some(cancel.clone()),
-        sink: sink_box,
-        sandbox: eph_sandbox,
-        stdio: EphemeralStdio::PipedNullStdin,
-    });
+    let asks = TaskGrants::of(task, &rendered.argv, &rendered.env)?;
+    let path_grants = check_task_grants(home, host, tc, &asks)?;
+    let command = format!("task {}", task.name);
+    if let Some(path_grants) = path_grants.as_ref().filter(|_| !req.json) {
+        grants::announce(&command, path_grants);
+    }
+
+    let eph_res = scheduler.run_ephemeral_granted(
+        EphemeralRequest {
+            program: tool.tool_path,
+            argv: rendered.argv.clone(),
+            workdir: cwd_abs,
+            env,
+            cancel: Some(cancel.clone()),
+            sink: sink_box,
+            sandbox: eph_sandbox,
+            stdio: EphemeralStdio::PipedNullStdin,
+        },
+        path_grants.as_ref(),
+    );
     drop(temp_dir);
     let eph = eph_res?;
 
@@ -1820,6 +1877,11 @@ fn execute_single_task(
     entry.insert("output_tree".to_string(), json!(output_tree_hex));
     entry.insert("duration_ms".to_string(), json!(eph.duration_ms));
     entry.insert("sandbox".to_string(), json!(eph.sandbox));
+    if let Some(path_grants) = &path_grants {
+        grants::warn_unenforced(&command, &eph.sandbox);
+        let report = grants::to_json(path_grants, &eph.sandbox);
+        entry.insert("path_grants".to_string(), report);
+    }
     if exit != 0 {
         let stdout_lossy = String::from_utf8_lossy(&redacted_stdout);
         let (out_ex, _) = truncate_utf8(&stdout_lossy, req.excerpt_budget);
@@ -2641,6 +2703,8 @@ mod tests {
             sandbox: SandboxMode::Auto,
             read_patch: None,
             params: Vec::new(),
+            ro_paths: Vec::new(),
+            rw_paths: Vec::new(),
         }
     }
 

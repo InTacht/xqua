@@ -1541,7 +1541,9 @@ impl<'a> Git<'a> {
             .collect())
     }
 
-    fn git_common_dir(&self, path: &Path) -> Result<PathBuf> {
+    /// The canonical git directory that every worktree of the repository at `path`
+    /// shares.
+    pub fn git_common_dir(&self, path: &Path) -> Result<PathBuf> {
         let output = self.run_ok(
             &[
                 "-C".to_string(),

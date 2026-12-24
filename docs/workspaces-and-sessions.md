@@ -86,12 +86,57 @@ side_effect = true
   - `inputs`: optional array of repo-relative globs (`workspace.invalid_glob`).
   - `outputs`: optional array of concrete `RelPath`-safe file or directory paths (trailing `/` allowed; `*`, `?`, and `**` are refused at parse time with `workspace.invalid_schema` so `build_key` can hash declared outputs pre-execution). Overlapping segment-prefix `outputs` across DAG-unordered tasks are rejected statically (`workspace.task_output_conflict`).
   - `secrets` and `cache`: `secrets` lists environment variable names (unique, disjoint from `env`, and disallowed from colliding with `default_env` keys `HOME`, `PATH`, `TERM`, `LANG`, `LC_ALL`, `TZ`, `CARGO_HOME`, `RUSTUP_HOME`). When `cache` is omitted, it defaults to `secrets.is_empty() && !side_effect`. Explicit `cache = true` fails statically with `workspace.task_secret_cache_forbidden` when `secrets` is non-empty or `workspace.task_side_effect_cache_forbidden` when `side_effect = true`.
+  - `ro_paths` and `rw_paths`: optional arrays of paths outside the workspace that the sandboxed command may use. The user must allow each one; see [Path grants](#path-grants).
 - **Typed `[[tasks.params]]`**:
   - Each parameter declares `name` (`[A-Za-z0-9_-]+`, unique per task via `workspace.task_param_duplicate`), `type` (`"string"`, `"bool"`, `"int"`, or `"enum"`), `values` (required non-empty deduplicated array for `enum`, forbidden for other types), `default` (optional TOML string, bool, or `i64` integer validated against `type`), and `required` (optional bool defaulting to `default.is_none()`; `required = false` requires `default`, and `required = true` forbids `default`).
 - **Single-pass `{{param}}` templates**:
   - `argv[*]`, `env` values, and `cwd` expand `{{param}}` in a single pass without re-scanning substituted values.
   - Single `{`, single `}`, and unmatched `}}` are treated as literals so JSON CLI flags pass through cleanly; unclosed `{{`, empty `{{}}`, nested `{{{`, malformed identifiers, or undeclared `{{param}}` fail at parse time (`workspace.task_unknown_param`).
   - CLI `--param K=V` (or MCP `params` object values of `string | bool | int`) are validated before wave `0` (`task.missing_param`, `task.bad_param`, `task.unknown_param`, `task.duplicate_param`), rejecting empty rendered `argv[0]` or invalid rendered `cwd`.
+
+### Path grants
+
+A path grant opens one path outside the workspace to one sandboxed command, so that the command does not need `sandbox = "off"`:
+
+```bash
+xqua exec -p tool --ro-path ~/Android/Sdk --rw-path ~/.cache/tool -- build
+```
+
+```toml
+[[tasks]]
+name = "package"
+argv = ["./package.sh"]
+ro_paths = ["~/Android/Sdk"]
+rw_paths = ["~/.cache/tool"]
+```
+
+- **Access**: `ro` allows reading and executing; `rw` also allows writing, creating, and deleting. A grant on a directory covers everything below it, but not what a symbolic link in it points to outside. With `xqua exec` the grants apply to the run of the binary, never to its build.
+- **Paths**: absolute, or starting with `~/`, `$NAME`, or `${NAME}`. `xqua` expands them from the environment of the user who runs it, never from the task's `env`. `{{param}}` templates, wildcards, `.`, and `..` are refused. No component may be a symbolic link; the error prints the path to use. The path must exist. A command can have at most 32 grants.
+- **Consent**: a path in `xqua.toml` is only a request. It counts when you list it in the `config.toml` of your xqua home (`~/.xqua`, or `XQUA_HOME`) for the directory that holds that `xqua.toml`:
+
+  ```toml
+  [[path_grants]]
+  workspace = "/home/me/src/app"
+  ro_paths = ["~/Android/Sdk"]
+  rw_paths = ["~/.cache/tool"]
+  ```
+
+  - `workspace` is the canonical path of that directory. In a session it is the registered workspace, not the session worktree. A nested workspace and another git worktree each need their own entry.
+  - An entry also covers paths below it, and `rw_paths` also covers requests to read. The paths may start with `~/` but not with a variable.
+  - Without an entry the command exits `2` with `grant.not_allowed` before any task starts. The message contains the entry to add. There is no prompt, so CI writes its own entry.
+  - The entry follows the path, not the repository. Remove it when you remove the checkout.
+  - The entry in the message covers every path of that command that is missing. A dry run (`--dry-run`) needs the entry too.
+  - `grant.consent_invalid` means that a matching entry is wrong. `grant.consent_untrusted` means that a repository could have written the file: the xqua home lies in a workspace or below a directory with an `xqua.toml`, or `config.toml` is a link or has a second hard link.
+  - `--ro-path` and `--rw-path` that you type yourself need no entry. In the `argv` of a task they are text from the repository: a task that runs `xqua exec` with these flags needs the same entry, and `cache = false`. Such a flag must not start with `~/` when the task's `env` sets `HOME` or `USERPROFILE`, or with a variable that `env` sets (`grant.task_env`), because the inner `xqua` would then use another path than the one that was checked. Other ways to start `xqua` from a task, such as a script, are not recognized.
+- **Never allowed**: `/`, other paths with one component (on macOS also `/private/<name>`), a user home or a directory above one; the xqua home, also where a link or mount in it leads; the workspace, its other checkouts, and its git directory; the target directory; most hidden directories below your home, including `~/.ssh` and `~/.config`; `/proc`, `/sys`, `/dev`, `/run`, `/boot`, and `/root` (for the root user, `/root` follows the rules for a home); and for `rw`, system directories, directories on `PATH`, and files directly in your home. Below your home, `~/.cache/<name>` can be granted for writing, and `~/.cargo/registry`, `~/.cargo/git`, `~/.rustup/toolchains`, `~/.nvm/versions`, and `~/.local/share/<name>` for reading, except directories of browsers and key stores. A bind mount does not get around these rules (`grant.mount_alias`).
+- **Never cached**: a command with grants always runs. For a task, `cache` defaults to `false`, and `cache = true` or `stage_inputs = true` is refused with `workspace.task_path_grant_cache_forbidden`. `read_patch` has no effect on it.
+- **Sandbox**: grants with `sandbox = "off"` are refused (`workspace.task_path_grant_sandbox_off`, `grant.sandbox_off`). On Windows, and on Linux without Landlock, no path is limited; the grants are still checked, and a warning says that they changed nothing.
+- **Output**: `xqua task ls` shows the requests. `xqua task run --json` and `xqua exec --json` report `path_grants` with `access`, `declared`, `path`, and `enforced`; a dry run reports `enforced_predicted`. The `task.requested` event lists the requests.
+- **Errors**: a wrong flag exits `1`, a wrong entry in `xqua.toml` or `config.toml` exits `2`. All grants of a task and its dependencies are checked before the first task starts, and again just before the command starts. `grant.unverifiable` means that something the check needs cannot be read, such as the mount table, an xqua home, or a directory of yours below the path; the message names it, and nothing runs.
+- Gates do not take grants: `ro_paths` on a gate is an unknown key, and a gate that runs `xqua exec` refuses the flags.
+- `xqua` 0.10.3 and earlier refuse an `xqua.toml` with these keys. Upgrade everyone who uses the workspace before you commit them.
+- `ceiling: grants are refused only one action level deep, revisit: nested-xqua slice`. A cached task cannot use a grant through an `xqua` that it starts (`grant.nested_action`), but an uncached task in between hides that. This needs an outer task without an enforced sandbox, which can read those files anyway.
+- `ceiling: tasks with path grants are never cached, revisit: when ReadPatch can record external entries by content`.
 
 ### `WAIT` Wave Barriers, CAS Outputs, and Ephemeral Secrets
 
@@ -104,11 +149,11 @@ side_effect = true
   - Any task failure cancels active siblings in the same wave, joins worker threads, preserves the primary failing exit code over sibling cancellation (`130`), and skips waves `w + 1..`. `SIGINT`/`SIGTERM` propagates cleanly through `CancelToken`.
 - **CAS caching, output restoration, and `[scope].protected`**:
   - Pre-run `[scope].protected` checks (using `session.protected_globs` inside a session, or `xqua.toml` `[scope].protected` outside) fail closed before wave `0` if any declared output matches (`task.protected_output`, exit `4`).
-  - Cached tasks (`secrets.is_empty() && cache && !side_effect`) run via `Scheduler::execute`, mounting `"worktree"` inputs plus upstream `dep.<name>` `output_tree` hashes, and seal `action` evidence in `EvidenceLog`.
+  - Cached tasks (`cache`, without `secrets`, `side_effect`, or path grants) run via `Scheduler::execute`, mounting `"worktree"` inputs plus upstream `dep.<name>` `output_tree` hashes, and seal `action` evidence in `EvidenceLog`.
   - On a cache hit (`replayed = true`) with exit `0` and non-empty `output_tree`, every entry and destination path is validated against `validate_tree_entry_path` (`task.output_escape`), non-symlink containment under the workspace root (`task.output_symlink_forbidden`, exit `4`), and `[scope].protected` before atomic restoration via `xqua_os::atomic_write_mode` with `0o755`/`0o644` modes.
   - `--no-cache` bypasses cache replay for the run; if an upstream uncached or secret task produces no `output_tree`, downstream cached tasks automatically skip cache replay.
 - **Ephemeral secret isolation**:
-  - Tasks with non-empty `secrets`, `side_effect = true`, or `cache = false` run via `Scheduler::run_ephemeral` with an ephemeral `TMPDIR` (reclaimed on drop) and configured sandbox/network policy.
+  - Tasks with non-empty `secrets`, `side_effect = true`, path grants, or `cache = false` run via `Scheduler::run_ephemeral` with an ephemeral `TMPDIR` (reclaimed on drop) and configured sandbox/network policy.
   - Required secret environment variables are verified in the caller process environment before wave `0` (including `--dry-run`, failing with `task.missing_secret` without printing values), injected only into the child process environment, never persisted to `ActionSpec`, `~/.xqua/cas`, `~/.xqua/events`, `~/.xqua/evidence`, or `~/.xqua/journal`, and scrubbed to `"[REDACTED]"` in a streaming sliding-tail sink before truncation or `--json`/MCP emission.
   - Run lifecycle events (`task.requested`, `task.completed`, `task.failed`) are recorded in `EventLog` (skipped on `--dry-run`).
 
@@ -222,7 +267,7 @@ Landing (`xqua session land <id>`) enforces cryptographic and git preconditions:
      - The binary sees the same caller variables as any plain gate, and no others: `PATH`, `HOME`, `TERM`, `LANG`, `LC_ALL`, and `TZ`; on Windows also `SYSTEMROOT`, `WINDIR`, `COMSPEC`, `PATHEXT`, `USERPROFILE`, `SYSTEMDRIVE`, `PROGRAMFILES`, `PROGRAMFILES(X86)`, `PROGRAMDATA`, `PROCESSOR_ARCHITECTURE`, `VCINSTALLDIR`, `VCTOOLSINSTALLDIR`, `VSINSTALLDIR`, `WINDOWSSDKDIR`, `WINDOWSSDKVER`, `LIB`, `LIBPATH`, `INCLUDE`, `VSCMD_ARG_TGT_ARCH`, and `VSCMD_ARG_HOST_ARCH`. xqua adds `XQUA_IN_ACTION`, `CARGO_MANIFEST_DIR`, `CARGO_PKG_NAME`, `CARGO_BIN_NAME`, and, when sandboxed, a scratch `TMPDIR`.
      - The run's key is `exec-` plus the action key of the forwarded variables, the arguments, the committed inputs, and the digest of the binary, so a run under a different `PATH` has a different key. Evidence holds the key, never the values of the variables.
      - The gate's `sandbox` and `network` apply to the build and to the run. `off` runs the binary unsandboxed, `auto` uses what the OS supports and records it, and `require` refuses with `sandbox.unsupported` when it cannot be enforced. The workspace, the target directory, and a scratch `TMPDIR` are writable; the rest of `$XQUA_HOME` is not.
-     - A gate argv refuses `--in`, `--sandbox`, `--network`, and `--read-patch` before `--` (`gate.override_forbidden`). `read_patch = "require"` refuses with `readpatch.unsupported`, because the run of the binary is not traced.
+     - A gate argv refuses `--in`, `--sandbox`, `--network`, `--read-patch`, `--ro-path`, and `--rw-path` before `--` (`gate.override_forbidden`). `read_patch = "require"` refuses with `readpatch.unsupported`, because the run of the binary is not traced.
      - Two action records are sealed: the build, then the run. The gate record names the run, and its proof carries the witnesses `binary_blob` (the digest of the built binary) and `build_evidence`. `sandbox:`, `network:`, and `readpatch:` assumptions describe the run; the same facts about the build are prefixed `build:`.
      - The binary must match the digest the engine recorded, before and after the run, and keep the same device, inode, and change time, so a binary swapped and restored during the run is also refused (`gate.binary_changed`). On Windows these are the volume serial, file index, and change time; a program that sets the change time itself is not detected there.
      - When the binary exits, whatever it left running in its process group (its Job Object on Windows) is killed before the binary, the tree, and `HEAD` are checked again. `ceiling: on Unix a child that moved to another process group (setsid, setpgid) survives, revisit: cgroup or subreaper containment`.

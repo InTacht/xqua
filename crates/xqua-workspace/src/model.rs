@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, path::PathBuf};
 
 use serde::{Serialize, Serializer};
-use xqua_os::{ReadPatchMode, SandboxMode};
+use xqua_os::{GrantSpec, ReadPatchMode, SandboxMode};
 
 use crate::scope::ScopePolicy;
 
@@ -685,6 +685,38 @@ pub struct TaskSpec {
     pub read_patch: Option<ReadPatchMode>,
     /// Typed parameters accepted by this task.
     pub params: Vec<TaskParamSpec>,
+    /// Paths outside the workspace that the task asks to read. They apply only if
+    /// the user allows them in the config of the xqua home.
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "serialize_grants"
+    )]
+    pub ro_paths: Vec<GrantSpec>,
+    /// Paths outside the workspace that the task asks to read and write.
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "serialize_grants"
+    )]
+    pub rw_paths: Vec<GrantSpec>,
+}
+
+impl TaskSpec {
+    /// Whether results of this task may be stored and replayed.
+    pub fn is_cacheable(&self) -> bool {
+        self.cache && self.secrets.is_empty() && !self.side_effect && !self.has_grants()
+    }
+
+    /// Whether the task asks for paths outside the workspace.
+    pub fn has_grants(&self) -> bool {
+        !self.ro_paths.is_empty() || !self.rw_paths.is_empty()
+    }
+}
+
+fn serialize_grants<S: Serializer>(
+    grants: &[GrantSpec],
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    serializer.collect_seq(grants.iter().map(GrantSpec::declared))
 }
 
 /// One `[workspace].members` entry.

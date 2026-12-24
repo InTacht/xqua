@@ -31,7 +31,7 @@ use xqua_cas::{
 };
 use xqua_home::Home;
 use xqua_os::{
-    Clock, Error, FileMode, Fs, Host, LockHandle, LockMode, ProcessTree, RankedFile,
+    Clock, Error, FileMode, Fs, Host, LockHandle, LockMode, PathGrants, ProcessTree, RankedFile,
     ReadPatchBackend, ReadPatchMode, ReadPatchStatus, Result, SandboxMode, SandboxPolicy,
     SandboxStatus, SupervisedStdio, TraceHandle, TraceOutcome, TraceRequest, TraceSetupErrorKind,
 };
@@ -261,6 +261,7 @@ struct SpawnParams<'a> {
     env: &'a BTreeMap<String, String>,
     inherit: &'a [&'a std::fs::File],
     sandbox: Option<SandboxPolicy>,
+    grants: Option<&'a PathGrants>,
     use_supervisor: bool,
     stdio: EphemeralStdio,
     trace: Option<TraceRequest>,
@@ -776,6 +777,7 @@ impl<'a> Scheduler<'a> {
                 env: &child_env,
                 inherit: &inherited,
                 sandbox: sandbox.clone(),
+                grants: None,
                 use_supervisor: true,
                 stdio: EphemeralStdio::PipedNullStdin,
                 trace: Some(TraceRequest {
@@ -983,6 +985,35 @@ impl<'a> Scheduler<'a> {
     /// enforcement requires supervisor supervision (`sandbox` is `Some(p)`
     /// with `p.mode != SandboxMode::Off`).
     pub fn run_ephemeral(&self, request: EphemeralRequest) -> Result<EphemeralOutcome> {
+        self.run_ephemeral_granted(request, None)
+    }
+
+    /// Like [`Scheduler::run_ephemeral`], with paths that the user granted on top of
+    /// the sandbox policy. This is the only entry that takes grants, so a run that
+    /// has them is never cached, replayed, or sent to a daemon or remote.
+    pub fn run_ephemeral_granted(
+        &self,
+        request: EphemeralRequest,
+        grants: Option<&PathGrants>,
+    ) -> Result<EphemeralOutcome> {
+        if grants.is_some() {
+            let Some(policy) = request
+                .sandbox
+                .as_ref()
+                .filter(|policy| policy.mode != SandboxMode::Off)
+            else {
+                return Err(Error::invariant(
+                    "grant.no_sandbox",
+                    "path grants need a sandbox",
+                ));
+            };
+            if !policy.deny_ro_paths.is_empty() || !policy.ro_override_paths.is_empty() {
+                return Err(Error::invariant(
+                    "grant.denied_paths",
+                    "path grants cannot be combined with a policy that denies paths",
+                ));
+            }
+        }
         self.host.barrier()?;
         let Some(invoked) = request.argv.first() else {
             return Err(Error::operational(
@@ -1019,6 +1050,7 @@ impl<'a> Scheduler<'a> {
                     env: &request.env,
                     inherit: &[],
                     sandbox: request.sandbox,
+                    grants,
                     use_supervisor: false,
                     stdio: request.stdio,
                     trace: None,
@@ -1099,6 +1131,7 @@ impl<'a> Scheduler<'a> {
                 env: &request.env,
                 inherit: &[],
                 sandbox: request.sandbox,
+                grants: None,
                 use_supervisor: trace_active,
                 stdio: request.stdio,
                 trace: request.trace,
@@ -1425,6 +1458,7 @@ impl<'a> Scheduler<'a> {
                     supervisor,
                     inherit: params.inherit,
                     sandbox: params.sandbox.as_ref(),
+                    grants: params.grants,
                     stdio,
                     trace: active_trace,
                 };
@@ -1441,6 +1475,7 @@ impl<'a> Scheduler<'a> {
                     env: params.env,
                     inherit: params.inherit,
                     sandbox: params.sandbox.as_ref(),
+                    grants: params.grants,
                     stdio,
                 };
                 let tree = ProcessTree::spawn_direct(&direct).map_err(map_spawn)?;
@@ -1712,7 +1747,11 @@ fn non_exited_read_patch_fields(
 
 fn map_spawn(error: std::io::Error) -> Error {
     let message = error.to_string();
-    if let Some(rest) = message.strip_prefix("readpatch.unsupported:") {
+    if let Some((code, rest)) = message.split_once(": ")
+        && code.starts_with("grant.")
+    {
+        Error::operational(code, rest)
+    } else if let Some(rest) = message.strip_prefix("readpatch.unsupported:") {
         Error::operational("readpatch.unsupported", rest.trim().to_string())
     } else if message.contains("readpatch.unsupported:") {
         Error::operational("readpatch.unsupported", message)

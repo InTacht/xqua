@@ -66,7 +66,7 @@ For unsupported target kinds, flags, or projects requiring stock Cargo, `xqua bu
 `--sandbox auto|require|off` replaces `[build] sandbox` for one run:
 
 - `xqua build`, `check`, `lint`/`clippy`, `rustc`, `fix`, and the compile steps of `prove`: it decides the sandbox of the `rustc` units, build scripts, and proc macros. `require` fails with `sandbox.unsupported` (exit `2`) before any unit runs when the OS cannot enforce it.
-- `xqua exec` / `xtask`: it covers both the build and the run of the binary.
+- `xqua exec` / `xtask`: it covers both the build and the run of the binary. `xqua exec --ro-path <PATH>` and `--rw-path <PATH>` open more paths to the run only ([Path grants](workspaces-and-sessions.md#path-grants)). They are not part of any build key.
 - `xqua test`: it names the sandbox of the test binaries in place of `[test] sandbox`. The build uses the stricter of it and `[build] sandbox`, so `require` confines the build too and `off` never weakens it. The receipt's `sandbox` describes the build; `tests.sandbox` and the evidence assumption `tests:sandbox=<label>` describe the test binaries.
 - `--via cargo` runs under `[build] sandbox` and refuses a different `--sandbox` with `conformance.unsupported`.
 - Gates refuse the option; the gate's own `sandbox` applies, also to its compile steps.

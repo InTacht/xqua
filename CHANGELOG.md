@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+### Added
+
+- `xqua-cli`: `xqua exec --ro-path <PATH>` and `--rw-path <PATH>` open a path outside the workspace to the sandboxed run of the binary. Both can be repeated. The build never sees them.
+- `xqua-workspace`: `ro_paths` and `rw_paths` on `[[tasks]]` ask for such paths. They count only when the user lists them for that workspace under `[[path_grants]]` in the `config.toml` of the xqua home; the error `grant.not_allowed` prints the entry to add. Tasks with these keys are never cached. See [Path grants](docs/workspaces-and-sessions.md#path-grants).
+  - `xqua` 0.10.3 and earlier refuse an `xqua.toml` with these keys, so upgrade everyone who uses the workspace before you commit them. They ignore `[[path_grants]]` with a warning.
+
 ### Fixed
 
 - `xqua-engine` and `xqua-build`: as long as cargo does not look up your git config files (cargo 1.97.1 does when `HOME` is set, and then nothing changes), a unit on Linux whose macro runs `cargo locate-project` (for example through `proc-macro-crate`) no longer runs on every build together with everything that depends on it. The `Cargo.toml` and `.cargo` files that cargo looks for in the directories above the workspace, and the absence of two certificate directories, are now recorded inputs, so the unit runs again only when one of them changes. Such a unit stays in its checkout: it is not published to `build/shared`, and `xqua remote push` and `pull` leave out its action record. It still runs every time when a symlink is on the way. Older versions refuse the record of such a unit and run it on every build, as before.
@@ -15,12 +21,20 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 - `xqua-cli`: `xqua test --affected` runs the JavaScript/TypeScript, Python, and Go tests after an edit of their sources. It looked only at the selected Cargo targets, so in most cases it reported `"skipped": "affected"` with exit `0` and ran no test. `xqua check --affected` and `xqua lint --affected` were not affected. Expect more tests to run, and failures that were hidden before. In a repository with several languages, a change in one of them can also run the tests of the others.
 - `xqua-cli`: when files changed but `xqua test --affected` selects no test, it now prints `affected: N files changed, no test selected` (also with `--quiet`), and `--json` and the MCP result contain `affected_empty: true` and `changed_files`. The exit code stays `0`, because an edit that no test depends on is a normal case.
 - Documentation: `xqua test --affected` does not select a Rust test that reads another package's file at run time when only that file changes. The docs said that it misses no test.
+- `install.sh` no longer ends with an error after a successful install when `SHELL` is not set, as in many containers.
+- `xqua-os`: on Windows, reading the metadata of a drive root such as `C:\` no longer returns that of the current directory on the drive.
+
+### Security
+
+- `xqua-os`: a granted path is checked before the command starts. Credentials, the xqua home, the workspace, git directories, system locations, symbolic links, and bind mounts that lead to any of them are refused. On Linux the sandbox rules are made from the checked file descriptors.
+- `xqua-cli`: a repository cannot widen its own access. Requests in `xqua.toml`, and `--ro-path` or `--rw-path` in the `argv` of a task that runs `xqua exec`, need the user's entry; `config.toml` is not trusted for this when a workspace could have written it. [SECURITY.md](SECURITY.md) lists the limits.
+- `xqua-cli`: gates refuse `--ro-path` and `--rw-path` in the `argv` of `xqua exec` with `gate.override_forbidden`.
 
 ### Release Compatibility & Home Adoption
 
 - `HOME_VERSION` and the cache keys are unchanged from `v0.10.3`; a read patch with facts about the directories above the workspace has version `3`. An existing `~/.xqua` is adopted in place without migration, and nothing that was fresh is rebuilt.
 - **Once after the upgrade**: on Linux, units whose last record says that they read outside the root run once more, as they did on every build before. Those that looked up only the recorded paths are then fresh, together with the units that depend on them.
-- **Rollback**: run `xqua daemon stop && xqua upgrade --version 0.10.3`. 0.10.3 reads the same home; it runs the units that hold facts about the directories above the workspace on every build again. Its `xqua remote push --all` does not know to leave out their action records, so use `--shared` or `--key` there if absolute paths must not reach your remote cache.
+- **Rollback**: remove `ro_paths` and `rw_paths` from every `xqua.toml`, then run `xqua daemon stop && xqua upgrade --version 0.10.3`. 0.10.3 reads the same home; it runs the units that hold facts about the directories above the workspace on every build again. Its `xqua remote push --all` does not know to leave out their action records, so use `--shared` or `--key` there if absolute paths must not reach your remote cache.
 
 ## [0.10.3] - 2026-12-24
 

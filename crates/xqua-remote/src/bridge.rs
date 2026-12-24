@@ -2118,6 +2118,7 @@ fn exec_with<S: BridgeStore + ?Sized>(
         env: &env,
         inherit: &[],
         sandbox: None,
+        grants: None,
         stdio: SupervisedStdio::PipedNullStdin,
     })
     .map_err(|err| bridge_err("bridge.protocol", map_spawn_error(err).message))?;
