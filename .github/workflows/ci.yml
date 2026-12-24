@@ -395,6 +395,10 @@ jobs:
             exit 1
           fi
           xqua sim --suite all --check-determinism --json
+      - name: Setup action replaces a running xqua.exe
+        if: needs.changes.outputs.rust == 'true' && runner.os == 'Windows'
+        shell: bash
+        run: python -I scripts/test_action_setup.py TestSetupPowerShell.test_12_windows_replaces_a_running_binary
       - name: Install the pinned toolchains
         if: needs.changes.outputs.rust == 'true'
         shell: bash
@@ -427,11 +431,10 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.workspace }}/.xqua-ci
-          # A cache from another xqua version or another Cargo.lock has no
-          # registry unit this run can reuse. Every compile key contains PATH,
-          # and the setup action adds a directory named after the xqua version
-          # to it; the vendored crate paths contain a hash of Cargo.lock. So
-          # there are no restore-keys, which would only restore dead units.
+          # A cache from another Cargo.lock has no registry unit this run can
+          # reuse, because the vendored crate paths contain a hash of it. So
+          # there are no restore-keys, which would only restore dead units. The
+          # xqua version is in the key because a release can change a key format.
           key: xqua-ci-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.setup-xqua.outputs.version }}-${{ env.RUST_STABLE }}-${{ env.RUST_ENGINE }}-${{ hashFiles('Cargo.lock') }}
       - name: Prepare isolated xqua home
         if: needs.changes.outputs.rust == 'true'

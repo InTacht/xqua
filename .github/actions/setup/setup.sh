@@ -312,6 +312,52 @@ download_release_file() {
   fi
 }
 
+# Copies $src to $dir/$name through a rename, so a reader sees the old file or
+# the new one, never a part of it.
+place_binary() {
+  local label="$1"
+  local src="$2"
+  local dir="$3"
+  local name="$4"
+  local dest="${dir}/${name}"
+
+  mkdir -p "$dir"
+  if [ -L "$dir" ] || [ ! -d "$dir" ]; then
+    die "${label} is not a real directory: '${dir}'"
+  fi
+  if [ ! -L "$dest" ] && [ -d "$dest" ]; then
+    die "refusing to overwrite directory at '${dest}'"
+  fi
+
+  STAGED_BIN="${dir}/.${name}.tmp.$$"
+  rm -f "$STAGED_BIN"
+  cp -P "$src" "$STAGED_BIN"
+  chmod 0755 "$STAGED_BIN"
+  # Atomic rename replaces any regular file or symlink at $dest without
+  # following the symlink.
+  mv -f "$STAGED_BIN" "$dest"
+  STAGED_BIN=''
+
+  if ! is_valid_binary "$dest"; then
+    die "installed binary failed post-install validation at '${dest}'"
+  fi
+}
+
+# PATH is part of xqua's linker key, so the PATH entry must not contain the
+# version. RUNNER_TEMP belongs to one runner and is emptied for every job; a
+# tool cache can be shared by runners that need different versions.
+# The copy is made on every call: a file already there is never trusted.
+add_binary_to_path() {
+  local bin_path="$1"
+  local bin_name="$2"
+  local parent="${RUNNER_TEMP:-${RUNNER_TOOL_CACHE:-}}"
+  [[ "$parent" == /* ]] || die "RUNNER_TEMP must be an absolute path: '${parent}'"
+
+  local path_dir="${parent%/}/xqua-bin"
+  place_binary "PATH directory" "$bin_path" "$path_dir" "$bin_name"
+  append_github_path "$path_dir"
+}
+
 phase_resolve() {
   local raw_version="${INPUT_VERSION-latest}"
   local raw_cache="${INPUT_CACHE-true}"
@@ -432,7 +478,7 @@ phase_install() {
   if [ "$local_hit" = "true" ] || [ "$cache_hit" = "true" ]; then
     if is_valid_binary "$bin_path"; then
       chmod +x "$bin_path"
-      append_github_path "$install_dir"
+      add_binary_to_path "$bin_path" "$bin_name"
       write_github_output "cache-hit" "true"
       return 0
     fi
@@ -500,28 +546,8 @@ phase_install() {
   fi
 
   check_no_symlink_chain "$install_dir"
-  mkdir -p "$install_dir"
-  if [ -L "$install_dir" ] || [ ! -d "$install_dir" ]; then
-    die "install-dir is not a real directory: '${install_dir}'"
-  fi
-  if [ ! -L "$bin_path" ] && [ -d "$bin_path" ]; then
-    die "refusing to overwrite directory at '${bin_path}'"
-  fi
-
-  STAGED_BIN="${install_dir}/.${bin_name}.tmp.$$"
-  rm -f "$STAGED_BIN"
-  cp -P "$extracted" "$STAGED_BIN"
-  chmod 0755 "$STAGED_BIN"
-  # Atomic rename replaces any regular file or symlink at $bin_path without
-  # following the symlink.
-  mv -f "$STAGED_BIN" "$bin_path"
-  STAGED_BIN=''
-
-  if ! is_valid_binary "$bin_path"; then
-    die "installed binary failed post-install validation at '${bin_path}'"
-  fi
-
-  append_github_path "$install_dir"
+  place_binary "install-dir" "$extracted" "$install_dir" "$bin_name"
+  add_binary_to_path "$bin_path" "$bin_name"
   write_github_output "cache-hit" "false"
 }
 
