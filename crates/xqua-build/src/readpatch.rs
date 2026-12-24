@@ -350,6 +350,143 @@ impl StagedSnapshot {
     }
 }
 
+/// Which crate directories below `build/vendor/c` an action may read. Every
+/// project of a home has its crates there, so a crate that the action key does
+/// not cover, or a listing, sets `outside_root`.
+#[derive(Clone, Debug, Default)]
+pub struct CrateReads {
+    /// The directory that holds every crate directory.
+    pub root: PathBuf,
+    /// The crate ids the action key covers.
+    pub ids: BTreeSet<String>,
+    /// Set for a registry unit, which may read nothing else below the home
+    /// than its allowed paths.
+    pub unit: Option<RegistryUnitReads>,
+}
+
+/// What only a registry unit needs.
+#[derive(Clone, Debug, Default)]
+pub struct RegistryUnitReads {
+    /// Library search directories. A name that is missing there is not a fact
+    /// about the unit; an existing file needs an allowed path.
+    pub search_dirs: Vec<PathBuf>,
+}
+
+/// [`CrateReads`] with resolved prefixes.
+struct CrateRule<'a> {
+    roots: Vec<PathBuf>,
+    ids: &'a BTreeSet<String>,
+    unit: bool,
+    search: Vec<PathBuf>,
+}
+
+/// What the rule says about one resolved path outside the root.
+enum CrateVerdict {
+    Allowed,
+    Outside,
+    /// Not in its area: the other rules decide.
+    Other,
+}
+
+impl<'a> CrateRule<'a> {
+    fn new(reads: &'a CrateReads) -> Self {
+        let search = reads
+            .unit
+            .as_ref()
+            .map_or(&[][..], |unit| &unit.search_dirs);
+        let search: Vec<&Path> = search.iter().map(PathBuf::as_path).collect();
+        CrateRule {
+            roots: expand_prefixes(&[&reads.root]),
+            ids: &reads.ids,
+            unit: reads.unit.is_some(),
+            search: expand_prefixes(&search),
+        }
+    }
+
+    fn verdict(
+        &self,
+        path: &Path,
+        kind: RawTraceKind,
+        home: &[PathBuf],
+        allowed: &[PathBuf],
+        scratch: &[PathBuf],
+    ) -> CrateVerdict {
+        if let Some(rel) = self
+            .roots
+            .iter()
+            .find_map(|root| path.strip_prefix(root).ok())
+            && let Some(id) = rel.components().next()
+        {
+            let known = id
+                .as_os_str()
+                .to_str()
+                .is_some_and(|id| self.ids.contains(id));
+            if known {
+                return CrateVerdict::Allowed;
+            }
+        } else if !self.unit {
+            // A test may see that `c` exists, but not which crates are in it.
+            let listed = kind == RawTraceKind::Dir && self.roots.iter().any(|root| root == path);
+            return if listed {
+                CrateVerdict::Outside
+            } else {
+                CrateVerdict::Other
+            };
+        }
+        if self.unit && !matches_any_prefix(path, home) {
+            return CrateVerdict::Other;
+        }
+        let in_crates = matches_any_prefix(path, &self.roots);
+        // A path that contains the home would allow all of it.
+        let below_home = |root: &&PathBuf| matches_any_prefix(root, home);
+        let covers = |root: &PathBuf| path.starts_with(root);
+        if !in_crates && allowed.iter().filter(below_home).any(covers) {
+            return CrateVerdict::Allowed;
+        }
+        if kind == RawTraceKind::Dir {
+            return CrateVerdict::Outside;
+        }
+        // Tools stat the directories on the way to a file and look for
+        // `Cargo.toml` and the like in each of them. In the home only xqua
+        // writes there, so such a name stays missing, unless it can be an id.
+        let on_the_way = |dir: &Path| {
+            matches_any_prefix(dir, home)
+                && (self.roots.iter().any(|root| root.starts_with(dir))
+                    || is_strict_ancestor_of_any(dir, allowed)
+                    || is_strict_ancestor_of_any(dir, scratch))
+        };
+        match first_missing(path) {
+            None if path.is_dir() && on_the_way(path) => CrateVerdict::Allowed,
+            Some((dir, name))
+                if (on_the_way(&dir) && !is_hex(&name)) || self.search.contains(&dir) =>
+            {
+                CrateVerdict::Allowed
+            }
+            _ => CrateVerdict::Outside,
+        }
+    }
+}
+
+/// The deepest existing directory of `path` and the first name that is missing
+/// in it; `None` when `path` exists.
+fn first_missing(path: &Path) -> Option<(PathBuf, String)> {
+    let mut missing = None;
+    for dir in path.ancestors() {
+        if std::fs::symlink_metadata(dir).is_ok() {
+            return missing.map(|name| (dir.to_path_buf(), name));
+        }
+        missing = dir
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned());
+    }
+    None
+}
+
+/// True for a name that xqua could give a directory later: ids are hex.
+fn is_hex(name: &str) -> bool {
+    name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Configuration for normalizing raw trace events into a canonical [`ReadPatch`].
 pub struct NormalizeConfig<'a> {
     /// Canonical root against which workspace/package entries are relativized
@@ -387,6 +524,8 @@ pub struct NormalizeConfig<'a> {
     /// only when every snapshot has `unshared == true` and post-exit
     /// stat+BLAKE3 matches.
     pub staged_snapshots: Option<&'a BTreeMap<String, StagedSnapshot>>,
+    /// The crate directories the action may read; `None` applies no rule.
+    pub crate_reads: Option<&'a CrateReads>,
 }
 
 /// Materialized trace capture ready for CAS storage and `ResultRecord` persistence.
@@ -643,6 +782,7 @@ fn materialize(
     let allowed_ro_prefixes = expand_allowed_ro(&canonical_root, cfg.allowed_external_ro);
     let tracked_prefixes = expand_allowed_ro(&canonical_root, tracked);
     let allowed_rw_prefixes = expand_prefixes(cfg.allowed_rw_dirs);
+    let crate_rule = cfg.crate_reads.map(CrateRule::new);
 
     let mut observed_symlinks: BTreeMap<String, (String, FileStat)> = BTreeMap::new();
     let mut observed_paths: BTreeMap<String, ObservedFlags> = BTreeMap::new();
@@ -672,6 +812,7 @@ fn materialize(
             &allowed_rw_prefixes,
             cfg.exempt_home_root,
             cfg.sense_impurities,
+            crate_rule.as_ref(),
             &mut observed_symlinks,
             &mut observed_paths,
             lookups.as_mut(),
@@ -737,6 +878,7 @@ fn materialize(
             &allowed_rw_prefixes,
             cfg.exempt_home_root,
             cfg.sense_impurities,
+            crate_rule.as_ref(),
             &mut BTreeMap::new(),
             &mut paths,
             lookups.as_mut(),
@@ -1064,6 +1206,7 @@ fn process_raw_event(
     allowed_rw_prefixes: &[PathBuf],
     exempt_home_root: bool,
     sense_impurities: bool,
+    crate_rule: Option<&CrateRule<'_>>,
     observed_symlinks: &mut BTreeMap<String, (String, FileStat)>,
     observed_paths: &mut BTreeMap<String, ObservedFlags>,
     mut lookups: Option<&mut ParentLookups<'_>>,
@@ -1370,6 +1513,25 @@ fn process_raw_event(
 
     if sense_impurities && is_nondet_host_probe(&cur) {
         return Ok(EventEffect::NondetProbe(cur.to_string_lossy().into_owned()));
+    }
+
+    if let Some(rule) = crate_rule
+        && !matches_any_prefix(&cur, scratch_prefixes)
+        && !matches_any_prefix(&cur, exclude_prefixes)
+    {
+        match rule.verdict(
+            &cur,
+            event.kind,
+            home_prefixes,
+            allowed_ro_prefixes,
+            scratch_prefixes,
+        ) {
+            CrateVerdict::Allowed => return Ok(EventEffect::None),
+            CrateVerdict::Outside => {
+                return Ok(EventEffect::OutsideRoot(cur.to_string_lossy().into_owned()));
+            }
+            CrateVerdict::Other => {}
+        }
     }
 
     // ceiling: listing an ancestor of the root, scratch, home, or an exempt or
@@ -2465,6 +2627,86 @@ mod tests {
             pre_output_parent_stats,
             t0,
             staged_snapshots: None,
+            crate_reads: None,
+        }
+    }
+
+    #[test]
+    fn test_crate_reads_rule() {
+        let dir = xqua_test_support::scratch("rp-crate-reads");
+        let dir = fs::canonicalize(&dir).expect("canonical");
+        let home = dir.join("home");
+        let root = home.join("build/vendor/c");
+        let (own, other) = ("a".repeat(32), "b".repeat(32));
+        for id in [&own, &other] {
+            fs::create_dir_all(root.join(id).join("pkg")).expect("crate");
+            fs::write(root.join(id).join("pkg/lib.rs"), "").expect("lib");
+        }
+        let (out, deps) = (home.join("engine/out"), home.join("engine/deps"));
+        fs::create_dir_all(home.join("shared/scratch/s1")).expect("scratch");
+        for path in [&out, &deps, &home.join("engine/other")] {
+            fs::create_dir_all(path).expect("dir");
+            fs::write(path.join("f"), "").expect("file");
+        }
+        let mut reads = CrateReads {
+            root: root.clone(),
+            ids: BTreeSet::from([own.clone()]),
+            unit: Some(RegistryUnitReads {
+                search_dirs: vec![deps],
+            }),
+        };
+        let verdict = |reads: &CrateReads, path: PathBuf, kind: RawTraceKind| {
+            let allowed = expand_prefixes(&[&out]);
+            let homes = expand_prefixes(&[&home]);
+            let scratch = expand_prefixes(&[&home.join("shared/scratch/s1")]);
+            match CrateRule::new(reads).verdict(&path, kind, &homes, &allowed, &scratch) {
+                CrateVerdict::Allowed => "allowed",
+                CrateVerdict::Outside => "outside",
+                CrateVerdict::Other => "other",
+            }
+        };
+        let file = RawTraceKind::Path;
+        let list = RawTraceKind::Dir;
+        for (path, kind, want) in [
+            (root.join(&own).join("pkg/lib.rs"), file, "allowed"),
+            (root.join(&own), list, "allowed"),
+            (root.join(&other).join("pkg/lib.rs"), file, "outside"),
+            (root.join(&other), file, "outside"),
+            // A walk up from the crate finds nothing, but may not list.
+            (root.join("Cargo.toml"), file, "allowed"),
+            (home.join("build/Cargo.toml"), file, "allowed"),
+            (home.join("Cargo.toml"), file, "allowed"),
+            (root.clone(), file, "allowed"),
+            (root.clone(), list, "outside"),
+            (home.join("build/vendor"), list, "outside"),
+            (home.clone(), list, "outside"),
+            // Another project can add this crate later.
+            (root.join("c".repeat(32)), file, "outside"),
+            // A compiler looks at the parents of its temporary directory.
+            (home.join("shared/scratch"), file, "allowed"),
+            (home.join("shared/scratch"), list, "outside"),
+            (home.join("shared/scratch/.git"), file, "allowed"),
+            (home.join("shared/scratch/0a"), file, "outside"),
+            // The rest of the home.
+            (out.join("f"), file, "allowed"),
+            (home.join("engine/deps/missing.so"), file, "allowed"),
+            (home.join("engine/deps/f"), file, "outside"),
+            (home.join("engine/other/f"), file, "outside"),
+            (home.join("engine/other/missing"), file, "outside"),
+            (dir.join("elsewhere"), file, "other"),
+        ] {
+            assert_eq!(verdict(&reads, path.clone(), kind), want, "{path:?}");
+        }
+        // A test: only the crates have a rule.
+        reads.unit = None;
+        for (path, kind, want) in [
+            (root.join(&own).join("pkg/lib.rs"), file, "allowed"),
+            (root.join(&other).join("pkg/lib.rs"), file, "outside"),
+            (root.clone(), list, "outside"),
+            (root.clone(), file, "other"),
+            (home.join("engine/other/f"), file, "other"),
+        ] {
+            assert_eq!(verdict(&reads, path.clone(), kind), want, "test {path:?}");
         }
     }
 
@@ -4157,6 +4399,7 @@ mod tests {
             pre_output_parent_stats: &empty,
             t0,
             staged_snapshots: None,
+            crate_reads: None,
         };
 
         // 1. Clean run: writes in scratch/target_tmp, /dev/null, allowed unix sock in scratch,

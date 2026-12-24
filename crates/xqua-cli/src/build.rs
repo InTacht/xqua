@@ -828,6 +828,7 @@ pub fn execute_bridge(
             read_patch: ReadPatchMode::Off,
             read_patch_allowed_ro: Vec::new(),
             read_patch_root: None,
+            crate_reads: None,
             staged_snapshots: None,
             sink: if json {
                 Box::new(EnvelopeSink)

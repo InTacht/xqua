@@ -18,6 +18,7 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 use serde_json::Value;
@@ -30,13 +31,13 @@ use crate::vendor::{FileEntry, MARKER, MARKER_VERSION};
 const VERSION: u32 = 3;
 /// Walk threads: `min(8, available_parallelism)`.
 const MAX_WALKERS: usize = 8;
-const MARGIN_NS: i128 = 1_000_000_000;
+pub(crate) const MARGIN_NS: i128 = 1_000_000_000;
 const MAX_SETTLE_ATTEMPTS: usize = 4;
 const SETTLE_SLACK_NS: i128 = 15_000_000;
 const MAX_SETTLE_SLEEP_NS: i128 = 2 * MARGIN_NS;
 
 /// `(size, mtime_ns, ctime_ns, inode, mode)`.
-type Tuple = (u64, i128, i128, u64, u32);
+pub(crate) type Tuple = (u64, i128, i128, u64, u32);
 
 #[derive(Debug, PartialEq, Eq)]
 struct Entry {
@@ -56,18 +57,18 @@ struct Entry {
 
 /// What a stat walk found below the top, the root marker excluded.
 #[derive(PartialEq, Eq)]
-struct Stats {
-    dev: u64,
-    files: BTreeMap<String, Tuple>,
-    dirs: BTreeMap<String, Tuple>,
+pub(crate) struct Stats {
+    pub(crate) dev: u64,
+    pub(crate) files: BTreeMap<String, Tuple>,
+    pub(crate) dirs: BTreeMap<String, Tuple>,
 }
 
 /// The clock that stamps one full verify: `(dev, mtime_ns)` of the rewritten
 /// clock file.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Clock {
-    dev: u64,
-    mtime_ns: i128,
+    pub(crate) dev: u64,
+    pub(crate) mtime_ns: i128,
 }
 
 fn dir(home: &Home) -> PathBuf {
@@ -84,8 +85,15 @@ fn tuple_of(stat: &xqua_os::FileStat) -> Tuple {
 
 /// Walk one directory `path` (relative `prefix`) and everything below it,
 /// into `stats`. `None` when anything is neither a regular file nor a
-/// directory, a device differs, a name is not UTF-8, or a read fails.
-fn walk_into(path: &Path, prefix: &str, dev: u64, stats: &mut Stats) -> Option<()> {
+/// directory, a device differs, a name is not UTF-8, or a read fails. A
+/// top-level file `skip` is left out.
+fn walk_into(
+    path: &Path,
+    prefix: &str,
+    dev: u64,
+    skip: Option<&str>,
+    stats: &mut Stats,
+) -> Option<()> {
     let mut stack = vec![(path.to_path_buf(), prefix.to_string())];
     while let Some((path, prefix)) = stack.pop() {
         for entry in std::fs::read_dir(&path).ok()? {
@@ -108,12 +116,28 @@ fn walk_into(path: &Path, prefix: &str, dev: u64, stats: &mut Stats) -> Option<(
             if stat.is_dir {
                 stats.dirs.insert(rel.clone(), tuple);
                 stack.push((entry.path(), rel));
-            } else if !(prefix.is_empty() && name == MARKER) {
+            } else if !(prefix.is_empty() && Some(name.as_str()) == skip) {
                 stats.files.insert(rel, tuple);
             }
         }
     }
     Some(())
+}
+
+/// Every regular file and directory below `top`, on this thread. `None` as in
+/// [`walk_into`], and when `top` is not a directory.
+pub(crate) fn walk_all(top: &Path) -> Option<Stats> {
+    let top_stat = xqua_os::file_stat(top).ok()??;
+    if top_stat.is_symlink || !top_stat.is_dir {
+        return None;
+    }
+    let mut stats = Stats {
+        dev: top_stat.dev,
+        files: BTreeMap::new(),
+        dirs: BTreeMap::new(),
+    };
+    walk_into(top, "", top_stat.dev, None, &mut stats)?;
+    Some(stats)
 }
 
 /// Every regular file and directory below `top` with its tuple, or `None`
@@ -124,7 +148,6 @@ fn walk_into(path: &Path, prefix: &str, dev: u64, stats: &mut Stats) -> Option<(
 /// A walker that cannot be spawned or that panics makes the walk `None`, so
 /// the caller runs the full rehash.
 fn stat_walk(top: &Path) -> Option<Stats> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
     let top_stat = xqua_os::file_stat(top).ok()??;
     if top_stat.is_symlink || !top_stat.is_dir {
         return None;
@@ -183,7 +206,7 @@ fn stat_walk(top: &Path) -> Option<Stats> {
                     let Some(name) = subdirs.get(i) else {
                         return Some(part);
                     };
-                    if walk_into(&top.join(name), name, dev, &mut part).is_none() {
+                    if walk_into(&top.join(name), name, dev, None, &mut part).is_none() {
                         // Stop the others early; the result is `None` anyway.
                         next.store(usize::MAX / 2, Ordering::Relaxed);
                         return None;
@@ -241,7 +264,7 @@ pub(crate) fn touch_clock(home: &Home) -> Option<Clock> {
     })
 }
 
-fn trusted(tuple: &Tuple, hashed_at_ns: i128) -> bool {
+pub(crate) fn trusted(tuple: &Tuple, hashed_at_ns: i128) -> bool {
     tuple.1 < hashed_at_ns - MARGIN_NS && tuple.2 < hashed_at_ns - MARGIN_NS
 }
 
@@ -496,27 +519,36 @@ fn verify_flat(top: &Path, entry: &Entry) -> Option<u64> {
     let hashed_at_ns = entry.hashed_at_ns;
     let files = &entry.files;
     let dirs = &entry.dirs;
+    let walkers = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .clamp(1, MAX_WALKERS)
+        .min(crates.len());
+    let next = &AtomicUsize::new(0);
+    let crates = &crates;
     #[cfg(test)]
     let fault = tests::FAULT.with(std::cell::Cell::get);
     let parts: Option<Vec<u64>> = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(crates.len());
-        for (index, name) in crates.iter().enumerate() {
+        let mut handles = Vec::with_capacity(walkers);
+        for index in 0..walkers {
             #[cfg(test)]
-            let inject_panic = fault == tests::Fault::Panic && index + 1 == crates.len();
+            let inject_panic = fault == tests::Fault::Panic && index + 1 == walkers;
             #[cfg(not(test))]
             let inject_panic = {
                 let _ = index;
                 false
             };
-            let prefix = name.clone();
             let walker = move || {
                 if inject_panic {
                     panic!("injected walker panic");
                 }
-                check_level(&top.join(&prefix), &prefix, files, dirs, hashed_at_ns, dev)
+                let mut sum = 0u64;
+                while let Some(prefix) = crates.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    sum += check_level(&top.join(prefix), prefix, files, dirs, hashed_at_ns, dev)?;
+                }
+                Some(sum)
             };
             #[cfg(test)]
-            let spawned = if fault == tests::Fault::Spawn && index + 1 == crates.len() {
+            let spawned = if fault == tests::Fault::Spawn && index + 1 == walkers {
                 Err(std::io::Error::other("injected spawn failure"))
             } else {
                 std::thread::Builder::new().spawn_scoped(scope, walker)
@@ -718,29 +750,18 @@ impl Entry {
             self.total_bytes
         )
         .into_bytes();
-        let line = |kind: &str, rel: &str, t: &Tuple| {
-            format!(
-                "{kind} {}:{rel} {} {} {} {} {}",
-                rel.len(),
-                t.0,
-                t.1,
-                t.2,
-                t.3,
-                t.4
-            )
-        };
         for (rel, tuple) in &self.files {
-            out.extend_from_slice(format!("{}\n", line("f", rel, tuple)).as_bytes());
+            out.extend_from_slice(entry_line("f", rel, tuple).as_bytes());
         }
         for (rel, tuple) in &self.dirs {
-            out.extend_from_slice(format!("{}\n", line("d", rel, tuple)).as_bytes());
+            out.extend_from_slice(entry_line("d", rel, tuple).as_bytes());
         }
         out
     }
 
     /// Parse [`Entry::encode`]'s output; any deviation is `None`.
     fn decode(bytes: &[u8]) -> Option<Entry> {
-        let mut cur = Cursor { bytes, at: 0 };
+        let mut cur = Cursor::new(bytes);
         if cur.word()? != "xqua-vendor-stat" {
             return None;
         }
@@ -764,23 +785,8 @@ impl Entry {
             files: Vec::new(),
             dirs: Vec::new(),
         };
-        while cur.at < bytes.len() {
-            let kind = cur.word()?;
-            let len: usize = cur.until(b':')?.parse().ok()?;
-            let rel = std::str::from_utf8(bytes.get(cur.at..cur.at.checked_add(len)?)?)
-                .ok()?
-                .to_string();
-            cur.at += len;
-            if bytes.get(cur.at) != Some(&b' ') {
-                return None;
-            }
-            cur.at += 1;
-            let size = cur.word()?.parse().ok()?;
-            let mtime = cur.word()?.parse().ok()?;
-            let ctime = cur.word()?.parse().ok()?;
-            let ino = cur.word()?.parse().ok()?;
-            let mode = cur.last()?.parse().ok()?;
-            let tuple: Tuple = (size, mtime, ctime, ino, mode);
+        while !cur.at_end() {
+            let (kind, rel, tuple) = parse_entry(&mut cur)?;
             match kind {
                 "f" => {
                     if entry.files.last().is_some_and(|(prev, _)| prev >= &rel) {
@@ -808,13 +814,56 @@ impl Entry {
     }
 }
 
+/// One line of an entry file: the kind, a length-prefixed path, the tuple.
+pub(crate) fn entry_line(kind: &str, rel: &str, t: &Tuple) -> String {
+    format!(
+        "{kind} {}:{rel} {} {} {} {} {}\n",
+        rel.len(),
+        t.0,
+        t.1,
+        t.2,
+        t.3,
+        t.4
+    )
+}
+
+/// Parse one [`entry_line`].
+pub(crate) fn parse_entry<'a>(cur: &mut Cursor<'a>) -> Option<(&'a str, String, Tuple)> {
+    let kind = cur.word()?;
+    let len: usize = cur.until(b':')?.parse().ok()?;
+    let end = cur.at.checked_add(len)?;
+    let rel = std::str::from_utf8(cur.bytes.get(cur.at..end)?)
+        .ok()?
+        .to_string();
+    if cur.bytes.get(end) != Some(&b' ') {
+        return None;
+    }
+    cur.at = end + 1;
+    let tuple = (
+        cur.word()?.parse().ok()?,
+        cur.word()?.parse().ok()?,
+        cur.word()?.parse().ok()?,
+        cur.word()?.parse().ok()?,
+        cur.last()?.parse().ok()?,
+    );
+    Some((kind, rel, tuple))
+}
+
 /// A forward reader over one entry file.
-struct Cursor<'a> {
+pub(crate) struct Cursor<'a> {
     bytes: &'a [u8],
     at: usize,
 }
 
 impl<'a> Cursor<'a> {
+    pub(crate) fn new(bytes: &'a [u8]) -> Self {
+        Cursor { bytes, at: 0 }
+    }
+
+    pub(crate) fn at_end(&self) -> bool {
+        self.at >= self.bytes.len()
+    }
+
     /// The UTF-8 text up to `stop` (consumed, never newline-crossing).
     fn until(&mut self, stop: u8) -> Option<&'a str> {
         let rest = self.bytes.get(self.at..)?;
@@ -829,12 +878,12 @@ impl<'a> Cursor<'a> {
     }
 
     /// A space-terminated field.
-    fn word(&mut self) -> Option<&'a str> {
+    pub(crate) fn word(&mut self) -> Option<&'a str> {
         self.until(b' ')
     }
 
     /// The newline-terminated last field of a line.
-    fn last(&mut self) -> Option<&'a str> {
+    pub(crate) fn last(&mut self) -> Option<&'a str> {
         self.until(b'\n')
     }
 }
@@ -916,7 +965,7 @@ pub(crate) mod tests {
             files: BTreeMap::new(),
             dirs: BTreeMap::new(),
         };
-        walk_into(top, "", dev, &mut stats)?;
+        walk_into(top, "", dev, Some(MARKER), &mut stats)?;
         Some(stats)
     }
 

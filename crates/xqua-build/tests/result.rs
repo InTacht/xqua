@@ -91,6 +91,7 @@ fn test_output_truncation_records_marker() {
             read_patch: xqua_os::ReadPatchMode::Auto,
             read_patch_allowed_ro: Vec::new(),
             read_patch_root: None,
+            crate_reads: None,
             staged_snapshots: None,
         })
         .expect("run");
@@ -128,6 +129,7 @@ fn test_action_result_nonzero_replays() {
             read_patch: xqua_os::ReadPatchMode::Auto,
             read_patch_allowed_ro: Vec::new(),
             read_patch_root: None,
+            crate_reads: None,
             staged_snapshots: None,
         })
         .expect("first run");
@@ -156,6 +158,7 @@ fn test_action_result_nonzero_replays() {
             read_patch: xqua_os::ReadPatchMode::Auto,
             read_patch_allowed_ro: Vec::new(),
             read_patch_root: None,
+            crate_reads: None,
             staged_snapshots: None,
         })
         .expect("second run");
@@ -210,6 +213,7 @@ fn test_action_result_cancelled_not_replayed() {
             read_patch: xqua_os::ReadPatchMode::Auto,
             read_patch_allowed_ro: Vec::new(),
             read_patch_root: None,
+            crate_reads: None,
             staged_snapshots: None,
         })
         .expect("first run");
@@ -244,6 +248,7 @@ fn test_action_result_cancelled_not_replayed() {
             read_patch: xqua_os::ReadPatchMode::Auto,
             read_patch_allowed_ro: Vec::new(),
             read_patch_root: None,
+            crate_reads: None,
             staged_snapshots: None,
         })
         .expect("second run");

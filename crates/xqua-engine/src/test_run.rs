@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use xqua_bridge::{Note, Purpose};
 use xqua_build::{
-    CancelToken, CaptureClock, CapturedReadPatch, DiagnosticLevel, DiagnosticSpan,
+    CancelToken, CaptureClock, CapturedReadPatch, CrateReads, DiagnosticLevel, DiagnosticSpan,
     DiagnosticSummary, EphemeralOutcome, NormalizeConfig, ProcessOutcome, RemoteActionStore,
     Scheduler, Sink, Stream, TracedEphemeralRequest, capture_confined_manifest,
     materialize_read_patch_tracked, parse_libtest_failure_diffs, tool_at,
@@ -1086,7 +1086,7 @@ fn build_allowed_external_ro(
     }
     allowed.push(layout.target_deps.clone());
     allowed.push(layout.host_deps.clone());
-    allowed.push(plan.inputs.vendor_dir.clone());
+    allowed.push(plan.inputs.crates.root().to_path_buf());
     allowed.extend(layout.shared_runs(outs));
     if let Some(out) = own_out_dir {
         allowed.push(out.to_path_buf());
@@ -1590,7 +1590,7 @@ fn evaluate_executed_capture(
         let exclude = [tmp.to_path_buf()];
         let allowed_rw = [scratch_dir, tmp];
         let tracked = external_pkg_dirs(plan);
-        // ceiling: toolchain, vendor, and build output directories stay exempt
+        // ceiling: toolchain, crate, and build output directories stay exempt
         // because the suite key covers the binaries and the toolchain, revisit:
         // if a test reads other mutable files there.
         let exempt: Vec<PathBuf> = allowed_external_ro
@@ -1598,6 +1598,16 @@ fn evaluate_executed_capture(
             .filter(|dir| !tracked.iter().any(|root| dir.starts_with(root)))
             .cloned()
             .collect();
+        let crate_reads = CrateReads {
+            root: plan.inputs.crates.root().to_path_buf(),
+            ids: plan
+                .inputs
+                .crates
+                .iter()
+                .map(|krate| krate.id.as_str().to_string())
+                .collect(),
+            unit: None,
+        };
         let norm_cfg = NormalizeConfig {
             root: &plan.inputs.workspace_root,
             scratch_dir,
@@ -1611,6 +1621,7 @@ fn evaluate_executed_capture(
             pre_output_parent_stats: &empty_parent_stats,
             t0: capture.t0,
             staged_snapshots: None,
+            crate_reads: Some(&crate_reads),
         };
         materialize_read_patch_tracked(
             capture.trace.clone(),
@@ -1912,11 +1923,21 @@ fn execute_suite_traced(
             sense_impurities: true,
         })
     };
+    // Added after every key, so an xqua that the test starts can tell that this
+    // one holds the crates of its home until the test ends.
+    let mut env = env.clone();
+    if plan.inputs.crates.iter().next().is_some() {
+        xqua_os::env_upsert(
+            &mut env,
+            xqua_bridge::CRATES_HELD_ENV,
+            xqua_bridge::crates_held_value(host, plan.inputs.crates.root()),
+        );
+    }
     let traced = sched.run_ephemeral_traced(TracedEphemeralRequest {
         program: program.to_path_buf(),
         argv: argv.to_vec(),
         workdir: workdir.to_path_buf(),
-        env: env.clone(),
+        env,
         cancel: Some(cancel.clone()),
         sink,
         sandbox: sandbox_policy,

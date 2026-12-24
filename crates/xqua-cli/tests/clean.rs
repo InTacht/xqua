@@ -475,7 +475,7 @@ fn test_clean_all_from_outside_workspace_and_keep_latest_1() {
 
     // `--all --keep-latest 1` keeps 1 newest engine dir and keeps vendor.
     assert_eq!(dir_names(&home.join("build/engine/dirs")).len(), 2);
-    assert!(!dir_names(&home.join("build/vendor/dirs")).is_empty());
+    assert!(!dir_names(&home.join("build/vendor/c")).is_empty());
     let keep1 = ok_data(
         &xqua(
             &home,
@@ -487,7 +487,7 @@ fn test_clean_all_from_outside_workspace_and_keep_latest_1() {
     assert_eq!(keep1["scope"], "all");
     assert_eq!(dir_names(&home.join("build/engine/dirs")).len(), 1);
     assert!(
-        !dir_names(&home.join("build/vendor/dirs")).is_empty(),
+        !dir_names(&home.join("build/vendor/c")).is_empty(),
         "--keep-latest 1 preserves vendor dir"
     );
 
@@ -501,6 +501,7 @@ fn test_clean_all_from_outside_workspace_and_keep_latest_1() {
     assert!(dir_names(&home.join("build/engine/dirs")).is_empty());
     assert!(dir_names(&home.join("build/cargo/dirs")).is_empty());
     assert!(dir_names(&home.join("build/vendor/dirs")).is_empty());
+    assert!(dir_names(&home.join("build/vendor/c")).is_empty());
     assert_eq!(xqua_bridge::tree_bytes(&home.join("build/shared/u")), 0);
     assert_eq!(xqua_bridge::tree_bytes(&home.join("build/shared/r")), 0);
     assert!(full["areas"]["shared"]["bytes"].as_u64().unwrap() > 0);

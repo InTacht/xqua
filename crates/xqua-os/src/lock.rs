@@ -110,6 +110,10 @@ fn lock_rank(path: &Path) -> Option<u8> {
     {
         return Some(15);
     }
+    // rank 16: build/vendor/crates.lock
+    if path.ends_with("build/vendor/crates.lock") {
+        return Some(16);
+    }
     // rank 17: bridge-workspaces/locks/<ws_key>.lock
     if is_named_lock_in(path, name, "bridge-workspaces/locks") {
         return Some(17);
@@ -657,6 +661,11 @@ mod tests {
         assert_eq!(lock_rank(Path::new(vendor)), Some(21));
         let build = "/x/build/cargo/locks/0123456789abcdef0123456789abcdef.lock";
         assert_eq!(lock_rank(Path::new(build)), Some(27));
+        assert_eq!(
+            lock_rank(Path::new("/x/build/vendor/crates.lock")),
+            Some(16)
+        );
+        assert_eq!(lock_rank(Path::new("/x/build/crates.lock")), None);
         // Neither pattern leaks into a neighbour directory.
         assert_eq!(lock_rank(Path::new("/x/build/vendor/used/abc")), None);
         assert_eq!(lock_rank(Path::new("/x/build/cargo/owners/a.lock")), None);

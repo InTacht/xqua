@@ -21,6 +21,8 @@ use sha2::{Digest, Sha256};
 use xqua_eco_rust::lock::CargoLock;
 use xqua_test_support::registry::{RegistryEntry, RegistryServer};
 
+mod common;
+
 const BIN: &str = env!("CARGO_BIN_EXE_xqua");
 const TOOLCHAIN: &str = "1.97.1-x86_64-unknown-linux-gnu";
 const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
@@ -1394,11 +1396,13 @@ fn test_test_oracle_cargo_1971() {
     let receipt = &json(&out)["data"]["receipt"];
     let engine_raw = PathBuf::from(receipt["engine_dir"].as_str().expect("engine_dir"));
     let engine_dir = std::fs::canonicalize(&engine_raw).expect("engine_dir");
-    let vendor_raw = fx
-        .home
-        .join("build/vendor/dirs")
-        .join(receipt["vendor_id"].as_str().expect("vendor_id"));
-    let vendor = std::fs::canonicalize(&vendor_raw).expect("vendor");
+    let vendor = common::cargo_source(&fx.home, &scratch.join("cargo-source"));
+    let home = std::fs::canonicalize(&fx.home).expect("home");
+    let crates: Vec<PathBuf> = [&fx.home, &home]
+        .into_iter()
+        .flat_map(|home| common::crate_dirs(home))
+        .map(|(top, _)| top)
+        .collect();
     let plain_target = scratch.join("plain-target");
 
     let plain = Command::new("cargo")
@@ -1439,7 +1443,7 @@ fn test_test_oracle_cargo_1971() {
     let pws = std::fs::canonicalize(&plain_ws).expect("pws");
     let ews_target = ews.join("target");
     let fx_target = fx.ws.join("target");
-    let norm = Norm::new(&[
+    let mut pairs: Vec<(&Path, &str)> = vec![
         (&ews_target, "<TARGET>"),
         (&fx_target, "<TARGET>"),
         (&plain_target, "<TARGET>"),
@@ -1448,11 +1452,12 @@ fn test_test_oracle_cargo_1971() {
         (&ews, "<WS>"),
         (&pws, "<WS>"),
         (&vendor, "<VENDOR>"),
-        (&vendor_raw, "<VENDOR>"),
         (&engine_tc, "<TOOLCHAIN>"),
         (&plain_tc, "<TOOLCHAIN>"),
         (&sysroot, "<SYSROOT>"),
-    ]);
+    ];
+    pairs.extend(crates.iter().map(|top| (top.as_path(), "<VENDOR>")));
+    let norm = Norm::new(&pairs);
 
     let commands = parse_vv(&stderr(&plain));
     let recorded = read_recorder(&plain_rustc_log);

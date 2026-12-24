@@ -646,6 +646,8 @@ for root in "$BWS" "$WT1" "$WT2"; do
   [ "$("$root/target/debug/app")" = "alpha util-v1" ] || fail "artifact in $root"
 done
 [ "$(ls "$HOME_ROOT/build/cargo/dirs" | wc -l)" -eq 3 ] || fail "expected three build dirs"
+# Only --via cargo writes build/vendor/dirs, one directory per lock. The native
+# engine has one directory per crate in build/vendor/c.
 [ "$(ls "$HOME_ROOT/build/vendor/dirs" | wc -l)" -eq 1 ] || fail "expected one vendor dir"
 VDIR="$(ls -d "$HOME_ROOT"/build/vendor/dirs/*)"
 [ -z "$(find "$VDIR" -mindepth 1 -perm /222 | head -1)" ] || fail "vendor dir has a writable entry"
@@ -1204,6 +1206,8 @@ NOOP_X="$CORPUS/target/release/xqua"
 [ -x "$NOOP_X" ] || fail "no engine-built release xqua from the engine slice"
 printf '[toolchain]\nchannel = "%s"\n' "$RUSTUP_TOOLCHAIN" >"$COPY2/rust-toolchain.toml"
 (cd "$COPY2" && "$NOOP_X" build --json) >"$B/noop.json" 2>"$B/noop.log" || { tail -20 "$B/noop.log" >&2; fail "copy 2 warm-up"; }
+# Stock cargo needs the directory source, which only --via cargo writes.
+(cd "$COPY2" && "$NOOP_X" check --via cargo --json) >/dev/null 2>>"$B/noop.log" || { tail -20 "$B/noop.log" >&2; fail "copy 2 directory source"; }
 VDIR2F="$HOME_ROOT/build/vendor/dirs/$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["data"]["receipt"]["vendor_id"])' "$B/noop.json")"
 plain_cargo() {
   (cd "$PLAIN/plain-ws" && env -u RUSTC_WRAPPER -u RUSTC_WORKSPACE_WRAPPER -u RUSTC -u RUSTDOC \
@@ -1786,6 +1790,8 @@ for dir in "$CORPUS" "$PLAIN/plain-ws"; do
 done
 NOOP_X="$CORPUS/target/release/xqua"
 (cd "$CORPUS" && "$NOOP_X" build --json) >"$B/noop.json" 2>"$B/noop.log" || { tail -20 "$B/noop.log" >&2; fail "warm-up engine build"; }
+# Stock cargo needs the directory source, which only --via cargo writes.
+(cd "$CORPUS" && "$NOOP_X" check --via cargo --json) >/dev/null 2>>"$B/noop.log" || { tail -20 "$B/noop.log" >&2; fail "corpus directory source"; }
 VDIR2D="$HOME_ROOT/build/vendor/dirs/$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["data"]["receipt"]["vendor_id"])' "$B/noop.json")"
 plain_cargo() {
   (cd "$PLAIN/plain-ws" && env -u RUSTC_WRAPPER -u RUSTC_WORKSPACE_WRAPPER -u RUSTC -u RUSTDOC \

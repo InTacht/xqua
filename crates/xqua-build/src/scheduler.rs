@@ -39,8 +39,8 @@ use xqua_os::{
 use crate::{
     action::{ActionKey, ActionSpec, Budget, ProcessOutcome, RelPath, build_key},
     readpatch::{
-        CaptureClock, DirDigestResult, NormalizeConfig, READ_PATCH_TRACKED_VERSION, ReadPatch,
-        ReadPatchVerification, ReplayPolicy, StagedSnapshot, UnitSandbox,
+        CaptureClock, CrateReads, DirDigestResult, NormalizeConfig, READ_PATCH_TRACKED_VERSION,
+        ReadPatch, ReadPatchVerification, ReplayPolicy, StagedSnapshot, UnitSandbox,
         collect_output_parent_stats, hash_dir_listing, hash_regular_file_blob,
         is_immutable_system_tree, materialize_read_patch_tracked,
         materialize_read_patch_with_parents, record_replay_policy, verify_read_patch,
@@ -159,6 +159,9 @@ pub struct RunRequest {
     /// `workdir`; `xqua-engine` sets `workspace_root` for path units and
     /// `vendor_pkg_dir` for registry units).
     pub read_patch_root: Option<PathBuf>,
+    /// The crate directories a registry unit may read. With it, the rest of
+    /// the home is not exempt.
+    pub crate_reads: Option<CrateReads>,
     /// Optional pre-spawn snapshots for staged task inputs keyed by
     /// slash-separated relative path under `read_patch_root` (or `workdir`).
     pub staged_snapshots: Option<BTreeMap<String, StagedSnapshot>>,
@@ -587,6 +590,7 @@ impl<'a> Scheduler<'a> {
             read_patch,
             read_patch_allowed_ro,
             read_patch_root,
+            crate_reads,
             staged_snapshots,
         } = request;
         let rp_root = read_patch_root.as_deref().unwrap_or(&workdir);
@@ -854,11 +858,12 @@ impl<'a> Scheduler<'a> {
                     record_output_reads: external.outputs,
                     allowed_external_ro: &external.exempt,
                     allowed_rw_dirs: &[],
-                    exempt_home_root: true,
+                    exempt_home_root: crate_reads.is_none(),
                     sense_impurities: false,
                     pre_output_parent_stats: &pre_output_parent_stats,
                     t0,
                     staged_snapshots: staged_snapshots.as_ref(),
+                    crate_reads: crate_reads.as_ref(),
                 };
                 let captured = if external.parents {
                     let label = run.sandbox.label();
@@ -2614,6 +2619,7 @@ mod tests {
                 read_patch: ReadPatchMode::Require,
                 read_patch_allowed_ro: Vec::new(),
                 read_patch_root: None,
+                crate_reads: None,
                 staged_snapshots: None,
             })
             .expect_err("require without supervisor must fail");
@@ -2639,6 +2645,7 @@ mod tests {
                 read_patch: ReadPatchMode::Auto,
                 read_patch_allowed_ro: Vec::new(),
                 read_patch_root: None,
+                crate_reads: None,
                 staged_snapshots: None,
             })
             .expect("auto without supervisor runs");
@@ -2895,6 +2902,7 @@ mod tests {
             read_patch: ReadPatchMode::Auto,
             read_patch_allowed_ro: Vec::new(),
             read_patch_root: None,
+            crate_reads: None,
             staged_snapshots: None,
         }
     }

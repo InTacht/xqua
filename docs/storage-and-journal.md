@@ -44,6 +44,15 @@
 └── run/                     # slots/, xquad.sock, xquad.lock, xquad.instance.lock
 ```
 
+Registry sources are unpacked below `build/vendor/`:
+
+- `c/<crate_id>/<name>-<version>/`: one directory per crate for the native engine, shared by every `Cargo.lock` that contains the crate. `.xqua-crate.json` beside it names the crate. 0.10.3 and earlier ignore `c/`.
+- `dirs/<vendor_id>/`: one directory per `Cargo.lock`, only for `--via cargo`.
+- `used/`, `locks/`, `statcache/`: last use, lock, and check records per `Cargo.lock`. `crates.lock` guards all of `c/`; `crates.measured` holds its last measured size.
+- `staging/`: directories that are being written. Leftovers of a killed run are removed later.
+
+A crate directory is removed when no `Cargo.lock` that the home still keeps needs it. Do not delete parts of `c/` by hand while `xqua` runs. A missing crate is written again from the store.
+
 `HOME_VERSION` remains `2` across `v0.4.0+` releases. Pre-existing `~/.xqua` homes without `<home>/keys/` open on the `Home::ensure_with` fast path without migration: `xqua key ls` treats an absent `keys/` directory as empty, `xqua key show` and `approve --sign-key` return `key.not_found`, and `xqua key keygen` creates `<home>/keys/` lazily (`0o700` on Unix) and publishes each 32-byte Ed25519 seed locklessly via `cas/tmp/<rand>.part` (`0o600`) and `hard_link`, refusing symlinks or group/world permissions (`key.insecure_perms`, exit `4`).
 
 ## Content-Addressed Store (`xqua-cas`)

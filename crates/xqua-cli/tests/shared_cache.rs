@@ -666,8 +666,8 @@ fn test_shared_foreign_content() {
         fx.engine_ok(&a, &["build"]);
         assert_eq!(run_bin(&a, "debug"), "1");
     }
-    // 2d: a script reading a file outside every checkout: two keys under
-    // one `bs_pre`, so the second is a fallback.
+    // 2d: a script reading a file of the home that is not an input xqua gave
+    // it: never shared, although the script declares the file.
     {
         let dir = xqua_test_support::scratch("shared-oracle-2d");
         let input = dir.join("home/ext/input.txt");
@@ -694,15 +694,13 @@ fn test_shared_foreign_content() {
         settle();
         let run = "extfile 0.1.0 (build-script run)";
         let da = fx.engine_ok(&a, &["build"]);
-        assert_eq!(unit(&da, run)["placement"], "shared");
+        assert_eq!(unit(&da, run)["shared"], "withheld:outside_root");
         assert_eq!(run_bin(&a, "debug"), "one");
         write(&input, "two\n");
         touch_old(&input);
+        settle();
         let db = fx.engine_ok(&b, &["build"]);
-        // `other_key`: B's lookup found A's entry under the same shared
-        // `bs_pre` with another key. A fallback run reports its own
-        // checkout-scoped pre, since its `OUT_DIR` is in the checkout.
-        assert_eq!(unit(&db, run)["placement"], "fallback:other_key");
+        assert_eq!(unit(&db, run)["shared"], "withheld:outside_root");
         assert_ne!(unit(&da, run)["key"], unit(&db, run)["key"]);
         assert_eq!(run_bin(&b, "debug"), "two");
         remove_tree(&fx.home.join("build/engine/dirs"));
@@ -795,6 +793,65 @@ fn test_shared_fixed_env() {
     assert_all_hits(&json(&out)["data"], "copy 2");
 }
 
+/// Compilers and build scripts get one `TERM` whatever the caller has, so
+/// another terminal runs nothing again, not even for a script that watches
+/// `TERM`. A declared `[env]` value wins over it, and the program the user
+/// runs keeps the caller's own.
+#[test]
+fn test_unit_term_is_constant() {
+    let dir = xqua_test_support::scratch("unit-term");
+    let termreg = RegCrate::script_lib(
+        "termreg",
+        "cargo:rerun-if-env-changed=TERM",
+        "std::env::var(\"TERM\").unwrap_or_default()",
+    );
+    let fx = Fx::new(
+        dir.clone(),
+        dir.join("ctl"),
+        vec![termreg],
+        "fn main() {\n    println!(\"{} {} {}\", termreg::get(), option_env!(\"TERM\").unwrap_or(\"none\"), std::env::var(\"TERM\").unwrap_or_default());\n}\n",
+        None,
+    );
+    let run = |ws: &Path, term: Option<&str>| {
+        let with_term = |args: &[&str]| {
+            let mut cmd = command(&fx.home, ws);
+            cmd.args(args);
+            match term {
+                Some(term) => cmd.env("TERM", term),
+                None => cmd.env_remove("TERM"),
+            };
+            let out = cmd.output().expect("xqua");
+            ok(&out, &format!("{args:?} with TERM {term:?}"));
+            out
+        };
+        let data = json(&with_term(&["build", "--json"]))["data"].clone();
+        let ran = units(&data)
+            .iter()
+            .filter(|unit| unit["fresh"] != true && unit["shared"] != "hit")
+            .count();
+        let out = with_term(&["exec", "--sandbox", "off"]);
+        let text = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
+        (ran, text)
+    };
+
+    let one = fx.checkout("one", "");
+    settle();
+    let (ran, text) = run(&one, Some("xterm-256color"));
+    assert!(ran > 0);
+    assert_eq!(text, "dumb dumb xterm-256color");
+    assert_eq!(run(&one, Some("vt100")), (0, "dumb dumb vt100".into()));
+    assert_eq!(run(&one, None).0, 0, "no TERM at all");
+
+    let two = fx.checkout("two", "[env]\nTERM = \"declared\"\n");
+    settle();
+    let (ran, text) = run(&two, Some("xterm-256color"));
+    assert!(ran > 0);
+    assert!(text.starts_with("declared declared "), "{text}");
+    let (ran, text) = run(&two, Some("vt100"));
+    assert_eq!(ran, 0, "the declared value does not depend on the caller");
+    assert!(text.starts_with("declared declared "), "{text}");
+}
+
 /// A portable compile sees no caller environment: an exported name its
 /// crate reads with `option_env!` keys `UNSET`, so another export in the
 /// second copy still hits, and both binaries print `none`.
@@ -885,13 +942,9 @@ fn test_shared_window_rule() {
     let first = fx.engine_ok(&one, &["build"]);
     assert_eq!(unit(&first, GEN_RUN)["shared"], "published");
     // A vendor file of pmreg (no run, read through dep-info) made racy.
-    let vendor = first["receipt"]["vendor_id"]
-        .as_str()
-        .map(|id| fx.home.join("build/vendor/dirs").join(id))
-        .expect("vendor id");
     clear_store(&fx.home);
     remove_tree(&fx.home.join("build/engine/dirs"));
-    let lib = vendor.join("pmreg-0.1.0/src/lib.rs");
+    let lib = common::crate_dir(&fx.home, "pmreg-0.1.0").join("src/lib.rs");
     let mode = std::fs::metadata(&lib).unwrap().permissions();
     std::fs::set_permissions(&lib, std::fs::Permissions::from_mode(0o644)).unwrap();
     // Same bytes, an mtime an hour ahead: the content and keys are

@@ -28,10 +28,30 @@ use crate::{
 /// A registry package's read-only directory and verified tree.
 #[derive(Clone, Debug)]
 pub(crate) struct RegistryPkg {
-    /// `<vendor dir>/<name>-<version>`.
+    /// `<crates root>/<crate id>/<name>-<version>`.
     pub(crate) dir: std::path::PathBuf,
-    /// The package's CAS tree hash (the bridge verifies the vendor dir every run).
+    /// The package's CAS tree hash (the bridge verifies the crate every run).
     pub(crate) tree: String,
+    /// The identity of source, name, version, checksum, and content.
+    pub(crate) crate_id: xqua_bridge::CrateId,
+}
+
+impl RegistryPkg {
+    pub(crate) fn new(krate: &xqua_bridge::CrateDir) -> Self {
+        RegistryPkg {
+            dir: krate.pkg_dir.clone(),
+            tree: krate.tree.as_str().to_string(),
+            crate_id: krate.id.clone(),
+        }
+    }
+
+    /// `<name>-<version>`.
+    pub(crate) fn dir_name(&self) -> String {
+        self.dir
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
 }
 
 /// Target platform filtering for feature and dependency graph resolution.
@@ -2883,10 +2903,7 @@ mod tests {
         let load_with_reg = || {
             let mut pkgs = kit.load();
             let reg = testkit::find(&pkgs, "reg_dep");
-            pkgs[reg].registry = Some(RegistryPkg {
-                dir: kit.root.join("reg_dep"),
-                tree: "0".repeat(64),
-            });
+            pkgs[reg].registry = Some(testkit::registry_pkg("reg_dep", &kit.root));
             pkgs
         };
         let parse = |text: &str| {

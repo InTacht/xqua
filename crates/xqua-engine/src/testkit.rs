@@ -2,7 +2,7 @@
 //! with the real build manifest parser, dependency entries wired to the loaded
 //! package of the same name.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use xqua_eco_rust::build_manifest::{Profiles, parse_build_manifest};
 use xqua_os::Host;
@@ -10,7 +10,7 @@ use xqua_os::Host;
 use crate::{
     EngineArgs, Mode,
     features::{self, FeatureMap, Request},
-    graph::{self, BuildInputs, Package, UnitGraph},
+    graph::{self, BuildInputs, Package, RegistryPkg, UnitGraph},
     parse_engine_argv,
     profile::ProfileName,
 };
@@ -107,6 +107,19 @@ impl Kit {
         }
         packages
     }
+}
+
+/// A registry package `<name> 1.0.0` whose directory is below `root`.
+pub(crate) fn registry_pkg(name: &str, root: &Path) -> RegistryPkg {
+    let tree = xqua_fetch::LockedTree {
+        name: name.to_string(),
+        version: "1.0.0".to_string(),
+        source: "registry+https://github.com/rust-lang/crates.io-index".to_string(),
+        checksum: "0".repeat(64),
+        tree: xqua_cas::TreeHash::parse("0".repeat(64)).expect("tree"),
+    };
+    let set = xqua_bridge::CrateSet::new(root.to_path_buf(), &[tree]);
+    RegistryPkg::new(set.iter().next().expect("one crate"))
 }
 
 /// Index of the package named `name`.

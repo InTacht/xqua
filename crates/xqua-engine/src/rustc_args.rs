@@ -901,10 +901,12 @@ pub(crate) fn compile(
                 &format!("{}=/xq/pkg", m.dir.display()),
             ]);
         }
-    } else {
+    } else if let Some(top) = m.dir.parent() {
+        // The crate id stays out of the text, so outputs show the same short
+        // path as before.
         push(&[
             "--remap-path-prefix",
-            &format!("{}=/xq/vendor", plan.inputs.vendor_dir.display()),
+            &format!("{}=/xq/vendor", top.display()),
         ]);
     }
     if let Some(linker) = plan.linker_for(u.key.kind) {
@@ -917,7 +919,7 @@ pub(crate) fn compile(
         a.extend(plan.args.clippy_args.iter().cloned());
     }
 
-    let mut env = plan.default_env.clone();
+    let mut env = unit_base_env(plan);
     if let Some(cargo) = cargo_exe(plan) {
         xqua_os::env_upsert(&mut env, "CARGO", cargo);
     } else {
@@ -951,9 +953,7 @@ pub(crate) fn compile(
             xqua_os::env_upsert(&mut env, name, value.clone());
         }
     }
-    for (name, value) in &plan.config_env {
-        xqua_os::env_upsert(&mut env, name, value.clone());
-    }
+    apply_unit_config_env(plan, &mut env);
     let dylib_var = dylib_path_envvar();
     let mut search = plugin_search_paths(plan, layout, &map.plugins[unit], runs, true);
     if cfg!(windows)
@@ -983,6 +983,30 @@ pub(crate) fn compile(
         argv: a,
         cwd,
         env,
+    }
+}
+
+/// `TERM` of every compiler and build script process. They write to pipes, so
+/// the caller's terminal is no input of theirs, and forwarding it would build
+/// everything again for each kind of terminal.
+pub(crate) const UNIT_TERM: &str = "dumb";
+
+/// The fixed environment every unit starts from.
+fn unit_base_env(plan: &EnginePlan) -> BTreeMap<String, String> {
+    let mut env = plan.default_env.clone();
+    xqua_os::env_upsert(&mut env, "TERM", UNIT_TERM.into());
+    env
+}
+
+/// Apply the `[env]` tables of the cargo config. An unforced entry yields to
+/// the caller's value, except `TERM`: units never see the caller's.
+fn apply_unit_config_env(plan: &EnginePlan, env: &mut BTreeMap<String, String>) {
+    let kept = xqua_os::env_get(env, "TERM").map(str::to_string);
+    for (name, value) in &plan.config_env {
+        xqua_os::env_upsert(env, name, value.clone());
+    }
+    if let Some(term) = plan.config_term.clone().or(kept) {
+        xqua_os::env_upsert(env, "TERM", term);
     }
 }
 
@@ -1072,7 +1096,7 @@ pub(crate) fn script_env(
     let u = &graph.units[run];
     let m = &graph.pkg(run).manifest;
     let profile = &u.key.profile;
-    let mut env = plan.default_env.clone();
+    let mut env = unit_base_env(plan);
     if let Some(cargo) = cargo_exe(plan) {
         xqua_os::env_upsert(&mut env, "CARGO", cargo);
     } else {
@@ -1194,9 +1218,7 @@ pub(crate) fn script_env(
     for (name, value) in &plan.flags.cross_script_env {
         xqua_os::env_upsert(&mut env, name, value.clone());
     }
-    for (name, value) in &plan.config_env {
-        xqua_os::env_upsert(&mut env, name, value.clone());
-    }
+    apply_unit_config_env(plan, &mut env);
     xqua_os::env_upsert(&mut env, "CARGO_MAKEFLAGS", layout.jobserver_auth.clone());
     if layout.naming_for(u.key.kind).env != "msvc" {
         let flags = format!(
@@ -1671,6 +1693,7 @@ mod tests {
                 trees: Vec::new(),
                 vendor_id: "0".repeat(32),
                 vendor_dir: root.join("vendor"),
+                crates: xqua_bridge::CrateSet::new(root.join("vendor"), &[]),
                 flags_digest: "0".repeat(64),
             },
             root: RootInfo {
@@ -1688,6 +1711,7 @@ mod tests {
             enginekey: "0".repeat(16),
             engine_dir: root.join("engine"),
             config_env: BTreeMap::from([("CFG_ENV".into(), "1".into())]),
+            config_term: None,
             default_env: BTreeMap::from([("PATH".into(), "/bin".into())]),
             caller_env: BTreeMap::from([
                 ("CALLER_ONLY".into(), "yes".into()),

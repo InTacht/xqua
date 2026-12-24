@@ -170,6 +170,8 @@ Canonical JSON (`canonical_json`) encodes UTF-8 with lexicographically sorted ke
 | `xqua/buildflags/v1` | 64 | Cargo config + `RUSTFLAGS` digest |
 | `xqua/buildkey/v1` | 32 | `--via cargo` build directory key |
 | `xqua/vendor/v1` | 32 | Vendored `Cargo.lock` digest (`vendor_id`) |
+| `xqua/vendor-crate/v1` | 32 | Registry crate directory (`crate_id`): source, name, version, checksum, and content |
+| `xqua/vendor-crates/v1` | 64 | Digest over the crates of one lock (`files_digest` of the native engine) |
 | `xqua/vendor-files/v2` | 64 | Vendored directory content and mode digest |
 | `xqua/enginekey/v1` | 16 | Native engine directory key |
 | `xqua/rustc-meta/v1` | 16 | Unit `-C metadata` suffix |
@@ -213,11 +215,12 @@ Contended blocking waits (`lock_with`) block in the kernel (on a duplicate file 
 | --- | --- | --- |
 | `10` | `<home>/.migrate.lock` | Home initialization and v1-to-v2 migration |
 | `15` | `registry/locks/crate/<name>-<version>.lock` | Single crate download, checksum verify, extraction, and staging cleanup |
+| `16` | `build/vendor/crates.lock` | Crate directories `build/vendor/c`: held shared by a native run to its end, and exclusive to remove a damaged crate |
 | `17` | `bridge-workspaces/locks/<ws_key>.lock` | Per-workspace bridge materialize and exec (`xqua remote bridge`). `xqua clean --all` try-locks one workspace at a time and drops the guard before the next |
 | `18` | `prove/locks/<ws_key>.lock` | Per-workspace `xqua prove` corpus, crash index, formal index, and CAS GC root commits |
 | `19` | `build/shared/turnstile.lock` | Shared output store turnstile (queues new runs during forced shared GC) |
 | `20` | `state/roots.lock` | GC root registration/release (`Exclusive`), GC turnstile (`Exclusive`), and fetch publish entry gate (`Shared`) |
-| `21` | `build/vendor/locks/<vendor_id>.lock` and `build/js/nm/locks/*` | Vendor directory verification, and virtual `node_modules` materialization |
+| `21` | `build/vendor/locks/<vendor_id>.lock` and `build/js/nm/locks/*` | Use of the crates of one `Cargo.lock` (native engine) and its vendor directory (`--via cargo`), and virtual `node_modules` materialization |
 | `22` | `state/xqua-lock.lock` | `xqua.lock` read-modify-write and toolchain adoption |
 | `23` | `build/shared/store.lock` and `build/js/store/locks/*` | Shared registry output store and per-package unpacked JS store |
 | `24` | `registry/locks/index/<host>[...].lock` | Sparse index `config.json` and per-crate index cache |

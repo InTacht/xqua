@@ -312,8 +312,14 @@ fn run_resolved(
     let root_meta = parse_workspace_root_meta(host, &inputs.workspace.manifest_path)?;
 
     let mut vendor_notes = Vec::new();
-    let vendor =
-        xqua_bridge::hold_vendor(host, home, cas, &inputs, ctx.purpose, &mut vendor_notes)?;
+    let vendor = xqua_bridge::hold_crates_repairing(
+        host,
+        home,
+        cas,
+        &inputs,
+        ctx.purpose,
+        &mut vendor_notes,
+    )?;
 
     let mut platform_cfgs: Vec<(String, Vec<Cfg>)> = Vec::with_capacity(filter_platforms.len());
     for triple in filter_platforms {
@@ -827,28 +833,10 @@ fn load_metadata_packages(
                 )
             }
             Some(LockSource::Registry { .. } | LockSource::Sparse { .. }) => {
-                let dir = inputs
-                    .vendor_dir
-                    .join(format!("{}-{}", entry.name, entry.version));
+                let krate = inputs.crates.of_package(entry)?;
                 let (meta_pkg, manifest) =
-                    parse_registry_package_metadata(host, &dir.join("Cargo.toml"))
+                    parse_registry_package_metadata(host, &krate.pkg_dir.join("Cargo.toml"))
                         .map_err(map_manifest_refusal)?;
-                let tree = inputs
-                    .trees
-                    .iter()
-                    .find(|tree| {
-                        tree.name == entry.name && tree.version == entry.version.to_string()
-                    })
-                    .map(|tree| tree.tree.as_str().to_string())
-                    .ok_or_else(|| {
-                        Error::operational(
-                            "conformance.sources_missing",
-                            format!(
-                                "{} {} is not fetched; run xqua fetch",
-                                entry.name, entry.version
-                            ),
-                        )
-                    })?;
                 let source = entry
                     .source
                     .as_ref()
@@ -857,7 +845,7 @@ fn load_metadata_packages(
                 (
                     meta_pkg,
                     manifest,
-                    Some(RegistryPkg { dir, tree }),
+                    Some(RegistryPkg::new(krate)),
                     source,
                     false,
                     None,

@@ -650,6 +650,7 @@ fn run_job(shared: Arc<Shared>, job: Job) {
         read_patch: job.read_patch,
         read_patch_allowed_ro: Vec::new(),
         read_patch_root: None,
+        crate_reads: None,
         staged_snapshots: None,
     };
     let outcome = scheduler.execute(request);

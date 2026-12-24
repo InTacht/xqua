@@ -291,6 +291,8 @@ setup() {
     log "resolving vendor dir via wt1 check"
     engine "$S1_XQUA/wt1" "$RUN_DIR/setup-wt1.json" check -j "$JOBS" || die "setup engine wt1 check"
     enginekey_from_json "$RUN_DIR/setup-wt1.json" >"$P/s1/wt1.enginekey"
+    # Stock cargo needs the directory source, which only --via cargo writes.
+    engine "$S1_XQUA/wt1" "$RUN_DIR/setup-cargo.json" check --via cargo || die "setup directory source"
     vendor_id_from_json "$RUN_DIR/setup-wt1.json" | sed "s|^|$H/build/vendor/dirs/|" >"$P/vendor-dir"
   fi
 

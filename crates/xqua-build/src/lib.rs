@@ -45,15 +45,16 @@ pub use diag::{
 };
 pub use policy::{inflight_ok, inflight_read_patch_ok, replay_ok};
 pub use readpatch::{
-    CROSS_DEV_MARGIN_NS, CaptureClock, CapturedReadPatch, DirDigestResult, MARGIN_NS,
+    CROSS_DEV_MARGIN_NS, CaptureClock, CapturedReadPatch, CrateReads, DirDigestResult, MARGIN_NS,
     MAX_CONFINED_INPUT_ENTRIES, MAX_DIR_ENTRIES_HASH, MAX_IMPURITY_SAMPLES,
     MAX_OUTSIDE_ROOT_SAMPLES, MAX_READPATCH_ENTRIES, MAX_SYMLINK_DEPTH, NormalizeConfig,
     READ_PATCH_PARENTS_VERSION, READ_PATCH_TRACKED_VERSION, READ_PATCH_VERSION,
-    READPATCH_DIR_DOMAIN, ReadPatch, ReadPatchEntry, ReadPatchVerification, ReplayPolicy,
-    StagedSnapshot, UnitSandbox, WarmFileHasher, capture_confined_manifest, hash_dir_listing,
-    hash_regular_file_blob, materialize_read_patch, materialize_read_patch_tracked,
-    materialize_read_patch_with_parents, read_patch_status_allows_replay, record_replay_policy,
-    verify_read_patch, verify_read_patch_sandboxed,
+    READPATCH_DIR_DOMAIN, ReadPatch, ReadPatchEntry, ReadPatchVerification, RegistryUnitReads,
+    ReplayPolicy, StagedSnapshot, UnitSandbox, WarmFileHasher, capture_confined_manifest,
+    hash_dir_listing, hash_regular_file_blob, materialize_read_patch,
+    materialize_read_patch_tracked, materialize_read_patch_with_parents,
+    read_patch_status_allows_replay, record_replay_policy, verify_read_patch,
+    verify_read_patch_sandboxed,
 };
 pub use remote::*;
 pub use result::{ResultRecord, load_result, store_result};

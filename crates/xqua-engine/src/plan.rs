@@ -139,6 +139,8 @@ pub struct EnginePlan {
     /// Applied `[env]` entries, name to final value.
     pub(crate) config_env: BTreeMap<String, String>,
     pub(crate) default_env: BTreeMap<String, String>,
+    /// The `TERM` an `[env]` table declares, whatever the caller has.
+    pub(crate) config_term: Option<String>,
     /// The caller's environment, forwarded beneath every rustc unit's own
     /// environment as cargo does; keyed as env-dep values and
     /// through [`EnginePlan::rustc_reads`]. Empty for a gate.
@@ -526,6 +528,8 @@ pub fn plan_with_cwd(
         Purpose::Gate => BTreeMap::new(),
         Purpose::Dev => process_env,
     };
+    // A parent xqua sets this for its tests. It is no input of anything.
+    xqua_os::env_remove(&mut caller_env, xqua_bridge::CRATES_HELD_ENV);
     check_env(&caller_env, args.mode)?;
     if inputs.toolchain.cargo.is_none() {
         xqua_os::env_remove(&mut caller_env, "CARGO");
@@ -667,6 +671,11 @@ pub fn plan_with_cwd(
         &inputs.workspace_root,
     );
     let engine_dir = home.path("build/engine/dirs").join(&enginekey);
+    let config_term = xqua_os::env_get(
+        &config_env(&inputs, &home_configs, &BTreeMap::new()),
+        "TERM",
+    )
+    .map(str::to_string);
     let config_env = config_env(&inputs, &home_configs, &caller_env);
     if args.mode == crate::Mode::Clippy {
         check_clippy_env(&config_env)?;
@@ -737,6 +746,7 @@ pub fn plan_with_cwd(
         enginekey,
         engine_dir,
         config_env,
+        config_term,
         default_env,
         caller_env,
         rustc_reads,
@@ -756,7 +766,7 @@ pub fn plan_with_cwd(
     })
 }
 
-/// Load every package from the member manifests and the verified vendor dir,
+/// Load every package from the member manifests and the verified crate dirs,
 /// refuse what the engine does not support, select, resolve features, and
 /// build the unit graph. Called with ranks 21 and 26 held, before any compile.
 pub(crate) fn resolve(host: &Host<'_>, home: &Home, plan: &mut EnginePlan) -> Result<()> {
@@ -791,7 +801,7 @@ pub(crate) fn resolve(host: &Host<'_>, home: &Home, plan: &mut EnginePlan) -> Re
             host,
             home,
             &xqua_bridge::plan_cache::PlanCacheStore {
-                vendor_dir: &inputs.vendor_dir,
+                crates: &inputs.crates,
                 vendor_id: &inputs.vendor_id,
                 lock_bytes: &inputs.lock_bytes,
                 target: &plan.target,
@@ -1367,43 +1377,23 @@ fn load_packages(
                 )
             }
             Some(LockSource::Registry { .. } | LockSource::Sparse { .. }) => {
-                let dir = inputs
-                    .vendor_dir
-                    .join(format!("{}-{}", entry.name, entry.version));
+                let krate = inputs.crates.of_package(entry)?;
                 let key = format!("{}-{}", entry.name, entry.version);
                 let manifest = if let Some(hit) = cached.and_then(|map| map.get(&key)) {
                     hit.clone()
                 } else {
-                    build_manifest::parse_build_manifest(host, &dir.join("Cargo.toml"), None)?
+                    build_manifest::parse_build_manifest(
+                        host,
+                        &krate.pkg_dir.join("Cargo.toml"),
+                        None,
+                    )?
                 };
-                let tree = inputs
-                    .trees
-                    .iter()
-                    .find(|tree| {
-                        tree.name == entry.name && tree.version == entry.version.to_string()
-                    })
-                    .map(|tree| tree.tree.as_str().to_string())
-                    .ok_or_else(|| {
-                        Error::operational(
-                            "conformance.sources_missing",
-                            format!(
-                                "{} {} is not fetched; run xqua fetch",
-                                entry.name, entry.version
-                            ),
-                        )
-                    })?;
                 let source = entry
                     .source
                     .as_ref()
                     .map(|s| s.url().to_string())
                     .unwrap_or_default();
-                (
-                    manifest,
-                    Some(RegistryPkg { dir, tree }),
-                    source,
-                    false,
-                    None,
-                )
+                (manifest, Some(RegistryPkg::new(krate)), source, false, None)
             }
             Some(LockSource::Git { .. }) => {
                 return Err(refuse(

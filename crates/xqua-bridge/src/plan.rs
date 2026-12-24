@@ -370,6 +370,8 @@ pub struct PlanInputs {
     pub vendor_id: String,
     /// `<home>/build/vendor/dirs/<vendor_id>`.
     pub vendor_dir: PathBuf,
+    /// The per-crate directories the native engine compiles from.
+    pub crates: crate::CrateSet,
     /// 64 hex over `RUSTFLAGS` and every config file.
     pub flags_digest: String,
     /// Canonical ceiling directory for bounded toolchain and `xqua.lock` discovery.
@@ -658,6 +660,7 @@ pub fn plan_inputs_with_options(
     let flags_digest = crate::flags_digest(rustflags.as_deref(), &digest_inputs);
     let vendor_id = crate::vendor_id(&lock_bytes);
     let vendor_dir = home.path("build/vendor/dirs").join(&vendor_id);
+    let crates = crate::CrateSet::new(crate::crates_root(home), &trees);
     Ok(PlanInputs {
         workspace_root,
         lock,
@@ -670,6 +673,7 @@ pub fn plan_inputs_with_options(
         trees,
         vendor_id,
         vendor_dir,
+        crates,
         flags_digest,
         toolchain_ceiling,
     })

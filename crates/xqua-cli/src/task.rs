@@ -1591,6 +1591,7 @@ fn execute_single_task(
                     read_patch: effective_read_patch,
                     read_patch_allowed_ro: Vec::new(),
                     read_patch_root: Some(stage.in_dir.clone()),
+                    crate_reads: None,
                     staged_snapshots: Some(snapshots),
                 };
                 staged_guard = Some(stage);
@@ -1614,6 +1615,7 @@ fn execute_single_task(
                 read_patch: effective_read_patch,
                 read_patch_allowed_ro: Vec::new(),
                 read_patch_root: None,
+                crate_reads: None,
                 staged_snapshots: None,
             })?,
         };

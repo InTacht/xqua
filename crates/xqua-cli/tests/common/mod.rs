@@ -136,3 +136,63 @@ pub fn printed_entry(error: &Value) -> String {
     let message = error["error"]["message"].as_str().expect("message");
     message[message.find("[[grants]]").expect("entry")..].to_string()
 }
+
+/// Every crate directory `<home>/build/vendor/c/<crate id>`, with the package
+/// directory in it.
+pub fn crate_dirs(home: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let mut out = Vec::new();
+    for entry in fs::read_dir(home.join("build/vendor/c"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let top = entry.path();
+        let package = fs::read_dir(&top)
+            .expect("crate dir")
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| path.is_dir())
+            .expect("package dir");
+        out.push((top, package));
+    }
+    out.sort();
+    out
+}
+
+/// The package directory of the only crate `<name>-<version>`.
+pub fn crate_dir(home: &Path, package: &str) -> PathBuf {
+    let mut found: Vec<PathBuf> = crate_dirs(home)
+        .into_iter()
+        .map(|(_, dir)| dir)
+        .filter(|dir| dir.ends_with(package))
+        .collect();
+    assert_eq!(found.len(), 1, "one {package} in {found:?}");
+    found.remove(0)
+}
+
+/// A directory source for stock cargo with every crate of `home`.
+pub fn cargo_source(home: &Path, dest: &Path) -> PathBuf {
+    fn copy(from: &Path, to: &Path) {
+        fs::create_dir_all(to).expect("mkdir");
+        for entry in fs::read_dir(from).expect("read dir").flatten() {
+            let to = to.join(entry.file_name());
+            if entry.path().is_dir() {
+                copy(&entry.path(), &to);
+            } else {
+                fs::copy(entry.path(), &to).expect("copy");
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(dest);
+    fs::create_dir_all(dest).expect("mkdir");
+    for (top, package) in crate_dirs(home) {
+        let to = dest.join(package.file_name().expect("name"));
+        copy(&package, &to);
+        let marker: Value =
+            serde_json::from_slice(&fs::read(top.join(".xqua-crate.json")).expect("marker"))
+                .expect("marker JSON");
+        let checksum = serde_json::json!({"files": {}, "package": marker["checksum"]});
+        fs::write(to.join(".cargo-checksum.json"), checksum.to_string()).expect("checksum");
+    }
+    fs::canonicalize(dest).expect("source")
+}

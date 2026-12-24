@@ -1,0 +1,1012 @@
+//! Process tests for per-crate dependency keys: which units run again after a
+//! change of `Cargo.lock`, over a loopback fixture registry and the real rustc
+//! 1.97.1.
+
+// These tests drive the real rustc 1.97.1 for Linux x86_64 and count traced
+// reads. On any other target the file compiles to nothing.
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    time::Duration,
+};
+
+use flate2::{Compression, write::GzEncoder};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use xqua_eco_rust::lock::CargoLock;
+use xqua_test_support::registry::{RegistryEntry, RegistryServer};
+
+mod common;
+
+use common::{commit_all, crate_dir, crate_dirs, git, json_out, ok, write, xqua};
+
+const TOOLCHAIN: &str = "1.97.1-x86_64-unknown-linux-gnu";
+const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
+
+type Dep = (&'static str, &'static str);
+
+/// One published version of a crate. `extra` follows the `[package]` keys.
+struct Krate {
+    name: &'static str,
+    version: &'static str,
+    deps: Vec<Dep>,
+    features: &'static [&'static str],
+    bytes: Vec<u8>,
+}
+
+impl Krate {
+    fn new(
+        name: &'static str,
+        version: &'static str,
+        extra: &str,
+        deps: &[Dep],
+        files: &[(&str, &str)],
+    ) -> Self {
+        Self::with_features(name, version, extra, deps, &[], files)
+    }
+
+    fn with_features(
+        name: &'static str,
+        version: &'static str,
+        extra: &str,
+        deps: &[Dep],
+        features: &'static [&'static str],
+        files: &[(&str, &str)],
+    ) -> Self {
+        let mut manifest = manifest(name, version, extra, deps);
+        manifest.push_str("[features]\n");
+        for feature in features {
+            manifest.push_str(&format!("{feature} = []\n"));
+        }
+        let mut builder = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::default()));
+        for (path, body) in std::iter::once(&("Cargo.toml", manifest.as_str())).chain(files) {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(body.len() as u64);
+            header.set_mode(0o644);
+            builder
+                .append_data(
+                    &mut header,
+                    format!("{name}-{version}/{path}"),
+                    body.as_bytes(),
+                )
+                .expect("append");
+        }
+        let bytes = builder.into_inner().expect("tar").finish().expect("gzip");
+        Krate {
+            name,
+            version,
+            deps: deps.to_vec(),
+            features,
+            bytes,
+        }
+    }
+
+    /// `pub fn v() -> u32` with a value.
+    fn value(name: &'static str, version: &'static str, value: u32) -> Self {
+        let body = format!("pub fn v() -> u32 {{\n    {value}\n}}\n");
+        Self::new(name, version, "", &[], &[("src/lib.rs", &body)])
+    }
+
+    /// A lib with `pub fn seen() -> &str`, the value of a build script.
+    fn script(name: &'static str, value: &str) -> Self {
+        let build = format!(
+            "fn main() {{\n    println!(\"cargo:rerun-if-changed=build.rs\");\n    let seen: String = {value};\n    println!(\"cargo:rustc-env=XQ_SEEN={{seen}}\");\n}}\n"
+        );
+        let lib = "pub fn seen() -> &'static str {\n    env!(\"XQ_SEEN\")\n}\n";
+        Self::new(
+            name,
+            "1.0.0",
+            "",
+            &[],
+            &[
+                ("src/lib.rs", lib),
+                ("build.rs", &build),
+                ("README", "text"),
+            ],
+        )
+    }
+
+    fn checksum(&self) -> String {
+        hex::encode(Sha256::digest(&self.bytes))
+    }
+}
+
+fn manifest(name: &str, version: &str, extra: &str, deps: &[Dep]) -> String {
+    let mut text = format!(
+        "[package]\nname = \"{name}\"\nversion = \"{version}\"\nedition = \"2021\"\n{extra}\n[dependencies]\n"
+    );
+    for (dep, version) in deps {
+        text.push_str(&format!("{dep} = \"={version}\"\n"));
+    }
+    text
+}
+
+/// The sum of the bytes of a file, 0 when it cannot be read.
+fn sum_of(path: &Path) -> String {
+    format!(
+        "std::fs::read({:?}).unwrap_or_default().iter().map(|b| *b as u64).sum::<u64>().to_string()",
+        path.display().to_string()
+    )
+}
+
+fn sum(path: &Path) -> String {
+    let bytes = fs::read(path).expect("read");
+    bytes.iter().map(|b| u64::from(*b)).sum::<u64>().to_string()
+}
+
+struct World {
+    dir: PathBuf,
+    home: PathBuf,
+    server: RegistryServer,
+    crates: BTreeMap<Dep, Krate>,
+}
+
+impl World {
+    fn new(tag: &str, crates: Vec<Krate>) -> World {
+        let dir = xqua_test_support::scratch(tag);
+        let home = common::fresh_home(&dir);
+        let server = RegistryServer::start(Vec::new()).expect("registry");
+        server.set_entry(RegistryEntry::new(
+            "/config.json",
+            format!("{{\"dl\":\"http://127.0.0.1:{}/crates\"}}", server.port()).into_bytes(),
+        ));
+        let mut world = World {
+            dir,
+            home,
+            server,
+            crates: BTreeMap::new(),
+        };
+        for krate in crates {
+            world.publish(krate);
+        }
+        world
+    }
+
+    fn publish(&mut self, krate: Krate) {
+        let name = krate.name;
+        self.server.set_entry(RegistryEntry::new(
+            format!("/crates/{name}/{}/download", krate.version),
+            krate.bytes.clone(),
+        ));
+        self.crates.insert((name, krate.version), krate);
+        let lines: Vec<String> = self
+            .crates
+            .values()
+            .filter(|krate| krate.name == name)
+            .map(|krate| {
+                let deps: Vec<Value> = krate
+                    .deps
+                    .iter()
+                    .map(|(dep, version)| {
+                        serde_json::json!({
+                            "name": dep, "req": format!("={version}"), "features": [],
+                            "optional": false, "default_features": true, "target": null,
+                            "kind": "normal",
+                        })
+                    })
+                    .collect();
+                let features: BTreeMap<&str, Vec<&str>> =
+                    krate.features.iter().map(|f| (*f, Vec::new())).collect();
+                serde_json::json!({
+                    "name": name, "vers": krate.version, "deps": deps,
+                    "cksum": krate.checksum(), "features": features, "yanked": false,
+                })
+                .to_string()
+            })
+            .collect();
+        self.server.set_entry(RegistryEntry::new(
+            format!("/{}", xqua_fetch::index::index_path(name)),
+            lines.join("\n") + "\n",
+        ));
+    }
+
+    /// Everything that `deps` reach.
+    fn reachable(&self, deps: &[Dep]) -> BTreeSet<Dep> {
+        let mut found = BTreeSet::new();
+        let mut stack = deps.to_vec();
+        while let Some(dep) = stack.pop() {
+            if found.insert(dep) {
+                stack.extend(&self.crates[&dep].deps);
+            }
+        }
+        found
+    }
+
+    fn lock(&self, version: &str, deps: &[Dep]) -> String {
+        let all = self.reachable(deps);
+        let list = |deps: &[Dep]| -> String {
+            let mut names: Vec<String> = deps
+                .iter()
+                .map(|(name, version)| {
+                    let versions = all.iter().filter(|(other, _)| other == name).count();
+                    match versions {
+                        1 => format!(" \"{name}\",\n"),
+                        _ => format!(" \"{name} {version}\",\n"),
+                    }
+                })
+                .collect();
+            names.sort();
+            if names.is_empty() {
+                return String::new();
+            }
+            format!("dependencies = [\n{}]\n", names.concat())
+        };
+        let mut text = format!(
+            "# This file is automatically @generated by Cargo.\n# It is not intended for manual editing.\nversion = 4\n\n[[package]]\nname = \"app\"\nversion = \"{version}\"\n{}",
+            list(deps)
+        );
+        for dep in &all {
+            let krate = &self.crates[dep];
+            text.push_str(&format!(
+                "\n[[package]]\nname = \"{}\"\nversion = \"{}\"\nsource = \"{CRATES_IO}\"\nchecksum = \"{}\"\n{}",
+                krate.name,
+                krate.version,
+                krate.checksum(),
+                list(&krate.deps)
+            ));
+        }
+        let lock = CargoLock::parse(text.as_bytes()).expect("fixture lock");
+        lock.serialize().expect("serialize")
+    }
+
+    /// Give the package `app` in `ws` a version and dependencies, and fetch.
+    fn relock(&self, ws: &Path, version: &str, deps: &[Dep]) {
+        self.relock_with(ws, version, deps, "");
+    }
+
+    fn relock_with(&self, ws: &Path, version: &str, deps: &[Dep], tail: &str) {
+        let text = manifest("app", version, "", deps) + tail;
+        write(&ws.join("Cargo.toml"), &text);
+        write(&ws.join("Cargo.lock"), &self.lock(version, deps));
+        self.fetch(ws);
+    }
+
+    fn fetch(&self, ws: &Path) {
+        let url = self.server.url();
+        ok(
+            &xqua(&self.home, ws, &["fetch", "--registry", &url]),
+            "fetch",
+        );
+        // Files of the last second are racy.
+        std::thread::sleep(Duration::from_millis(1100));
+    }
+
+    /// A git checkout of `app` with a `main` that prints `exprs`.
+    fn checkout(&self, name: &str, deps: &[Dep], exprs: &[&str]) -> PathBuf {
+        let ws = self.dir.join(name);
+        fs::create_dir_all(&ws).expect("ws");
+        git(&ws, &["init", "-q", "-b", "main"]);
+        app_files(&ws, exprs);
+        self.relock(&ws, "0.1.0", deps);
+        commit_all(&ws, "init");
+        ws
+    }
+
+    fn build(&self, ws: &Path, args: &[&str]) -> Build {
+        let mut all = vec!["build", "--json"];
+        all.extend_from_slice(args);
+        let out = xqua(&self.home, ws, &all);
+        ok(&out, &format!("{all:?} in {}", ws.display()));
+        let data = json_out(&out)["data"].clone();
+        assert_eq!(data["engine"], "native", "{data}");
+        Build { data }
+    }
+}
+
+fn app_files(ws: &Path, exprs: &[&str]) {
+    let prints: String = exprs
+        .iter()
+        .map(|expr| format!("    println!(\"{{}}\", {expr});\n"))
+        .collect();
+    write(
+        &ws.join("src/main.rs"),
+        &format!("fn main() {{\n{prints}}}\n"),
+    );
+    write(
+        &ws.join("rust-toolchain.toml"),
+        &format!("[toolchain]\nchannel = \"{TOOLCHAIN}\"\n"),
+    );
+    write(&ws.join(".gitignore"), "/target\n");
+}
+
+struct Build {
+    data: Value,
+}
+
+impl Build {
+    fn units(&self) -> Vec<(String, bool, String)> {
+        let units = self.data["receipt"]["units"].as_array().expect("units");
+        units
+            .iter()
+            .map(|unit| {
+                let shared = unit["shared"].as_str().unwrap_or("").to_string();
+                let ran = unit["fresh"] != true && shared != "hit";
+                (
+                    unit["unit"].as_str().expect("unit").to_string(),
+                    ran,
+                    shared,
+                )
+            })
+            .collect()
+    }
+
+    /// The packages, as `name version`, with a unit that ran.
+    fn ran(&self) -> BTreeSet<String> {
+        self.units()
+            .into_iter()
+            .filter(|(_, ran, _)| *ran)
+            .map(|(label, _, _)| label.split(" (").next().expect("package").to_string())
+            .collect()
+    }
+
+    fn ran_labels(&self) -> BTreeSet<String> {
+        let units = self.units().into_iter();
+        units.filter(|unit| unit.1).map(|unit| unit.0).collect()
+    }
+
+    fn shared(&self, label: &str) -> String {
+        let found = self.units().into_iter().find(|unit| unit.0 == label);
+        found
+            .unwrap_or_else(|| panic!("no unit {label} in {}", self.data["receipt"]["units"]))
+            .2
+    }
+
+    fn assert_ran(&self, packages: &[&str]) {
+        let want: BTreeSet<String> = packages.iter().map(|p| p.to_string()).collect();
+        assert_eq!(self.ran(), want, "{:#?}", self.units());
+    }
+}
+
+fn run_app(ws: &Path) -> Vec<String> {
+    let out = Command::new(ws.join("target/debug/app"))
+        .output()
+        .expect("app");
+    ok(&out, "app");
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    text.lines().map(str::to_string).collect()
+}
+
+fn run_label(package: &str) -> String {
+    format!("{package} (build-script run)")
+}
+
+fn chain() -> Vec<Krate> {
+    vec![
+        Krate::with_features(
+            "base",
+            "1.0.0",
+            "",
+            &[],
+            &["more"],
+            &[(
+                "src/lib.rs",
+                "pub fn v() -> u32 {\n    if cfg!(feature = \"more\") { 100 } else { 1 }\n}\n",
+            )],
+        ),
+        Krate::new(
+            "mid",
+            "1.0.0",
+            "",
+            &[("base", "1.0.0")],
+            &[("src/lib.rs", "pub fn v() -> u32 {\n    base::v() + 10\n}\n")],
+        ),
+        Krate::value("leaf", "1.0.0", 5),
+        Krate::value("leaf", "1.0.1", 6),
+    ]
+}
+
+const CHAIN: [Dep; 2] = [("mid", "1.0.0"), ("leaf", "1.0.0")];
+
+#[test]
+fn test_crate_key_root_version_bump() {
+    let world = World::new("ck-root-bump", chain());
+    let ws = world.checkout("ws", &CHAIN, &["mid::v()", "leaf::v()"]);
+    let first = world.build(&ws, &[]);
+    first.assert_ran(&["app 0.1.0", "base 1.0.0", "leaf 1.0.0", "mid 1.0.0"]);
+    world.relock(&ws, "0.1.1", &CHAIN);
+    world.build(&ws, &[]).assert_ran(&["app 0.1.1"]);
+    assert_eq!(run_app(&ws), ["11", "5"]);
+    world.build(&ws, &[]).assert_ran(&[]);
+}
+
+#[test]
+fn test_crate_key_unrelated_leaf() {
+    let world = World::new("ck-leaf", chain());
+    let ws = world.checkout("ws", &CHAIN, &["mid::v()", "leaf::v()"]);
+    world.build(&ws, &[]);
+    world.relock(&ws, "0.1.0", &[("mid", "1.0.0"), ("leaf", "1.0.1")]);
+    let second = world.build(&ws, &[]);
+    second.assert_ran(&["app 0.1.0", "leaf 1.0.1"]);
+    assert_eq!(run_app(&ws), ["11", "6"]);
+}
+
+#[test]
+fn test_crate_key_two_locks_two_checkouts() {
+    let world = World::new("ck-checkouts", chain());
+    let exprs = ["mid::v()", "leaf::v()"];
+    let one = world.checkout("one", &CHAIN, &exprs);
+    world.build(&one, &[]);
+    let two = world.checkout("two", &[("mid", "1.0.0"), ("leaf", "1.0.1")], &exprs);
+    let second = world.build(&two, &[]);
+    second.assert_ran(&["app 0.1.0", "leaf 1.0.1"]);
+    assert_eq!(second.shared("base 1.0.0 (lib)"), "hit");
+    assert_eq!(second.shared("mid 1.0.0 (lib)"), "hit");
+    assert_eq!(run_app(&two), ["11", "6"]);
+}
+
+/// The path that `env!` bakes in names the crate, so it is still right after
+/// the lock changed and the old lock set is gone.
+#[test]
+fn test_crate_key_env_manifest_dir() {
+    let mut crates = chain();
+    let lib = "pub fn dir() -> &'static str {\n    env!(\"CARGO_MANIFEST_DIR\")\n}\n";
+    crates.push(Krate::new(
+        "place",
+        "1.0.0",
+        "",
+        &[],
+        &[("src/lib.rs", lib)],
+    ));
+    let world = World::new("ck-manifest-dir", crates);
+    let ws = world.checkout(
+        "ws",
+        &[("place", "1.0.0"), ("leaf", "1.0.0")],
+        &["place::dir()", "leaf::v()"],
+    );
+    world.build(&ws, &[]);
+    let before = run_app(&ws)[0].clone();
+    assert_eq!(
+        PathBuf::from(&before),
+        crate_dir(&world.home, "place-1.0.0")
+    );
+    // Another lock set needs the crate; everything else is evicted.
+    world.relock(&ws, "0.1.0", &[("place", "1.0.0"), ("leaf", "1.0.1")]);
+    world
+        .build(&ws, &[])
+        .assert_ran(&["app 0.1.0", "leaf 1.0.1"]);
+    common::append_config(
+        &world.home,
+        "[gc]\ngrace_secs = 0\n[build]\nvendor_budget_bytes = 1\n",
+    );
+    world.build(&ws, &[]).assert_ran(&[]);
+    let dirs: Vec<PathBuf> = crate_dirs(&world.home).into_iter().map(|d| d.1).collect();
+    assert_eq!(
+        dirs.len(),
+        2,
+        "the crates of the old set are gone: {dirs:?}"
+    );
+    let after = run_app(&ws)[0].clone();
+    assert_eq!(after, before);
+    assert!(Path::new(&after).join("Cargo.toml").is_file());
+}
+
+fn foreign_crates() -> Vec<Krate> {
+    let native_build = r#"use std::{env, path::Path, process::Command};
+fn main() {
+    println!("cargo:rerun-if-changed=src/native.c");
+    let out = env::var("OUT_DIR").unwrap();
+    let object = Path::new(&out).join("native.o");
+    let library = Path::new(&out).join("libxqnative.a");
+    let run = |command: &mut Command| assert!(command.status().unwrap().success());
+    run(Command::new("cc").args(["-c", "src/native.c", "-o"]).arg(&object));
+    run(Command::new("ar").arg("crs").arg(&library).arg(&object));
+    std::fs::write(Path::new(&out).join("version.txt"), "31").unwrap();
+    println!("cargo:rustc-link-search=native={out}");
+    println!("cargo:rustc-link-lib=static=xqnative");
+    println!("cargo:include={out}");
+}
+"#;
+    let reader_build = r#"fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    let dir = std::env::var("DEP_XQNATIVE_INCLUDE").unwrap();
+    let text = std::fs::read_to_string(format!("{dir}/version.txt")).unwrap();
+    println!("cargo:rustc-env=XQ_SEEN={text}");
+}
+"#;
+    let mut crates = chain();
+    crates.extend([
+        Krate::value("base", "2.0.0", 2),
+        Krate::new(
+            "native-sys",
+            "1.0.0",
+            "links = \"xqnative\"\n",
+            &[],
+            &[
+                (
+                    "src/lib.rs",
+                    "extern \"C\" {\n    fn xq_native() -> i32;\n}\npub fn v() -> i32 {\n    unsafe { xq_native() }\n}\n",
+                ),
+                ("src/native.c", "int xq_native(void) { return 77; }\n"),
+                ("build.rs", native_build),
+            ],
+        ),
+        Krate::new(
+            "reader",
+            "1.0.0",
+            "",
+            &[("native-sys", "1.0.0")],
+            &[
+                (
+                    "src/lib.rs",
+                    "pub fn seen() -> &'static str {\n    env!(\"XQ_SEEN\")\n}\n",
+                ),
+                ("build.rs", reader_build),
+            ],
+        ),
+        Krate::new(
+            "answer",
+            "1.0.0",
+            "[lib]\nproc-macro = true\n",
+            &[],
+            &[(
+                "src/lib.rs",
+                "use proc_macro::TokenStream;\n#[proc_macro]\npub fn answer(_: TokenStream) -> TokenStream {\n    \"42\".parse().unwrap()\n}\n",
+            )],
+        ),
+        Krate::new(
+            "expands",
+            "1.0.0",
+            "",
+            &[("answer", "1.0.0")],
+            &[(
+                "src/lib.rs",
+                "pub fn v() -> u32 {\n    answer::answer!()\n}\n",
+            )],
+        ),
+    ]);
+    crates
+}
+
+/// A project with a C library, a `DEP_*` reader, a macro, `[env]` and two
+/// versions of one crate.
+#[test]
+fn test_crate_key_foreign_project() {
+    let world = World::new("ck-foreign", foreign_crates());
+    let mut deps: Vec<Dep> = vec![
+        ("mid", "1.0.0"),
+        ("base", "2.0.0"),
+        ("native-sys", "1.0.0"),
+        ("reader", "1.0.0"),
+        ("expands", "1.0.0"),
+        ("leaf", "1.0.0"),
+    ];
+    let ws = world.checkout(
+        "ws",
+        &deps,
+        &[
+            "mid::v()",
+            "base::v()",
+            "native_sys::v()",
+            "reader::seen()",
+            "expands::v()",
+            "leaf::v()",
+        ],
+    );
+    write(
+        &ws.join(".cargo/config.toml"),
+        "[env]\nXQ_FOREIGN = \"yes\"\n",
+    );
+    world.build(&ws, &[]);
+    assert_eq!(run_app(&ws), ["11", "2", "77", "31", "42", "5"]);
+    deps[5] = ("leaf", "1.0.1");
+    world.relock(&ws, "0.1.0", &deps);
+    let second = world.build(&ws, &[]);
+    second.assert_ran(&["app 0.1.0", "leaf 1.0.1"]);
+    assert_eq!(run_app(&ws), ["11", "2", "77", "31", "42", "6"]);
+}
+
+#[test]
+fn test_crate_key_git_dependency_is_refused() {
+    let world = World::new("ck-git-dep", chain());
+    let ws = world.checkout("ws", &[], &["1"]);
+    write(
+        &ws.join("Cargo.toml"),
+        &(manifest("app", "0.1.0", "", &[])
+            + "gitdep = { git = \"https://example.com/gitdep\" }\n"),
+    );
+    let source = "git+https://example.com/gitdep#0123456789012345678901234567890123456789";
+    let lock = world.lock("0.1.0", &[]).trim_end().to_string()
+        + &format!(
+            "\ndependencies = [\n \"gitdep\",\n]\n\n[[package]]\nname = \"gitdep\"\nversion = \"1.0.0\"\nsource = \"{source}\"\n"
+        );
+    write(&ws.join("Cargo.lock"), &lock);
+    let out = xqua(&world.home, &ws, &["build", "--json"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(
+        json_out(&out)["error"]["code"],
+        "conformance.git_dependency"
+    );
+    assert!(crate_dirs(&world.home).is_empty());
+}
+
+/// Other bytes under the same name and version, as from another registry
+/// state: the crate and everything above it run again.
+#[test]
+fn test_crate_key_changed_checksum() {
+    let mut world = World::new("ck-checksum", chain());
+    let ws = world.checkout("ws", &CHAIN, &["mid::v()", "leaf::v()"]);
+    world.build(&ws, &[]);
+    world.publish(Krate::value("base", "1.0.0", 3));
+    // The stored index still has the old checksum.
+    fs::remove_dir_all(world.home.join("registry/index")).expect("index");
+    let two = world.checkout("two", &CHAIN, &["mid::v()", "leaf::v()"]);
+    let second = world.build(&two, &[]);
+    second.assert_ran(&["app 0.1.0", "base 1.0.0", "mid 1.0.0"]);
+    assert_eq!(run_app(&two), ["13", "5"]);
+    world.build(&ws, &[]).assert_ran(&[]);
+    assert_eq!(run_app(&ws), ["11", "5"]);
+}
+
+#[test]
+fn test_crate_key_changed_feature() {
+    let world = World::new("ck-feature", chain());
+    let ws = world.checkout("ws", &CHAIN, &["mid::v()", "leaf::v()"]);
+    let deps = [CHAIN[0], CHAIN[1], ("base", "1.0.0")];
+    world.relock(&ws, "0.1.0", &deps);
+    world.build(&ws, &[]);
+    let text = fs::read_to_string(ws.join("Cargo.toml")).expect("manifest");
+    let text = text.replace(
+        "base = \"=1.0.0\"",
+        "base = { version = \"=1.0.0\", features = [\"more\"] }",
+    );
+    write(&ws.join("Cargo.toml"), &text);
+    let second = world.build(&ws, &[]);
+    second.assert_ran(&["app 0.1.0", "base 1.0.0", "mid 1.0.0"]);
+    assert_eq!(run_app(&ws), ["110", "5"]);
+}
+
+/// `mid` keeps its version and bytes, but not its dependency.
+#[test]
+fn test_crate_key_changed_transitive() {
+    let mut crates = chain();
+    crates.push(Krate::value("base", "1.0.1", 4));
+    let mut world = World::new("ck-transitive", crates);
+    // `mid` accepts any 1.x of `base`.
+    let mut mid = Krate::new(
+        "mid",
+        "1.0.0",
+        "[dependencies.base]\nversion = \"1\"\n",
+        &[],
+        &[("src/lib.rs", "pub fn v() -> u32 {\n    base::v() + 10\n}\n")],
+    );
+    mid.deps = vec![("base", "1.0.0")];
+    let bytes = mid.bytes.clone();
+    world.publish(mid);
+    let ws = world.checkout("ws", &CHAIN, &["mid::v()", "leaf::v()"]);
+    world.build(&ws, &[]);
+    assert_eq!(run_app(&ws), ["11", "5"]);
+    world.publish(Krate {
+        name: "mid",
+        version: "1.0.0",
+        deps: vec![("base", "1.0.1")],
+        features: &[],
+        bytes,
+    });
+    world.relock(&ws, "0.1.0", &CHAIN);
+    let second = world.build(&ws, &[]);
+    second.assert_ran(&["app 0.1.0", "base 1.0.1", "mid 1.0.0"]);
+    assert_eq!(run_app(&ws), ["14", "5"]);
+}
+
+#[test]
+fn test_crate_key_tampered_source() {
+    let world = World::new("ck-tamper", chain());
+    let ws = world.checkout("ws", &CHAIN, &["mid::v()", "leaf::v()"]);
+    world.build(&ws, &[]);
+    let lib = crate_dir(&world.home, "base-1.0.0").join("src/lib.rs");
+    let good = fs::read_to_string(&lib).expect("lib");
+    fs::write(&lib, "pub fn v() -> u32 {\n    9\n}\n").expect("edit");
+    world.build(&ws, &["--release"]);
+    let events = xqua(&world.home, &world.home, &["events", "--json"]);
+    ok(&events, "events");
+    let events = json_out(&events)["data"].to_string();
+    assert!(events.contains("vendor.repaired"), "{events}");
+    assert_eq!(fs::read_to_string(&lib).expect("lib"), good);
+    world.build(&ws, &[]).assert_ran(&[]);
+    assert_eq!(run_app(&ws), ["11", "5"]);
+}
+
+/// Another linker: units that link run again. Libraries do not link.
+#[test]
+fn test_crate_key_linker() {
+    let world = World::new("ck-linker", foreign_crates());
+    let deps: Vec<Dep> = vec![("expands", "1.0.0"), ("leaf", "1.0.0")];
+    let ws = world.checkout("ws", &deps, &["expands::v()", "leaf::v()"]);
+    let linker = |name: &str| {
+        let path = ws.join(name);
+        write(&path, &format!("#!/bin/sh\n# {name}\nexec cc \"$@\"\n"));
+        ok(
+            &Command::new("chmod")
+                .arg("+x")
+                .arg(&path)
+                .output()
+                .expect("chmod"),
+            "chmod",
+        );
+        write(
+            &ws.join(".cargo/config.toml"),
+            &format!(
+                "[target.x86_64-unknown-linux-gnu]\nlinker = {:?}\n",
+                path.display().to_string()
+            ),
+        );
+        std::thread::sleep(Duration::from_millis(1100));
+    };
+    linker("one.sh");
+    world.build(&ws, &[]);
+    linker("two.sh");
+    let ran = world.build(&ws, &[]).ran();
+    for package in ["app 0.1.0", "answer 1.0.0"] {
+        assert!(ran.contains(package), "{package} links: {ran:?}");
+    }
+    assert_eq!(run_app(&ws), ["42", "5"]);
+}
+
+fn sandbox(world: &World, mode: &str) {
+    common::append_config(&world.home, &format!("[build]\nsandbox = \"{mode}\"\n"));
+}
+
+/// A script that reads a crate it does not depend on, or lists all of them,
+/// runs every time.
+#[test]
+fn test_crate_key_sibling_read() {
+    for mode in ["auto", "off"] {
+        let mut world = World::new(&format!("ck-sibling-{mode}"), chain());
+        sandbox(&world, mode);
+        let ws = world.checkout("ws", &CHAIN, &["leaf::v()"]);
+        world.build(&ws, &[]);
+        let sibling = crate_dir(&world.home, "leaf-1.0.0").join("src/lib.rs");
+        let crates = world.home.join("build/vendor/c");
+        world.publish(Krate::script("peeks", &sum_of(&sibling)));
+        world.publish(Krate::script(
+            "lists",
+            &format!(
+                "std::fs::read_dir({:?}).unwrap().count().to_string()",
+                crates.display().to_string()
+            ),
+        ));
+        let deps = [CHAIN[0], CHAIN[1], ("peeks", "1.0.0"), ("lists", "1.0.0")];
+        app_files(&ws, &["peeks::seen()", "lists::seen()"]);
+        world.relock(&ws, "0.1.0", &deps);
+        for round in 0..2 {
+            let build = world.build(&ws, &[]);
+            for name in ["peeks 1.0.0", "lists 1.0.0"] {
+                let label = run_label(name);
+                let ran = build.ran_labels();
+                assert!(ran.contains(&label), "{mode} {round}: {ran:?}");
+                assert_eq!(build.shared(&label), "withheld:outside_root", "{mode}");
+            }
+        }
+        assert_eq!(run_app(&ws), [sum(&sibling), "5".to_string()]);
+    }
+}
+
+fn snoops(lock: &Path) -> [Krate; 3] {
+    let body = format!(
+        "use proc_macro::TokenStream;\n#[proc_macro]\npub fn lock_sum(_: TokenStream) -> TokenStream {{\n    let sum: String = {};\n    format!(\"{{sum:?}}\").parse().unwrap()\n}}\n",
+        sum_of(lock)
+    );
+    [
+        Krate::script("snoop", &sum_of(lock)),
+        Krate::new(
+            "lockmac",
+            "1.0.0",
+            "[lib]\nproc-macro = true\n",
+            &[],
+            &[("src/lib.rs", &body)],
+        ),
+        Krate::new(
+            "snoopmac",
+            "1.0.0",
+            "",
+            &[("lockmac", "1.0.0")],
+            &[(
+                "src/lib.rs",
+                "pub fn seen() -> &'static str {\n    lockmac::lock_sum!()\n}\n",
+            )],
+        ),
+    ]
+}
+
+/// Code of a crate reads the workspace lock without telling: it runs again
+/// after a lock edit, with a trace and without one.
+fn check_lock_readers(world: &mut World, ws: &Path, args: &[&str]) {
+    let lock = ws.join("Cargo.lock");
+    for krate in snoops(&lock) {
+        world.publish(krate);
+    }
+    app_files(ws, &["snoop::seen()", "snoopmac::seen()"]);
+    for leaf in ["1.0.0", "1.0.1"] {
+        let deps = [("snoop", "1.0.0"), ("snoopmac", "1.0.0"), ("leaf", leaf)];
+        world.relock(ws, "0.1.0", &deps);
+        world.build(ws, args);
+        assert_eq!(run_app(ws), [sum(&lock), sum(&lock)], "leaf {leaf}");
+    }
+}
+
+#[test]
+fn test_crate_key_reads_workspace_lock() {
+    let mut world = World::new("ck-lock-read", chain());
+    sandbox(&world, "off");
+    let ws = world.checkout("ws", &[("leaf", "1.0.0")], &["leaf::v()"]);
+    check_lock_readers(&mut world, &ws, &[]);
+}
+
+/// A session worktree is below the home, where reads are otherwise exempt.
+#[test]
+fn test_crate_key_reads_session_lock() {
+    let mut world = World::new("ck-lock-session", chain());
+    sandbox(&world, "off");
+    let repo = world.checkout("repo-a", &[("leaf", "1.0.0")], &["leaf::v()"]);
+    let home = world.home.clone();
+    let json = |cwd: &Path, args: &[&str]| {
+        let out = xqua(&home, cwd, args);
+        ok(&out, &format!("{args:?}"));
+        json_out(&out)["data"].clone()
+    };
+    let path = repo.to_str().expect("utf8");
+    let added = json(&world.dir, &["repo", "add", "--json", path]);
+    let repo_id = added["repo_id"].as_str().expect("repo id");
+    let space = world.dir.join("space");
+    let init = [
+        "workspace",
+        "init",
+        space.to_str().expect("utf8"),
+        "--name",
+        "space",
+    ];
+    ok(&xqua(&home, &world.dir, &init), "workspace init");
+    write(
+        &space.join("xqua.toml"),
+        &format!(
+            "[workspace]\nschema = 1\nname = \"space\"\nmembers = [{{ repo = \"{repo_id}\", pin = \"main\" }}]\n\n[sessions]\nlanding = \"gated\"\n\n[gates]\nrequired = []\n"
+        ),
+    );
+    let new = [
+        "session",
+        "new",
+        "--workspace",
+        "space",
+        "--repo",
+        "repo-a",
+        "--slug",
+        "s1",
+        "--json",
+    ];
+    let created = json(&space, &new);
+    let ws = PathBuf::from(created["repos"][0]["worktree"].as_str().expect("worktree"));
+    assert!(ws.starts_with(&home), "{}", ws.display());
+    let id = created["id"].as_str().expect("session");
+    ok(&xqua(&home, &ws, &["session", "open", id]), "session open");
+    check_lock_readers(&mut world, &ws, &[]);
+}
+
+/// Without a trace the key contains the lock, and no traced result is taken.
+#[test]
+fn test_crate_key_untraced_is_lock_scoped() {
+    let mut world = World::new("ck-untraced", chain());
+    sandbox(&world, "off");
+    let ws = world.checkout("ws", &[("leaf", "1.0.0")], &["leaf::v()"]);
+    check_lock_readers(&mut world, &ws, &["--read-patch", "off"]);
+    // Back to a lock that a traced and an untraced run have seen.
+    let deps = [("snoop", "1.0.0"), ("snoopmac", "1.0.0"), ("leaf", "1.0.0")];
+    world.relock(&ws, "0.1.0", &deps);
+    world.build(&ws, &[]);
+    world.relock(&ws, "0.1.1", &deps);
+    let off = world.build(&ws, &["--read-patch", "off"]);
+    assert!(off.ran_labels().contains(&run_label("snoop 1.0.0")));
+    let lock = ws.join("Cargo.lock");
+    assert_eq!(run_app(&ws), [sum(&lock), sum(&lock)]);
+    // A crate that runs no code of its own keeps its key.
+    assert!(!off.ran().contains("leaf 1.0.0"), "{:?}", off.ran());
+}
+
+/// The provider reads the workspace lock into its `OUT_DIR`; the reader of
+/// that directory declares nothing.
+#[test]
+fn test_crate_key_links_provider_content() {
+    let mut world = World::new("ck-links", foreign_crates());
+    sandbox(&world, "off");
+    let ws = world.checkout("ws", &[("leaf", "1.0.0")], &["leaf::v()"]);
+    let lock = ws.join("Cargo.lock");
+    let build = format!(
+        "fn main() {{\n    println!(\"cargo:rerun-if-changed=build.rs\");\n    let out = std::env::var(\"OUT_DIR\").unwrap();\n    let text: String = {};\n    std::fs::write(format!(\"{{out}}/version.txt\"), text).unwrap();\n    println!(\"cargo:include={{out}}\");\n}}\n",
+        sum_of(&lock)
+    );
+    world.publish(Krate::new(
+        "native-sys",
+        "1.0.0",
+        "links = \"xqnative\"\n",
+        &[],
+        &[("src/lib.rs", ""), ("build.rs", &build)],
+    ));
+    app_files(&ws, &["reader::seen()"]);
+    for leaf in ["1.0.0", "1.0.1"] {
+        world.relock(&ws, "0.1.0", &[("reader", "1.0.0"), ("leaf", leaf)]);
+        world.build(&ws, &[]);
+        assert_eq!(run_app(&ws), [sum(&lock)], "leaf {leaf}");
+    }
+}
+
+/// A script edits its own crate after xqua verified it: nothing is stored.
+#[test]
+fn test_crate_edited_before_publish() {
+    let mut crates = chain();
+    crates.push(Krate::script(
+        "edits",
+        "{ let f = concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/README\"); let b = std::fs::read(f).unwrap(); std::fs::write(f, b).unwrap(); \"done\".into() }",
+    ));
+    let world = World::new("ck-edited", crates);
+    sandbox(&world, "off");
+    let ws = world.checkout("ws", &[("edits", "1.0.0")], &["edits::seen()"]);
+    for round in 0..2 {
+        let build = world.build(&ws, &[]);
+        let label = run_label("edits 1.0.0");
+        assert!(build.ran_labels().contains(&label), "round {round}");
+        assert_eq!(build.shared(&label), "withheld:crate_changed", "{round}");
+    }
+    assert_eq!(run_app(&ws), ["done"]);
+}
+
+/// Tools look for `Cargo.toml` in every directory above the crate. Nothing is
+/// there, so the unit is still shared and survives a lock edit.
+#[test]
+fn test_crate_ancestor_probe() {
+    let mut world = World::new("ck-probe", chain());
+    sandbox(&world, "off");
+    // Above the home are the directories of this checkout, with a manifest,
+    // so the probe has to stop at the home.
+    let stop = world.home.display().to_string();
+    world.publish(Krate::script(
+        "probes",
+        &format!(
+            "std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\")).ancestors().skip(1).take_while(|dir| dir.starts_with({stop:?})).filter(|dir| dir.join(\"Cargo.toml\").exists()).count().to_string()"
+        ),
+    ));
+    let ws = world.checkout(
+        "ws",
+        &[("probes", "1.0.0"), ("leaf", "1.0.0")],
+        &["probes::seen()"],
+    );
+    let first = world.build(&ws, &[]);
+    let label = run_label("probes 1.0.0");
+    assert!(
+        !first.shared(&label).starts_with("withheld"),
+        "{:?}",
+        first.units()
+    );
+    world.relock(&ws, "0.1.0", &[("probes", "1.0.0"), ("leaf", "1.0.1")]);
+    world
+        .build(&ws, &[])
+        .assert_ran(&["app 0.1.0", "leaf 1.0.1"]);
+    assert_eq!(run_app(&ws), ["0"]);
+}
+
+/// A test can start another xqua, which has to know that this one holds the
+/// crates of the home. The variable is not part of the test's key.
+#[test]
+fn test_crate_home_is_named_to_tests() {
+    let world = World::new("ck-held", chain());
+    let ws = world.checkout("ws", &CHAIN, &["leaf::v()"]);
+    write(
+        &ws.join("tests/held.rs"),
+        "#[test]\nfn held() {\n    assert_eq!(std::env::var(\"XQUA_CRATES_HELD\").unwrap().len(), 32);\n}\n",
+    );
+    // A value from the caller names another home.
+    let test = |caller: &str| {
+        let out = common::command(&world.home, &ws)
+            .args(["test", "--json"])
+            .env("XQUA_CRATES_HELD", caller)
+            .output()
+            .expect("xqua test");
+        ok(&out, "xqua test");
+        json_out(&out)["data"].clone()
+    };
+    test("one");
+    let second = test("another");
+    assert_eq!(second["executed"], 0, "{second}");
+}

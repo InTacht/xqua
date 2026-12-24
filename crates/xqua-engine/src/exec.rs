@@ -15,12 +15,13 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use xqua_bridge::{Note, Purpose, VendorHold};
+use xqua_bridge::{CrateHold, HoldOutcome, Note, Purpose};
 use xqua_build::{
-    ActionSpec, DiagnosticSummary, DiagnosticsReport, ProcessOutcome, RUN_CANCELLED, ReadPatch,
-    ReadPatchEntry, ReadPatchVerification, RelPath, RemoteActionStore, ReplayPolicy, ResultRecord,
-    RunRequest, Scheduler, Sink, SlotWait, Stream, ToolId, UnitSandbox, WarmFileHasher,
-    read_patch_status_allows_replay, tool_at, verify_read_patch_sandboxed,
+    ActionSpec, CrateReads, DiagnosticSummary, DiagnosticsReport, ProcessOutcome, RUN_CANCELLED,
+    ReadPatch, ReadPatchEntry, ReadPatchVerification, RegistryUnitReads, RelPath,
+    RemoteActionStore, ReplayPolicy, ResultRecord, RunRequest, Scheduler, Sink, SlotWait, Stream,
+    ToolId, UnitSandbox, WarmFileHasher, read_patch_status_allows_replay, tool_at,
+    verify_read_patch_sandboxed,
 };
 use xqua_cas::{BlobKey, Cas, Confirmed, RootConfirm};
 use xqua_home::{Config, Home};
@@ -322,7 +323,7 @@ fn empty_diag_blob() -> &'static str {
 /// (26 exclusive).
 pub struct PreparedEngine {
     plan: EnginePlan,
-    vendor: VendorHold,
+    vendor: CrateHold,
     store: Store,
     hold: StoreHold,
     lock: Box<dyn LockHandle>,
@@ -393,10 +394,11 @@ fn hash_error(graph: &UnitGraph, unit: usize) -> impl Fn(std::io::Error) -> Erro
     move |e| Error::operational("engine.hash", format!("{}: {e}", graph.label(unit)))
 }
 
-/// Pass the store turnstile (rank 19 shared), hold the vendor dir shared
-/// (rank 21), hold the store shared (rank 23) and release 19, then this
-/// enginekey exclusive (rank 26, waiting up to `--lock-timeout` before
-/// returning `engine.busy`), then create the jobserver.
+/// Hold every crate directory in place (rank 16 shared), pass the store
+/// turnstile (rank 19 shared), hold the crates of this lock (rank 21 shared),
+/// hold the store shared (rank 23) and release 19, then this enginekey
+/// exclusive (rank 26, waiting up to `--lock-timeout` before returning
+/// `engine.busy`), then create the jobserver.
 pub fn prepare(
     host: &Host<'_>,
     home: &Home,
@@ -407,10 +409,6 @@ pub fn prepare(
     let started_at = host.clock.wall_ms();
     let mut notes = Vec::new();
     let store = Store::open(home)?;
-    let deadline = home
-        .renew_lock_deadline(host.clock.mono_ns())
-        .lock_deadline_ns();
-    let turnstile = store.turnstile(deadline, host.clock)?;
     let vendor_reporter = (progress != ProgressLevel::Off)
         .then(|| SyncProgressReporter::stderr(progress, host.clock));
     let on_vendor = |ev: xqua_bridge::VendorProgress<'_>| {
@@ -420,29 +418,35 @@ pub fn prepare(
     };
     let vendor_cb: Option<&(dyn Fn(xqua_bridge::VendorProgress<'_>) + Send + Sync)> =
         vendor_reporter.is_some().then_some(&on_vendor);
-    let (vendor, root_confirm) = xqua_bridge::hold_vendor_deferred_with_progress(
-        host,
-        home,
-        cas,
-        &plan.inputs,
-        plan.ctx.purpose,
-        &mut notes,
-        vendor_cb,
-    )?;
-    if plan.registry_manifests.is_some() && vendor.verify() != xqua_bridge::VendorVerify::Stat {
-        plan.registry_manifests = None;
-        plan.write_plan_cache = plan.ctx.purpose == xqua_bridge::Purpose::Dev;
-        plan.inputs.lock = xqua_eco_rust::CargoLock::parse(&plan.inputs.lock_bytes)
-            .map_err(|error| Error::operational(error.code, error.message))?;
-        plan.inputs.trees = xqua_fetch::locked_registry_trees(host, home, cas, &plan.inputs.lock)?;
-        xqua_bridge::plan_cache::invalidate(
-            home,
-            &plan.inputs.vendor_id,
-            &plan.inputs.lock_bytes,
-            &plan.target,
-            &plan.cfgs_digest,
-        );
-    }
+    let mut round = 0;
+    let (turnstile, vendor, root_confirm) = loop {
+        let guard = xqua_bridge::enter_crates(host, home)?;
+        let deadline = home
+            .renew_lock_deadline(host.clock.mono_ns())
+            .lock_deadline_ns();
+        let turnstile = store.turnstile(deadline, host.clock)?;
+        let purpose = plan.ctx.purpose;
+        let inputs = &plan.inputs;
+        match xqua_bridge::hold_crates(
+            guard, host, home, cas, inputs, purpose, &mut notes, vendor_cb,
+        )? {
+            HoldOutcome::Held(vendor, confirm) => break (turnstile, vendor, confirm),
+            HoldOutcome::NeedsRepair(ids) => {
+                drop(turnstile);
+                round += 1;
+                if round == xqua_bridge::CRATE_ROUNDS {
+                    return Err(xqua_bridge::crates_contended(&inputs.vendor_id));
+                }
+                notes.extend(xqua_bridge::repair_crates(
+                    host,
+                    home,
+                    cas,
+                    &inputs.crates,
+                    &ids,
+                )?);
+            }
+        }
+    };
     let deadline = home
         .renew_lock_deadline(host.clock.mono_ns())
         .lock_deadline_ns();
@@ -603,6 +607,24 @@ struct ExecJob {
     read_patch_allowed_ro: Vec<PathBuf>,
     /// Root against which `ReadPatch` entries are normalized (`workspace_root` or `vendor_pkg_dir`).
     read_patch_root: Option<PathBuf>,
+    /// The crate directories a registry unit may read.
+    crate_reads: Option<CrateReads>,
+}
+
+/// What [`Coordinator::registry_reads`] allows.
+struct RegistryReads {
+    crates: CrateReads,
+    allowed: Vec<PathBuf>,
+}
+
+/// The value a registry unit's key has for its sources: the crate, and the
+/// lock when `lock` is set. It does not name the home.
+fn vendor_key(id: &xqua_bridge::CrateId, pkg: &str, lock: Option<&str>) -> String {
+    let id = id.as_str();
+    match lock {
+        Some(lock) => format!("<VENDOR>/{id}/{pkg}#lock={lock}"),
+        None => format!("<VENDOR>/{id}/{pkg}"),
+    }
 }
 
 /// What a publication copies.
@@ -745,6 +767,7 @@ struct Coordinator<'r> {
     tokens: Tokens,
     gate: bool,
     stat: StatCache,
+    crates: &'r CrateHold,
     states: Vec<State>,
     produced: Vec<Option<Produced>>,
     runs: Vec<Option<RunProduced>>,
@@ -984,7 +1007,7 @@ impl PreparedEngine {
         let tokens = Tokens::new(&[
             (&plan.engine_dir, "<ENGINE>"),
             (&layout.store_runs, "<STORE_RUNS>"),
-            (&plan.inputs.vendor_dir, "<VENDOR>"),
+            (plan.inputs.crates.root(), "<VENDOR>"),
             (&plan.inputs.workspace_root, "<WS>"),
             (&toolchain_root, "<TOOLCHAIN>"),
             (&plan.sysroot, "<SYSROOT>"),
@@ -1012,6 +1035,7 @@ impl PreparedEngine {
             tokens,
             gate,
             stat,
+            crates: &vendor,
             states: vec![State::Waiting; n],
             produced: vec![None; n],
             runs: vec![None; n],
@@ -1114,12 +1138,6 @@ impl PreparedEngine {
             .clone()
             .unwrap_or_else(|| "cli".to_string());
         let checkout = plan.ctx.checkout_id.clone();
-        if (0..n).any(|unit| plan.graph.pkg(unit).registry.is_some()) {
-            settle_vendor(
-                &plan.inputs.vendor_dir,
-                &store.sentinel(&format!("{}-vendor", plan.enginekey)),
-            );
-        }
         let (job_tx, job_rx) = mpsc::channel::<Job>();
         let job_rx = Arc::new(Mutex::new(job_rx));
         let (ev_tx, ev_rx) = mpsc::channel::<Event>();
@@ -1151,7 +1169,7 @@ impl PreparedEngine {
                     let store = &store;
                     let remote = remote.as_deref();
                     let home_root = home.root();
-                    let vendor_dir = plan.inputs.vendor_dir.as_path();
+                    let vendor_dir = plan.inputs.crates.root();
                     let workspace_root = plan.inputs.workspace_root.as_path();
                     scope.spawn(move || {
                         worker_loop(
@@ -1797,6 +1815,7 @@ fn run_job(
                     read_patch: job.read_patch,
                     read_patch_allowed_ro: job.read_patch_allowed_ro,
                     read_patch_root: job.read_patch_root,
+                    crate_reads: job.crate_reads,
                     staged_snapshots: None,
                 })
                 .map(|outcome| outcome.record().clone());
@@ -2930,6 +2949,116 @@ impl Coordinator<'_> {
         }
     }
 
+    /// True for a registry unit that runs code of a crate (a build script, or a
+    /// macro in its closure) without a trace. What it reads stays unknown, so
+    /// its key contains the lock and it runs again after every lock edit.
+    ///
+    /// `ceiling: such code that lists `build/vendor/c`, or reads workspace files
+    /// other than `Cargo.lock`, can replay stale, revisit: when that platform
+    /// has a trace or denies the read`.
+    fn lock_scoped(&mut self, unit: usize) -> bool {
+        let graph = &self.plan.graph;
+        let runs_code = graph.units[unit].key.target == Target::Run
+            || self
+                .closure(unit)
+                .iter()
+                .any(|&dep| graph.pkg(dep).is_proc_macro());
+        graph.pkg(unit).registry.is_some()
+            && runs_code
+            && match self.read_patch_mode {
+                ReadPatchMode::Off => true,
+                ReadPatchMode::Auto => {
+                    self.read_patch_backend() != ReadPatchBackend::SeccompTraceV1
+                }
+                ReadPatchMode::Require => false,
+            }
+    }
+
+    /// What a traced registry unit may read below the home; `None` for a
+    /// workspace unit. Everything listed is covered by the unit's key: the
+    /// crates by their ids, the `OUT_DIR`s by the digests of their runs.
+    fn registry_reads(&self, unit: usize) -> Option<RegistryReads> {
+        let graph = self.graph();
+        let own = graph.pkg(unit).registry.as_ref()?;
+        let mut units = vec![unit];
+        let mut runs: BTreeSet<usize> = graph.own_run(unit).into_iter().collect();
+        if graph.units[unit].key.target == Target::Run {
+            let mut stack = vec![unit];
+            while let Some(run) = stack.pop() {
+                if !runs.insert(run) {
+                    continue;
+                }
+                units.push(run);
+                units.extend(self.closure(graph.script_compile(run)));
+                stack.extend(self.links_providers(run));
+            }
+        } else {
+            units.extend(self.closure(unit));
+        }
+        runs.extend(units.iter().filter_map(|&dep| graph.own_run(dep)));
+        let mut crates = CrateReads {
+            root: self.plan.inputs.crates.root().to_path_buf(),
+            ids: BTreeSet::from([own.crate_id.as_str().to_string()]),
+            unit: None,
+        };
+        crates.ids.extend(
+            units
+                .iter()
+                .filter_map(|&dep| graph.pkg(dep).registry.as_ref())
+                .map(|registry| registry.crate_id.as_str().to_string()),
+        );
+        let mut allowed = vec![
+            self.layout.host_deps.clone(),
+            self.layout.target_deps.clone(),
+            self.layout.engine_dir.join("jobserver.fifo"),
+        ];
+        allowed.extend(
+            runs.iter()
+                .map(|&run| self.run_out[run].clone())
+                .filter(|out| !out.as_os_str().is_empty()),
+        );
+        let mut search_dirs = Vec::new();
+        if let Some(invocation) = &self.invocations[unit] {
+            if graph.units[unit].key.target == Target::Run {
+                allowed.extend(invocation.program.parent().map(Path::to_path_buf));
+            }
+            let var = rustc_args::dylib_path_envvar();
+            search_dirs.extend(
+                xqua_os::env_get(&invocation.env, var)
+                    .into_iter()
+                    .flat_map(std::env::split_paths),
+            );
+        }
+        crates.unit = Some(RegistryUnitReads { search_dirs });
+        Some(RegistryReads { crates, allowed })
+    }
+
+    /// The runs of other packages that give `DEP_*` values to a run.
+    fn links_providers(&self, run: usize) -> Vec<usize> {
+        let graph = self.graph();
+        let pkg = graph.units[run].key.pkg;
+        graph.units[run]
+            .deps
+            .iter()
+            .map(|dep| dep.unit)
+            .filter(|&dep| {
+                graph.units[dep].key.pkg != pkg && graph.units[dep].key.target == Target::Run
+            })
+            .collect()
+    }
+
+    /// True when the crate of a registry unit, or one that gives it `DEP_*`
+    /// values, was edited since it was verified.
+    fn crate_changed(&self, unit: usize) -> bool {
+        let graph = self.graph();
+        let registry = |unit: usize| graph.pkg(unit).registry.as_ref();
+        registry(unit).is_some()
+            && std::iter::once(unit)
+                .chain(self.links_providers(unit))
+                .filter_map(registry)
+                .any(|registry| !self.crates.unchanged(&registry.crate_id))
+    }
+
     fn unit_read_patch_root(&self, unit: usize) -> PathBuf {
         let pkg_idx = self.graph().units[unit].key.pkg;
         match &self.graph().packages[pkg_idx].registry {
@@ -2949,13 +3078,16 @@ impl Coordinator<'_> {
     }
 
     fn unit_read_patch_allowed_ro(&self, unit: usize, is_run: bool) -> Vec<PathBuf> {
-        let mut allowed = vec![
-            self.plan.sysroot.clone(),
-            self.layout.engine_dir.clone(),
-            self.store.root().join("r"),
-            self.store.root().join("u"),
-            self.plan.inputs.vendor_dir.clone(),
-        ];
+        let mut allowed = vec![self.plan.sysroot.clone()];
+        match self.registry_reads(unit) {
+            Some(reads) => allowed.extend(reads.allowed),
+            None => allowed.extend([
+                self.layout.engine_dir.clone(),
+                self.store.root().join("r"),
+                self.store.root().join("u"),
+                self.plan.inputs.crates.root().to_path_buf(),
+            ]),
+        }
         allowed.extend(xqua_os::system_optional_ro(self.sandbox_network));
         if is_run {
             allowed.push(self.run_out[unit].clone());
@@ -3928,18 +4060,15 @@ impl Coordinator<'_> {
         let is_ext = self.plan.is_external_path_pkg(u.key.pkg);
         let ext_tokens: Option<Tokens> =
             is_ext.then(|| self.tokens.with(&pkg.manifest.dir, "<PKG>"));
-        let registry_dir = pkg
+        let lock_scoped = self.lock_scoped(unit);
+        let vendor_key = pkg
             .registry
             .as_ref()
-            .map(|r| r.dir.to_string_lossy().into_owned());
-        let portable_vendor_dir = pkg.registry.as_ref().map(|r| {
-            let pkg_dir_name = r
-                .dir
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            format!("<VENDOR>/{}/{pkg_dir_name}", self.plan.inputs.vendor_id)
-        });
+            .map(|r| {
+                let lock = lock_scoped.then_some(self.plan.inputs.vendor_id.as_str());
+                vendor_key(&r.crate_id, &r.dir_name(), lock)
+            })
+            .unwrap_or_default();
         let checkout = self.keyed_scope(&self.plan.ctx.checkout_id);
         let shared_scope = self.keyed_scope(PORTABLE_SCOPE);
         let static_portable = self.static_portable(unit);
@@ -3995,8 +4124,6 @@ impl Coordinator<'_> {
                 && !local_norm
                     .values()
                     .any(|v| v.contains("<WS>") || v.contains("<PKG>"));
-            let vendor_dir = registry_dir.as_deref().unwrap_or("");
-            let portable_vendor = portable_vendor_dir.as_deref().unwrap_or("");
             let (pre, parts, env, out, scope, placement) = if portable {
                 let env = rustc_args::script_env(
                     self.plan,
@@ -4014,7 +4141,7 @@ impl Coordinator<'_> {
                     script_digest: &script_digest,
                     env_norm: &norm,
                     scope: &shared_scope,
-                    vendor_pkg_dir: portable_vendor,
+                    vendor_pkg_dir: &vendor_key,
                     portable_run: Some((&meta16, profile_dir)),
                 };
                 let shared_pre = shared_bs.key();
@@ -4059,7 +4186,7 @@ impl Coordinator<'_> {
                         script_digest: &script_digest,
                         env_norm: &norm,
                         scope: &checkout,
-                        vendor_pkg_dir: vendor_dir,
+                        vendor_pkg_dir: &vendor_key,
                         portable_run: None,
                     };
                     (
@@ -4076,7 +4203,7 @@ impl Coordinator<'_> {
                     script_digest: &script_digest,
                     env_norm: &local_norm,
                     scope: &checkout,
-                    vendor_pkg_dir: vendor_dir,
+                    vendor_pkg_dir: &vendor_key,
                     portable_run: None,
                 };
                 (
@@ -4274,11 +4401,6 @@ impl Coordinator<'_> {
         };
         let effective_target = unit_target(self.plan, unit);
         let pre_in = |scope: &str| {
-            let vendor_pkg_dir = if scope == shared_scope {
-                portable_vendor_dir.as_deref().unwrap_or("")
-            } else {
-                registry_dir.as_deref().unwrap_or("")
-            };
             let rp = RustcPre {
                 toolchain_id: &self.plan.inputs.toolchain.identity.id,
                 target: effective_target,
@@ -4291,7 +4413,7 @@ impl Coordinator<'_> {
                 script_digests: &script_digests,
                 linker_id: &linker,
                 crate_root: &crate_root,
-                vendor_pkg_dir,
+                vendor_pkg_dir: &vendor_key,
                 caller_reads: &caller_reads,
             };
             (rp.key(), rp.parts())
@@ -4708,15 +4830,9 @@ impl Coordinator<'_> {
     }
 
     fn vendor_entry(&self, unit: usize) -> Option<(String, String)> {
-        let vendor_id = &self.plan.inputs.vendor_id;
         self.graph().pkg(unit).registry.as_ref().map(|r| {
-            let pkg_dir_name = r
-                .dir
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
             (
-                format!("<vendor:{vendor_id}/{pkg_dir_name}>"),
+                format!("<vendor:{}/{}>", r.crate_id.as_str(), r.dir_name()),
                 r.tree.clone(),
             )
         })
@@ -5244,6 +5360,10 @@ impl Coordinator<'_> {
         } else {
             Vec::new()
         };
+        let crate_reads = (read_patch != ReadPatchMode::Off)
+            .then(|| self.registry_reads(unit))
+            .flatten()
+            .map(|reads| reads.crates);
         Ok(Job::Exec(Box::new(ExecJob {
             unit,
             spec: ActionSpec {
@@ -5273,10 +5393,11 @@ impl Coordinator<'_> {
             read_patch,
             read_patch_allowed_ro,
             read_patch_root,
+            crate_reads,
         })))
     }
 
-    /// OS sandbox allowlist for one unit. `vendor_dir` is optional so a
+    /// OS sandbox allowlist for one unit. The crates root is optional so a
     /// workspace with no registry crates does not fail closed. External path
     /// dependencies outside the workspace root are read-only. Scratch is
     /// added by the scheduler after it creates `TMPDIR`.
@@ -5331,7 +5452,9 @@ impl Coordinator<'_> {
             }
         }
         let mut optional = xqua_os::system_optional_ro(self.sandbox_network);
-        optional.push(self.plan.inputs.vendor_dir.clone());
+        // All of them: a rule for each crate would be hundreds per unit. A
+        // read of a crate that the key does not cover is never reused.
+        optional.push(self.plan.inputs.crates.root().to_path_buf());
         optional.extend(self.layout.shared_runs(&self.run_out));
         if self.graph().units[unit].key.mode == UnitMode::Clippy {
             let pkg_dir = &self.graph().pkg(unit).manifest.dir;
@@ -5549,7 +5672,7 @@ impl Coordinator<'_> {
             let forbidden_paths: [&Path; 4] = [
                 &self.home_root,
                 &store_runs,
-                &self.plan.inputs.vendor_dir,
+                self.plan.inputs.crates.root(),
                 &self.plan.inputs.workspace_root,
             ];
             for path in &forbidden_paths {
@@ -5930,8 +6053,14 @@ impl Coordinator<'_> {
             read_patch_backend: slot_rp_backend.clone(),
             read_patch: slot_read_patch,
         };
+        // The key counts on the trace to show every read of a registry unit.
+        let untraced = needs_trace
+            && vendor_dir.is_some()
+            && slot_rp_status != "verified"
+            && !self.lock_scoped(unit);
+        let crate_changed = self.crate_changed(unit);
         if !shared {
-            if racy {
+            if racy || untraced || crate_changed {
                 let _ = std::fs::remove_file(self.slot_path(unit));
             } else {
                 self.write_slot(unit, &slot)?;
@@ -5944,10 +6073,14 @@ impl Coordinator<'_> {
             Some("withheld:readpatch_off")
         } else if racy {
             Some("withheld:racy")
+        } else if crate_changed {
+            Some("withheld:crate_changed")
         } else if racy_vendor {
             Some("withheld:racy_vendor")
         } else if rp_truncated {
             Some("withheld:readpatch_truncated")
+        } else if untraced {
+            Some("withheld:untraced")
         } else if rp_outside_root {
             Some("withheld:outside_root")
         } else if outside_pkg.is_some() {
@@ -5972,7 +6105,7 @@ impl Coordinator<'_> {
                 if absent {
                     self.store.mark_local(&self.pre[unit])?;
                 }
-            } else if racy {
+            } else if racy || untraced || crate_changed {
                 let _ = std::fs::remove_file(self.slot_path(unit));
             } else {
                 self.write_slot(unit, &slot)?;
@@ -6068,25 +6201,6 @@ impl Coordinator<'_> {
 
 /// The window rule against the sentinel on the path's own device; a
 /// path on a device without a sentinel is racy.
-/// Wait out the window of a just-materialized vendor dir. Its rename is the
-/// last write of every file under it, so once the dir's own times leave the
-/// window no vendor dep-info path can withhold publication, and the
-/// first build after vendoring publishes its first wave. Bounded to two
-/// margins; any error or other device leaves the post-hoc rule to decide.
-fn settle_vendor(vendor_dir: &Path, sentinel: &Path) {
-    for _ in 0..3 {
-        let (Ok(Some(dir)), Ok(now)) = (clock::stat(vendor_dir), clock::touch(sentinel)) else {
-            return;
-        };
-        if dir.dev != now.dev || !clock::racy(&dir, &now) {
-            return;
-        }
-        let newest = dir.mtime_ns.max(dir.ctime_ns);
-        let wait = (newest + clock::MARGIN_NS - now.mtime_ns).clamp(1_000_000, clock::MARGIN_NS);
-        std::thread::sleep(std::time::Duration::from_nanos(wait as u64 + 10_000_000));
-    }
-}
-
 fn window_racy(stat: &Stat, t0: &[Sentinel]) -> bool {
     match t0.iter().find(|sentinel| sentinel.dev == stat.dev) {
         Some(sentinel) => clock::racy(stat, sentinel),
@@ -6655,10 +6769,16 @@ fn env_dep(plan: &EnginePlan, env: &BTreeMap<String, String>, name: &str) -> Str
         .unwrap_or_else(|| UNSET.to_string())
 }
 
-/// The value a `rerun-if-env-changed` name has for this run: an applied
-/// `[env]` entry, else the forwarded caller environment (none for a gate),
-/// else `UNSET`.
+/// The value a `rerun-if-env-changed` name has for this run: the unit `TERM`,
+/// an applied `[env]` entry, else the forwarded caller environment (none for
+/// a gate), else `UNSET`.
 fn rerun_env(plan: &EnginePlan, name: &str) -> String {
+    if name == "TERM" {
+        return plan
+            .config_term
+            .clone()
+            .unwrap_or_else(|| rustc_args::UNIT_TERM.to_string());
+    }
     xqua_os::env_get(&plan.config_env, name)
         .or_else(|| xqua_os::env_get(&plan.caller_env, name))
         .map(str::to_string)
