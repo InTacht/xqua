@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 - `xqua-cli`: when files changed but `xqua test --affected` selects no test, it now prints `affected: N files changed, no test selected` (also with `--quiet`), and `--json` and the MCP result contain `affected_empty: true` and `changed_files`. The exit code stays `0`, because an edit that no test depends on is a normal case.
 - Documentation: `xqua test --affected` does not select a Rust test that reads another package's file at run time when only that file changes. The docs said that it misses no test.
 - `install.sh` no longer ends with an error after a successful install when `SHELL` is not set, as in many containers.
+- `xqua-os`: on Windows, reading the metadata of a drive root such as `C:\` no longer returns that of the current directory on the drive.
 
 ### Security
 
