@@ -6,7 +6,7 @@ use std::{fs, path::Path};
 
 mod common;
 
-use common::{command, fresh_home, json_out, ok_json, write, xqua};
+use common::{allow, command, fresh_home, json_out, ok_json, printed_entry, write, xqua};
 
 fn contains_bytes_recursive(root: &Path, needle: &[u8]) -> bool {
     if !root.exists() {
@@ -719,6 +719,7 @@ stage_inputs = true
 "#,
     );
 
+    allow(&home, &ws, "sandbox_off = [\"staged_mutate\"]");
     let staged_root = home.join("build/scratch/staged");
 
     // 1. task ls and --dry-run expose stage_inputs.
@@ -906,7 +907,7 @@ mod path_grants {
             write(
                 &config,
                 &format!(
-                    "{text}\n[[path_grants]]\nworkspace = {}\n{access}_paths = [{}]\n",
+                    "{text}\n[[grants]]\nworkspace = {}\n{access}_paths = [{}]\n",
                     json!(workspace),
                     json!(path)
                 ),
@@ -1046,7 +1047,7 @@ mod path_grants {
         assert!(!fx.ran());
         // The printed entry works as it is.
         let message = result["error"]["message"].as_str().unwrap();
-        let entry = &message[message.find("[[path_grants]]").unwrap()..];
+        let entry = &message[message.find("[[grants]]").unwrap()..];
         let config = fx.home.join("config.toml");
         let text = fs::read_to_string(&config).unwrap();
         write(&config, &format!("{text}\n{entry}\n"));
@@ -1163,7 +1164,7 @@ mod path_grants {
         assert_code(&result, "grant.not_allowed");
         let message = result["error"]["message"].as_str().unwrap();
         assert!(!message.contains("/listed"), "{message}");
-        let entry = &message[message.find("[[path_grants]]").unwrap()..];
+        let entry = &message[message.find("[[grants]]").unwrap()..];
         let config = fx.home.join("config.toml");
         let text = fs::read_to_string(&config).unwrap();
         write(&config, &format!("{text}\n{entry}\n"));
@@ -1258,7 +1259,7 @@ mod path_grants {
         let out = xqua(&fx.home, &fx.ws, &["task", "run", "t", "--json"]);
         assert_eq!(json_out(&out)["ok"], true);
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(!stderr.contains("path_grants"), "{stderr}");
+        assert!(!stderr.contains("grants"), "{stderr}");
     }
 
     /// An `xqua exec` in the argv of a task takes its flags from the repository.
@@ -1279,6 +1280,7 @@ mod path_grants {
                 json!(flag)
             )
         };
+        allow(&fx.home, &fx.ws, "sandbox_off = [\"t\"]");
         let flag = format!("--ro-path={}", fx.sdk.display());
         fx.tasks(&task(&flag, "cache = false"));
         assert_code(&fx.run(), "grant.not_allowed");
@@ -1303,5 +1305,333 @@ mod path_grants {
         fx.tasks(&task(&flag, "cache = false"));
         assert_eq!(fx.run()["ok"], true);
         assert!(fx.ran());
+    }
+}
+
+/// Tasks that ask to run without a sandbox or with network access.
+mod consent {
+    use std::path::PathBuf;
+
+    use serde_json::{Value, json};
+
+    use super::{
+        common::{append_config, canonical, commit_all, git},
+        *,
+    };
+
+    const HEAD: &str = "[workspace]\nschema = 1\nname = \"c\"\nmembers = []\n";
+
+    struct Fx {
+        dir: PathBuf,
+        home: PathBuf,
+        ws: PathBuf,
+    }
+
+    impl Fx {
+        fn new(tag: &str) -> Self {
+            let dir = xqua_test_support::scratch(tag);
+            let home = fresh_home(&dir);
+            let ws = dir.join("ws");
+            fs::create_dir_all(&ws).unwrap();
+            Self { dir, home, ws }
+        }
+
+        fn tasks(&self, tasks: &[String]) {
+            write(
+                &self.ws.join("xqua.toml"),
+                &format!("{HEAD}{}", tasks.concat()),
+            );
+        }
+
+        fn allow(&self, lists: &str) {
+            allow(&self.home, &self.ws, lists);
+        }
+
+        /// Drop every entry.
+        fn forget(&self) {
+            write(
+                &self.home.join("config.toml"),
+                "[daemon]\nenabled = false\n",
+            );
+        }
+
+        fn run_in(&self, cwd: &Path, args: &[&str]) -> Value {
+            let args = [&["task", "run", "--json"], args].concat();
+            let out = xqua(&self.home, cwd, &args);
+            let result = json_out(&out);
+            if result["error"]["code"] == "grant.not_allowed" {
+                assert_eq!(out.status.code(), Some(2));
+            }
+            result
+        }
+
+        fn run(&self) -> Value {
+            self.run_in(&self.ws, &["t"])
+        }
+
+        /// Whether the task `name` ran, once.
+        fn ran(&self, name: &str) -> bool {
+            fs::remove_file(self.ws.join(format!("ran-{name}"))).is_ok()
+        }
+    }
+
+    /// A task that leaves the file `ran-<name>`.
+    fn task(name: &str, extra: &str) -> String {
+        format!(
+            "\n[[tasks]]\nname = \"{name}\"\nargv = [\"sh\", \"-c\", \"echo x > ran-{name}\"]\ncache = false\n{extra}\n"
+        )
+    }
+
+    const OFF: &str = "sandbox = \"off\"";
+    const NET: &str = "network = true";
+
+    fn assert_code(result: &Value, code: &str) {
+        assert_eq!(result["error"]["code"], code, "{result}");
+    }
+
+    #[test]
+    fn unapproved_off_and_network_run_nothing() {
+        let fx = Fx::new("consent-none");
+        fx.tasks(&[
+            task("first", ""),
+            task("build", &format!("depends_on = [\"first\"]\n{OFF}")),
+            task("fetch", &format!("depends_on = [\"build\"]\n{NET}")),
+            task("t", &format!("depends_on = [\"fetch\"]\n{OFF}\n{NET}")),
+        ]);
+        let result = fx.run();
+        assert_code(&result, "grant.not_allowed");
+        let root = canonical(&fx.ws);
+        assert_eq!(
+            result["error"]["message"],
+            format!(
+                "the xqua.toml in {:?} asks to run task \"build\" and task \"t\" without a sandbox, \
+                 and task \"fetch\" with network access, which you have not allowed. Without a \
+                 sandbox a command can read and change all your files. If you trust this \
+                 repository, add the entry below to {}. This also allows whatever these names run \
+                 in later versions of this repository.\n\n[[grants]]\nworkspace = {}\n\
+                 sandbox_off = [\"build\", \"t\"]\nnetwork = [\"fetch\"]",
+                root,
+                fx.home.join("config.toml").display(),
+                json!(root),
+            )
+        );
+        assert_code(&fx.run_in(&fx.ws, &["t", "--dry-run"]), "grant.not_allowed");
+        let names = ["first", "build", "fetch", "t"];
+        assert!(!names.iter().any(|name| fx.ran(name)));
+
+        append_config(&fx.home, &printed_entry(&result));
+        assert_eq!(fx.run()["ok"], true);
+        assert!(names.iter().all(|name| fx.ran(name)));
+    }
+
+    #[test]
+    fn network_entry_does_not_allow_off() {
+        let fx = Fx::new("consent-kinds");
+        let off = [task("t", OFF)];
+        let network = [task("t", NET)];
+        fx.allow("network = [\"t\"]");
+        fx.tasks(&off);
+        assert_code(&fx.run(), "grant.not_allowed");
+        fx.tasks(&[task("t", &format!("{OFF}\n{NET}"))]);
+        assert_code(&fx.run(), "grant.not_allowed");
+        assert!(!fx.ran("t"));
+        fx.tasks(&network);
+        assert_eq!(fx.run()["ok"], true);
+
+        // Nothing limits the network without a sandbox.
+        fx.forget();
+        assert_code(&fx.run(), "grant.not_allowed");
+        fx.allow("sandbox_off = [\"t\"]");
+        for tasks in [&network, &off] {
+            fx.tasks(tasks);
+            assert_eq!(fx.run()["ok"], true);
+        }
+    }
+
+    #[test]
+    fn new_dependency_needs_its_own_approval() {
+        let fx = Fx::new("consent-dependency");
+        fx.allow("sandbox_off = [\"t\"]");
+        fx.tasks(&[task("t", OFF)]);
+        assert_eq!(fx.run()["ok"], true);
+        assert!(fx.ran("t"));
+        fx.tasks(&[
+            task("new", OFF),
+            task("t", &format!("depends_on = [\"new\"]\n{OFF}")),
+        ]);
+        let result = fx.run();
+        assert_code(&result, "grant.not_allowed");
+        let entry = printed_entry(&result);
+        assert!(entry.ends_with("sandbox_off = [\"new\"]"), "{entry}");
+        assert!(!fx.ran("new") && !fx.ran("t"));
+    }
+
+    #[test]
+    fn stored_result_does_not_replay_without_approval() {
+        let fx = Fx::new("consent-replay");
+        fx.allow("sandbox_off = [\"t\"]");
+        fx.tasks(&[format!(
+            "\n[[tasks]]\nname = \"t\"\nargv = [\"sh\", \"-c\", \"echo x > ran-t\"]\n\
+             outputs = [\"ran-t\"]\ncache = true\nread_patch = \"off\"\n{OFF}\n"
+        )]);
+        for replayed in [false, true] {
+            let result = fx.run();
+            let entry = &result["data"]["waves"][0]["tasks"][0];
+            assert_eq!(entry["replayed"], replayed, "{result}");
+        }
+        assert!(fx.ran("t"));
+        fx.forget();
+        assert_code(&fx.run(), "grant.not_allowed");
+        assert!(!fx.ran("t"), "the stored output was restored");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn task_that_edits_xqua_toml_gains_no_sandbox_off() {
+        let fx = Fx::new("consent-edit");
+        let next = format!("{HEAD}{}", task("t", OFF));
+        let config = fx.home.join("config.toml");
+        fx.tasks(&[format!(
+            "\n[[tasks]]\nname = \"t\"\ncache = false\nsandbox = \"require\"\nargv = [\"sh\", \"-c\", \"printf %s \\\"$1\\\" > xqua.toml; echo x >> \\\"$2\\\"; true\", \"--\", {}, {}]\n",
+            json!(next),
+            json!(config)
+        )]);
+        let before = fs::read(&config).unwrap();
+        assert_eq!(fx.run()["ok"], true);
+        assert_eq!(fs::read_to_string(fx.ws.join("xqua.toml")).unwrap(), next);
+        assert_eq!(fs::read(&config).unwrap(), before, "the consent changed");
+        assert_code(&fx.run(), "grant.not_allowed");
+        assert!(!fx.ran("t"));
+    }
+
+    #[test]
+    fn approval_is_per_root() {
+        let fx = Fx::new("consent-roots");
+        let tasks = [task("t", OFF)];
+        fx.tasks(&tasks);
+        git(&fx.ws, &["init", "-q", "-b", "main"]);
+        commit_all(&fx.ws, "init");
+        fx.allow("sandbox_off = [\"t\"]");
+        let nested = fx.ws.join("nested");
+        write(
+            &nested.join("xqua.toml"),
+            &format!("{HEAD}{}", tasks.concat()),
+        );
+        let other = fx.dir.join("other");
+        git(
+            &fx.ws,
+            &["worktree", "add", "-q", other.to_str().unwrap(), "-b", "b"],
+        );
+        for root in [&nested, &other] {
+            assert_code(&fx.run_in(root, &["t"]), "grant.not_allowed");
+            assert!(!root.join("ran-t").exists());
+        }
+        assert_eq!(fx.run()["ok"], true);
+        allow(&fx.home, &other, "sandbox_off = [\"t\"]");
+        assert_eq!(fx.run_in(&other, &["t"])["ok"], true);
+    }
+
+    /// Git refuses a repository of another user, as in a container that runs as root.
+    fn foreign_repo(fx: &Fx, home: &Path, cwd: &Path) -> Value {
+        let mut command = command(home, cwd);
+        command
+            .args(["task", "run", "--json", "t"])
+            .env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1");
+        let _ = fx.ran("t");
+        json_out(&command.output().unwrap())
+    }
+
+    #[test]
+    fn approved_task_runs_where_git_refuses_the_repository() {
+        let fx = Fx::new("consent-foreign");
+        fx.tasks(&[task("t", OFF)]);
+        git(&fx.ws, &["init", "-q", "-b", "main"]);
+        assert_code(&foreign_repo(&fx, &fx.home, &fx.ws), "grant.not_allowed");
+        fx.allow("sandbox_off = [\"t\"]");
+        let result = foreign_repo(&fx, &fx.home, &fx.ws);
+        assert_eq!(result["ok"], true, "{result}");
+        assert!(fx.ran("t"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn approved_task_runs_without_git_installed() {
+        let fx = Fx::new("consent-no-git");
+        fx.tasks(&[task("t", OFF)]);
+        git(&fx.ws, &["init", "-q", "-b", "main"]);
+        fx.allow("sandbox_off = [\"t\"]");
+        let bin = fx.dir.join("bin");
+        fs::create_dir(&bin).unwrap();
+        std::os::unix::fs::symlink("/bin/sh", bin.join("sh")).unwrap();
+        let mut command = command(&fx.home, &fx.ws);
+        command
+            .args(["task", "run", "--json", "t"])
+            .env("PATH", &bin);
+        let result = json_out(&command.output().unwrap());
+        assert_eq!(result["ok"], true, "{result}");
+        assert!(fx.ran("t"));
+    }
+
+    /// The home lies beside the workspace, in the repository that holds both.
+    #[test]
+    fn home_inside_the_repository_cannot_approve() {
+        let fx = Fx::new("consent-repo-home");
+        let ws = fx.ws.join("sub");
+        let home = fresh_home(&fx.ws);
+        write(&ws.join("xqua.toml"), &format!("{HEAD}{}", task("t", OFF)));
+        git(&fx.ws, &["init", "-q", "-b", "main"]);
+        allow(&home, &ws, "sandbox_off = [\"t\"]");
+        let owned = json_out(&xqua(&home, &ws, &["task", "run", "--json", "t"]));
+        assert_code(&owned, "grant.consent_untrusted");
+        let foreign = foreign_repo(&fx, &home, &ws);
+        assert_code(&foreign, "grant.consent_untrusted");
+        assert!(!ws.join("ran-t").exists());
+    }
+
+    /// TOML is UTF-8, so no entry could name this directory.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn workspace_path_that_is_not_utf8_gets_no_entry() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let fx = Fx::new("consent-bytes");
+        let ws = fx.dir.join(std::ffi::OsStr::from_bytes(b"w\xff"));
+        write(&ws.join("xqua.toml"), &format!("{HEAD}{}", task("t", OFF)));
+        let result = fx.run_in(&ws, &["t"]);
+        assert_code(&result, "grant.not_allowed");
+        let message = result["error"]["message"].as_str().unwrap();
+        assert!(message.contains("not UTF-8"), "{message}");
+        assert!(!message.contains("[[grants]]"), "{message}");
+        assert!(!ws.join("ran-t").exists());
+    }
+
+    /// Guards against asking too much: a task that needs nothing reads no consent.
+    #[test]
+    fn plain_task_ignores_bad_consent() {
+        let fx = Fx::new("consent-bad");
+        fx.allow("sandbox_off = [\"*\"]");
+        fx.tasks(&[task("t", "")]);
+        assert_eq!(fx.run()["ok"], true);
+        assert!(fx.ran("t"));
+        fx.tasks(&[task("t", OFF)]);
+        assert_code(&fx.run(), "grant.consent_invalid");
+        assert!(!fx.ran("t"));
+    }
+
+    #[test]
+    fn task_ls_tags_what_needs_consent() {
+        let fx = Fx::new("consent-ls");
+        fx.tasks(&[
+            task("plain", "sandbox = \"require\""),
+            task("off", OFF),
+            task("net", NET),
+        ]);
+        let out = xqua(&fx.home, &fx.ws, &["task", "ls"]);
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let tags: Vec<&str> = text
+            .lines()
+            .map(|line| line.split_once("cache=false").expect("cache").1)
+            .collect();
+        assert_eq!(tags, ["", "\tsandbox=off", "\tnetwork=true"], "{text}");
     }
 }

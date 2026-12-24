@@ -8,6 +8,8 @@ use std::{
 
 use serde_json::Value;
 
+mod common;
+
 const BIN: &str = env!("CARGO_BIN_EXE_xqua");
 
 fn unique(tag: &str) -> PathBuf {
@@ -790,6 +792,16 @@ fn main() {
                 serde_json::to_string(argv).unwrap()
             ));
             write_file(&self.ws_toml, &toml);
+            let list = if extra.contains("sandbox = \"off\"") {
+                "sandbox_off"
+            } else if extra.contains("network = true") {
+                "network"
+            } else {
+                return;
+            };
+            let workspace = self.ws_toml.parent().unwrap();
+            let lists = format!("{list} = [\"gate:{name}\"]");
+            crate::common::allow(&self.home, workspace, &lists);
         }
 
         fn gate_ok(&self, name: &str, argv: &[&str], extra: &str) -> Value {

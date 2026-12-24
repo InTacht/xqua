@@ -8,6 +8,8 @@ use std::{
 
 use serde_json::Value;
 
+mod common;
+
 const BIN: &str = env!("CARGO_BIN_EXE_xqua");
 
 fn unique(tag: &str) -> PathBuf {
@@ -2196,7 +2198,7 @@ mod path_grants {
         append(
             &fx.home.join("config.toml"),
             &format!(
-                "[[path_grants]]\nworkspace = {}\nro_paths = [{}]",
+                "[[grants]]\nworkspace = {}\nro_paths = [{}]",
                 json!(root),
                 json!(path)
             ),
@@ -2258,6 +2260,9 @@ mod path_grants {
             ),
         );
         allow(&fx, &sdk);
+        let root = workspace_file(&fx);
+        let root = root.parent().expect("root");
+        common::allow(&fx.home, root, "sandbox_off = [\"outer\"]");
         let (out, value) = run_task(&fx, "inner");
         assert!(out.status.success(), "{value}");
         let (out, value) = run_task(&fx, "outer");
@@ -2319,7 +2324,7 @@ mod path_grants {
         ] {
             fs::create_dir_all(dir.join(name)).expect("dir");
         }
-        let mut consent = String::from("[daemon]\nenabled = false\n[[path_grants]]\n");
+        let mut consent = String::from("[daemon]\nenabled = false\n[[grants]]\n");
         consent.push_str(&format!("workspace = {}\n", json!(ws)));
         consent.push_str(&format!("ro_paths = [{}]\n", json!(dir.join("plain"))));
         fs::write(home.join("config.toml"), consent).expect("config");
@@ -2370,5 +2375,96 @@ mod path_grants {
             );
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+/// Tasks and gates that ask to run without a sandbox or with network access.
+mod consent {
+    use serde_json::json;
+
+    use super::*;
+
+    const OFF_TASK: &str = "sandbox = \"off\"\ncache = false\n";
+
+    fn version_task(extra: &str) -> String {
+        format!(
+            "[[tasks]]\nname = \"t\"\nargv = {}\n{extra}",
+            json!([BIN, "--version"])
+        )
+    }
+
+    #[test]
+    fn session_uses_the_approval_of_its_registered_root() {
+        let fx = fixture("consent-session");
+        let workspace = fx.home.parent().expect("scratch").join("ws");
+        let file = workspace.join("xqua.toml");
+        let text = fs::read_to_string(&file).expect("xqua.toml");
+        fs::write(&file, format!("{text}\n{}", version_task(OFF_TASK))).expect("write");
+        let args = ["task", "run", "t", "--json", "--in", &fx.session];
+        let run = || json_stdout(&output(&fx.home, &fx.worktree, &args));
+        // An entry for the worktree itself does not count.
+        common::allow(&fx.home, &fx.worktree, "sandbox_off = [\"t\"]");
+        let refused = run();
+        assert_eq!(refused["error"]["code"], "grant.not_allowed", "{refused}");
+        common::append_config(&fx.home, &common::printed_entry(&refused));
+        let allowed = run();
+        assert_eq!(allowed["ok"], true, "{allowed}");
+    }
+
+    /// The entry for one workspace must not serve a directory that was replaced by a
+    /// link to it.
+    #[cfg(unix)]
+    #[test]
+    fn replaced_root_does_not_use_the_entry_of_its_target() {
+        let fx = fixture("consent-swapped");
+        let workspace = fx.home.parent().expect("scratch").join("ws");
+        let other = workspace.with_file_name("other");
+        fs::rename(&workspace, &other).expect("rename");
+        std::os::unix::fs::symlink(&other, &workspace).expect("link");
+        let file = other.join("xqua.toml");
+        let text = fs::read_to_string(&file).expect("xqua.toml");
+        fs::write(&file, format!("{text}\n{}", version_task(OFF_TASK))).expect("write");
+        common::allow(&fx.home, &other, "sandbox_off = [\"t\"]");
+        let args = ["task", "run", "t", "--json", "--in", &fx.session];
+        let result = json_stdout(&output(&fx.home, &fx.worktree, &args));
+        assert_eq!(result["error"]["code"], "grant.unverifiable", "{result}");
+    }
+
+    #[test]
+    fn home_inside_workspace_cannot_approve() {
+        let dir = unique("consent-inside");
+        let ws = dir.join("ws");
+        let home = ws.join("home");
+        fs::create_dir_all(&home).expect("home");
+        fs::write(home.join("config.toml"), "[daemon]\nenabled = false\n").expect("config");
+        let head = "[workspace]\nschema = 1\nname = \"i\"\nmembers = []\n\n";
+        let task = |extra: &str| {
+            let text = format!("{head}{}", version_task(extra));
+            fs::write(ws.join("xqua.toml"), text).expect("xqua.toml");
+            json_stdout(&output(&home, &ws, &["task", "run", "t", "--json"]))
+        };
+        common::allow(&home, &ws, "sandbox_off = [\"t\"]");
+        for extra in [OFF_TASK, "network = true\ncache = false\n"] {
+            let refused = task(extra);
+            let code = &refused["error"]["code"];
+            assert_eq!(code, "grant.consent_untrusted", "{refused}");
+        }
+        let plain = task("cache = false\n");
+        assert_eq!(plain["ok"], true, "{plain}");
+    }
+
+    /// Guards against asking too much: what the user types needs no entry.
+    #[test]
+    fn typed_flags_need_no_entry() {
+        let fx = fixture("consent-typed");
+        for flags in [
+            &["--sandbox", "off"][..],
+            &["--network"],
+            &["--sandbox", "off", "--network"],
+        ] {
+            let args = [flags, &["--", BIN, "--version"]].concat();
+            let (out, value) = run_json(&fx, &args);
+            assert!(out.status.success(), "{flags:?}: {value}");
+        }
     }
 }

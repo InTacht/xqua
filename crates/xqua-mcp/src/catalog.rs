@@ -1464,6 +1464,10 @@ const SESSION_OPS: &[OpDoc] = &[
             "queue.bad_wait",
             "land.base_not_landed",
             "land.queue_policy_changed",
+            "grant.not_allowed",
+            "grant.consent_invalid",
+            "grant.consent_untrusted",
+            "grant.unverifiable",
             "repo.hooks_path_exists",
             "lease.registry_corrupt",
             "session.namespace_denied",
@@ -1512,6 +1516,10 @@ const GATE_OPS: &[OpDoc] = &[
         error_codes: &[
             "gate.work_session",
             "gate.undeclared",
+            "grant.not_allowed",
+            "grant.consent_invalid",
+            "grant.consent_untrusted",
+            "grant.unverifiable",
             "gate.dirty_worktree",
             "gate.affected_forbidden",
             "gate.tree_mismatch",
@@ -1643,6 +1651,10 @@ const WORKSPACE_OPS: &[OpDoc] = &[
             "task.unknown_param",
             "task.missing_secret",
             "task.protected_output",
+            "grant.not_allowed",
+            "grant.consent_invalid",
+            "grant.consent_untrusted",
+            "grant.unverifiable",
             "run.cwd_outside_session",
         ],
         cli: "xqua task run <NAME> [--in <SESSION>] [--param <K=V>...] [--dry-run] [--no-cache] [-j <N>] --json",
@@ -3007,6 +3019,30 @@ mod tests {
         }
         assert!(op_doc["cli"].as_str().unwrap().contains("--sign-key"));
         assert!(op_doc["notes"].as_str().unwrap().contains("sign_key"));
+    }
+
+    #[test]
+    fn operations_that_need_consent_name_its_errors() {
+        for (tool, op) in [
+            ("xqua_workspace", "task_run"),
+            ("xqua_gate", "run"),
+            ("xqua_session", "queue_step"),
+        ] {
+            let args = BTreeMap::from([
+                ("tool".to_string(), json!(tool)),
+                ("op".to_string(), json!(op)),
+            ]);
+            let doc = handle_discover(&args, DetailLevel::Full).unwrap();
+            let codes = doc["operation"]["error_codes"].as_array().unwrap();
+            for code in [
+                "grant.not_allowed",
+                "grant.consent_invalid",
+                "grant.consent_untrusted",
+                "grant.unverifiable",
+            ] {
+                assert!(codes.contains(&json!(code)), "{tool} {op}: {code}");
+            }
+        }
     }
 
     #[test]

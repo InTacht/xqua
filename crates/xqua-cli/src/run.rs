@@ -30,6 +30,8 @@ use xqua_session::{
 };
 use xqua_workspace::{GateKind, GateSpec, Workspace, Workspaces};
 
+use crate::grants::{self, Ask};
+
 /// `xqua run` arguments.
 #[derive(Args, Debug)]
 pub struct RunArgs {
@@ -2000,6 +2002,9 @@ fn prepare_gate(
             ),
         ));
     }
+    let asks: Vec<Ask> = Ask::of_gate(gate).into_iter().collect();
+    let dirs = [context.worktree.clone(), workspace.root.clone()];
+    grants::require_consent(home, host, context, &dirs, &workspace.root, &asks)?;
     // R9: centrally refuse --affected or --base before `--` on any declared gate argv.
     if gate_argv_carries_affected(&gate.argv) {
         return Err(Error::usage(

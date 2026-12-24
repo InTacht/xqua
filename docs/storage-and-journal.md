@@ -7,7 +7,7 @@
 ```text
 <home>/
 ├── version                  # "2\n"
-├── config.toml              # [jobs], [gc], [daemon], [registry], [build], [[path_grants]]
+├── config.toml              # [jobs], [gc], [daemon], [registry], [build], [[grants]]
 ├── cas/
 │   ├── blobs/<k[0..2]>/<k>  # Immutable BLAKE3 blobs (0444)
 │   ├── trees/<k[0..2]>/<k>  # Canonical tree manifests (0444)

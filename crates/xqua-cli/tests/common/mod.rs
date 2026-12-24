@@ -111,3 +111,28 @@ pub fn commit_all(cwd: &Path, message: &str) {
     git(cwd, &["add", "-A"]);
     git(cwd, &["commit", "-q", "-m", message]);
 }
+
+/// Append `text` to the `config.toml` of `home`.
+pub fn append_config(home: &Path, text: &str) {
+    let config = home.join("config.toml");
+    let old = fs::read_to_string(&config).unwrap_or_default();
+    write(&config, &format!("{old}\n{text}\n"));
+}
+
+/// The directory as an entry in `config.toml` has to name it.
+pub fn canonical(dir: &Path) -> PathBuf {
+    xqua_os::simplify_windows_verbatim(fs::canonicalize(dir).expect("canonical directory"))
+}
+
+/// Allow what `lists` names to the `xqua.toml` in `workspace`, for example
+/// `sandbox_off = ["build"]`.
+pub fn allow(home: &Path, workspace: &Path, lists: &str) {
+    let root = serde_json::json!(canonical(workspace));
+    append_config(home, &format!("[[grants]]\nworkspace = {root}\n{lists}"));
+}
+
+/// The entry that an error tells the user to add.
+pub fn printed_entry(error: &Value) -> String {
+    let message = error["error"]["message"].as_str().expect("message");
+    message[message.find("[[grants]]").expect("entry")..].to_string()
+}

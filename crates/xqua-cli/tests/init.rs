@@ -8,6 +8,8 @@ use std::{
 
 use serde_json::Value;
 
+mod common;
+
 const BIN: &str = env!("CARGO_BIN_EXE_xqua");
 
 fn scratch(tag: &str) -> PathBuf {
@@ -564,4 +566,56 @@ fn test_init_detects_pnpm_and_bun_lockfiles_and_package_manager() {
         assert!(toml.contains(&format!("\"{lockfile}\"")));
         assert!(toml.contains(&format!("[js]\npackage_manager = \"{expected_pm}\"")));
     }
+}
+
+#[test]
+fn init_prints_working_entry_and_leaves_config() {
+    let dir = scratch("init-grants");
+    let home = dir.join("home");
+    prepare_home(&home);
+    let ws = dir.join("rust");
+    write_rust_pkg(&ws, false);
+    let config = home.join("config.toml");
+    let before = fs::read_to_string(&config).unwrap();
+    let args = ["init", "--no-agents", "--no-index"];
+    let text = run_xqua(&home, &ws, &args);
+    assert_eq!(text.status.code(), Some(0), "{text:?}");
+    let text = String::from_utf8_lossy(&text.stdout).into_owned();
+    assert_eq!(fs::read_to_string(&config).unwrap(), before);
+
+    // Only a new file gets the note.
+    let json_args = [&args[..], &["--json"]].concat();
+    let again = json_out(&run_xqua(&home, &ws, &json_args));
+    assert!(again["data"].get("grants_entry").is_none(), "{again}");
+    fs::remove_file(ws.join("xqua.toml")).unwrap();
+    let created = json_out(&run_xqua(&home, &ws, &json_args));
+    let entry = created["data"]["grants_entry"].as_str().expect("entry");
+    assert!(text.contains(entry), "{text}");
+    for warning in [
+        "a command can read and change all your files",
+        "in later versions of this repository",
+    ] {
+        assert!(text.contains(warning), "{text}");
+    }
+
+    let names = ["check-affected", "lint-affected", "test-affected"];
+    let dry_run = |name: &str| {
+        let args = ["task", "run", name, "--dry-run", "--json"];
+        json_out(&run_xqua(&home, &ws, &args))
+    };
+    for name in names {
+        assert_eq!(dry_run(name)["error"]["code"], "grant.not_allowed");
+    }
+    common::append_config(&home, entry);
+    for name in names {
+        let allowed = dry_run(name);
+        assert_eq!(allowed["ok"], true, "{allowed}");
+    }
+
+    // Other projects get no such tasks.
+    let plain = dir.join("plain");
+    fs::create_dir(&plain).unwrap();
+    let plain = json_out(&run_xqua(&home, &plain, &json_args));
+    assert_eq!(plain["ok"], true, "{plain}");
+    assert!(plain["data"].get("grants_entry").is_none(), "{plain}");
 }
