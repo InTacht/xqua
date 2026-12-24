@@ -1415,7 +1415,7 @@ fn gate_from_table(table: &Table) -> Result<GateSpec> {
     let test_cache = optional_gate_test_cache_item(table.get("test_cache"), "gate test_cache")?;
     let allow_quarantined =
         optional_bool_item(table.get("allow_quarantined"), "gate allow_quarantined")?;
-    Ok(gate(
+    let gate = gate(
         name,
         argv,
         network,
@@ -1423,7 +1423,8 @@ fn gate_from_table(table: &Table) -> Result<GateSpec> {
         read_patch,
         test_cache,
         allow_quarantined,
-    ))
+    );
+    with_gate_grants(gate, table.get("ro_paths"), table.contains_key("rw_paths"))
 }
 
 fn gate_from_inline(table: &InlineTable) -> Result<GateSpec> {
@@ -1436,7 +1437,7 @@ fn gate_from_inline(table: &InlineTable) -> Result<GateSpec> {
     let test_cache = optional_gate_test_cache_value(table.get("test_cache"), "gate test_cache")?;
     let allow_quarantined =
         optional_bool_value(table.get("allow_quarantined"), "gate allow_quarantined")?;
-    Ok(gate(
+    let gate = gate(
         name,
         argv,
         network,
@@ -1444,7 +1445,63 @@ fn gate_from_inline(table: &InlineTable) -> Result<GateSpec> {
         read_patch,
         test_cache,
         allow_quarantined,
-    ))
+    );
+    let ro_paths = table.get("ro_paths").cloned().map(Item::Value);
+    with_gate_grants(gate, ro_paths.as_ref(), table.contains_key("rw_paths"))
+}
+
+/// Add the requested paths to `gate`, if a gate like it can have them.
+fn with_gate_grants(
+    mut gate: GateSpec,
+    ro_paths: Option<&Item>,
+    has_rw_paths: bool,
+) -> Result<GateSpec> {
+    let refuse = |code: &str, why: String| {
+        Err(Error::operational(
+            code,
+            format!("gate {:?} {why}", gate.name),
+        ))
+    };
+    if has_rw_paths {
+        return refuse(
+            "workspace.gate_path_grant_rw",
+            "cannot have rw_paths: what it writes there could decide the gate for another commit. Use ro_paths, and fill the directory with a task"
+                .to_string(),
+        );
+    }
+    let ro_paths = path_grants(ro_paths, "gate", &gate.name, GrantAccess::ReadOnly)?;
+    if ro_paths.is_empty() {
+        return Ok(gate);
+    }
+    if ro_paths.len() > MAX_GRANTS {
+        return refuse(
+            "grant.bad_syntax",
+            format!("can have at most {MAX_GRANTS} paths in ro_paths"),
+        );
+    }
+    if let Some(name) = ro_paths.iter().find_map(GrantSpec::variable) {
+        return refuse(
+            "workspace.gate_path_grant_variable",
+            format!(
+                "cannot use ${name} in ro_paths, because the evidence would not say which path it was. Use an absolute path or ~/"
+            ),
+        );
+    }
+    if gate.sandbox == SandboxMode::Off {
+        return refuse(
+            "workspace.gate_path_grant_sandbox_off",
+            "has ro_paths, which mean nothing with sandbox = \"off\"".to_string(),
+        );
+    }
+    if !gate.can_have_path_grants() {
+        return refuse(
+            "workspace.gate_path_grant_unsupported",
+            "has ro_paths, but of the xqua commands only [\"xqua\", \"exec\", ...] can have them, for the run of its binary"
+                .to_string(),
+        );
+    }
+    gate.ro_paths = ro_paths;
+    Ok(gate)
 }
 
 fn optional_bool_item(item: Option<&Item>, what: &str) -> Result<bool> {
@@ -1505,6 +1562,8 @@ fn check_gate_keys<'a>(keys: impl Iterator<Item = &'a str>, what: &str) -> Resul
                 | "read_patch"
                 | "test_cache"
                 | "allow_quarantined"
+                | "ro_paths"
+                | "rw_paths"
         ) {
             return Err(Error::operational(
                 "workspace.unknown_key",
@@ -1533,6 +1592,7 @@ fn gate(
         read_patch,
         test_cache,
         allow_quarantined,
+        ro_paths: Vec::new(),
     }
 }
 
@@ -2294,8 +2354,8 @@ fn parse_task(table: &dyn TableLike, seen_names: &mut BTreeSet<String>) -> Resul
                 .ok_or_else(|| invalid_schema("task cache must be a boolean"))?,
         ),
     };
-    let ro_paths = task_grants(table.get("ro_paths"), &name, GrantAccess::ReadOnly)?;
-    let rw_paths = task_grants(table.get("rw_paths"), &name, GrantAccess::ReadWrite)?;
+    let ro_paths = path_grants(table.get("ro_paths"), "task", &name, GrantAccess::ReadOnly)?;
+    let rw_paths = path_grants(table.get("rw_paths"), "task", &name, GrantAccess::ReadWrite)?;
     if ro_paths.len() + rw_paths.len() > MAX_GRANTS {
         return Err(Error::operational(
             "grant.bad_syntax",
@@ -2380,12 +2440,18 @@ fn parse_task(table: &dyn TableLike, seen_names: &mut BTreeSet<String>) -> Resul
     })
 }
 
-fn task_grants(item: Option<&Item>, task: &str, access: GrantAccess) -> Result<Vec<GrantSpec>> {
-    optional_strings(item, &format!("task {}_paths", access.as_str()))?
+/// The grants that the `owner` (a task or gate) called `name` asks for.
+fn path_grants(
+    item: Option<&Item>,
+    owner: &str,
+    name: &str,
+    access: GrantAccess,
+) -> Result<Vec<GrantSpec>> {
+    optional_strings(item, &format!("{owner} {}_paths", access.as_str()))?
         .iter()
         .map(|path| {
             GrantSpec::parse(access, path)
-                .map_err(|e| Error::operational(e.code, format!("task {task}: {}", e.message)))
+                .map_err(|e| Error::operational(e.code, format!("{owner} {name}: {}", e.message)))
         })
         .collect()
 }
@@ -2992,19 +3058,92 @@ mod tests {
         assert!(text("ro_paths = [\"/a/b\"]").contains(r#","ro_paths":["/a/b"],"#));
     }
 
-    /// Grants on gates are a separate change. Until then the keys stay unknown.
     #[test]
-    fn gate_grant_keys_are_unknown() {
-        for key in ["ro_paths", "rw_paths"] {
-            for gate in [
-                format!("[[gates.checks]]\nname = \"g\"\nargv = [\"true\"]\n{key} = [\"/a/b\"]\n"),
-                format!(
-                    "[gates]\nchecks = [{{ name = \"g\", argv = [\"true\"], {key} = [\"/a/b\"] }}]\n"
-                ),
-            ] {
+    fn gate_grant_parse_rules() {
+        let gates = |argv: &str, extra: &str| {
+            let table = format!("[[gates.checks]]\nname = \"g\"\nargv = {argv}\n{extra}\n");
+            let inline = extra.trim().replace('\n', ", ");
+            let inline =
+                format!("[gates]\nchecks = [{{ name = \"g\", argv = {argv}, {inline} }}]\n");
+            [table, inline].map(|text| {
+                parse(&with_tasks(&text)).map(|config| config.gates.into_iter().next().unwrap())
+            })
+        };
+        let plain = "[\"make\", \"check\"]";
+        for argv in [
+            plain,
+            "[\"xqua\", \"exec\", \"-p\", \"t\"]",
+            "[\"sh\", \"xqua\", \"test\"]",
+        ] {
+            for gate in gates(argv, "ro_paths = [\"~/.cache/x\", \"/a/b\"]") {
+                let gate = gate.unwrap();
+                let paths: Vec<&str> = gate.ro_paths.iter().map(|spec| spec.declared()).collect();
+                assert_eq!(paths, ["~/.cache/x", "/a/b"], "{argv}");
+                let json = xqua_cas::canonical_json(&gate).unwrap();
+                let json = String::from_utf8(json).unwrap();
+                assert!(
+                    json.contains(r#""ro_paths":["~/.cache/x","/a/b"]"#),
+                    "{json}"
+                );
+            }
+        }
+        // An empty list asks for nothing, so nothing changes.
+        for (empty, none) in gates("[\"xqua\", \"test\"]", "ro_paths = []")
+            .into_iter()
+            .zip(gates("[\"xqua\", \"test\"]", "network = false"))
+        {
+            assert_eq!(empty.unwrap(), none.unwrap());
+        }
+
+        let ro = "ro_paths = [\"/a/b\"]";
+        let off = format!("{ro}\nsandbox = \"off\"");
+        let many = vec!["\"/a/b\""; xqua_os::MAX_GRANTS + 1].join(",");
+        let many = format!("ro_paths = [{many}]");
+        let mut refused = vec![
+            (
+                plain,
+                "rw_paths = [\"/a/b\"]",
+                "workspace.gate_path_grant_rw",
+            ),
+            (plain, "rw_paths = []", "workspace.gate_path_grant_rw"),
+            (
+                plain,
+                "ro_paths = [\"$DATA/b\"]",
+                "workspace.gate_path_grant_variable",
+            ),
+            (
+                plain,
+                "ro_paths = [\"${DATA}/b\"]",
+                "workspace.gate_path_grant_variable",
+            ),
+            (plain, off.as_str(), "workspace.gate_path_grant_sandbox_off"),
+            (plain, many.as_str(), "grant.bad_syntax"),
+            (plain, "ro_paths = [\"../x\"]", "grant.bad_syntax"),
+            (plain, "ro_paths = \"/a/b\"", "workspace.invalid_schema"),
+        ];
+        for argv in [
+            "[\"xqua\"]",
+            "[\"xqua\", \"build\"]",
+            "[\"xqua\", \"test\"]",
+            "[\"xqua\", \"check\", \"--via\", \"cargo\"]",
+            "[\"xqua\", \"prove\"]",
+            "[\"xqua\", \"fmt\", \"--check\"]",
+            "[\"xqua\", \"sim\"]",
+            "[\"xqua\", \"task\", \"run\", \"t\"]",
+            // These start a second xqua, whose build would get the grants.
+            "[\"xqua\", \"--lock-timeout\", \"5\", \"exec\"]",
+            "[\"./bin/xqua\", \"exec\"]",
+            "[\"XQUA.EXE\", \"exec\"]",
+        ] {
+            refused.push((argv, ro, "workspace.gate_path_grant_unsupported"));
+        }
+        for (argv, extra, code) in refused {
+            for gate in gates(argv, extra) {
+                let error = gate.unwrap_err();
                 assert_eq!(
-                    parse(&with_tasks(&gate)).unwrap_err().code,
-                    "workspace.unknown_key"
+                    (error.code.as_str(), error.exit),
+                    (code, 2),
+                    "{argv} {extra}"
                 );
             }
         }

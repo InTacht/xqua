@@ -866,13 +866,14 @@ fn scrub_bytes_slice(bytes: &[u8], secrets: &[String], budget: usize) -> Vec<u8>
     redactor.out
 }
 
-struct SignalBridge {
+/// Cancels a token when this process is asked to end, until it is dropped.
+pub(crate) struct SignalBridge {
     stop: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl SignalBridge {
-    fn new(cancel: CancelToken) -> Self {
+    pub(crate) fn new(cancel: CancelToken) -> Self {
         if xqua_os::termination_requested() {
             cancel.cancel();
         }

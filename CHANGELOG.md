@@ -32,6 +32,8 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 - `xqua-cli`: `xqua exec --ro-path <PATH>` and `--rw-path <PATH>` open a path outside the workspace to the sandboxed run of the binary. Both can be repeated. The build never sees them.
 - `xqua-workspace`: `ro_paths` and `rw_paths` on `[[tasks]]` ask for such paths. They count only when the user lists them for that workspace under `[[grants]]` in the `config.toml` of the xqua home; the error `grant.not_allowed` prints the entry to add. Tasks with these keys are never cached. See [Path grants](docs/workspaces-and-sessions.md#path-grants).
   - `xqua` 0.10.3 and earlier refuse an `xqua.toml` with these keys, so upgrade everyone who uses the workspace before you commit them. They ignore `[[grants]]` with a warning.
+- `xqua-workspace` and `xqua-cli`: `ro_paths` on `[[gates.checks]]` lets a gate read paths outside the workspace that the user listed for it under `[[grants]]`. It works for plain commands and for the run of an `xqua exec` gate, not for its build. Such a gate runs every time, and its evidence names the paths and says that their content is not recorded. `rw_paths`, variables, `sandbox = "off"`, and other `xqua` commands are refused. See [Gates with path grants](docs/workspaces-and-sessions.md#gates-with-path-grants).
+  - `xqua` 0.10.3 and earlier refuse an `xqua.toml` with this key.
 
 ### Fixed
 
@@ -58,7 +60,7 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 - `HOME_VERSION` and the cache keys are unchanged from `v0.10.3`; a read patch with facts about the directories above the workspace has version `3`. An existing `~/.xqua` is adopted in place without migration, and nothing that was fresh is rebuilt.
 - Gate records gain the optional field `gate_digest`; older versions ignore it, and older records are never rewritten.
 - **Once after the upgrade**: on Linux, units whose last record says that they read outside the root run once more, as they did on every build before. Those that looked up only the recorded paths are then fresh, together with the units that depend on them.
-- **Rollback**: remove `ro_paths` and `rw_paths` from every `xqua.toml`, then run `xqua daemon stop && xqua upgrade --version 0.10.3`. 0.10.3 reads the same home; it runs the units that hold facts about the directories above the workspace on every build again. Its `xqua remote push --all` does not know to leave out their action records, so use `--shared` or `--key` there if absolute paths must not reach your remote cache.
+- **Rollback**: remove `ro_paths` and `rw_paths` from all tasks and gates in every `xqua.toml`, then run `xqua daemon stop && xqua upgrade --version 0.10.3`. Evidence of a gate that had `ro_paths` does not count there, so run the gate again. A session that was already gated with such evidence needs a new commit first. 0.10.3 reads the same home; it runs the units that hold facts about the directories above the workspace on every build again. Its `xqua remote push --all` does not know to leave out their action records, so use `--shared` or `--key` there if absolute paths must not reach your remote cache.
 
 ## [0.10.3] - 2026-12-24
 

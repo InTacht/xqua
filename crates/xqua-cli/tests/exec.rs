@@ -1168,6 +1168,70 @@ fn main() {
     }
 
     #[test]
+    fn exec_gate_grant_reaches_run_not_build() {
+        let fx = ExecGateFx::new("exec-gate-grant");
+        let sdk = xqua_test_support::grantable("exec-gate-sdk");
+        let data = sdk.join("data");
+        write_file(&data, "one");
+        let krate = fx.worktree.join("crates/tool");
+        write_file(
+            &krate.join("build.rs"),
+            &format!(
+                "fn main() {{\n    println!(\"cargo:rustc-env=BUILD_READ={{}}\", std::fs::read({data:?}).is_ok());\n}}\n"
+            ),
+        );
+        write_file(
+            &krate.join("src/main.rs"),
+            &format!(
+                "fn main() {{\n    println!(\"BUILD={{}} RUN={{}}\", env!(\"BUILD_READ\"), std::fs::read({data:?}).is_ok());\n}}\n"
+            ),
+        );
+        git(&fx.worktree, &["add", "-A"]);
+        git(&fx.worktree, &["commit", "-q", "-m", "read outside"]);
+        settle();
+        let root = fx.ws_toml.parent().unwrap();
+        let paths = format!("ro_paths = [{}]", serde_json::json!(sdk));
+        let extra = format!("{paths}\n");
+        // Without consent not even the build starts.
+        let refused = fx.gate("granted", &exec_argv(&[]), &extra);
+        assert_eq!(json_stdout(&refused)["error"]["code"], "grant.not_allowed");
+        assert!(fx.records("action").is_empty());
+        crate::common::allow(&fx.home, root, &paths);
+
+        let actions = |gate: &Value| {
+            let run = fx.show(gate["body"]["action_evidence"].as_str().unwrap());
+            let build = run["proof"]["witnesses"]["build_evidence"].as_str();
+            let build = fx.show(build.expect("build evidence"));
+            (run, build)
+        };
+        let granted = fx.rerun("granted", &exec_argv(&[]));
+        assert!(granted.status.success(), "{granted:?}");
+        let granted = json_stdout(&granted);
+        assert_eq!(granted["data"]["path_grants"][0]["enforced"], true);
+        assert!(
+            granted["data"]["key"]
+                .as_str()
+                .unwrap()
+                .starts_with("exec-")
+        );
+        let gate = fx.gate_body("granted");
+        let (run, build) = actions(&gate);
+        assert_eq!(fx.stdout_of(&run), "BUILD=false RUN=true\n");
+        let entry = format!("path_grant:ro:{}", sdk.display());
+        for record in [&gate, &run] {
+            assert!(strings(&record["proof"]["assumptions"]).contains(&entry));
+        }
+        assert!(run["proof"]["witnesses"]["grants_digest"].is_string());
+        assert!(!build.to_string().contains("path_grant"), "{build}");
+
+        fx.gate_ok("plain", &exec_argv(&[]), "");
+        let (run, _) = actions(&fx.gate_body("plain"));
+        assert_eq!(fx.stdout_of(&run), "BUILD=false RUN=false\n");
+        assert!(run["proof"]["witnesses"].get("grants_digest").is_none());
+        let _ = fs::remove_dir_all(sdk);
+    }
+
+    #[test]
     fn test_exec_gate_kills_background_children() {
         let fx = ExecGateFx::new("exec-gate-background");
         let late = fx.dir.join("late.txt");

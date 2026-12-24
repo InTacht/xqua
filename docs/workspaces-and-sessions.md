@@ -42,7 +42,7 @@ argv = ["xqua", "check", "--workspace", "--all-targets"]
 - **Defined tables**:
   - `[workspace]`: requires `schema = 1`, non-empty `name`, and `members[{repo, pin}]`.
   - `[sessions]`: `landing` must be `"gated"`. Optional `queue_approvals` is `"fresh"` (default) or `"carry-disjoint"` (anything else is `workspace.invalid_schema`); work sessions freeze it at creation, and editing it afterward is refused with `land.queue_policy_changed` (exit `1`). See [Session Merge Queue](#session-merge-queue).
-  - `[gates]`: `required` names a list of gate checks; each required gate must match exactly one `[[gates.checks]]` entry with a unique `name` and non-empty `argv` (hashed into `argv_digest` via `xqua/argv/v1`). Optional `network` (bool, default false) and `sandbox` (`auto`, `require`, or `off`, default `auto`) are part of the gate, as are `read_patch`, `test_cache`, and `allow_quarantined`. `xqua run --gate` refuses `--sandbox` and `--network`. Editing any setting that a gate is bound to makes its earlier passes stop counting ([Gate settings](#gate-settings)).
+  - `[gates]`: `required` names a list of gate checks; each required gate must match exactly one `[[gates.checks]]` entry with a unique `name` and non-empty `argv` (hashed into `argv_digest` via `xqua/argv/v1`). Optional `network` (bool, default false) and `sandbox` (`auto`, `require`, or `off`, default `auto`) are part of the gate, as are `read_patch`, `test_cache`, `allow_quarantined`, and `ro_paths` ([Gates with path grants](#gates-with-path-grants)). `xqua run --gate` refuses `--sandbox` and `--network`. Editing any setting that a gate is bound to makes its earlier passes stop counting ([Gate settings](#gate-settings)).
   - `[gates.signing]` (optional): configures cryptographic Ed25519 approval enforcement via `required` (bool, default `false`) and `trusted_keys` (array of `{ id, public, label? }` tables, where `id` is the 16-hex `BLAKE3("xqua/pubkey/v1", pub32)` fingerprint of the 64-hex Ed25519 `public` key and `label` defaults to `""`). Setting `required = true` with an empty `trusted_keys` list fails with `workspace.signing_no_trusted_keys` (exit `2`); duplicate `id`s or `id`/`public` mismatches fail with `workspace.invalid_schema` (exit `2`). Existing `xqua.toml` files without `[gates.signing]` default to `required = false` and `trusted_keys = []`. Work sessions freeze `[gates.signing]` into `session.toml` at creation; editing it afterward fails `session gate|land|reconcile` with `land.signing_changed` (exit `1`).
   - `[scope]` (optional): `protected` and `high_risk` are arrays of repo-relative globs. `*` and `?` stay inside one path segment. `**` is only valid as a whole segment and matches zero or more segments. A trailing slash (`dir/`) matches `dir` itself and every path under `dir/`. Patterns must not start with `/`, contain `\`, `//`, `.`, or `..`, or mix `**` into a larger segment. `protected` paths are refused at `session gate` and `session land` (`session.protected_path_modified`, exit `4`, `detail.paths`) and cannot be approved. `high_risk` paths still gate with one review approval, then `session land` requires two distinct review sessions per required gate and repository (`session.high_risk_approval_missing`, exit `4`). `high_risk` with an empty `required` list is refused at parse time (`workspace.high_risk_needs_gate`). Work sessions freeze both lists into `session.toml` at creation; editing `xqua.toml` afterward is `land.scope_changed` (exit `1`) and does not weaken the frozen globs. Workspaces without `[scope]` behave as before.
   - `[[tasks]]` and `[[tasks.params]]` (optional): declarative task pipelines with typed parameters, `WAIT` dependency waves, CAS-restored outputs, and ephemeral secret isolation (see [Typed Tasks](#typed-tasks-tasks-and-xqua-task)). Existing `xqua.toml` files without `[[tasks]]` parse identically. Cross-language task outputs feed `xqua intel` impact for TS consumers.
@@ -133,10 +133,30 @@ rw_paths = ["~/.cache/tool"]
 - **Sandbox**: grants with `sandbox = "off"` are refused (`workspace.task_path_grant_sandbox_off`, `grant.sandbox_off`). On Windows, and on Linux without Landlock, no path is limited; the grants are still checked, and a warning says that they changed nothing.
 - **Output**: `xqua task ls` shows the requests. `xqua task run --json` and `xqua exec --json` report `path_grants` with `access`, `declared`, `path`, and `enforced`; a dry run reports `enforced_predicted`. The `task.requested` event lists the requests.
 - **Errors**: a wrong flag exits `1`, a wrong entry in `xqua.toml` or `config.toml` exits `2`. All grants of a task and its dependencies are checked before the first task starts, and again just before the command starts. `grant.unverifiable` means that something the check needs cannot be read, such as the mount table, an xqua home, or a directory of yours below the path; the message names it, and nothing runs.
-- Gates do not take grants: `ro_paths` on a gate is an unknown key, and a gate that runs `xqua exec` refuses the flags.
+- **Gates**: a `[[gates.checks]]` entry can have `ro_paths`; see [Gates with path grants](#gates-with-path-grants).
 - `xqua` 0.10.3 and earlier refuse an `xqua.toml` with these keys. Upgrade everyone who uses the workspace before you commit them.
 - `ceiling: grants are refused only one action level deep, revisit: nested-xqua slice`. A cached task cannot use a grant through an `xqua` that it starts (`grant.nested_action`), but an uncached task in between hides that. This needs an outer task without an enforced sandbox, which can read those files anyway.
 - `ceiling: tasks with path grants are never cached, revisit: when ReadPatch can record external entries by content`.
+
+#### Gates with path grants
+
+```toml
+[[gates.checks]]
+name = "typecheck"
+argv = ["./typecheck.sh"]
+ro_paths = ["~/.cache/tool/compiler-7.0.2"]
+```
+
+The gate can read and execute what is below the path. The rules above for paths, consent, and never allowed places apply, with these differences:
+
+- **Read only**: `rw_paths` is refused (`workspace.gate_path_grant_rw`), because one commit could leave a file there that decides the gate for another. Let a task with `rw_paths` fill the directory first.
+- **Paths**: absolute or starting with `~/`. Variables are refused (`workspace.gate_path_grant_variable`), because evidence names the path only as written.
+- **Commands**: any command that is not `xqua`, and `["xqua", "exec", ...]`, where the grant reaches the run of the binary but never its build. Other `xqua` commands are refused (`workspace.gate_path_grant_unsupported`), and so is `sandbox = "off"` (`workspace.gate_path_grant_sandbox_off`). The flags `--ro-path` and `--rw-path` in the `argv` are refused (`gate.override_forbidden`).
+- **Consent**: list the path in `ro_paths` of the `[[grants]]` entry for the workspace. A gate with `network = true` also needs its `gate:<name>` item. Both are checked before anything runs, and the paths again just before the command starts. If that fails, the gate gets no evidence. The build of an `xqua exec` gate may already have its own record.
+- **Always runs**: such a gate never replays a result, stores none for reuse, and uses no daemon and no remote cache for its command. `--remote-require` is refused (`grant.remote_require`), and so is `read_patch = "require"` (`readpatch.unsupported`).
+- **Evidence**: the records of the run and of the gate contain `path_grant:ro:<path as written>` for each path, and `inputs:path_grants_unrecorded`. A pass says that the command succeeded on this commit, on this machine, at this time. The content of the path is not recorded, and a later change of it does not invalidate the pass. Run `xqua evidence show <id>` before you approve, and grant only directories that rarely change, such as one with a version in its name.
+- **Binding**: adding, removing, changing, or reordering paths makes earlier passes stop counting ([Gate settings](#gate-settings)). In the record of such a gate, `argv_digest` holds the gate digest, so that `xqua` 0.10 never takes it for a pass without grants.
+- **Output**: `xqua workspace ls --json` lists `ro_paths`, `xqua run --gate --json` reports `path_grants`, and the `run.requested` event lists the requests.
 
 ### Approval for sandbox off and network access
 
@@ -322,7 +342,7 @@ A gate record counts only under the settings it was made with. `xqua run --gate`
 
 | Gates | Bound settings |
 |---|---|
-| all | `argv`, `sandbox`, `network`, and `read_patch` of the gate, else of `[build]` |
+| all | `argv`, `sandbox`, `network`, `ro_paths` in order, and `read_patch` of the gate, else of `[build]` |
 | `xqua test` | also `test_cache` of the gate, else of `[gates]`; `allow_quarantined`; `[test]` `strict_ro_workspace`, `cache`, and `confinement` |
 | `xqua task run` | also every `[[tasks]]` entry |
 | `xqua prove` | also the registered `[prove]` table |

@@ -60,6 +60,17 @@ impl GateSpec {
             _ => GateKind::Other,
         }
     }
+
+    /// Whether `ro_paths` can reach the command of this gate and nothing else.
+    /// Other `xqua` commands would hand them to build scripts and tests, or drop
+    /// them, and so would an `xqua` that does not run in the process of the gate.
+    pub(crate) fn can_have_path_grants(&self) -> bool {
+        let program = self.argv.first().map_or("", String::as_str);
+        let file = program.rsplit(['/', '\\']).next().unwrap_or_default();
+        let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
+        !stem.eq_ignore_ascii_case("xqua")
+            || matches!(self.argv.as_slice(), [tool, verb, ..] if tool == "xqua" && verb == "exec")
+    }
 }
 
 impl Workspace {
@@ -89,7 +100,7 @@ impl Workspace {
             GateKind::Prove => content_key(&self.prove)?,
             GateKind::Test | GateKind::Other => NOT_APPLICABLE.to_string(),
         };
-        Ok(vec![
+        let mut settings = vec![
             ("argv", gate.argv_digest.clone()),
             ("sandbox", gate.sandbox.as_str().to_string()),
             ("network", gate.network.to_string()),
@@ -125,8 +136,13 @@ impl Workspace {
                 test_only(or_inherit(test.confinement.map(|mode| mode.as_str()))),
             ),
             ("content", content),
-            ("grants", "0".to_string()),
-        ])
+            ("grants", gate.ro_paths.len().to_string()),
+        ];
+        for grant in &gate.ro_paths {
+            settings.push(("grant.access", grant.access().as_str().to_string()));
+            settings.push(("grant.path", grant.declared().to_string()));
+        }
+        Ok(settings)
     }
 
     /// The digest of [`Self::gate_settings`]. Sealing and checking both use it.
@@ -134,6 +150,16 @@ impl Workspace {
         let settings = self.gate_settings(name)?;
         let fields: Vec<&str> = settings.iter().map(|(_, value)| value.as_str()).collect();
         Ok(gate_digest(&fields))
+    }
+
+    /// The `argv_digest` in evidence of gate `name`. With path grants it is the gate
+    /// digest, because 0.10 compares nothing else and must not take a pass with
+    /// grants for one without. No record of 0.10 can match it either.
+    pub fn gate_argv_digest(&self, name: &str) -> Result<String> {
+        match self.gate(name) {
+            Some(gate) if gate.ro_paths.is_empty() => Ok(gate.argv_digest.clone()),
+            _ => self.gate_digest(name),
+        }
     }
 }
 
@@ -244,6 +270,40 @@ mod tests {
     }
 
     #[test]
+    fn path_grants_are_bound_in_order() {
+        const PLAIN: &str = "[\"make\"]";
+        let lists = [
+            "",
+            "ro_paths = [\"/a/b\"]\n",
+            "ro_paths = [\"/a/c\"]\n",
+            "ro_paths = [\"/a/b\", \"/a/c\"]\n",
+            "ro_paths = [\"/a/c\", \"/a/b\"]\n",
+        ];
+        let digests: std::collections::BTreeSet<String> =
+            lists.iter().map(|list| digest(PLAIN, list, "")).collect();
+        assert_eq!(digests.len(), lists.len());
+        assert_eq!(digest(PLAIN, "ro_paths = []\n", ""), digest(PLAIN, "", ""));
+        // Like the golden values above: a change needs `xqua/gate/v2`.
+        assert_eq!(
+            digest(PLAIN, lists[1], ""),
+            "c0df1bc951c8af48027e97fdeaa7bc619bb5b48e066ae30dc577d18d8ca8e387"
+        );
+
+        for (list, granted) in [(lists[0], false), (lists[1], true)] {
+            let workspace = workspace(&format!(
+                "[[gates.checks]]\nname = \"g\"\nargv = {PLAIN}\n{list}"
+            ));
+            let recorded = workspace.gate_argv_digest("g").expect("digest");
+            let plain = &workspace.gates[0].argv_digest;
+            assert_eq!(recorded != *plain, granted);
+            assert_eq!(
+                recorded == workspace.gate_digest("g").expect("digest"),
+                granted
+            );
+        }
+    }
+
+    #[test]
     fn settings_a_gate_does_not_read_leave_its_digest_alone() {
         for rest in [
             "[test]\nstrict_ro_workspace = true\ncache = \"off\"\nconfinement = \"package\"\n",
@@ -286,6 +346,7 @@ mod tests {
                 read_patch: None,
                 test_cache: None,
                 allow_quarantined: false,
+                ro_paths: Vec::new(),
             };
             assert_eq!(spec.kind(), kind, "{argv}");
         }

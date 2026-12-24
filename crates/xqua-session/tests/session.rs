@@ -1329,6 +1329,11 @@ fn evidence_of_0_10_2_counts_only_under_settings_it_proves() {
         ("plain", check("true", "sandbox = \"off\"\n"), false),
         ("plain", check("true", "sandbox = \"require\"\n"), false),
         ("plain", check("true", "network = true\n"), false),
+        (
+            "plain",
+            check("true", "ro_paths = [\"/opt/data\"]\n"),
+            false,
+        ),
         // L2
         ("plain", check("true", "read_patch = \"require\"\n"), true),
         (

@@ -1787,11 +1787,15 @@ impl<'a> Sessions<'a> {
             let gate = workspace
                 .gate(gate_name)
                 .ok_or_else(|| gates_changed(gate_name))?;
-            digests.push((gate, workspace.gate_digest(gate_name)?));
+            digests.push((
+                gate,
+                workspace.gate_argv_digest(gate_name)?,
+                workspace.gate_digest(gate_name)?,
+            ));
         }
         let git = self.git();
         let mut expectations: Vec<GateExpectation<'_>> = Vec::new();
-        for (gate, digest) in &digests {
+        for (gate, argv_digest, digest) in &digests {
             for (index, repo) in record.repos.iter().enumerate() {
                 let legacy =
                     |commit: &str| legacy_gate(&git, workspace, gate, &repo.repo_id, commit);
@@ -1805,7 +1809,7 @@ impl<'a> Sessions<'a> {
                 };
                 expectations.push(GateExpectation {
                     gate_name: gate.name.as_str(),
-                    argv_digest: gate.argv_digest.as_str(),
+                    argv_digest: argv_digest.as_str(),
                     gate_digest: digest.as_str(),
                     legacy: legacy(&repo.commit)?,
                     commit_tree: repo.tree.as_str(),

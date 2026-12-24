@@ -194,7 +194,7 @@ pub(crate) fn parse_gate_argv(argv: &[String]) -> Result<Option<ExecArgs>> {
     {
         return Err(Error::usage(
             "gate.override_forbidden",
-            "a gate argv never accepts --in, --sandbox, --read-patch, --network, --ro-path, or --rw-path on xqua exec; set sandbox and network on the gate",
+            "a gate argv never accepts --in, --sandbox, --read-patch, --network, --ro-path, or --rw-path on xqua exec; set sandbox, network, and ro_paths on the gate",
         ));
     }
     Ok(Some(args))

@@ -585,6 +585,7 @@ fn test_declared_grant_text_never_feeds_policy() {
         "xqua-cli/src/grants.rs",
         "xqua-workspace/src/model.rs",
         "xqua-workspace/src/config.rs",
+        "xqua-workspace/src/gate.rs",
     ];
     let tests = [
         "xqua-os/src/grants_tests.rs",

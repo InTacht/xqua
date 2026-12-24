@@ -9,7 +9,7 @@ use xqua_os::{Error, Host, Result};
 use xqua_record::EventLog;
 use xqua_workspace::{Member, Workspace, Workspaces};
 
-use crate::{events, output::Output};
+use crate::{events, grants, output::Output};
 
 /// `xqua workspace` arguments.
 #[derive(Args, Debug)]
@@ -239,12 +239,16 @@ fn workspace_json(workspace: &Workspace) -> Result<serde_json::Value> {
         .gates
         .iter()
         .map(|gate| {
-            Ok(json!({
+            let mut row = json!({
                 "name": gate.name,
                 "argv": gate.argv,
                 "argv_digest": gate.argv_digest,
                 "gate_digest": workspace.gate_digest(&gate.name)?,
-            }))
+            });
+            if !gate.ro_paths.is_empty() {
+                row["ro_paths"] = grants::declared_json(&gate.ro_paths);
+            }
+            Ok(row)
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(json!({

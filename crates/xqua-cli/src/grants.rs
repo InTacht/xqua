@@ -18,6 +18,7 @@ use xqua_os::{
     ConsentedPaths, EXIT_OPERATIONAL, EXIT_USAGE, Error, GrantAccess, GrantContext, GrantSpec,
     Host, PathGrants, Result, SandboxMode, UserHomes, path_lies_inside, user_homes,
 };
+use xqua_record::VerificationSummary;
 use xqua_workspace::{CheckoutStore, GateSpec, Registry, TaskSpec, Workspaces};
 
 use crate::{
@@ -652,13 +653,40 @@ pub(crate) fn event_entries(task: &str, grants: &TaskGrants) -> Vec<Value> {
         .iter()
         .chain(&grants.typed)
         .map(|spec| {
-            json!({
-                "task": task,
-                "access": spec.access().as_str(),
-                "declared": spec.declared(),
-            })
+            let mut entry = requested_json(spec);
+            entry["task"] = json!(task);
+            entry
         })
         .collect()
+}
+
+/// One request as events list it.
+pub(crate) fn requested_json(spec: &GrantSpec) -> Value {
+    json!({
+        "access": spec.access().as_str(),
+        "declared": spec.declared(),
+    })
+}
+
+/// Say in the proof of a gate run which paths it could use, as written, and that
+/// their content is not recorded.
+pub(crate) fn add_to_proof(grants: &PathGrants, proof: &mut VerificationSummary) -> Result<()> {
+    let declared: Vec<(&str, String)> = grants
+        .report()
+        .into_iter()
+        .map(|(access, declared, _)| (access.as_str(), declared))
+        .collect();
+    let digest = xqua_cas::hash::blob_key(&xqua_cas::canonical_json(&declared)?);
+    proof.witnesses.insert("grants_digest".to_string(), digest);
+    proof.assumptions.extend(
+        declared
+            .iter()
+            .map(|(access, path)| format!("path_grant:{access}:{path}")),
+    );
+    proof
+        .unverified
+        .push("inputs:path_grants_unrecorded".to_string());
+    Ok(())
 }
 
 /// The paths of one key as written.

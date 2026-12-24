@@ -14,14 +14,15 @@ use std::{
 use clap::Args;
 use serde_json::{Value, json};
 use xqua_build::{
-    ActionSpec, Budget, Mount, Outcome, ProcessOutcome, RUSTUP_PROXIED_TOOLS, RelPath, RunRequest,
+    ActionSpec, Budget, CancelToken, EphemeralOutcome, EphemeralRequest, EphemeralStdio,
+    IN_ACTION_ENV, Mount, Outcome, ProcessOutcome, RUSTUP_PROXIED_TOOLS, RelPath, RunRequest,
     Scheduler, Sink, Stream, ToolId, TreeInput, default_env, parse_env, parse_input,
     resolve_tool_in_env, tree_from_inputs, tree_from_paths,
 };
 use xqua_cas::Cas;
 use xqua_git::Git;
 use xqua_home::{Config, Home};
-use xqua_os::{Error, Host, ReadPatchMode, Result, SandboxMode, SandboxPolicy};
+use xqua_os::{Error, Host, PathGrants, ReadPatchMode, Result, SandboxMode, SandboxPolicy};
 use xqua_record::{
     Actor, CommandSpec, EventLog, EvidenceBody, EvidenceLog, Subject, VerificationSummary,
 };
@@ -30,7 +31,11 @@ use xqua_session::{
 };
 use xqua_workspace::{GateKind, GateSpec, Workspace, Workspaces};
 
-use crate::grants::{self, Ask};
+use crate::{
+    fmt::TempDirGuard,
+    grants::{self, Ask},
+    task::SignalBridge,
+};
 
 /// `xqua run` arguments.
 #[derive(Args, Debug)]
@@ -90,6 +95,8 @@ pub struct RunResult {
     pub remote_origin: Option<String>,
     /// Remote CAS statistics when remote CAS was active.
     pub remote: Option<xqua_engine::RemoteRunStats>,
+    /// The path grants of a gate that has some, for output.
+    pub path_grants: Option<Value>,
 }
 
 impl RunResult {
@@ -491,7 +498,9 @@ pub fn run_in_with_daemon(
         }
     }
 
-    if let (Some(_), Some(gate)) = (&exec_gate, &gate_info) {
+    if let Some(gate) = &gate_info
+        && (exec_gate.is_some() || !gate.spec.ro_paths.is_empty())
+    {
         let read_patch = match gate.spec.read_patch.or(gate.ws_read_patch) {
             Some(mode) => mode,
             None => home.config(host)?.build_read_patch,
@@ -499,7 +508,11 @@ pub fn run_in_with_daemon(
         if read_patch == ReadPatchMode::Require {
             return Err(Error::operational(
                 "readpatch.unsupported",
-                "read_patch = \"require\" cannot cover an xqua exec gate: the run of the binary is not traced",
+                if exec_gate.is_some() {
+                    "read_patch = \"require\" cannot cover an xqua exec gate: the run of the binary is not traced"
+                } else {
+                    "read_patch = \"require\" cannot cover a gate with ro_paths: its run is not traced"
+                },
             ));
         }
     }
@@ -507,13 +520,20 @@ pub fn run_in_with_daemon(
     let actor = actor_for(&context);
     let subject = subject_for(&context);
     let events = EventLog::new(home, host);
+    let mut request = json!({"argv": args.command, "gate": args.gate});
+    if let Some(gate) = gate_info
+        .as_ref()
+        .filter(|gate| !gate.spec.ro_paths.is_empty())
+    {
+        request["path_grants"] = gate
+            .spec
+            .ro_paths
+            .iter()
+            .map(grants::requested_json)
+            .collect();
+    }
     events
-        .append(
-            "run.requested",
-            actor.clone(),
-            subject.clone(),
-            json!({"argv": args.command, "gate": args.gate}),
-        )
+        .append("run.requested", actor.clone(), subject.clone(), request)
         .map_err(|error| {
             Error::operational(
                 "event.append_failed",
@@ -559,6 +579,13 @@ pub fn run_in_with_daemon(
             &events,
             &args.command,
             args.no_cache,
+        );
+    }
+    if let (Some(gate), Some(spec)) = (&gate_info, &plain_spec)
+        && !gate.spec.ro_paths.is_empty()
+    {
+        return run_granted_gate(
+            home, host, &context, gate, spec, &actor, &subject, &events, args.json,
         );
     }
     let no_cache = args.no_cache || is_xqua_gate;
@@ -728,6 +755,7 @@ pub fn run_in_with_daemon(
         replayed,
         remote_origin,
         remote: remote_adapter.as_deref().map(|a| a.stats_snapshot()),
+        path_grants: None,
     })
 }
 
@@ -823,6 +851,8 @@ enum GateExtra<'a> {
     None,
     Engine(&'a crate::build::EngineDone),
     Exec(&'a crate::build::EngineDone, &'a ExecGateRun),
+    /// A plain command with path grants.
+    Granted(&'a UncachedRun),
     Prove(&'a crate::prove::ProveGateDone),
 }
 
@@ -861,7 +891,10 @@ fn gate_proof_summary(
     assumptions.extend(
         gate.settings
             .iter()
-            .filter(|(name, value)| *name != "argv" && value != "n/a")
+            .filter(|(name, value)| {
+                // Each path grant has its own entry.
+                *name != "argv" && !name.starts_with("grant.") && value != "n/a"
+            })
             .map(|(name, value)| format!("gate:{name}={value}")),
     );
     let mut unverified = Vec::new();
@@ -881,10 +914,14 @@ fn gate_proof_summary(
                 witnesses.entry(k).or_insert(v);
             }
         }
+        GateExtra::Granted(run) => {
+            push_unique_items(&mut assumptions, run.proof.assumptions.clone());
+            push_unique_items(&mut unverified, run.proof.unverified.clone());
+        }
         GateExtra::Exec(done, ran) => {
             // `sandbox:`, `network:`, and `readpatch:` describe the run of the
             // binary; the same facts about its build carry a `build:` prefix.
-            let run = ran.proof();
+            let run = ran.run.proof.clone();
             let eng = crate::build::engine_proof_summary(&ran.build_argv, done);
             push_unique_items(&mut executed, run.executed);
             push_unique_items(&mut executed, eng.executed);
@@ -1106,7 +1143,7 @@ fn seal_gate(
         let proof = gate_proof_summary(gate, &action_evidence, command, extra);
         let body = GateEvidenceBody {
             gate_name: gate.spec.name.clone(),
-            argv_digest: gate.spec.argv_digest.clone(),
+            argv_digest: gate.argv_digest.clone(),
             gate_digest: Some(gate.digest.clone()),
             input_tree: gate.commit_tree.clone(),
             commit_tree: gate.commit_tree.clone(),
@@ -1115,7 +1152,7 @@ fn seal_gate(
         };
         let mut body_val = body.to_value();
         match extra {
-            GateExtra::None | GateExtra::Exec(..) => {}
+            GateExtra::None | GateExtra::Exec(..) | GateExtra::Granted(_) => {}
             GateExtra::Engine(done) => {
                 if let Some(roots) = done.run.test_cache_roots()
                     && (!roots.records.is_empty() || !roots.blobs.is_empty())
@@ -1174,29 +1211,90 @@ pub(crate) struct GateCommand {
     pub(crate) outcome: ProcessOutcome,
 }
 
-/// The run of the binary an `xqua exec` gate built.
-struct ExecGateRun {
+/// The command of a gate that ran past the action cache: it was not looked up
+/// there, stored, attached to, or sent to a daemon or remote.
+struct UncachedRun {
     spec: ActionSpec,
     record: xqua_build::ResultRecord,
-    /// Argv of the build that produced the binary.
-    build_argv: Vec<String>,
-    /// Action evidence of that build.
-    build_evidence: String,
-    /// Blob id of the binary, equal before and after the run.
-    binary_blob: String,
+    proof: VerificationSummary,
+    path_grants: Option<Value>,
 }
 
-impl ExecGateRun {
-    fn proof(&self) -> VerificationSummary {
-        let mut proof = action_proof_summary(&self.spec, &self.record, false, None);
-        proof
-            .witnesses
-            .insert("binary_blob".to_string(), self.binary_blob.clone());
-        proof
-            .witnesses
-            .insert("build_evidence".to_string(), self.build_evidence.clone());
-        proof
+impl UncachedRun {
+    /// Record how `spec` ran. `key`, `platform_key`, and `task_key` name the run
+    /// only; nothing is stored under them.
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        home: &Home,
+        host: &Host<'_>,
+        context: &Context,
+        gate: &PreparedGate,
+        spec: ActionSpec,
+        [key, platform_key, task_key]: [String; 3],
+        [started_at, ended_at]: [u64; 2],
+        ran: &EphemeralOutcome,
+        path_grants: Option<&PathGrants>,
+    ) -> Result<Self> {
+        let home = &home.renew_lock_deadline(host.clock.mono_ns());
+        let cas = Cas::new(home, host);
+        let record = xqua_build::ResultRecord {
+            key,
+            platform_key,
+            task_key,
+            tool: spec.tool.clone(),
+            argv: spec.argv.clone(),
+            cwd: spec.cwd.as_str().to_string(),
+            env: spec.env.clone(),
+            inputs: spec
+                .inputs
+                .iter()
+                .map(|(mount, tree)| (mount.as_str().to_string(), tree.as_str().to_string()))
+                .collect(),
+            outputs: Vec::new(),
+            output_tree: String::new(),
+            outcome: ran.outcome,
+            stdout_blob: cas.put_blob(&ran.stdout)?.as_str().to_string(),
+            stderr_blob: cas.put_blob(&ran.stderr)?.as_str().to_string(),
+            stdout_truncated: ran.stdout_truncated,
+            stderr_truncated: ran.stderr_truncated,
+            started_at,
+            ended_at,
+            duration_ms: ran.duration_ms,
+            session: context
+                .session
+                .as_ref()
+                .map(|s| s.id.clone())
+                .unwrap_or_default(),
+            checkout: context.checkout.clone(),
+            host: spec.host.clone(),
+            sandbox: ran.sandbox.clone(),
+            network: gate.spec.network,
+            read_patch_status: "untraced".to_string(),
+            read_patch_backend: String::new(),
+            read_patch_blob: String::new(),
+            read_patch_entries: 0,
+            write_patch_blob: None,
+            write_patch_entries: None,
+        };
+        let mut proof = action_proof_summary(&spec, &record, false, None);
+        if let Some(path_grants) = path_grants {
+            grants::add_to_proof(path_grants, &mut proof)?;
+            grants::warn_unenforced(&gate.title(), &ran.sandbox);
+        }
+        Ok(Self {
+            path_grants: path_grants.map(|granted| grants::to_json(granted, &ran.sandbox)),
+            spec,
+            record,
+            proof,
+        })
     }
+}
+
+/// The run of the binary an `xqua exec` gate built.
+struct ExecGateRun {
+    run: UncachedRun,
+    /// Argv of the build that produced the binary.
+    build_argv: Vec<String>,
 }
 
 /// Run the binary a gate build just produced as the gate's own command: from
@@ -1288,6 +1386,7 @@ fn run_gate_binary(
     // are left out.
     let action_key =
         Scheduler::new(home, host, Budget::from_config(&home.config(host)?)).key(&spec)?;
+    let path_grants = gate.resolve_grants(home, host, context, json)?;
     let started_at = host.clock.wall_ms();
     let ran = crate::exec::run_bin(
         home,
@@ -1307,59 +1406,209 @@ fn run_gate_binary(
                 Box::new(CliSink)
             },
             kill_leftovers: true,
-            grants: None,
+            grants: path_grants.as_ref(),
         },
     )?;
     let ended_at = host.clock.wall_ms();
     check_binary()?;
 
-    let home = &home.renew_lock_deadline(host.clock.mono_ns());
-    let cas = Cas::new(home, host);
-    let record = xqua_build::ResultRecord {
-        key: format!("exec-{}", action_key.key),
-        platform_key: action_key.platform_key,
-        task_key: action_key.task_key,
-        tool: spec.tool.clone(),
-        argv: spec.argv.clone(),
-        cwd: ".".to_string(),
-        env: spec.env.clone(),
-        inputs: spec
-            .inputs
-            .iter()
-            .map(|(mount, tree)| (mount.as_str().to_string(), tree.as_str().to_string()))
-            .collect(),
-        outputs: Vec::new(),
-        output_tree: String::new(),
-        outcome: ran.outcome,
-        stdout_blob: cas.put_blob(&ran.stdout)?.as_str().to_string(),
-        stderr_blob: cas.put_blob(&ran.stderr)?.as_str().to_string(),
-        stdout_truncated: ran.stdout_truncated,
-        stderr_truncated: ran.stderr_truncated,
-        started_at,
-        ended_at,
-        duration_ms: ran.duration_ms,
-        session: context
-            .session
-            .as_ref()
-            .map(|s| s.id.clone())
-            .unwrap_or_default(),
-        checkout: context.checkout.clone(),
-        host: host_label,
-        sandbox: ran.sandbox,
-        network: gate.spec.network,
-        read_patch_status: "untraced".to_string(),
-        read_patch_backend: String::new(),
-        read_patch_blob: String::new(),
-        read_patch_entries: 0,
-        write_patch_blob: None,
-        write_patch_entries: None,
-    };
-    Ok(ExecGateRun {
+    let key = format!("exec-{}", action_key.key);
+    let mut run = UncachedRun::new(
+        home,
+        host,
+        context,
+        gate,
         spec,
-        record,
+        [key, action_key.platform_key, action_key.task_key],
+        [started_at, ended_at],
+        &ran,
+        path_grants.as_ref(),
+    )?;
+    let witnesses = &mut run.proof.witnesses;
+    witnesses.insert("binary_blob".to_string(), binary_blob);
+    witnesses.insert("build_evidence".to_string(), build_evidence.to_string());
+    Ok(ExecGateRun {
+        run,
         build_argv: engine.argv().to_vec(),
-        build_evidence: build_evidence.to_string(),
-        binary_blob,
+    })
+}
+
+/// Run a plain gate that has path grants, and seal it. The run gets what the
+/// scheduler gives to other gates, except that it is never cached or replayed.
+#[allow(clippy::too_many_arguments)]
+fn run_granted_gate(
+    home: &Home,
+    host: &Host<'_>,
+    context: &Context,
+    gate: &PreparedGate,
+    spec: &ActionSpec,
+    actor: &Actor,
+    subject: &Subject,
+    events: &EventLog<'_>,
+    json: bool,
+) -> Result<RunResult> {
+    let run = execute_granted(home, host, context, gate, spec, json).inspect_err(|error| {
+        let _ = events.append(
+            "run.failed",
+            actor.clone(),
+            subject.clone(),
+            json!({"code": error.code}),
+        );
+    })?;
+    let command = GateCommand {
+        tool: spec.tool.invoked.clone(),
+        argv: spec.argv.clone(),
+        cwd: spec.cwd.as_str().to_string(),
+        started_at: run.record.started_at,
+        ended_at: run.record.ended_at,
+        outcome: run.record.outcome,
+    };
+    finish_uncached_gate(
+        home,
+        host,
+        context,
+        gate,
+        &run,
+        &command,
+        actor,
+        subject,
+        true,
+        GateExtra::Granted(&run),
+        None,
+    )
+}
+
+fn execute_granted(
+    home: &Home,
+    host: &Host<'_>,
+    context: &Context,
+    gate: &PreparedGate,
+    spec: &ActionSpec,
+    json: bool,
+) -> Result<UncachedRun> {
+    let scratch = TempDirGuard::new(home, host)?;
+    let tmp = scratch.path().to_string_lossy().into_owned();
+    let mut env = spec.env.clone();
+    #[cfg(windows)]
+    {
+        xqua_os::env_upsert(&mut env, "TEMP", tmp.clone());
+        xqua_os::env_upsert(&mut env, "TMP", tmp.clone());
+    }
+    xqua_os::env_upsert(&mut env, "TMPDIR", tmp);
+    xqua_os::env_upsert(&mut env, IN_ACTION_ENV, "1".to_string());
+    let mut sandbox = action_sandbox(
+        &context.worktree,
+        &spec.tool.tool_path,
+        gate.spec.sandbox,
+        gate.spec.network,
+    );
+    if let Some(policy) = &mut sandbox {
+        policy.rw_paths.push(scratch.path().to_path_buf());
+    }
+    let mut scheduler = Scheduler::new(home, host, Budget::from_config(&home.config(host)?))
+        .with_leftovers_killed();
+    if let Ok(exe) = std::env::current_exe() {
+        scheduler = scheduler.with_supervisor(exe);
+    }
+    // Ctrl-C ends the command, and the scratch directory is removed.
+    xqua_os::install_termination_flag();
+    let cancel = CancelToken::new();
+    let _signals = SignalBridge::new(cancel.clone());
+    let path_grants = gate.resolve_grants(home, host, context, json)?;
+    let started_at = host.clock.wall_ms();
+    let ran = scheduler.run_ephemeral_granted(
+        EphemeralRequest {
+            program: spec.tool.tool_path.clone(),
+            argv: spec.argv.clone(),
+            workdir: context.worktree.clone(),
+            env,
+            cancel: Some(cancel),
+            sandbox,
+            stdio: EphemeralStdio::PipedNullStdin,
+            sink: if json {
+                Box::new(crate::build::EnvelopeSink)
+            } else {
+                Box::new(CliSink)
+            },
+        },
+        path_grants.as_ref(),
+    )?;
+    let ended_at = host.clock.wall_ms();
+    let key = format!("granted-{}", &gate.digest[..16]);
+    UncachedRun::new(
+        home,
+        host,
+        context,
+        gate,
+        spec.clone(),
+        [key, String::new(), String::new()],
+        [started_at, ended_at],
+        &ran,
+        path_grants.as_ref(),
+    )
+}
+
+/// Seal the action evidence of `run` and then the gate.
+#[allow(clippy::too_many_arguments)]
+fn finish_uncached_gate(
+    home: &Home,
+    host: &Host<'_>,
+    context: &Context,
+    gate: &PreparedGate,
+    run: &UncachedRun,
+    command: &GateCommand,
+    actor: &Actor,
+    subject: &Subject,
+    no_cache: bool,
+    extra: GateExtra<'_>,
+    remote: Option<xqua_engine::RemoteRunStats>,
+) -> Result<RunResult> {
+    // The command may have outlasted `--lock-timeout`; it bounds each wait.
+    let home = &home.renew_lock_deadline(host.clock.mono_ns());
+    let events = EventLog::new(home, host);
+    let action_evidence = seal_action_with_proof(
+        home,
+        host,
+        actor,
+        subject,
+        &run.spec,
+        &run.record,
+        None,
+        run.proof.clone(),
+    )?;
+    seal_gate(
+        home,
+        host,
+        context,
+        gate,
+        actor,
+        subject,
+        command,
+        action_evidence.clone(),
+        no_cache,
+        extra,
+    )?;
+    let record = run.record.clone();
+    events
+        .append(
+            "run.completed",
+            actor.clone(),
+            subject.clone(),
+            json!({
+                "key": record.key,
+                "exit": record.outcome.exit_code(),
+                "state": record.outcome.as_str(),
+                "sandbox": record.sandbox,
+                "evidence": action_evidence,
+            }),
+        )
+        .map_err(crate::output::event_after_change)?;
+    Ok(RunResult {
+        record,
+        replayed: false,
+        remote_origin: None,
+        remote,
+        path_grants: run.path_grants.clone(),
     })
 }
 
@@ -1551,6 +1800,7 @@ fn run_engine_gate(
         replayed: false,
         remote_origin: None,
         remote: done.run.remote,
+        path_grants: None,
     })
 }
 
@@ -1592,60 +1842,27 @@ fn finish_exec_gate(
             json!({"code": error.code}),
         );
     })?;
-    // The binary may have outlasted `--lock-timeout`; it bounds each wait.
-    let home = &home.renew_lock_deadline(host.clock.mono_ns());
-    let events = EventLog::new(home, host);
-    let action_evidence = seal_action_with_proof(
-        home,
-        host,
-        actor,
-        subject,
-        &ran.spec,
-        &ran.record,
-        None,
-        ran.proof(),
-    )?;
     let command = GateCommand {
         tool: "xqua".to_string(),
         argv: argv.to_vec(),
         cwd: ".".to_string(),
         started_at: done.run.started_at,
-        ended_at: ran.record.ended_at,
-        outcome: ran.record.outcome,
+        ended_at: ran.run.record.ended_at,
+        outcome: ran.run.record.outcome,
     };
-    seal_gate(
+    finish_uncached_gate(
         home,
         host,
         context,
         gate,
+        &ran.run,
+        &command,
         actor,
         subject,
-        &command,
-        action_evidence.clone(),
         no_cache,
         GateExtra::Exec(done, &ran),
-    )?;
-    let record = ran.record;
-    events
-        .append(
-            "run.completed",
-            actor.clone(),
-            subject.clone(),
-            json!({
-                "key": record.key,
-                "exit": record.outcome.exit_code(),
-                "state": record.outcome.as_str(),
-                "sandbox": record.sandbox,
-                "evidence": action_evidence,
-            }),
-        )
-        .map_err(crate::output::event_after_change)?;
-    Ok(RunResult {
-        record,
-        replayed: false,
-        remote_origin: None,
-        remote: done.run.remote.clone(),
-    })
+        done.run.remote.clone(),
+    )
 }
 
 /// Run an in-process `xqua prove` declared gate against the verified HEAD
@@ -1772,6 +1989,7 @@ fn run_prove_gate(
         replayed: false,
         remote_origin: None,
         remote: None,
+        path_grants: None,
     })
 }
 
@@ -1895,6 +2113,10 @@ struct PreparedGate {
     /// `Workspace::gate_settings` before the run, and their digest.
     settings: Vec<(&'static str, String)>,
     digest: String,
+    /// `Workspace::gate_argv_digest`.
+    argv_digest: String,
+    /// The directory of the `xqua.toml` that declares the gate.
+    root: PathBuf,
     ws_read_patch: Option<ReadPatchMode>,
     ws_test: xqua_workspace::WorkspaceTestSpec,
     effective_test_cache: xqua_workspace::GateTestCachePolicy,
@@ -1905,6 +2127,45 @@ struct PreparedGate {
     rels: Vec<RelPath>,
     /// The content tree of HEAD, the content form of `commit_tree`.
     head_tree: xqua_cas::TreeHash,
+}
+
+impl PreparedGate {
+    /// The gate as messages name it.
+    fn title(&self) -> String {
+        format!("gate {:?}", self.spec.name)
+    }
+
+    /// Check the path grants again, right before the command starts.
+    fn resolve_grants(
+        &self,
+        home: &Home,
+        host: &Host<'_>,
+        context: &Context,
+        json: bool,
+    ) -> Result<Option<PathGrants>> {
+        let granted = resolve_gate_grants(home, host, context, &self.spec, &self.root)?;
+        if let Some(granted) = granted.as_ref().filter(|_| !json) {
+            grants::announce(&self.title(), granted);
+        }
+        Ok(granted)
+    }
+}
+
+/// Check the paths that `gate` of the `xqua.toml` in `root` asks for, and that the
+/// user allowed them.
+fn resolve_gate_grants(
+    home: &Home,
+    host: &Host<'_>,
+    context: &Context,
+    gate: &GateSpec,
+    root: &Path,
+) -> Result<Option<PathGrants>> {
+    if gate.ro_paths.is_empty() {
+        return Ok(None);
+    }
+    let dirs = [context.worktree.clone(), root.to_path_buf()];
+    let roots = grants::Roots::find(home, host, context, &dirs)?;
+    grants::resolve_requested(home, host, &roots, root, &gate.ro_paths)
 }
 
 fn gate_argv_carries_affected(argv: &[String]) -> bool {
@@ -2005,6 +2266,13 @@ fn prepare_gate(
     let asks: Vec<Ask> = Ask::of_gate(gate).into_iter().collect();
     let dirs = [context.worktree.clone(), workspace.root.clone()];
     grants::require_consent(home, host, context, &dirs, &workspace.root, &asks)?;
+    if args.remote_require && !gate.ro_paths.is_empty() {
+        return Err(Error::usage(
+            "grant.remote_require",
+            "a gate with ro_paths never uses the remote cache for its command, so it cannot run with --remote-require",
+        ));
+    }
+    resolve_gate_grants(home, host, context, gate, &workspace.root)?;
     // R9: centrally refuse --affected or --base before `--` on any declared gate argv.
     if gate_argv_carries_affected(&gate.argv) {
         return Err(Error::usage(
@@ -2091,6 +2359,8 @@ fn prepare_gate(
         spec: gate.clone(),
         settings: workspace.gate_settings(name)?,
         digest: workspace.gate_digest(name)?,
+        argv_digest: workspace.gate_argv_digest(name)?,
+        root: workspace.root.clone(),
         ws_read_patch: workspace.build.read_patch,
         ws_test: workspace.test.clone(),
         effective_test_cache,
@@ -2303,6 +2573,9 @@ pub fn result_value(result: &RunResult) -> Value {
         && let Some(map) = value.as_object_mut()
     {
         map.insert("remote".to_string(), json!(remote));
+    }
+    if let Some(path_grants) = &result.path_grants {
+        value["path_grants"] = path_grants.clone();
     }
     value
 }
@@ -2517,6 +2790,105 @@ mod tests {
             crate::prove::load_prove_and_scope(&home, &host, Some(&context), &elsewhere)
                 .expect("prove");
         assert!(prove.fail_on_unverified);
+    }
+
+    /// On a host without a sandbox, the gate record says that nothing limited the
+    /// run.
+    #[test]
+    fn granted_gate_record_shows_an_unenforced_sandbox() {
+        let dir = xqua_test_support::scratch("granted-proof");
+        let host = Host::real();
+        let env = xqua_home::MapEnv::new()
+            .with_var("XQUA_HOME", dir.join("home").to_str().expect("utf8"));
+        let home = Home::resolve(&env, &host).expect("home");
+        home.ensure(&host).expect("ensure home");
+        let ws = dir.join("ws");
+        Workspaces::new(&home, &host)
+            .init(Some(&ws), Some("w"))
+            .expect("init");
+        std::fs::write(
+            ws.join("xqua.toml"),
+            "[workspace]\nschema = 1\nname = \"w\"\nmembers = []\n\
+             [[gates.checks]]\nname = \"g\"\nargv = [\"make\"]\nro_paths = [\"/opt/data\"]\n",
+        )
+        .expect("toml");
+        let workspace = Workspaces::new(&home, &host).load("w").expect("load");
+        let tree = xqua_cas::TreeHash::parse("a".repeat(64)).expect("tree");
+        let gate = PreparedGate {
+            spec: workspace.gates[0].clone(),
+            settings: workspace.gate_settings("g").expect("settings"),
+            digest: workspace.gate_digest("g").expect("digest"),
+            argv_digest: workspace.gate_argv_digest("g").expect("digest"),
+            root: ws.clone(),
+            ws_read_patch: None,
+            ws_test: workspace.test.clone(),
+            effective_test_cache: workspace.effective_test_cache("g"),
+            inputs: BTreeMap::new(),
+            commit: String::new(),
+            commit_tree: String::new(),
+            rels: Vec::new(),
+            head_tree: tree,
+        };
+        let context = Context {
+            session: None,
+            repo_id: String::new(),
+            worktree: ws,
+            checkout: String::new(),
+            gate_workspace: None,
+        };
+        let spec = ActionSpec {
+            tool: ToolId {
+                invoked: "make".to_string(),
+                tool_path: PathBuf::from("/usr/bin/make"),
+                file_hash: String::new(),
+                version_hash: String::new(),
+            },
+            argv: gate.spec.argv.clone(),
+            cwd: RelPath::parse(".").expect("cwd"),
+            inputs: BTreeMap::new(),
+            env: BTreeMap::new(),
+            host: String::new(),
+            target: String::new(),
+            outputs: Vec::new(),
+        };
+        let ran = EphemeralOutcome {
+            outcome: ProcessOutcome::Exited { exit: 0 },
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            duration_ms: 0,
+            sandbox: "unsupported".to_string(),
+        };
+        let keys = ["granted-x".to_string(), String::new(), String::new()];
+        let run = UncachedRun::new(
+            &home,
+            &host,
+            &context,
+            &gate,
+            spec,
+            keys,
+            [0, 0],
+            &ran,
+            None,
+        )
+        .expect("run");
+        let command = GateCommand {
+            tool: "make".to_string(),
+            argv: gate.spec.argv.clone(),
+            cwd: ".".to_string(),
+            started_at: 0,
+            ended_at: 0,
+            outcome: ran.outcome,
+        };
+        let proof = gate_proof_summary(&gate, "", &command, GateExtra::Granted(&run));
+        assert!(proof.unverified.contains(&"sandbox:unenforced".to_string()));
+        assert_eq!(proof.assumptions[0], "sandbox:auto", "the declared mode");
+        assert!(
+            proof
+                .assumptions
+                .contains(&"sandbox:unsupported".to_string())
+        );
     }
 
     fn test_summary(
