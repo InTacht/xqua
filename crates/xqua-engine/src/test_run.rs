@@ -1226,9 +1226,18 @@ fn confine_home(
     placeholder_scratch: &Path,
 ) {
     let allowed = &plan.test_policy.config.env_allowlist;
+    // An `[env]` entry that yields to the caller holds the caller's own value.
+    let caller = match plan.ctx.purpose {
+        Purpose::Gate => &plan.default_env,
+        Purpose::Dev => &plan.caller_env,
+    };
+    let configured = |name: &str| {
+        let value = xqua_os::env_get(&plan.config_env, name);
+        value.is_some() && value != xqua_os::env_get(caller, name)
+    };
     let chosen = |name: &str| {
         env.isolation_mode == xqua_home::TestEnvIsolation::Inherit
-            || plan.config_env.iter().any(|(key, _)| key == name)
+            || configured(name)
             || own_directive_envs.iter().any(|(key, _)| key == name)
             || (env.isolation_mode == xqua_home::TestEnvIsolation::Strict
                 && allowed.iter().any(|key| key == name))
@@ -1236,6 +1245,7 @@ fn confine_home(
     env.own_home = test_access::OwnHome::replace(
         host,
         &mut env.exec,
+        &plan.user_env,
         &chosen,
         &placeholder_scratch.join(HOME_DIR),
     );
@@ -1660,9 +1670,13 @@ fn evaluate_executed_capture(
         }
     } else {
         let empty_parent_stats = BTreeMap::new();
-        let exclude = [tmp.to_path_buf()];
-        let scratch_dir = capture.temp.run();
-        let allowed_rw = [scratch_dir, tmp];
+        let scratch_dir = capture.temp.0.as_path();
+        // Only a suite in a sandbox has one.
+        let own_home = posture.confines().then(|| capture.temp.home());
+        let mut exclude = vec![tmp.to_path_buf()];
+        exclude.extend(own_home.clone());
+        let mut allowed_rw = vec![scratch_dir, tmp];
+        allowed_rw.extend(own_home.as_deref());
         let tracked = external_pkg_dirs(plan);
         // ceiling: toolchain, vendor, and build output directories stay exempt
         // because the suite key covers the binaries and the toolchain, revisit:
@@ -1671,6 +1685,7 @@ fn evaluate_executed_capture(
             .iter()
             .filter(|dir| !tracked.iter().any(|root| dir.starts_with(root)))
             .cloned()
+            .chain(own_home.clone())
             .collect();
         let norm_cfg = NormalizeConfig {
             root: &plan.inputs.workspace_root,
@@ -2245,11 +2260,7 @@ pub(crate) fn run(
 
     let external_pkgs = external_pkg_dirs(plan);
     let machine_ro = test_access::Machine {
-        env: if is_gate {
-            &plan.default_env
-        } else {
-            &plan.caller_env
-        },
+        env: &plan.user_env,
         workspace_root: &plan.inputs.workspace_root,
         xqua_home: home.root(),
     }

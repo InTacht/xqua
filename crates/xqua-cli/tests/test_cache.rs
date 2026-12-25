@@ -296,7 +296,8 @@ fn discover_host_toolchain() -> PathBuf {
     panic!("could not discover an installed host Rust toolchain");
 }
 
-/// For a run whose `RUSTUP_HOME` or `HOME` is not the one of the toolchain.
+/// For a run whose `CARGO_HOME`, `RUSTUP_HOME`, or `HOME` is not the one of the toolchain.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn trust_toolchain(cmd: &mut Command) {
     cmd.env("XQUA_TRUSTED_TOOLCHAINS", discover_host_toolchain());
 }
@@ -2518,6 +2519,182 @@ fn cpu_quota_counts_where_only_tests_read_it() {
     };
     assert_eq!(withheld(&[]), 0);
     assert_eq!(withheld(&["--", "--test-threads=1"]), 1);
+}
+
+/// Only the temp directory itself is the suite's own, not the one around it.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn trace_run_that_writes_beside_its_temp_directory_is_not_cached() {
+    let body = r#"std::fs::write(std::env::temp_dir().join("../x"), "x").unwrap();"#;
+    let suites = Suites::new("tc-beside-temp", "", &[("beside", body)]);
+    let tests = suites.passes(&["--sandbox", "trace"]);
+    assert_eq!(tests["cache_withheld"], 1, "{tests}");
+}
+
+/// The home of the user, with a cargo home in a directory that is open to tests as long
+/// as nobody knows about the cargo home. It stands for `/opt/cargo`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn hidden_cargo_home(user: &Path) -> PathBuf {
+    let cargo = user.join(".rustup/toolchains/cargo");
+    write_file(&cargo.join("credentials.toml"), "secret");
+    write_file(&cargo.join("registry/index/x"), "");
+    cargo
+}
+
+/// A test that has an empty home and cannot read the credentials in `cargo`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn checks_home(cargo: &Path) -> String {
+    let cargo = cargo.to_str().expect("utf8");
+    format!(
+        r#"assert!(std::fs::read("{cargo}/credentials.toml").is_err(), "credentials");
+    let home = std::env::var_os("HOME").unwrap();
+    assert_eq!(std::fs::read_dir(home).unwrap().count(), 0);
+    assert_eq!(std::env::var("CARGO_HOME").unwrap(), "{cargo}");
+    std::fs::read("{cargo}/registry/index/x").unwrap();"#
+    )
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn with_cargo_home(cmd: &mut Command, user: &Path, cargo: &Path) {
+    cmd.env("HOME", user).env("CARGO_HOME", cargo);
+    cmd.env_remove("RUSTUP_HOME");
+    trust_toolchain(cmd);
+}
+
+/// Suites and doctests of a gate.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn gate_tests_get_an_empty_home_and_no_credentials() {
+    let root = fs::canonicalize(unique("tc-gate-home")).expect("canonical");
+    let home = root.join("home");
+    write_home_config(&home, "");
+    let user = root.join("user");
+    let cargo = hidden_cargo_home(&user);
+    let body = checks_home(&cargo);
+    let doc: String = body.lines().map(|line| format!("/// {line}\n")).collect();
+    let toml = |repo: &str| {
+        format!(
+            "[workspace]\nschema = 1\nname = \"gh-ws\"\n\
+             members = [{{ repo = \"{repo}\", pin = \"main\" }}]\n\n\
+             [test]\nsandbox = \"auto\"\n\n[gates]\nrequired = [\"t\"]\n\
+             [[gates.checks]]\nname = \"t\"\nargv = [\"xqua\", \"test\", \"--workspace\"]\n"
+        )
+    };
+    let (session, worktree) = setup_session_repo(&home, &root, "gh", &toml, &|ws| {
+        create_simple_ws(ws);
+        write_file(
+            &ws.join("a/src/lib.rs"),
+            &format!("/// ```\n{doc}/// ```\npub fn a() {{}}\n"),
+        );
+        write_file(
+            &ws.join("a/tests/home.rs"),
+            &format!("#[test]\nfn t() {{\n{body}\n}}\n"),
+        );
+    });
+    settle();
+    let mut cmd = command(&home, &worktree);
+    cmd.args(["run", "--in", &session, "--gate", "t", "--"]);
+    cmd.args(["xqua", "test", "--workspace"]);
+    with_cargo_home(&mut cmd, &user, &cargo);
+    ok(&cmd.output().expect("run"), "gate");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn home_that_the_user_cannot_reach_stops_no_suite() {
+    use std::os::unix::fs::PermissionsExt;
+    let suites = Suites::new("tc-locked-home", "", &[("pure", "")]);
+    let locked = suites.outside.join("locked");
+    fs::create_dir_all(locked.join("user/.cargo/bin")).expect("home");
+    fs::create_dir_all(suites.outside.join("cargo")).expect("cargo home");
+    let mode = |mode| fs::set_permissions(&locked, fs::Permissions::from_mode(mode)).expect("mode");
+    mode(0o000);
+    let mut cmd = command(&suites.home, &suites.ws);
+    with_cargo_home(
+        cmd.arg("test"),
+        &locked.join("user"),
+        &suites.outside.join("cargo"),
+    );
+    let out = cmd.output().expect("run");
+    mode(0o755);
+    ok(&out, "HOME of somebody else");
+}
+
+/// An `[env]` entry yields to the `HOME` that xqua was started with, as in cargo.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn cargo_config_keeps_home_only_where_it_sets_it() {
+    let body = r#"let seen = concat!(env!("CARGO_TARGET_TMPDIR"), "/home");
+    std::fs::write(seen, std::env::var("HOME").unwrap()).unwrap();"#;
+    let suites = Suites::new("tc-config-home", "", &[("home", body)]);
+    let chosen = suites.outside.join("chosen").display().to_string();
+    suites.file(
+        ".cargo/config.toml",
+        &format!("[env]\nHOME = \"{chosen}\"\n"),
+    );
+    let seen = |set: bool| {
+        let mut cmd = command(&suites.home, &suites.ws);
+        cmd.args(["test", "--no-test-cache"])
+            .env("HOME", &suites.outside);
+        if !set {
+            cmd.env_remove("HOME");
+        }
+        trust_toolchain(&mut cmd);
+        ok(&cmd.output().expect("run"), "test");
+        fs::read_to_string(suites.ws.join("target/tmp/home")).expect("home")
+    };
+    let own = seen(true);
+    assert!(
+        Path::new(&own).starts_with(suites.home.join("build/scratch")),
+        "{own}"
+    );
+    assert_eq!(seen(false), chosen);
+}
+
+/// What a killed run leaves goes with `xqua clean --all`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn clean_removes_the_home_of_a_killed_run() {
+    let body = r#"let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+    std::fs::write(home.join("left"), "").unwrap();
+    let tmp = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+    std::fs::write(tmp.join("started"), "").unwrap();
+    for _ in 0..600 {
+        if tmp.join("stop").exists() { break; }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }"#;
+    let suites = Suites::new("tc-killed", "", &[("waits", body)]);
+    let mut run = command(&suites.home, &suites.ws)
+        .arg("test")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("run");
+    let tmp = suites.ws.join("target/tmp");
+    for _ in 0..1200 {
+        if tmp.join("started").exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(tmp.join("started").exists(), "the suite did not start");
+    run.kill().expect("kill");
+    run.wait().expect("wait");
+    let scratch = suites.home.join("build/scratch");
+    let left = || -> Vec<PathBuf> {
+        let runs = fs::read_dir(&scratch).into_iter().flatten().flatten();
+        runs.map(|run| run.path().join("home/left"))
+            .filter(|path| path.exists())
+            .collect()
+    };
+    let before = left();
+    write_file(&tmp.join("stop"), "");
+    assert_eq!(before.len(), 1, "control: a killed run leaves its home");
+    ok_json(&suites.home, &suites.outside, &["clean", "--all", "--json"]);
+    assert!(left().is_empty(), "{:?}", left());
 }
 
 /// The proxies of rustup are in the cargo home, next to the user's tokens.
