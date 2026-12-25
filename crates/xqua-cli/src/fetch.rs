@@ -1,6 +1,9 @@
 //! `xqua fetch`: validate the lock and fetch every locked registry crate.
 
-use std::{io::IsTerminal, path::PathBuf};
+use std::{
+    io::IsTerminal,
+    path::{Path, PathBuf},
+};
 
 use clap::Args;
 use serde_json::json;
@@ -89,11 +92,13 @@ pub fn run(home: &Home, host: &Host<'_>, args: &FetchArgs) -> Result<Output> {
         xqua_eco_js::EcosystemKind::Js => true,
         xqua_eco_js::EcosystemKind::Polyglot => d.js_lock.is_some(),
     });
-    let want_py = detected
-        .as_ref()
-        .is_some_and(|d| d.py_lock.is_some() || d.kind == xqua_eco_js::EcosystemKind::Python);
+    let want_py = detected.as_ref().is_some_and(|d| {
+        (d.auto_py && d.py_lock.is_some()) || d.kind == xqua_eco_js::EcosystemKind::Python
+    });
     let want_go = detected.as_ref().is_some_and(|d| {
-        if d.kind == xqua_eco_js::EcosystemKind::Polyglot {
+        if !d.auto_go {
+            false
+        } else if d.kind == xqua_eco_js::EcosystemKind::Polyglot {
             d.go_sum.is_some() || d.go_work_sum.is_some()
         } else {
             d.go_mod.is_some() || d.go_work.is_some() || d.kind == xqua_eco_js::EcosystemKind::Go
@@ -276,8 +281,14 @@ pub fn run(home: &Home, host: &Host<'_>, args: &FetchArgs) -> Result<Output> {
     let pypi = if want_py {
         let root = detected
             .as_ref()
-            .map(|d| d.root.clone())
-            .unwrap_or(start.clone());
+            .and_then(|d| {
+                d.py_lock
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .or(Some(&d.root))
+            })
+            .unwrap_or(&start)
+            .to_path_buf();
         // Engine builds `PypiFetchOptions` with `retain: true`. This scope is
         // how `--no-retain` skips `state/roots/fetch-pypi-*`.
         let _retain = xqua_fetch::pypi::pypi_retain_scope(!args.no_retain);
@@ -306,7 +317,8 @@ pub fn run(home: &Home, host: &Host<'_>, args: &FetchArgs) -> Result<Output> {
         // Engine builds `GoFetchOptions` with `retain: true`. This scope is
         // how `--no-retain` skips `state/roots/fetch-go-*`.
         let _retain = xqua_fetch::go::go_retain_scope(!args.no_retain);
-        let report = xqua_engine::fetch_go(host, home, &root, args.offline)?;
+        let nested = detected.as_ref().and_then(|d| d.go_mod.as_deref());
+        let report = xqua_engine::fetch_go(host, home, &root, nested, args.offline)?;
         events
             .append(
                 "fetch.completed",

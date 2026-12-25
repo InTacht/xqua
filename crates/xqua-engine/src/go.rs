@@ -1179,11 +1179,15 @@ fn run_mode(
 
 /// Fetch locked modules into `store/go`. Rank 15/24 stay inside [`xqua_fetch::fetch_go`].
 ///
+/// Without a `go.mod`, `go.work`, or `[go].projects` at the root, `nested` is
+/// the module, as for a build.
+///
 /// Callers must not hold rank 21. Fetch locks are rank 15 and would abort with `lock.order`.
 pub fn fetch_go(
     host: &Host<'_>,
     home: &Home,
     workspace_root: &Path,
+    nested: Option<&Path>,
     offline: bool,
 ) -> Result<xqua_fetch::GoFetchReport> {
     let worktree = host
@@ -1191,7 +1195,14 @@ pub fn fetch_go(
         .canonicalize(workspace_root)
         .unwrap_or_else(|_| workspace_root.to_path_buf());
     let flags = load_go_flags(host, &worktree)?;
-    let options = GoRunOptions::new(GoMode::Check, &worktree);
+    let mut options = GoRunOptions::new(GoMode::Check, &worktree);
+    if flags.projects.is_empty()
+        && ["go.mod", "go.work"]
+            .iter()
+            .all(|name| host.fs.metadata(&worktree.join(name)).is_err())
+    {
+        options.manifest_path = nested.map(Path::to_path_buf);
+    }
     let (_manifest, modules, work_replaces) = load_modules(host, &worktree, &options, &flags)?;
     let sums = load_sums(host, &worktree, &modules)?;
     let selected = select_modules(&modules, &sums, &work_replaces)?;

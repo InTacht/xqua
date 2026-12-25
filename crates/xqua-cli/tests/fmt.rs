@@ -282,6 +282,45 @@ fn test_fmt_all_from_member_subdir() {
     );
 }
 
+#[test]
+fn test_fmt_at_root_package_formats_every_member() {
+    let Some(tc) = discover_fmt_toolchain() else {
+        return;
+    };
+    let dir = unique("fmt-root-package");
+    let home = init_home(&dir);
+    let ws = dir.join("ws");
+    let package = |name: &str| {
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
+    };
+    write_file(
+        &ws.join("Cargo.toml"),
+        &format!("{}[workspace]\nmembers = [\"a\"]\n", package("root")),
+    );
+    write_file(&ws.join("a/Cargo.toml"), &package("a"));
+    let sources = [ws.join("src/lib.rs"), ws.join("a/src/lib.rs")];
+    for source in &sources {
+        write_file(source, "pub fn   f()->i32{1}\n");
+    }
+    let out = command(&home, &ws)
+        .args(["fmt", "--toolchain", &tc])
+        .output()
+        .expect("fmt");
+    assert!(
+        out.status.success(),
+        "fmt failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for source in &sources {
+        assert_eq!(
+            fs::read_to_string(source).expect("source"),
+            "pub fn f() -> i32 {\n    1\n}\n",
+            "{}",
+            source.display()
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn test_fmt_missing_cargo_or_rustfmt_fails_closed() {

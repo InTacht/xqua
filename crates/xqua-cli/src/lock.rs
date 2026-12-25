@@ -310,6 +310,9 @@ fn go_lock_prelude(
         return Ok(None);
     };
     xqua_eco_js::detect::check_go_lock_supported(&detected)?;
+    if !detected.auto_go {
+        return Ok(None);
+    }
     let go_only = detected.kind == xqua_eco_js::EcosystemKind::Go
         && detected.cargo_manifest.is_none()
         && detected.js_manifest.is_none()
@@ -367,6 +370,9 @@ fn py_lock_prelude(
         return Ok(None);
     };
     xqua_eco_js::detect::check_py_lock_supported(&detected)?;
+    if !detected.auto_py {
+        return Ok(None);
+    }
     let python_only = detected.kind == xqua_eco_js::EcosystemKind::Python
         && detected.cargo_manifest.is_none()
         && detected.js_manifest.is_none();
@@ -704,7 +710,7 @@ fn run_check_or_canonicalize(
     args: &LockArgs,
     check: bool,
 ) -> Result<Output> {
-    let (root_dir, _manifest) = manifest::discover_root(host, args.manifest_path.as_deref())?;
+    let (root_dir, root_manifest) = manifest::discover_root(host, args.manifest_path.as_deref())?;
     let lock_path = root_dir.join("Cargo.lock");
     let lock = CargoLock::load(host, &lock_path)?;
     let rendered = lock.serialize()?;
@@ -722,6 +728,10 @@ fn run_check_or_canonicalize(
                     lock_path.display()
                 ),
             ));
+        }
+        // A workspace that only cargo can load has no other check here.
+        if let Ok(workspace) = manifest::load_workspace(host, &root_manifest) {
+            workspace.check_members_locked(&lock)?;
         }
         let data = json!({
             "path": lock_path.display().to_string(),

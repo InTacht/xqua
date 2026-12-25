@@ -15,8 +15,9 @@ use xqua_os::{Error, Host, Result};
 use crate::{
     build_manifest::{
         BuildDepKind, BuildManifest, BuildScript, FeatureValue, Root, array_of_tables, as_table,
-        bool_or_true, exists_dir, exists_file, load_manifest_docs, parse_build_manifest_from_docs,
-        parse_error, path_text, relative_to, root_from_docs, string_list,
+        bool_or_true, default_member_dirs, exists_dir, exists_file, load_manifest_docs,
+        parse_build_manifest_from_docs, parse_error, path_text, relative_to, root_from_docs,
+        string_list,
     },
     cfg::{Cfg, CfgExpr, Platform},
     manifest::{normalize, read_document},
@@ -318,10 +319,6 @@ pub fn parse_workspace_root_meta(
     root_manifest: &Path,
 ) -> Result<WorkspaceRootMeta> {
     let root_manifest = normalize(root_manifest);
-    let dir = root_manifest
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."));
     let doc = read_document(host, &root_manifest)?;
     let has_root_package = as_table(doc.get("package")).is_some();
     let workspace = as_table(doc.get("workspace"));
@@ -330,43 +327,7 @@ pub fn parse_workspace_root_meta(
         .or_else(|| as_table(doc.get("package")).and_then(|p| p.get("resolver")))
         .and_then(Item::as_str)
         .map(str::to_string);
-    let default_members = match workspace.and_then(|ws| ws.get("default-members")) {
-        Some(item) => {
-            let patterns = string_list(item, &root_manifest, "workspace.default-members")?;
-            let mut dirs = Vec::new();
-            let mut seen = BTreeSet::new();
-            for pattern in patterns {
-                if pattern.contains(['{', '}', '!', '\\']) {
-                    return Err(Error::operational(
-                        "manifest.glob_unsupported",
-                        format!(
-                            "workspace.default-members pattern {pattern:?} uses unsupported glob syntax"
-                        ),
-                    ));
-                }
-                if pattern.contains(['*', '?', '[']) {
-                    let components: Vec<&str> =
-                        pattern.split('/').filter(|c| !c.is_empty()).collect();
-                    let mut matches = Vec::new();
-                    walk_glob(host, &dir, &components, &mut matches);
-                    matches.sort();
-                    for matched in matches {
-                        let norm = normalize(&matched);
-                        if seen.insert(norm.clone()) {
-                            dirs.push(norm);
-                        }
-                    }
-                } else {
-                    let norm = normalize(&dir.join(&pattern));
-                    if seen.insert(norm.clone()) {
-                        dirs.push(norm);
-                    }
-                }
-            }
-            Some(dirs)
-        }
-        None => None,
-    };
+    let default_members = default_member_dirs(host, workspace, &root_manifest)?;
     let workspace_metadata = match workspace.and_then(|ws| ws.get("metadata")) {
         Some(item) => toml_item_to_json(item, &root_manifest)?,
         None => serde_json::Value::Null,
@@ -596,7 +557,8 @@ fn parse_publish(
     path: &Path,
 ) -> Result<Option<Vec<String>>> {
     match crate::build_manifest::package_item(package, "publish", root, path)? {
-        None => Ok(None),
+        // Cargo never publishes a package without a version.
+        None => Ok(package.get("version").is_none().then(Vec::new)),
         Some((item, _)) => match item.as_bool() {
             Some(true) => Ok(None),
             Some(false) => Ok(Some(Vec::new())),
@@ -727,10 +689,9 @@ fn collect_targets(
     )?);
 
     let explicit_tests = array_of_tables(doc, "test", path)?;
-    for (idx, test) in bm.tests.iter().enumerate() {
+    for (idx, test) in bm.tests.iter().filter(|t| !t.example).enumerate() {
         let explicit = explicit_tests.get(idx).copied();
         let doc_flag = bool_or_false(explicit, "doc", path, "test.doc")?;
-        let test_flag = bool_or_true(explicit, "test", path, "test.test")?;
         targets.push(MetadataTarget {
             kind: vec!["test".to_string()],
             crate_types: vec!["bin".to_string()],
@@ -740,7 +701,7 @@ fn collect_targets(
             required_features: test.required_features.clone(),
             doc: doc_flag,
             doctest: false,
-            test: test_flag,
+            test: test.test,
         });
     }
 
@@ -911,90 +872,6 @@ fn parse_extra_targets(
     Ok(out)
 }
 
-fn walk_glob(host: &Host<'_>, current: &Path, components: &[&str], out: &mut Vec<PathBuf>) {
-    if components.is_empty() {
-        if host.fs.metadata(&current.join("Cargo.toml")).is_ok() {
-            out.push(current.to_path_buf());
-        }
-        return;
-    }
-    let (first, rest) = components.split_first().expect("non-empty");
-    if *first == "**" {
-        walk_glob(host, current, rest, out);
-        if let Ok(entries) = host.fs.read_dir(current) {
-            for entry in entries {
-                if entry.is_dir {
-                    walk_glob(host, &current.join(&entry.name), components, out);
-                }
-            }
-        }
-        return;
-    }
-    if first.contains(['*', '?', '[']) {
-        if let Ok(entries) = host.fs.read_dir(current) {
-            for entry in entries {
-                if entry.is_dir && component_match(first.as_bytes(), entry.name.as_bytes()) {
-                    walk_glob(host, &current.join(&entry.name), rest, out);
-                }
-            }
-        }
-        return;
-    }
-    let child = current.join(first);
-    if host.fs.metadata(&child).is_ok() {
-        walk_glob(host, &child, rest, out);
-    }
-}
-
-fn component_match(pattern: &[u8], text: &[u8]) -> bool {
-    match pattern.first() {
-        None => text.is_empty(),
-        Some(b'*') => {
-            component_match(&pattern[1..], text)
-                || (!text.is_empty() && component_match(pattern, &text[1..]))
-        }
-        Some(b'?') => !text.is_empty() && component_match(&pattern[1..], &text[1..]),
-        Some(b'[') => {
-            let Some((matched, consumed)) = match_class(&pattern[1..], text.first().copied())
-            else {
-                return false;
-            };
-            matched && component_match(&pattern[consumed + 2..], text.get(1..).unwrap_or(&[]))
-        }
-        Some(byte) => text.first() == Some(byte) && component_match(&pattern[1..], &text[1..]),
-    }
-}
-
-fn match_class(pattern: &[u8], byte: Option<u8>) -> Option<(bool, usize)> {
-    let byte = byte?;
-    let mut index = 0;
-    while index < pattern.len() {
-        if pattern[index] == b']' {
-            return Some((false, index));
-        }
-        if index + 2 < pattern.len() && pattern[index + 1] == b'-' && pattern[index + 2] != b']' {
-            if pattern[index] <= byte && byte <= pattern[index + 2] {
-                let mut end = index + 3;
-                while end < pattern.len() && pattern[end] != b']' {
-                    end += 1;
-                }
-                return Some((true, end));
-            }
-            index += 3;
-            continue;
-        }
-        if pattern[index] == byte {
-            let mut end = index + 1;
-            while end < pattern.len() && pattern[end] != b']' {
-                end += 1;
-            }
-            return Some((true, end));
-        }
-        index += 1;
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1159,6 +1036,14 @@ readme = true
             Some(vec![normalize(&dir.join("crates/app-dir"))])
         );
         assert_eq!(root_meta.workspace_metadata["team"], "core");
+        // The build selects by the same expanded default members.
+        let root_info = crate::build_manifest::parse_root_for_profile(
+            &host,
+            &dir.join("Cargo.toml"),
+            Some("dev"),
+        )
+        .expect("root info");
+        assert_eq!(root_info.default_members, root_meta.default_members);
 
         let (app_meta, _) =
             parse_path_package_metadata(&host, &dir.join("crates/app-dir/Cargo.toml"), Some(&dir))

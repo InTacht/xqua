@@ -118,7 +118,9 @@ fn slot_key(plan: &EnginePlan, layout: &Layout, unit: usize) -> String {
         Target::Run => "run".to_string(),
         Target::LibTest => "lib-test".to_string(),
         Target::BinTest(index) => format!("bin-test:{}", pkg.bins[index].name),
-        Target::Test(index) => format!("test:{}", pkg.tests[index].name),
+        Target::Test(index) => {
+            format!("{}:{}", pkg.tests[index].kind(), pkg.tests[index].name)
+        }
     };
     format!(
         "{profile_rel}|{}|{}|{}|{}|{}",

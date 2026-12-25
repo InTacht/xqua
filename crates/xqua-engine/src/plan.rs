@@ -24,6 +24,7 @@ use xqua_eco_rust::{
     HOST_TRIPLE, LockSource,
     build_manifest::{self, BuildDepKind, BuildManifest, FeatureValue},
     cfg::{Cfg, Platform, parse_cfg_list},
+    manifest::Member,
 };
 use xqua_home::{Config, Home};
 use xqua_os::{Error, Host, ReadPatchMode, Result, replace_unsynced};
@@ -822,7 +823,27 @@ pub(crate) fn resolve(host: &Host<'_>, home: &Home, plan: &mut EnginePlan) -> Re
         Some(dir) => dir.clone(),
         None => canon_simplified(host, &ctx.root.join(ctx.cwd_rel.as_str())),
     };
-    let selection = select(host, &packages, args, &selection_dir, &root.default_members)?;
+    let selection = select(
+        host,
+        &packages,
+        args,
+        &selection_dir,
+        &canon_ws_root,
+        &root.default_members,
+    )?;
+    if !args.quiet
+        && let Some(note) = left_out_note(
+            host,
+            &packages,
+            args,
+            &selection,
+            &inputs.workspace.members,
+            &canon_ws_root,
+            &root.default_members,
+        )
+    {
+        eprintln!("{note}");
+    }
     let feature_map = features::resolve(&packages, &selection, include_dev)?;
     let selected: Vec<usize> = selection.iter().map(|(pkg, _)| *pkg).collect();
     let filter_prune_active = plan.ctx.purpose == Purpose::Dev
@@ -1533,12 +1554,52 @@ pub(crate) fn match_lock_dep(
     }
 }
 
+/// The note for a run without package flags that selects only the root package,
+/// or a path dependency that `members` does not list, although the workspace has
+/// more members. `default-members` are a choice of the project and get none.
+fn left_out_note(
+    host: &Host<'_>,
+    packages: &[Package],
+    args: &EngineArgs,
+    selection: &[(usize, Request)],
+    members: &[Member],
+    ws_root: &Path,
+    default_members: &Option<Vec<PathBuf>>,
+) -> Option<String> {
+    let [(only, _)] = selection else { return None };
+    let only = &packages[*only].manifest;
+    let others = packages.iter().filter(|pkg| pkg.member).count() - 1;
+    let dir = canon_simplified(host, &only.dir);
+    let is_default = default_members
+        .iter()
+        .flatten()
+        .any(|default| canon_simplified(host, default) == dir);
+    if is_default || args.workspace || !args.packages.is_empty() || others == 0 {
+        return None;
+    }
+    let selected = if dir == ws_root {
+        format!("the root package `{}`", only.name)
+    } else if members.iter().any(|m| m.name == only.name && !m.listed) {
+        format!(
+            "`{}`, a path dependency that `members` does not list",
+            only.name
+        )
+    } else {
+        return None;
+    };
+    let plural = if others == 1 { "" } else { "s" };
+    Some(format!(
+        "note: selected only {selected}, not {others} other workspace member{plural}; use --workspace to select all"
+    ))
+}
+
 /// cargo 1.97.1's package selection and feature requests.
 fn select(
     host: &Host<'_>,
     packages: &[Package],
     args: &EngineArgs,
     cwd: &Path,
+    ws_root: &Path,
     default_members: &Option<Vec<PathBuf>>,
 ) -> Result<Vec<(usize, Request)>> {
     if !args.excludes.is_empty() && !args.workspace {
@@ -1566,6 +1627,10 @@ fn select(
                 .components()
                 .count()
         });
+    let root_package = members
+        .iter()
+        .copied()
+        .find(|&p| canon_simplified(host, &packages[p].manifest.dir) == ws_root);
     let mut selected: Vec<usize> = if !args.packages.is_empty() {
         let mut out = Vec::new();
         for name in &args.packages {
@@ -1582,7 +1647,9 @@ fn select(
         out
     } else if args.workspace {
         members.clone()
-    } else if let Some(pkg) = cwd_member {
+    } else if let Some(pkg) = cwd_member
+        && cwd_member != root_package
+    {
         vec![pkg]
     } else if let Some(defaults) = default_members {
         let canon_defaults: Vec<PathBuf> =
@@ -1594,6 +1661,8 @@ fn select(
                 canon_defaults.contains(&canon_simplified(host, &packages[p].manifest.dir))
             })
             .collect()
+    } else if let Some(pkg) = root_package {
+        vec![pkg]
     } else {
         members.clone()
     };
@@ -1796,6 +1865,7 @@ mod tests {
             .pkg("excluded", false, "", &[]);
         let pkgs = kit.load();
         let root = kit.root.clone();
+        let canon_root = canon_simplified(&Host::real(), &root);
         let names = |requests: &[(usize, Request)]| -> Vec<String> {
             requests
                 .iter()
@@ -1804,7 +1874,7 @@ mod tests {
         };
         let host = Host::real();
         let pick = |text: &str, cwd: &Path, defaults: &Option<Vec<PathBuf>>| {
-            select(&host, &pkgs, &args(text), cwd, defaults)
+            select(&host, &pkgs, &args(text), cwd, &canon_root, defaults)
         };
         // -p names members in order, once each.
         let picked = pick("xqua check -p b -p a -p b", &root, &None).unwrap();
@@ -1834,6 +1904,68 @@ mod tests {
         assert_eq!(
             names(&pick("xqua check", &root.join("excluded"), &None).unwrap()),
             ["a", "b", "c"]
+        );
+        // With a root package (`a` here): alone at the root and in directories
+        // without a package, unless there are default-members. A member below
+        // it and --workspace select as before.
+        let ws_root = canon_simplified(&host, &root.join("a"));
+        let at_root = |text: &str, cwd: &str, defaults: &Option<Vec<PathBuf>>| {
+            names(
+                &select(
+                    &host,
+                    &pkgs,
+                    &args(text),
+                    &root.join(cwd),
+                    &ws_root,
+                    defaults,
+                )
+                .unwrap(),
+            )
+        };
+        assert_eq!(at_root("xqua check", "a", &None), ["a"]);
+        assert_eq!(at_root("xqua check", "a/src", &None), ["a"]);
+        assert_eq!(at_root("xqua check", "b", &None), ["b"]);
+        assert_eq!(
+            at_root("xqua check --workspace", "a", &None),
+            ["a", "b", "c"]
+        );
+        let not_root = Some(vec![root.join("b"), root.join("c")]);
+        assert_eq!(at_root("xqua check", "a", &not_root), ["b", "c"]);
+        // Only the selection of the root package by that rule, or of a member
+        // that is not listed, prints a note.
+        let members: Vec<Member> = pkgs
+            .iter()
+            .filter(|pkg| pkg.member)
+            .map(|pkg| Member {
+                name: pkg.manifest.name.clone(),
+                version: pkg.manifest.version.clone(),
+                dir: pkg.manifest.dir.clone(),
+                manifest_path: pkg.manifest.dir.join("Cargo.toml"),
+                dependencies: Vec::new(),
+                listed: pkg.manifest.name != "c",
+            })
+            .collect();
+        let note = |text: &str, cwd: &str, defaults: &Option<Vec<PathBuf>>| {
+            let args = args(text);
+            let picked = select(&host, &pkgs, &args, &root.join(cwd), &ws_root, defaults).unwrap();
+            left_out_note(&host, &pkgs, &args, &picked, &members, &ws_root, defaults)
+        };
+        assert_eq!(
+            note("xqua check", "a", &None).unwrap(),
+            "note: selected only the root package `a`, not 2 other workspace members; use --workspace to select all"
+        );
+        assert_eq!(note("xqua check", "b", &None), None);
+        assert_eq!(
+            note("xqua check", "c", &Some(vec![root.join("a")])).unwrap(),
+            "note: selected only `c`, a path dependency that `members` does not list, not 2 other workspace members; use --workspace to select all"
+        );
+        assert_eq!(note("xqua check", "c", &Some(vec![root.join("c")])), None);
+        assert_eq!(note("xqua check -p a", "a", &None), None);
+        assert_eq!(note("xqua check --workspace", "a", &None), None);
+        assert_eq!(
+            note("xqua check", "a", &Some(vec![root.join("a")])),
+            None,
+            "default-members"
         );
         // Feature requests: a bare feature at a virtual root needs pkg/feat,
         // pkg/feat goes to that member, an explicit target takes it bare.

@@ -13,7 +13,8 @@ pub(crate) enum LinkArgTarget {
     Bin(String),
     Tests,
     Cdylib,
-    /// Benches, examples: inert until those targets are built.
+    Examples,
+    /// Benches: inert until those targets are built.
     Inert,
 }
 
@@ -88,9 +89,8 @@ pub(crate) fn parse_directives(stdout: &str, package: &str) -> Result<Directives
                 out.link_args.push((LinkArgTarget::Cdylib, value))
             }
             "rustc-link-arg-tests" => out.link_args.push((LinkArgTarget::Tests, value)),
-            "rustc-link-arg-benches" | "rustc-link-arg-examples" => {
-                out.link_args.push((LinkArgTarget::Inert, value))
-            }
+            "rustc-link-arg-examples" => out.link_args.push((LinkArgTarget::Examples, value)),
+            "rustc-link-arg-benches" => out.link_args.push((LinkArgTarget::Inert, value)),
             "warning" => out.warnings.push(value),
             "error" => out.errors.push(value),
             "metadata" if new_syntax => {

@@ -324,7 +324,7 @@ fn test_intel_impact_revdep_dev_nontransitivity_external_dep_and_files_mode() {
 
     write(
         &ws.join("Cargo.toml"),
-        "[workspace]\nresolver = \"2\"\nmembers = [\"a\", \"b\", \"c\", \"d\", \"e\", \"f\", \"g\"]\n",
+        "[workspace]\nresolver = \"2\"\nmembers = [\"a\", \"b\", \"c\", \"d\", \"e\", \"f\", \"g\"]\nexclude = [\"ext_mid\"]\n",
     );
     write(
         &ws.join("a/Cargo.toml"),
@@ -2792,4 +2792,148 @@ fn affected_empty_covers_every_language_of_a_polyglot_run() {
     assert_eq!(data["ecosystem"], "polyglot", "{data}");
     assert_eq!(data["affected_empty"], true, "{data}");
     assert_eq!(data["changed_files"], 1, "{data}");
+}
+
+/// A root package that `members` does not list, with a path dependency inside
+/// the workspace, an `[[example]]` with `test = true`, and targets with `test = false`.
+fn write_root_package_workspace(ws: &Path) {
+    write(
+        &ws.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"m\"]\n\n\
+         [package]\nname = \"r\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [dependencies]\ndep = { path = \"dep\" }\n\n\
+         [[bin]]\nname = \"tool\"\npath = \"src/tool.rs\"\ntest = false\n\n\
+         [[example]]\nname = \"ex\"\ntest = true\n\n\
+         [[test]]\nname = \"gui\"\ntest = false\n",
+    );
+    write(&ws.join("src/lib.rs"), "pub fn r() -> u32 { dep::v() }\n");
+    write(&ws.join("src/tool.rs"), "fn main() {}\n");
+    write(&ws.join("examples/ex.rs"), "fn main() {}\n");
+    write(&ws.join("tests/gui.rs"), "");
+    for name in ["m", "dep"] {
+        let lib = if name == "dep" {
+            "\n[lib]\ntest = false\ndoctest = false\n"
+        } else {
+            ""
+        };
+        write(
+            &ws.join(name).join("Cargo.toml"),
+            &format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{lib}"
+            ),
+        );
+        write(
+            &ws.join(name).join("src/lib.rs"),
+            "pub fn v() -> u32 { 1 }\n",
+        );
+    }
+    write(&ws.join("dep/tests/it.rs"), "");
+    write(
+        &ws.join("Cargo.lock"),
+        "version = 4\n\n\
+         [[package]]\nname = \"dep\"\nversion = \"0.1.0\"\n\n\
+         [[package]]\nname = \"m\"\nversion = \"0.1.0\"\n\n\
+         [[package]]\nname = \"r\"\nversion = \"0.1.0\"\ndependencies = [\n \"dep\",\n]\n",
+    );
+    write(
+        &ws.join("rust-toolchain.toml"),
+        "[toolchain]\nchannel = \"1.97.1\"\n",
+    );
+    write(&ws.join(".gitignore"), "/target\n");
+    git(ws, &["init", "-q", "-b", "main"]);
+    commit_all(ws, "init");
+}
+
+/// An index that 0.10.3 left in the home lists other members and targets. It is
+/// neither used nor changed, so both versions can share the home.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn affected_ignores_the_index_of_a_version_with_other_member_rules() {
+    use xqua_cas::hash::{canonical_json, hash, hash_bytes, hex_encode, hex_trunc};
+    const OLD_PARSER: &str = "syn-3.0.10-js-v3-go-v2";
+
+    let dir = xqua_test_support::scratch("intel-old-member-index");
+    let home = fresh_home(&dir, "[daemon]\nenabled = false\n");
+    let ws = dir.join("ws");
+    write_root_package_workspace(&ws);
+
+    let index = xqua(&home, &ws, &["intel", "index", "--json"]);
+    ok(&index, "index");
+    let key = json(&index)["data"]["index_key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let commits = home.join("intel/commits");
+    let new_path = commits.join(format!("{key}.json"));
+    let mut file: xqua_intel::BaseIndexFile =
+        serde_json::from_slice(&std::fs::read(&new_path).unwrap()).unwrap();
+    std::fs::remove_file(&new_path).unwrap();
+    file.parser = OLD_PARSER.to_string();
+    file.key = hex_trunc(
+        &hash(
+            xqua_intel::DOMAIN_INTEL_BASE,
+            &[
+                file.tree_oid.as_bytes(),
+                file.workspace_rel.as_bytes(),
+                b"1",
+                OLD_PARSER.as_bytes(),
+            ],
+        ),
+        16,
+    );
+    file.payload.packages.retain(|pkg| pkg.name == "m");
+    file.payload_hash = hex_encode(&hash_bytes(
+        xqua_intel::DOMAIN_INTEL_PAYLOAD,
+        &canonical_json(&file.payload).unwrap(),
+    ));
+    let old_path = commits.join(format!("{}.json", file.key));
+    let old_bytes = serde_json::to_vec(&file).unwrap();
+    std::fs::write(&old_path, &old_bytes).unwrap();
+
+    let failing = "#[test]\nfn fails() { panic!(\"it ran\") }\n";
+    for path in ["src/lib.rs", "dep/tests/it.rs", "examples/ex.rs"] {
+        let before = std::fs::read_to_string(ws.join(path)).unwrap();
+        write(&ws.join(path), &format!("{before}{failing}"));
+        let out = xqua(&home, &ws, &["test", "--affected", "--workspace", "--json"]);
+        assert_eq!(out.status.code(), Some(101), "{path}: {}", json(&out));
+        assert_eq!(json(&out)["data"]["tests"]["failed"], 1, "{path}");
+        write(&ws.join(path), &before);
+    }
+    assert_eq!(std::fs::read(&old_path).unwrap(), old_bytes);
+    assert!(new_path.exists());
+}
+
+/// `test = false` takes a target out of the default selection only: `--affected`
+/// keeps it when the command names it, natively and through cargo.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn affected_runs_a_named_target_with_test_false() {
+    let dir = xqua_test_support::scratch("intel-affected-named-target");
+    let home = fresh_home(&dir, "[daemon]\nenabled = false\n");
+    let ws = dir.join("ws");
+    write_root_package_workspace(&ws);
+    let failing = "#[test]\nfn fails() { panic!(\"it ran\") }\n";
+
+    for (path, named) in [
+        ("tests/gui.rs", &["--test", "gui"][..]),
+        ("tests/gui.rs", &["--test=gui"]),
+        ("src/tool.rs", &["--bin", "tool"]),
+        ("dep/src/lib.rs", &["-p", "dep", "--lib"]),
+    ] {
+        let before = std::fs::read_to_string(ws.join(path)).unwrap();
+        write(&ws.join(path), &format!("{before}{failing}"));
+        for via in [&[][..], &["--via", "cargo"]] {
+            let what = format!("{named:?} {via:?}");
+            let args = [&["test", "--affected", "--json"], via, named].concat();
+            let out = xqua(&home, &ws, &args);
+            assert_eq!(out.status.code(), Some(101), "{what}: {}", json(&out));
+            assert_eq!(json(&out)["data"]["affected"]["skipped_all"], false);
+        }
+        write(&ws.join(path), &before);
+    }
+
+    write(&ws.join("tests/gui.rs"), failing);
+    let plain = xqua(&home, &ws, &["test", "--affected", "--json"]);
+    ok(&plain, "a plain run leaves the target out");
+    assert_eq!(json(&plain)["data"]["affected_empty"], true);
 }

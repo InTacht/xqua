@@ -2,7 +2,7 @@
 //! inheritance, targets, dependencies, and the refusals the spec names.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     ffi::OsStr,
     path::{Component, Path, PathBuf},
 };
@@ -56,6 +56,9 @@ pub struct Member {
     pub manifest_path: PathBuf,
     /// Every dependency requirement, target-specific included.
     pub dependencies: Vec<Dependency>,
+    /// Whether it is the root package or in `members`, not only a path
+    /// dependency of another member.
+    pub listed: bool,
 }
 
 /// A parsed workspace.
@@ -99,8 +102,9 @@ pub struct Manifest {
     pub is_workspace: bool,
     /// The package name when present.
     pub package_name: Option<String>,
-    /// The package version after inheritance, when present.
-    pub package_version: Option<Version>,
+    /// The package version after inheritance. As in cargo, `0.0.0` when the
+    /// manifest has none.
+    pub package_version: Version,
     /// Explicit `package.workspace` directory.
     pub package_workspace: Option<PathBuf>,
     /// `[workspace.package]`.
@@ -330,7 +334,8 @@ pub fn parse_manifest(
             })
             .transpose()?,
         None => None,
-    };
+    }
+    .unwrap_or(Version::new(0, 0, 0));
     let package_workspace = package_table
         .and_then(|package| package.get("workspace"))
         .and_then(text)
@@ -593,8 +598,8 @@ pub fn resolve_manifest_path(host: &Host<'_>, base_dir: &Path, raw: &Path) -> Re
 ///
 /// Discovery is deliberately lenient: it reads only enough TOML to see
 /// `[workspace]`, `[workspace].exclude`, and `package.workspace`, so
-/// `xqua lock --check` stays serialization-only even when a manifest would
-/// fail semantic validation.
+/// `xqua lock` can check and rewrite the form of a lockfile even when a
+/// manifest would fail semantic validation.
 pub fn discover_root(host: &Host<'_>, path: Option<&Path>) -> Result<(PathBuf, PathBuf)> {
     discover_root_bounded(host, path, None)
 }
@@ -742,7 +747,7 @@ pub fn discover_root_bounded(
                     return Ok((current.clone(), manifest_path));
                 }
                 let check_target = closest.as_ref().map(|(d, _)| d.as_path()).unwrap_or(&start);
-                if is_excluded_ancestor(&current, check_target, &light.exclude) {
+                if is_excluded(&current, check_target, &light.members, &light.exclude) {
                     break;
                 }
                 return Ok((current.clone(), manifest_path));
@@ -775,6 +780,10 @@ pub fn discover_root_bounded(
 struct ManifestLight {
     is_workspace: bool,
     package_workspace: Option<PathBuf>,
+    /// Member patterns, without those that name the root itself: such an entry
+    /// covers every path, and would claim an excluded package that cargo
+    /// refuses to build from its own directory.
+    members: Vec<String>,
     exclude: Vec<String>,
 }
 
@@ -788,27 +797,35 @@ impl ManifestLight {
             .and_then(|package| package.get("workspace"))
             .and_then(text)
             .map(PathBuf::from);
-        let exclude = document
-            .get("workspace")
-            .and_then(Item::as_table)
-            .and_then(|ws| ws.get("exclude"))
-            .and_then(Item::as_array)
-            .map(|array| {
-                array
-                    .iter()
-                    .filter_map(|item| item.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let strings = |key: &str| -> Vec<String> {
+            document
+                .get("workspace")
+                .and_then(Item::as_table)
+                .and_then(|ws| ws.get(key))
+                .and_then(Item::as_array)
+                .map(|array| {
+                    array
+                        .iter()
+                        .filter_map(|item| item.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let mut members = strings("members");
+        members.retain(|member| normalize(Path::new(member)) != Path::new(""));
+        let exclude = strings("exclude");
         Ok(ManifestLight {
             is_workspace,
             package_workspace,
+            members,
             exclude,
         })
     }
 }
 
-/// Load a workspace from its root manifest.
+/// Load a workspace from its root manifest. As in cargo, the members are the
+/// packages that match `members`, the root package, and every path dependency
+/// of a member that lies inside the workspace directory and is not excluded.
 pub fn load_workspace(host: &Host<'_>, root_manifest: &Path) -> Result<Workspace> {
     load_workspace_bounded(host, root_manifest, false)
 }
@@ -854,7 +871,7 @@ pub fn load_workspace_bounded(
     let root = parse_manifest(host, root_manifest, None, None, None)?;
     if !root.is_workspace {
         // A single package is its own workspace root.
-        let member = member_from_manifest(host, root_manifest, &root.workspace_package, &root)?;
+        let member = member_from_manifest(root_manifest, &root, true)?;
         return Ok(Workspace {
             root: root_dir.clone(),
             manifest_path: root_manifest.to_path_buf(),
@@ -884,9 +901,31 @@ pub fn load_workspace_bounded(
         &root.exclude,
         check_member_containment,
     )?;
+    let mut queue: VecDeque<(PathBuf, bool)> = dirs.into_iter().map(|dir| (dir, true)).collect();
+    if root.document.contains_key("package") {
+        queue.push_back((root_dir.clone(), true));
+    }
+    let canon_or_norm = |dir: &Path| canon_simplified(host, dir).unwrap_or_else(|_| normalize(dir));
+    let norm_root = normalize(&root_dir);
+    let canon_root = canon_or_norm(&root_dir);
     let mut members = Vec::new();
+    let mut seen_dirs = BTreeSet::new();
     let mut seen_names = BTreeSet::new();
-    for dir in dirs {
+    while let Some((dir, listed)) = queue.pop_front() {
+        let canon = canon_or_norm(&dir);
+        // A link that leads out of the workspace stays an external path
+        // dependency, and a missing package is reported by the path closure.
+        if !listed
+            && (!dir.starts_with(&norm_root)
+                || !canon.starts_with(&canon_root)
+                || is_excluded(&norm_root, &dir, &root.members, &root.exclude)
+                || host.fs.metadata(&dir.join("Cargo.toml")).is_err())
+        {
+            continue;
+        }
+        if !seen_dirs.insert(canon.clone()) {
+            continue;
+        }
         let manifest_path = dir.join("Cargo.toml");
         if let Some(ws_canon) = canon_ws_root.as_deref() {
             let canon_dir = canon_simplified(host, &dir).map_err(|e| {
@@ -919,7 +958,12 @@ pub fn load_workspace_bounded(
             Some(&root_dir),
             Some(&root.workspace_dependencies),
         )?;
-        if manifest.is_workspace && dir != root_dir {
+        if manifest.is_workspace && canon != canon_root {
+            // Cargo refuses this path dependency. It keeps working here as an
+            // external package with its own workspace.
+            if !listed {
+                continue;
+            }
             return Err(Error::operational(
                 "manifest.nested_workspace",
                 format!(
@@ -928,14 +972,19 @@ pub fn load_workspace_bounded(
                 ),
             ));
         }
-        let member =
-            member_from_manifest(host, &manifest_path, &root.workspace_package, &manifest)?;
+        let member = member_from_manifest(&manifest_path, &manifest, listed)?;
         if !seen_names.insert(member.name.clone()) {
             return Err(Error::operational(
                 "manifest.duplicate_member",
                 format!("two workspace members are named {}", member.name),
             ));
         }
+        queue.extend(
+            member
+                .dependencies
+                .iter()
+                .filter_map(|dep| Some((dep.path.clone()?, false))),
+        );
         members.push(member);
     }
     members.sort_by(|a, b| a.name.cmp(&b.name));
@@ -949,33 +998,23 @@ pub fn load_workspace_bounded(
     })
 }
 
-fn member_from_manifest(
-    _host: &Host<'_>,
-    manifest_path: &Path,
-    _workspace_package: &BTreeMap<String, Value>,
-    manifest: &Manifest,
-) -> Result<Member> {
+fn member_from_manifest(manifest_path: &Path, manifest: &Manifest, listed: bool) -> Result<Member> {
     let name = manifest.package_name.clone().ok_or_else(|| {
         Error::operational(
             "manifest.parse",
             format!("{} has no [package] name", manifest_path.display()),
         )
     })?;
-    let version = manifest.package_version.clone().ok_or_else(|| {
-        Error::operational(
-            "manifest.parse",
-            format!("{} has no package version", manifest_path.display()),
-        )
-    })?;
     Ok(Member {
         name,
-        version,
+        version: manifest.package_version.clone(),
         dir: manifest_path
             .parent()
             .unwrap_or(Path::new("."))
             .to_path_buf(),
         manifest_path: manifest_path.to_path_buf(),
         dependencies: manifest.dependencies.clone(),
+        listed,
     })
 }
 
@@ -1013,7 +1052,7 @@ fn expand_members(
             ));
         }
         for dir in matches {
-            if is_excluded(root, &dir, excludes) {
+            if is_excluded(root, &dir, patterns, excludes) {
                 continue;
             }
             if seen.insert(dir.clone()) {
@@ -1025,7 +1064,7 @@ fn expand_members(
     Ok(out)
 }
 
-fn is_excluded(root: &Path, dir: &Path, excludes: &[String]) -> bool {
+fn matches_exclude(root: &Path, dir: &Path, excludes: &[String]) -> bool {
     let relative = match dir.strip_prefix(root) {
         Ok(relative) => relative,
         Err(_) => return false,
@@ -1050,10 +1089,23 @@ fn is_excluded(root: &Path, dir: &Path, excludes: &[String]) -> bool {
     false
 }
 
-fn is_excluded_ancestor(workspace_root: &Path, target: &Path, excludes: &[String]) -> bool {
+/// Whether `target` or a directory above it is excluded. As in cargo, a path
+/// at or below a literal `members` entry is never excluded.
+fn is_excluded(
+    workspace_root: &Path,
+    target: &Path,
+    members: &[String],
+    excludes: &[String],
+) -> bool {
+    if members
+        .iter()
+        .any(|member| target.starts_with(workspace_root.join(member)))
+    {
+        return false;
+    }
     let mut probe = target.to_path_buf();
     while probe != workspace_root && probe.starts_with(workspace_root) {
-        if is_excluded(workspace_root, &probe, excludes) {
+        if matches_exclude(workspace_root, &probe, excludes) {
             return true;
         }
         if !probe.pop() {
@@ -1082,7 +1134,7 @@ fn component_glob_path(pattern: &[&str], parts: &[&str]) -> bool {
     }
 }
 
-fn walk_glob(
+pub(crate) fn walk_glob(
     host: &Host<'_>,
     current: &Path,
     components: &[&str],
@@ -1254,13 +1306,7 @@ pub fn path_closure(host: &Host<'_>, workspace: &Workspace) -> Result<BTreeSet<(
                 format!("{} has no package name", manifest.path.display()),
             )
         })?;
-        let version = manifest.package_version.ok_or_else(|| {
-            Error::operational(
-                "manifest.parse",
-                format!("{} has no package version", manifest.path.display()),
-            )
-        })?;
-        out.insert((name, version.to_string()));
+        out.insert((name, manifest.package_version.to_string()));
     }
     Ok(out)
 }
@@ -1318,12 +1364,6 @@ fn walk_path_dependency(
         return Err(Error::operational(
             "manifest.path_missing",
             format!("{} has no package name", manifest_path.display()),
-        ));
-    }
-    if manifest.package_version.is_none() {
-        return Err(Error::operational(
-            "manifest.parse",
-            format!("{} has no package version", manifest_path.display()),
         ));
     }
     let deps = manifest.dependencies.clone();
@@ -1447,7 +1487,46 @@ impl Workspace {
         let closure = path_closure(host, self)?;
         validate_lock_with_closure(self, lock, &closure, allowed_custom.as_deref())
     }
+
+    /// Whether `lock` has an entry for every member and every dependency that a
+    /// member declares. Sources and versions of dependencies are not compared, so
+    /// this also holds for locks that only cargo can use.
+    pub fn check_members_locked(&self, lock: &CargoLock) -> Result<()> {
+        let paths: BTreeSet<(&str, String)> = lock
+            .packages
+            .iter()
+            .filter(|package| package.source.is_none())
+            .map(|package| (package.name.as_str(), package.version.to_string()))
+            .collect();
+        let names: BTreeSet<&str> = lock.packages.iter().map(|p| p.name.as_str()).collect();
+        for member in &self.members {
+            if !paths.contains(&(member.name.as_str(), member.version.to_string())) {
+                return Err(Error::operational(
+                    "lock.stale",
+                    format!(
+                        "Cargo.lock has no path package for the member {} {}; {UPDATE_LOCK}",
+                        member.name, member.version
+                    ),
+                ));
+            }
+            for dep in &member.dependencies {
+                if !names.contains(dep.package.as_str()) {
+                    return Err(Error::operational(
+                        "lock.stale",
+                        format!(
+                            "Cargo.lock has no package {}, a dependency of {}; {UPDATE_LOCK}",
+                            dep.package, member.name
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
 }
+
+/// The advice for a `Cargo.lock` that does not fit the manifests.
+const UPDATE_LOCK: &str = "run `xqua lock --update`";
 
 fn validate_lock_with_closure(
     workspace: &Workspace,
@@ -1513,11 +1592,9 @@ fn validate_lock_with_closure(
             }
         }
     }
-    let mut locked_paths = BTreeSet::new();
     for package in &lock.packages {
         if package.source.is_none() {
             let key = (package.name.clone(), package.version.to_string());
-            locked_paths.insert(key.clone());
             if !closure.contains(&key) {
                 if let Some((_, actual_ver)) =
                     closure.iter().find(|(name, _)| name == &package.name)
@@ -1525,7 +1602,7 @@ fn validate_lock_with_closure(
                     return Err(Error::operational(
                         "lock.stale",
                         format!(
-                            "{} is locked at {}, but path dependency on disk is {actual_ver}; update Cargo.toml/Cargo.lock",
+                            "{} is locked at {}, but path dependency on disk is {actual_ver}; {UPDATE_LOCK}",
                             package.name, package.version
                         ),
                     ));
@@ -1533,36 +1610,21 @@ fn validate_lock_with_closure(
                 return Err(Error::operational(
                     "lock.path_unknown",
                     format!(
-                        "{} {} is a path package not reachable from a member",
+                        "{} {} is a path package not reachable from a member; {UPDATE_LOCK}",
                         package.name, package.version
                     ),
                 ));
             }
         }
     }
+    workspace.check_members_locked(lock)?;
     for member in &workspace.members {
-        if !locked_paths.contains(&(member.name.clone(), member.version.to_string())) {
-            return Err(Error::operational(
-                "lock.stale",
-                format!(
-                    "member {} {} is not a path package",
-                    member.name, member.version
-                ),
-            ));
-        }
         for dep in &member.dependencies {
-            let candidates: Vec<&crate::lock::LockPackage> = lock
+            let mut candidates = lock
                 .packages
                 .iter()
-                .filter(|package| package.name == dep.package)
-                .collect();
-            if candidates.is_empty() {
-                return Err(Error::operational(
-                    "lock.stale",
-                    format!("dependency {} is not locked", dep.package),
-                ));
-            }
-            let satisfied = candidates.iter().any(|package| {
+                .filter(|package| package.name == dep.package);
+            let satisfied = candidates.any(|package| {
                 let version_ok = dep
                     .version_req
                     .as_ref()
@@ -1583,7 +1645,7 @@ fn validate_lock_with_closure(
                 return Err(Error::operational(
                     "lock.stale",
                     format!(
-                        "dependency {} is not satisfied by a locked package",
+                        "dependency {} is not satisfied by a locked package; {UPDATE_LOCK}",
                         dep.package
                     ),
                 ));
