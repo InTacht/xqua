@@ -320,6 +320,7 @@ impl JsPrepared {
             allowed_rw_dirs: &allowed_rw,
             exempt_home_root: !self.read_patch.sense_impurities,
             sense_impurities: self.read_patch.sense_impurities,
+            sysfs: xqua_build::SysfsReads::Dropped,
             pre_output_parent_stats: &parents,
             t0,
             staged_snapshots: None,

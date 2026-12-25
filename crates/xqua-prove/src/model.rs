@@ -861,6 +861,7 @@ pub fn materialize_prove_read_patch(
         allowed_rw_dirs,
         exempt_home_root: false,
         sense_impurities,
+        sysfs: xqua_build::SysfsReads::Dropped,
         pre_output_parent_stats: &empty_parent_stats,
         t0,
         staged_snapshots: None,

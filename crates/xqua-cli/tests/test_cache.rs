@@ -2480,7 +2480,44 @@ fn read_of_a_name_with_backslashes_replays() {
 fn tests_can_read_sys() {
     let body = r#"assert!(std::fs::read_dir("/sys").unwrap().count() > 0);
     std::fs::read_dir("/sys/fs").unwrap();"#;
-    Suites::new("tc-sys", "", &[("sys", body)]).passes(&[]);
+    let cpus = r#"std::fs::read("/sys/devices/system/cpu/online").unwrap();"#;
+    let suites = Suites::new("tc-sys", "", &[("sys", body), ("cpus", cpus)]);
+    suites.passes(&[]);
+    if !NAMES_PATHS {
+        return;
+    }
+    // What it says can change at any time, so such a suite runs again. How many CPUs
+    // there are is read by too many programs for that.
+    let again = suites.passes(&[]);
+    let ran = |tests: &Value, suite: &str| {
+        let reports = tests["suite_reports"].as_array().expect("reports").clone();
+        let report = reports.into_iter().find(|r| r["suite"] == suite);
+        report.expect("suite")["cache_status"].clone()
+    };
+    assert_eq!(ran(&again, "p::test:sys"), "withheld", "{again}");
+    assert_eq!(again["suites_executed"], 1, "{again}");
+    // Without a sandbox nothing changed since 0.10.
+    suites.passes(&["--sandbox", "trace"]);
+    let again = suites.passes(&["--sandbox", "trace"]);
+    assert_eq!(again["suites_executed"], 0, "{again}");
+}
+
+/// The harness of a lone suite reads the CPU quota itself, so only the reads of a suite
+/// that is told its number of threads count.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn cpu_quota_counts_where_only_tests_read_it() {
+    let body = "std::thread::available_parallelism().unwrap();";
+    let suites = Suites::new("tc-quota", "", &[("asks", body)]);
+    let withheld = |args: &[&str]| {
+        let tests = suites.passes(&[&["--test", "asks"], args].concat());
+        tests["cache_withheld"].clone()
+    };
+    assert_eq!(withheld(&[]), 0);
+    assert_eq!(withheld(&["--", "--test-threads=1"]), 1);
 }
 
 /// The proxies of rustup are in the cargo home, next to the user's tokens.

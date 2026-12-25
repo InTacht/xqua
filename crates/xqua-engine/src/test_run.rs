@@ -20,7 +20,7 @@ use xqua_bridge::{Note, Purpose};
 use xqua_build::{
     CancelToken, CaptureClock, CapturedReadPatch, DiagnosticLevel, DiagnosticSpan,
     DiagnosticSummary, EphemeralOutcome, NormalizeConfig, ProcessOutcome, RemoteActionStore,
-    Scheduler, Sink, Stream, TracedEphemeralRequest, capture_confined_manifest,
+    Scheduler, Sink, Stream, SysfsReads, TracedEphemeralRequest, capture_confined_manifest,
     materialize_read_patch_tracked, parse_libtest_failure_diffs, tool_at,
 };
 use xqua_cas::{
@@ -412,6 +412,8 @@ struct ExecutedCapture {
     /// The policy the suite ran with.
     sandbox_policy: Option<SandboxPolicy>,
     trace: TraceOutcome,
+    /// Nobody told the test harness a number of threads.
+    harness_counts_cpus: bool,
     t0: CaptureClock,
     stale_reason: Option<(String, Option<String>)>,
     remote_warning: Option<(String, String)>,
@@ -511,6 +513,11 @@ fn effective_workers(jobs: u32, sequential: bool, suite_count: usize) -> u32 {
     }
 }
 
+fn sets_test_threads(args: &[String]) -> bool {
+    args.iter()
+        .any(|a| a == "--test-threads" || a.starts_with("--test-threads="))
+}
+
 fn apply_test_threads_env(
     env: &mut BTreeMap<String, String>,
     claimed_threads: u32,
@@ -519,10 +526,7 @@ fn apply_test_threads_env(
     if claimed_threads == 0 {
         return;
     }
-    if test_args
-        .iter()
-        .any(|a| a == "--test-threads" || a.starts_with("--test-threads="))
-    {
+    if sets_test_threads(test_args) {
         return;
     }
     if xqua_os::env_get(env, "RUST_TEST_THREADS").is_some() {
@@ -1678,6 +1682,15 @@ fn evaluate_executed_capture(
             allowed_rw_dirs: &allowed_rw,
             exempt_home_root: false,
             sense_impurities: effective_rp_mode != ReadPatchMode::Off,
+            sysfs: if !posture.confines() {
+                SysfsReads::Dropped
+            } else if suite_kind == "doctest" {
+                SysfsReads::ImpureExceptRustdoc
+            } else if capture.harness_counts_cpus {
+                SysfsReads::ImpureExceptCpuQuota
+            } else {
+                SysfsReads::Impure
+            },
             pre_output_parent_stats: &empty_parent_stats,
             t0: capture.t0,
             staged_snapshots: None,
@@ -1992,6 +2005,8 @@ fn execute_suite_traced(
             sense_impurities: true,
         })
     };
+    let harness_counts_cpus =
+        xqua_os::env_get(&child_env, "RUST_TEST_THREADS").is_none() && !sets_test_threads(argv);
     let traced = sched.run_ephemeral_traced(TracedEphemeralRequest {
         program: program.to_path_buf(),
         argv: argv.to_vec(),
@@ -2009,6 +2024,7 @@ fn execute_suite_traced(
         sandbox_status: traced.sandbox_status,
         sandbox_policy,
         trace: traced.trace,
+        harness_counts_cpus,
         t0,
         stale_reason: None,
         remote_warning: None,

@@ -862,6 +862,7 @@ impl<'a> Scheduler<'a> {
                     allowed_rw_dirs: &[],
                     exempt_home_root: true,
                     sense_impurities: false,
+                    sysfs: crate::readpatch::SysfsReads::Dropped,
                     pre_output_parent_stats: &pre_output_parent_stats,
                     t0,
                     staged_snapshots: staged_snapshots.as_ref(),
