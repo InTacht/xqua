@@ -1706,6 +1706,7 @@ mod tests {
                 (dylib_path_envvar().into(), "/caller/lib".into()),
                 (IN_ACTION_ENV.into(), "1".into()),
             ]),
+            user_env: BTreeMap::new(),
             rustc_reads: BTreeMap::new(),
             jobs: 1,
             rustdoc: PathBuf::from("/toolchain/bin/rustdoc"),

@@ -289,6 +289,7 @@ Additional rules:
   token_env = "XQUA_SEED_READ_TOKEN"
   [test]
   sandbox = "auto"
+  network = false
   env_isolation = "strict"
   ```
 - **RBAC, bind safety & LRU eviction**: Non-loopback `xqua server --listen` binds without `--write-token-env` and without `--read-only` refuse startup (`server.insecure_bind`). Bearer tokens are compared via constant-time BLAKE3 + `ring::constant_time::verify_slices_are_equal`, separating read-only pull tokens from read-write push tokens. Storage uses a lock-free sharded `ObjectStore` (`v1/{blobs,trees,records,shared,tmp}`) with `StorageIndex` referencer-first LRU eviction (`shared -> records -> trees -> blobs`) that skips objects pinned by `inflight_reads`.

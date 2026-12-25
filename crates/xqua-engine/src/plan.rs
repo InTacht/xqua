@@ -144,6 +144,9 @@ pub struct EnginePlan {
     /// environment as cargo does; keyed as env-dep values and
     /// through [`EnginePlan::rustc_reads`]. Empty for a gate.
     pub(crate) caller_env: BTreeMap<String, String>,
+    /// `HOME`, `CARGO_HOME`, and `RUSTUP_HOME` of this process, for a gate too. They say
+    /// which files are the user's and are part of no key.
+    pub(crate) user_env: BTreeMap<String, String>,
     /// The forwarded names rustc reads without listing them in dep-info
     /// (`RUSTC_*`, `SOURCE_DATE_EPOCH`), folded into every `rustc_pre` and
     /// recorded in the receipt.
@@ -522,6 +525,15 @@ pub fn plan_with_cwd(
         }
     }
     check_rustc_override_env(&process_env)?;
+    let user_env = ["HOME", "CARGO_HOME", "RUSTUP_HOME"]
+        .into_iter()
+        .filter_map(|name| {
+            Some((
+                name.to_string(),
+                xqua_os::env_get(&process_env, name)?.into(),
+            ))
+        })
+        .collect();
     // A gate builds from the engine's fixed environment only.
     let mut caller_env = match ctx.purpose {
         Purpose::Gate => BTreeMap::new(),
@@ -740,6 +752,7 @@ pub fn plan_with_cwd(
         config_env,
         default_env,
         caller_env,
+        user_env,
         rustc_reads,
         jobs,
         rustdoc,

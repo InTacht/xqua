@@ -272,27 +272,23 @@ pub fn run_in(
 /// The sandbox of `xqua test` in a workspace that sets nothing itself.
 fn test_sandbox(config: &TestConfig) -> String {
     let posture = TestPosture::resolve(config, None, DEFAULT_TEST_NETWORK);
-    let source = |from, generated: &'static str| match from {
-        PostureSource::Default if config.generated_posture => generated,
+    let source = |from| match from {
         PostureSource::Default => "default",
         _ => "config.toml",
     };
-    let network = if posture.network { "open" } else { "denied" };
-    let network = match posture.mode {
-        TestSandboxMode::Trace | TestSandboxMode::Off => "network not limited".to_string(),
+    let mode = format!("{} ({})", posture.mode.as_str(), source(posture.mode_from));
+    match posture.mode {
+        TestSandboxMode::Trace | TestSandboxMode::Off => format!(
+            "{mode}, tests run without a sandbox; turn it on with xqua test --sandbox auto or \
+             [test] sandbox = \"auto\" in config.toml"
+        ),
         TestSandboxMode::Auto | TestSandboxMode::Require => format!(
-            "network {network} ({})",
-            source(posture.network_from, "default")
+            "{mode}, network {} ({}); tests cannot open terminals, list directories above \
+             their temp directory, or let cargo download",
+            if posture.network { "open" } else { "denied" },
+            source(posture.network_from)
         ),
-    };
-    format!(
-        "{} ({}), {network}",
-        posture.mode.as_str(),
-        source(
-            posture.mode_from,
-            "default; config.toml has the generated trace"
-        ),
-    )
+    }
 }
 
 fn render(checks: &[Check], all_ok: bool) -> String {

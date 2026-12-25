@@ -26,7 +26,7 @@ xqua check -p xqua-rs --features dual_runtime --all-targets
 xqua test --workspace
 ```
 
-The test fixtures of this repository live in `~/.cache/xt` and start sandboxes, daemons, and toolchains of their own, which the default sandbox of `xqua test` does not allow. Set `sandbox = "trace"` under `[test]` in your `~/.xqua/config.toml`, and delete the line `network = false` there if an earlier version wrote it. Edit the file; do not replace it, because it also holds your `[[grants]]`.
+The test fixtures of this repository live in `~/.cache/xt` and start sandboxes, daemons, and toolchains of their own, which the sandbox of `xqua test` does not allow. It is off by default. If you turned it on in your `~/.xqua/config.toml`, pass `--sandbox trace` here.
 
 The native engine and bridge suites (`engine`, `cargo_bridge`, `native_test`, `shared_cache`, `perf_budget`, `capacity_bench`, `journal_wal`, and `xqua-bridge`'s `locks`) drive the real toolchain `1.97.1` on Linux `x86_64`; install it with `rustup toolchain install 1.97.1 --component clippy --component rustfmt`. On any other target those files compile to nothing. CI pins every toolchain version it uses in `.github/workflows/ci.yml` (`RUST_STABLE`, `RUST_NIGHTLY`, `RUST_ENGINE`); move a pin there when a newer release has passed the checks above.
 

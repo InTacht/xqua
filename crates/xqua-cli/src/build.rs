@@ -61,8 +61,9 @@ pub struct BridgeCliArgs {
     #[arg(long = "read-patch", value_name = "MODE")]
     pub read_patch: Option<String>,
     /// OS sandbox of this run in place of `[build] sandbox`: auto, require, or
-    /// off. For `test` it names the sandbox of the test binaries; there it can
-    /// strengthen the build but never weaken it.
+    /// off. For `test` it names the sandbox of the test binaries, which is off
+    /// (trace) unless you turn it on; there it can strengthen the build but never
+    /// weaken it.
     #[arg(long, value_name = "MODE")]
     pub sandbox: Option<String>,
     /// Explain why each rebuilt unit was stale and re-executed.

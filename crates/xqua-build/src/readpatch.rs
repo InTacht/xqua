@@ -68,6 +68,19 @@ const CERTIFICATE_DIRS: &[&str] = &["/var/ssl", "/opt/etc/ssl"];
 /// `cc`. Their absence is common to most hosts and says nothing about one
 /// checkout, so an entry with it can be shared.
 const HOST_PATHS: &[&str] = &["/opt/rh", "/include"];
+/// Where the kernel tells facts about the machine that can change at any time.
+const SYSFS: &str = "/sys";
+/// What programs read there to count CPUs, as the C library does.
+const SYSFS_CPUS: &str = "/sys/devices/system/cpu";
+const CGROUPS: &str = "/sys/fs/cgroup";
+/// The CPU quota below [`CGROUPS`], which `std::thread::available_parallelism` reads.
+const CPU_QUOTA_FILES: &[&str] = &["cpu.max", "cpu.cfs_quota_us", "cpu.cfs_period_us"];
+/// What it only looks up, to find the directory with the quota.
+const CPU_QUOTA_LOOKUPS: &[&str] = &["cgroup.controllers", "cgroup.procs"];
+/// `libselinux` looks here when `ls`, `cp`, `mkdir`, and other programs start.
+const SELINUX: &str = "/sys/fs/selinux";
+/// Read by the allocator of rustc and rustdoc.
+const HUGE_PAGES: &str = "/sys/kernel/mm/transparent_hugepage";
 const NONDET_HOST_PROBES: &[&str] = &[
     "/etc/machine-id",
     "/var/lib/dbus/machine-id",
@@ -350,6 +363,41 @@ impl StagedSnapshot {
     }
 }
 
+/// What a lookup or read below `/sys` means. The number of CPUs and the CPU quota
+/// never count, because too many programs ask for them to size their thread pools.
+/// `ceiling: a test that depends on them is replayed after they changed, revisit: when
+/// the trace tells such a test from a thread pool`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SysfsReads {
+    /// Nothing: it is dropped, as in every version before 0.11.
+    /// `ceiling: a result that depends on it is replayed after it changed, revisit:
+    /// when such reads can be recorded`.
+    Dropped,
+    /// A nondeterministic host probe.
+    Impure,
+    /// The same, except for the huge page setting, which `rustdoc` reads in every run.
+    /// `ceiling: a doctest that reads anything in its directory is replayed after that
+    /// changed, revisit: when the trace tells rustdoc from its doctests`.
+    ImpureExceptRustdoc,
+}
+
+impl SysfsReads {
+    /// Whether an access to `path` outside [`SYSFS_CPUS`] does not count.
+    fn allows(self, kind: RawTraceKind, path: &Path) -> bool {
+        let named = |files: &[&str]| {
+            files
+                .iter()
+                .any(|file| path.file_name() == Some(file.as_ref()))
+        };
+        let quota = path.starts_with(CGROUPS)
+            && (named(CPU_QUOTA_FILES) || (kind == RawTraceKind::Path && named(CPU_QUOTA_LOOKUPS)));
+        let selinux = kind == RawTraceKind::Path && path == Path::new(SELINUX);
+        let huge_pages = self == Self::ImpureExceptRustdoc && path.starts_with(HUGE_PAGES);
+        (quota || selinux || huge_pages)
+            && !path.components().any(|comp| comp == Component::ParentDir)
+    }
+}
+
 /// Configuration for normalizing raw trace events into a canonical [`ReadPatch`].
 pub struct NormalizeConfig<'a> {
     /// Canonical root against which workspace/package entries are relativized
@@ -376,6 +424,8 @@ pub struct NormalizeConfig<'a> {
     /// When `true` (test suites), classify `WriteMutation`, `NetAttempt`, `NondetProbe`,
     /// and nondeterministic host probes into `ReadPatch` impurity flags.
     pub sense_impurities: bool,
+    /// Sandboxed test suites do not drop reads below `/sys`.
+    pub sysfs: SysfsReads,
     /// Pre-spawn `Option<FileStat>` map for declared output ancestor directories
     /// under `root`: `Some(st)` when the directory existed before spawn, or
     /// `None` when a strict subdirectory ancestor (`!= "."`) did not yet exist.
@@ -672,6 +722,7 @@ fn materialize(
             &allowed_rw_prefixes,
             cfg.exempt_home_root,
             cfg.sense_impurities,
+            cfg.sysfs,
             &mut observed_symlinks,
             &mut observed_paths,
             lookups.as_mut(),
@@ -737,6 +788,7 @@ fn materialize(
             &allowed_rw_prefixes,
             cfg.exempt_home_root,
             cfg.sense_impurities,
+            cfg.sysfs,
             &mut BTreeMap::new(),
             &mut paths,
             lookups.as_mut(),
@@ -1064,6 +1116,7 @@ fn process_raw_event(
     allowed_rw_prefixes: &[PathBuf],
     exempt_home_root: bool,
     sense_impurities: bool,
+    sysfs: SysfsReads,
     observed_symlinks: &mut BTreeMap<String, (String, FileStat)>,
     observed_paths: &mut BTreeMap<String, ObservedFlags>,
     mut lookups: Option<&mut ParentLookups<'_>>,
@@ -1189,9 +1242,25 @@ fn process_raw_event(
                 if sense_impurities && is_nondet_host_probe(&cur) {
                     return Ok(EventEffect::NondetProbe(cur.to_string_lossy().into_owned()));
                 }
+                // Followed to its end, because links in there lead out of the CPU directory.
+                let in_sysfs = sysfs != SysfsReads::Dropped
+                    && path_is_inside(&cur, Path::new(SYSFS))
+                    && !path_is_inside(&cur, canonical_root);
+                if in_sysfs
+                    && !path_is_inside(&cur, Path::new(SYSFS_CPUS))
+                    && !is_strict_ancestor(&cur, Path::new(SYSFS_CPUS))
+                {
+                    if sysfs.allows(event.kind, &raw_path) {
+                        return Ok(EventEffect::None);
+                    }
+                    return Ok(EventEffect::NondetProbe(
+                        raw_path.to_string_lossy().into_owned(),
+                    ));
+                }
                 let toward_shared_memory =
                     !queue.is_empty() && Path::new(SHARED_MEMORY).starts_with(&cur);
                 if is_kernel_pseudo_fs(&cur)
+                    && !in_sysfs
                     && !toward_shared_memory
                     && !path_is_inside(&cur, canonical_root)
                     && !(sense_impurities && is_nondet_probe_prefix(&cur))
@@ -1369,6 +1438,12 @@ fn process_raw_event(
     }
 
     if sense_impurities && is_nondet_host_probe(&cur) {
+        return Ok(EventEffect::NondetProbe(cur.to_string_lossy().into_owned()));
+    }
+    if sysfs != SysfsReads::Dropped
+        && is_strict_ancestor(&cur, Path::new(SYSFS_CPUS))
+        && cur != Path::new("/")
+    {
         return Ok(EventEffect::NondetProbe(cur.to_string_lossy().into_owned()));
     }
 
@@ -2468,9 +2543,92 @@ mod tests {
             allowed_rw_dirs: &[],
             exempt_home_root: true,
             sense_impurities: false,
+            sysfs: SysfsReads::Dropped,
             pre_output_parent_stats,
             t0,
             staged_snapshots: None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sysfs_reads_count_where_asked() {
+        use SysfsReads::{Dropped, Impure, ImpureExceptRustdoc};
+        let dir = canonicalize_lenient(&xqua_test_support::scratch("rp-sysfs"));
+        let (ws, scratch) = (dir.join("ws"), dir.join("scratch"));
+        fs::create_dir_all(&ws).expect("ws");
+        fs::create_dir_all(&scratch).expect("scratch");
+        std::os::unix::fs::symlink("/sys/class/net", ws.join("link")).expect("link");
+        std::os::unix::fs::symlink("/sys/devices/system/cpu", ws.join("cpu")).expect("link");
+        let empty = BTreeMap::new();
+        let t0 = clean_clock_for(&ws);
+        let seen = |kind: RawTraceKind, sysfs: SysfsReads, path: &str| {
+            let mut cfg = cfg(&ws, &scratch, &dir, &[], &[], &empty, t0);
+            (cfg.sense_impurities, cfg.sysfs) = (true, sysfs);
+            let outcome = TraceOutcome::Captured {
+                backend: ReadPatchBackend::SeccompTraceV1,
+                events: vec![RawTraceEvent {
+                    kind,
+                    abs_path: ws.join(path).to_string_lossy().into_owned().into_bytes(),
+                }],
+            };
+            let captured = materialize_read_patch(outcome, ReadPatchMode::Auto, &cfg);
+            captured
+                .expect("capture")
+                .patch
+                .expect("patch")
+                .nondet_probe_samples
+        };
+        let samples = |sysfs, path: &str| seen(RawTraceKind::Content, sysfs, path);
+        let linked = ws.join("link").display().to_string();
+        for path in [
+            "/sys",
+            "/sys/devices/system",
+            "/sys/fs/cgroup",
+            "/sys/fs/cgroup/a.slice/memory.max",
+            "/sys/fs/cgroup/cgroup.controllers",
+            "/sys/fs/cgroup/../cpu.max",
+            "/sys/class/cpu.max",
+            "/sys/class/net/eth0/address",
+            "/sys/devices/system/cpu/../node",
+            linked.as_str(),
+        ] {
+            assert_eq!(samples(Impure, path).len(), 1, "{path}");
+            assert!(samples(Dropped, path).is_empty(), "{path}");
+        }
+        for path in [
+            "/sys/devices/system/cpu",
+            "/sys/devices/system/cpu/online",
+            "cpu/online",
+            "/sys/fs/cgroup/cpu.max",
+            "/sys/fs/cgroup/a.slice/cpu.max",
+            "/sys/fs/cgroup/cpu/a/cpu.cfs_quota_us",
+            "/sys/fs/cgroup/cpu/a/cpu.cfs_period_us",
+        ] {
+            assert!(samples(Impure, path).is_empty(), "{path}");
+        }
+        // The names are only looked up, never read.
+        for (path, count) in [
+            ("/sys/fs/cgroup/a.slice/cgroup.controllers", 0),
+            ("/sys/fs/cgroup/a.slice/cgroup.procs", 0),
+            ("/sys/fs/cgroup/a.slice/memory.max", 1),
+            ("/sys/fs/selinux", 0),
+            ("/sys/fs/selinux/enforce", 1),
+        ] {
+            assert_eq!(
+                seen(RawTraceKind::Path, Impure, path).len(),
+                count,
+                "{path}"
+            );
+            assert_eq!(samples(Impure, path).len(), 1, "{path}");
+        }
+        for (path, tests, rustdoc) in [
+            ("/sys/fs/cgroup/a.slice/cpu.max", 0, 0),
+            ("/sys/fs/cgroup/a.slice/memory.max", 1, 1),
+            ("/sys/kernel/mm/transparent_hugepage/enabled", 1, 0),
+        ] {
+            assert_eq!(samples(Impure, path).len(), tests, "{path}");
+            assert_eq!(samples(ImpureExceptRustdoc, path).len(), rustdoc, "{path}");
         }
     }
 
@@ -4160,6 +4318,7 @@ mod tests {
             allowed_rw_dirs: &rw_dirs,
             exempt_home_root: false,
             sense_impurities: true,
+            sysfs: SysfsReads::Impure,
             pre_output_parent_stats: &empty,
             t0,
             staged_snapshots: None,

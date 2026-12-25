@@ -296,7 +296,8 @@ fn discover_host_toolchain() -> PathBuf {
     panic!("could not discover an installed host Rust toolchain");
 }
 
-/// For a run whose `RUSTUP_HOME` or `HOME` is not the one of the toolchain.
+/// For a run whose `CARGO_HOME`, `RUSTUP_HOME`, or `HOME` is not the one of the toolchain.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn trust_toolchain(cmd: &mut Command) {
     cmd.env("XQUA_TRUSTED_TOOLCHAINS", discover_host_toolchain());
 }
@@ -648,7 +649,7 @@ fn reads_proc_uptime() {
     adopt_toolchain(&home, &ws);
     settle();
 
-    // First run executes all 4 impure suites under the default sandbox and withholds caching.
+    // First run executes all 4 impure suites without a sandbox and withholds caching.
     let r1 = ok_json(
         &home,
         &ws,
@@ -734,21 +735,21 @@ fn test_linux_remote_cas_portable_push_and_pull_across_homes() {
         &home_a,
         &format!(
             "[remote]\nurl = {remote_url:?}\nmode = \"read-write\"\n\n\
-             [test]\nsandbox = \"auto\"\nenv_isolation = \"strict\"\n"
+             [test]\nsandbox = \"auto\"\nnetwork = false\nenv_isolation = \"strict\"\n"
         ),
     );
     write_home_config(
         &home_b,
         &format!(
             "[remote]\nurl = {remote_url:?}\nmode = \"read\"\n\n\
-             [test]\nsandbox = \"auto\"\nenv_isolation = \"strict\"\n"
+             [test]\nsandbox = \"auto\"\nnetwork = false\nenv_isolation = \"strict\"\n"
         ),
     );
     write_home_config(
         &home_c,
         &format!(
             "[remote]\nurl = {remote_url:?}\nmode = \"read\"\n\n\
-             [test]\nsandbox = \"auto\"\nenv_isolation = \"strict\"\n"
+             [test]\nsandbox = \"auto\"\nnetwork = false\nenv_isolation = \"strict\"\n"
         ),
     );
 
@@ -1354,7 +1355,7 @@ fn test_gate_replay_policy_and_forbidden_configs() {
         &|repo_id| {
             format!(
                 "[workspace]\nschema = 1\nname = \"g-pol-ws\"\nmembers = [{{ repo = \"{repo_id}\", pin = \"main\" }}]\n\n\
-                 [test]\nsandbox = \"auto\"\nenv_isolation = \"strict\"\n\n\
+                 [test]\nsandbox = \"auto\"\nnetwork = false\nenv_isolation = \"strict\"\n\n\
                  [gates]\nrequired = [\"t_off\"]\ntest_cache = \"off\"\n\
                  [[gates.checks]]\nname = \"t_off\"\nargv = [\"xqua\", \"test\", \"--workspace\"]\n\
                  [[gates.checks]]\nname = \"t_ver\"\nargv = [\"xqua\", \"test\", \"--workspace\"]\ntest_cache = \"verified_only\"\n"
@@ -1669,7 +1670,7 @@ fn test_filter_pruning_binary_doctest_and_conservative_macros() {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 fn strict_test_config() -> &'static str {
-    "[test]\nsandbox = \"auto\"\nenv_isolation = \"strict\"\n"
+    "[test]\nsandbox = \"auto\"\nnetwork = false\nenv_isolation = \"strict\"\n"
 }
 
 #[cfg(all(
@@ -2107,8 +2108,11 @@ fn remote_test_auto_push_with_read_token_counts_error_not_silent() {
     assert_eq!(error_code(&pull), "remote.not_found");
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const SANDBOXED: &str = "[test]\nsandbox = \"auto\"\n";
+
 /// Package `p` with one integration test per `(name, body)`; `{outside}` in a body is
-/// a directory next to the workspace.
+/// a directory next to the workspace. The home turns the sandbox on.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 struct Suites {
     home: PathBuf,
@@ -2118,6 +2122,7 @@ struct Suites {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Suites {
+    /// `test_table` holds more lines of `[test]` in the home.
     fn new(tag: &str, test_table: &str, tests: &[(&str, &str)]) -> Self {
         let root = fs::canonicalize(unique(tag)).expect("canonical");
         let suites = Self {
@@ -2125,7 +2130,7 @@ impl Suites {
             ws: root.join("ws"),
             outside: root.join("outside"),
         };
-        write_home_config(&suites.home, test_table);
+        write_home_config(&suites.home, &format!("{SANDBOXED}{test_table}"));
         fs::create_dir_all(&suites.outside).expect("outside");
         suites.file(
             "Cargo.toml",
@@ -2201,8 +2206,8 @@ const LISTENS: &str = r#"std::net::TcpListener::bind("127.0.0.1:0").unwrap();"#;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn default_denies_write_outside_workspace() {
-    let suites = Suites::new("tc-default-write", "", &[("outside", WRITES_OUTSIDE)]);
+fn auto_denies_write_outside_workspace() {
+    let suites = Suites::new("tc-auto-write", "", &[("outside", WRITES_OUTSIDE)]);
     let written = suites.outside.join("x");
     let note = suites.failing_note(&[]);
     assert!(!written.exists());
@@ -2227,48 +2232,52 @@ fn default_denies_write_outside_workspace() {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn default_allows_loopback_and_tempdir() {
+fn auto_allows_loopback_and_tempdir() {
     let body = r#"let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     std::net::TcpStream::connect(server.local_addr().unwrap()).unwrap();
     let file = std::env::temp_dir().join("x");
     std::fs::write(&file, "x").unwrap();
     assert_eq!(std::fs::read(&file).unwrap(), b"x");"#;
-    let suites = Suites::new("tc-default-open", "", &[("local", body)]);
+    let suites = Suites::new("tc-auto-open", "", &[("local", body)]);
     let tests = suites.passes(&[]);
     assert_ne!(tests["sandbox"], "off", "{tests}");
 }
 
+/// Nobody turned the sandbox on, so tests run as in 0.10.3. Each setting turns it on.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn explicit_auto_keeps_network_denied() {
-    let suites = Suites::new("tc-explicit-auto", "", &[("listens", LISTENS)]);
-    let tests = suites.passes(&[]);
-    let label = tests["sandbox"].as_str().unwrap_or_default();
-    let abi = label.strip_prefix("landlock-v").map(str::parse::<u32>);
-    if cfg!(target_os = "linux") && !matches!(abi, Some(Ok(4..))) {
-        eprintln!("SKIP explicit_auto_keeps_network_denied: {label} cannot deny TCP");
-        return;
-    }
-    let denied = |args: &[&str]| {
-        let note = suites.failing_note(args);
-        if NAMES_PATHS {
-            assert!(note.contains("used the network (socket:af_inet)"), "{note}");
-        }
+fn default_is_trace_and_each_setting_turns_the_sandbox_on() {
+    let suites = Suites::new("tc-default", "", &[("outside", WRITES_OUTSIDE)]);
+    let written = suites.outside.join("x");
+    let open = |args: &[&str]| {
+        let tests = suites.passes(args);
+        assert_eq!(tests["sandbox"], "off", "{args:?}: {tests}");
+        fs::remove_file(&written).expect("written");
     };
-    denied(&["--sandbox", "auto"]);
-    denied(&["--sandbox", "require"]);
-    suites.repo_table("sandbox = \"auto\"");
-    denied(&[]);
-    suites.repo_table("network = false");
-    denied(&[]);
-    // Nobody else chose, so the repository may open what is open by default.
-    suites.repo_table("sandbox = \"auto\"\nnetwork = true");
-    suites.passes(&[]);
-
-    write_home_config(&suites.home, "[test]\nsandbox = \"auto\"\n");
-    denied(&[]);
+    let closed = |args: &[&str]| {
+        suites.failing_note(args);
+        assert!(!written.exists(), "{args:?}");
+    };
+    write_home_config(&suites.home, "");
+    open(&[]);
+    closed(&["--sandbox", "auto"]);
+    closed(&["--sandbox", "require"]);
+    for mode in ["auto", "require"] {
+        suites.repo_table(&format!("sandbox = \"{mode}\""));
+        closed(&[]);
+        open(&["--sandbox", "trace"]);
+    }
+    // A repository cannot take the record of the reads away either.
+    suites.repo_table("sandbox = \"off\"");
+    let (code, tests, stderr) = suites.test(&[]);
+    assert_eq!(code, Some(0), "{tests}\n{stderr}");
+    assert!(stderr.contains("Using trace."), "{stderr}");
     fs::remove_file(suites.ws.join("xqua.toml")).expect("xqua.toml");
-    denied(&[]);
+    fs::remove_file(&written).expect("written");
+    for mode in ["auto", "require"] {
+        write_home_config(&suites.home, &format!("[test]\nsandbox = \"{mode}\"\n"));
+        closed(&[]);
+    }
 }
 
 /// `[test]` as 0.5.2 to 0.9.0 wrote it into every new home. 0.10.3 also wrote `confinement`.
@@ -2280,25 +2289,58 @@ const TEST_TABLE_0_5_2: &str = "[test]\ncache = \"auto\"\nsandbox = \"trace\"\n\
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn generated_config_gets_new_default() {
+fn sandbox_leaves_the_network_open_unless_a_file_closes_it() {
+    let suites = Suites::new("tc-auto-network", "", &[("listens", LISTENS)]);
+    let tests = suites.passes(&[]);
+    let label = tests["sandbox"].as_str().unwrap_or_default();
+    let abi = label.strip_prefix("landlock-v").map(str::parse::<u32>);
+    if cfg!(target_os = "linux") && !matches!(abi, Some(Ok(4..))) {
+        eprintln!("SKIP sandbox_leaves_the_network_open_unless_a_file_closes_it: {label}");
+        return;
+    }
+    let denied = |args: &[&str]| {
+        let note = suites.failing_note(args);
+        if NAMES_PATHS {
+            assert!(note.contains("used the network (socket:af_inet)"), "{note}");
+        }
+    };
+    suites.repo_table("network = false");
+    denied(&[]);
+    write_home_config(&suites.home, "");
+    suites.passes(&["--sandbox", "trace"]);
+    denied(&["--sandbox", "auto"]);
+    suites.repo_table("sandbox = \"auto\"");
+    suites.passes(&[]);
+
+    // The user closed it, and the repository cannot open it.
+    suites.repo_table("network = true");
+    write_home_config(&suites.home, &format!("{SANDBOXED}network = false\n"));
+    denied(&[]);
+    // So did the line that older versions wrote.
+    write_home_config(&suites.home, TEST_TABLE_0_5_2);
+    suites.passes(&[]);
+    denied(&["--sandbox", "auto"]);
+    let edited = TEST_TABLE_0_5_2.replace("\"trace\"", "\"auto\"");
+    write_home_config(&suites.home, &edited);
+    denied(&[]);
+    write_home_config(&suites.home, &edited.replace("network = false\n", ""));
+    suites.passes(&[]);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn generated_config_keeps_its_behavior() {
     let suites = Suites::new("tc-generated", "", &[("outside", WRITES_OUTSIDE)]);
     let config = suites.home.join("config.toml");
     let since_0_10 = format!("{TEST_TABLE_0_5_2}confinement = \"auto\"\n");
     for table in [TEST_TABLE_0_5_2, &since_0_10] {
         write_home_config(&suites.home, table);
         let before = fs::read(&config).expect("config");
-        let note = suites.failing_note(&[]);
+        let tests = suites.passes(&[]);
+        assert_eq!(tests["sandbox"], "off", "{tests}");
         assert_eq!(fs::read(&config).expect("config"), before);
-        if NAMES_PATHS {
-            assert!(
-                note.contains("also delete the line network = false"),
-                "{note}"
-            );
-        }
-        // What the note says keeps the old behavior.
-        write_home_config(&suites.home, &table.replace("network = false\n", ""));
-        suites.passes(&[]);
         fs::remove_file(suites.outside.join("x")).expect("written");
+        suites.failing_note(&["--sandbox", "auto"]);
     }
 }
 
@@ -2306,20 +2348,47 @@ fn generated_config_gets_new_default() {
 #[test]
 fn no_note_when_suite_passes() {
     let body = r#"let _ = std::fs::write("{outside}/x", "x");"#;
-    let suites = Suites::new("tc-no-note", "", &[("tolerant", body)]);
+    let suites = Suites::new("tc-no-note", "network = true\n", &[("tolerant", body)]);
     let (code, tests, stderr) = suites.test(&[]);
     assert_eq!(code, Some(0), "{tests}\n{stderr}");
     assert!(tests["sandbox_note"].is_null(), "{tests}");
     assert!(!stderr.contains("ran in a sandbox"), "{stderr}");
 }
 
+/// Up to 0.10.3, an explicit `auto` closed the network.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn strict_ro_workspace_applies_under_the_default() {
+fn open_network_is_noted_once_where_nobody_set_it() {
+    let tests = [("one", ""), ("two", "")];
+    let suites = Suites::new("tc-net-note", "", &tests);
+    let count = |args: &[&str]| {
+        let (code, tests, stderr) = suites.test(args);
+        assert_eq!(code, Some(0), "{tests}\n{stderr}");
+        let said = stderr.matches("tests can use the network").count();
+        let field = tests["sandbox_note"].as_str().unwrap_or_default();
+        assert_eq!(field.contains("tests can use the network"), said == 1);
+        said
+    };
+    assert_eq!(count(&[]), 1);
+    assert_eq!(count(&["--sandbox", "trace"]), 0);
+    write_home_config(&suites.home, "");
+    assert_eq!(count(&[]), 0);
+    assert_eq!(count(&["--sandbox", "auto"]), 1);
+    suites.repo_table("network = true");
+    assert_eq!(count(&["--sandbox", "auto"]), 0);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn strict_ro_workspace_applies_in_the_sandbox() {
     let body = r#"std::fs::write(concat!(env!("CARGO_MANIFEST_DIR"), "/made"), "x").unwrap();"#;
     let suites = Suites::new("tc-strict-ro", "", &[("writes", body)]);
     suites.passes(&[]);
+    // Without a sandbox it has no effect, as in 0.10.
     write_home_config(&suites.home, "[test]\nstrict_ro_workspace = true\n");
+    suites.passes(&["--no-test-cache"]);
+    let table = format!("{SANDBOXED}strict_ro_workspace = true\n");
+    write_home_config(&suites.home, &table);
     suites.failing_note(&["--no-test-cache"]);
     suites.passes(&["--no-test-cache", "--sandbox", "trace"]);
 
@@ -2431,8 +2500,8 @@ fn git_in_tests_does_not_see_the_users_config() {
     assert!(note.contains("set GIT_CONFIG_GLOBAL=/dev/null"), "{note}");
 
     // Where the tests keep the real home, `git` gets an empty config.
-    let table = "[test]\nenv_isolation = \"strict\"\nenv_allowlist = [\"HOME\"]\n";
-    write_home_config(&suites.home, table);
+    let table = format!("{SANDBOXED}env_isolation = \"strict\"\nenv_allowlist = [\"HOME\"]\n");
+    write_home_config(&suites.home, &table);
     let (code, tests) = test_with_home(&suites, &[], &[]);
     assert_eq!(code, Some(0), "{tests}");
 }
@@ -2480,7 +2549,267 @@ fn read_of_a_name_with_backslashes_replays() {
 fn tests_can_read_sys() {
     let body = r#"assert!(std::fs::read_dir("/sys").unwrap().count() > 0);
     std::fs::read_dir("/sys/fs").unwrap();"#;
-    Suites::new("tc-sys", "", &[("sys", body)]).passes(&[]);
+    let cpus = r#"std::fs::read("/sys/devices/system/cpu/online").unwrap();"#;
+    let suites = Suites::new("tc-sys", "", &[("sys", body), ("cpus", cpus)]);
+    suites.passes(&[]);
+    if !NAMES_PATHS {
+        return;
+    }
+    // What it says can change at any time, so such a suite runs again. How many CPUs
+    // there are is read by too many programs for that.
+    let again = suites.passes(&[]);
+    let ran = |tests: &Value, suite: &str| {
+        let reports = tests["suite_reports"].as_array().expect("reports").clone();
+        let report = reports.into_iter().find(|r| r["suite"] == suite);
+        report.expect("suite")["cache_status"].clone()
+    };
+    assert_eq!(ran(&again, "p::test:sys"), "withheld", "{again}");
+    assert_eq!(again["suites_executed"], 1, "{again}");
+    // Without a sandbox nothing changed since 0.10.
+    suites.passes(&["--sandbox", "trace"]);
+    let again = suites.passes(&["--sandbox", "trace"]);
+    assert_eq!(again["suites_executed"], 0, "{again}");
+}
+
+/// Too many programs size their thread pools by the CPU quota. Other facts about the
+/// cgroup and the machine count.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn cpu_quota_does_not_count_and_the_memory_limit_does() {
+    let quota = "std::thread::available_parallelism().unwrap();";
+    let memory = r#"let _ = std::fs::read("/sys/fs/cgroup/memory.max");"#;
+    let net = r#"let _ = std::fs::read_dir("/sys/class/net");"#;
+    // `available_parallelism` looks these up, also where they are missing.
+    let lookups = r#"for name in ["cgroup.controllers", "cgroup.procs", "xqua-none/cgroup.controllers"] {
+        let _ = std::path::Path::new("/sys/fs/cgroup").join(name).exists();
+    }"#;
+    let controllers = r#"let _ = std::fs::read("/sys/fs/cgroup/cgroup.controllers");"#;
+    let mut tests = vec![
+        ("quota", quota, 0),
+        ("memory", memory, 1),
+        ("net", net, 1),
+        ("lookups", lookups, 0),
+    ];
+    if Path::new("/sys/fs/cgroup/cgroup.controllers").exists() {
+        tests.push(("controllers", controllers, 1));
+    }
+    let bodies: Vec<_> = tests.iter().map(|(name, body, _)| (*name, *body)).collect();
+    let suites = Suites::new("tc-quota", "", &bodies);
+    for (suite, _, count) in tests {
+        // The harness reads the quota itself unless it is told a number of threads.
+        for args in [&[][..], &["--", "--test-threads=1"]] {
+            let tests = suites.passes(&[&["--test", suite], args].concat());
+            assert_eq!(tests["cache_withheld"], count, "{suite} {args:?}: {tests}");
+        }
+    }
+}
+
+/// `mkdir` and others look for SELinux when they start.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn suites_that_run_coreutils_are_reused() {
+    let tools = r#"let dir = std::env::temp_dir();
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(args[0]).args(&args[1..]).current_dir(&dir).output();
+        assert!(out.unwrap().status.success(), "{args:?}");
+    };
+    run(&["mkdir", "a"]);
+    run(&["cp", "-r", "a", "b"]);
+    run(&["ls"]);"#;
+    let enforce = r#"let _ = std::fs::read("/sys/fs/selinux/enforce");"#;
+    let list = r#"let _ = std::fs::read_dir("/sys/fs/selinux").map(Iterator::count);"#;
+    let tests = [("tools", tools), ("enforce", enforce), ("list", list)];
+    let suites = Suites::new("tc-coreutils", "", &tests);
+    for (suite, count) in [("tools", 0), ("enforce", 1)] {
+        let tests = suites.passes(&["--test", suite]);
+        assert_eq!(tests["cache_withheld"], count, "{suite}: {tests}");
+    }
+    if Path::new("/sys/fs/selinux").exists() {
+        let tests = suites.passes(&["--test", "list"]);
+        assert_eq!(tests["cache_withheld"], 1, "{tests}");
+    }
+}
+
+/// Only the temp directory itself is the suite's own, not the one around it.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn trace_run_that_writes_beside_its_temp_directory_is_not_cached() {
+    let body = r#"std::fs::write(std::env::temp_dir().join("../x"), "x").unwrap();"#;
+    let suites = Suites::new("tc-beside-temp", "", &[("beside", body)]);
+    let tests = suites.passes(&["--sandbox", "trace"]);
+    assert_eq!(tests["cache_withheld"], 1, "{tests}");
+}
+
+/// The home of the user, with a cargo home in a directory that is open to tests as long
+/// as nobody knows about the cargo home. It stands for `/opt/cargo`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn hidden_cargo_home(user: &Path) -> PathBuf {
+    let cargo = user.join(".rustup/toolchains/cargo");
+    write_file(&cargo.join("credentials.toml"), "secret");
+    write_file(&cargo.join("registry/index/x"), "");
+    cargo
+}
+
+/// A test that has an empty home and cannot read the credentials in `cargo`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn checks_home(cargo: &Path) -> String {
+    let cargo = cargo.to_str().expect("utf8");
+    format!(
+        r#"assert!(std::fs::read("{cargo}/credentials.toml").is_err(), "credentials");
+    let home = std::env::var_os("HOME").unwrap();
+    assert_eq!(std::fs::read_dir(home).unwrap().count(), 0);
+    assert_eq!(std::env::var("CARGO_HOME").unwrap(), "{cargo}");
+    std::fs::read("{cargo}/registry/index/x").unwrap();"#
+    )
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn with_cargo_home(cmd: &mut Command, user: &Path, cargo: &Path) {
+    cmd.env("HOME", user).env("CARGO_HOME", cargo);
+    cmd.env_remove("RUSTUP_HOME");
+    trust_toolchain(cmd);
+}
+
+/// Suites and doctests of a gate.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn gate_tests_get_an_empty_home_and_no_credentials() {
+    let root = fs::canonicalize(unique("tc-gate-home")).expect("canonical");
+    let home = root.join("home");
+    write_home_config(&home, "");
+    let user = root.join("user");
+    let cargo = hidden_cargo_home(&user);
+    let body = checks_home(&cargo);
+    let doc: String = body.lines().map(|line| format!("/// {line}\n")).collect();
+    let toml = |repo: &str| {
+        format!(
+            "[workspace]\nschema = 1\nname = \"gh-ws\"\n\
+             members = [{{ repo = \"{repo}\", pin = \"main\" }}]\n\n\
+             [test]\nsandbox = \"auto\"\n\n[gates]\nrequired = [\"t\"]\n\
+             [[gates.checks]]\nname = \"t\"\nargv = [\"xqua\", \"test\", \"--workspace\"]\n"
+        )
+    };
+    let (session, worktree) = setup_session_repo(&home, &root, "gh", &toml, &|ws| {
+        create_simple_ws(ws);
+        write_file(
+            &ws.join("a/src/lib.rs"),
+            &format!("/// ```\n{doc}/// ```\npub fn a() {{}}\n"),
+        );
+        write_file(
+            &ws.join("a/tests/home.rs"),
+            &format!("#[test]\nfn t() {{\n{body}\n}}\n"),
+        );
+    });
+    settle();
+    let mut cmd = command(&home, &worktree);
+    cmd.args(["run", "--in", &session, "--gate", "t", "--"]);
+    cmd.args(["xqua", "test", "--workspace"]);
+    with_cargo_home(&mut cmd, &user, &cargo);
+    ok(&cmd.output().expect("run"), "gate");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn home_that_the_user_cannot_reach_stops_no_suite() {
+    use std::os::unix::fs::PermissionsExt;
+    let suites = Suites::new("tc-locked-home", "", &[("pure", "")]);
+    let locked = suites.outside.join("locked");
+    fs::create_dir_all(locked.join("user/.cargo/bin")).expect("home");
+    fs::create_dir_all(suites.outside.join("cargo")).expect("cargo home");
+    let mode = |mode| fs::set_permissions(&locked, fs::Permissions::from_mode(mode)).expect("mode");
+    mode(0o000);
+    let mut cmd = command(&suites.home, &suites.ws);
+    with_cargo_home(
+        cmd.arg("test"),
+        &locked.join("user"),
+        &suites.outside.join("cargo"),
+    );
+    let out = cmd.output().expect("run");
+    mode(0o755);
+    ok(&out, "HOME of somebody else");
+}
+
+/// An `[env]` entry yields to the `HOME` that xqua was started with, as in cargo.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn cargo_config_keeps_home_only_where_it_sets_it() {
+    let body = r#"let seen = concat!(env!("CARGO_TARGET_TMPDIR"), "/home");
+    std::fs::write(seen, std::env::var("HOME").unwrap()).unwrap();"#;
+    let suites = Suites::new("tc-config-home", "", &[("home", body)]);
+    let chosen = suites.outside.join("chosen").display().to_string();
+    suites.file(
+        ".cargo/config.toml",
+        &format!("[env]\nHOME = \"{chosen}\"\n"),
+    );
+    let seen = |set: bool| {
+        let mut cmd = command(&suites.home, &suites.ws);
+        cmd.args(["test", "--no-test-cache"])
+            .env("HOME", &suites.outside);
+        if !set {
+            cmd.env_remove("HOME");
+        }
+        trust_toolchain(&mut cmd);
+        ok(&cmd.output().expect("run"), "test");
+        fs::read_to_string(suites.ws.join("target/tmp/home")).expect("home")
+    };
+    let own = seen(true);
+    assert!(
+        Path::new(&own).starts_with(suites.home.join("build/scratch")),
+        "{own}"
+    );
+    assert_eq!(seen(false), chosen);
+}
+
+/// What a killed run leaves goes with `xqua clean --all`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn clean_removes_the_home_of_a_killed_run() {
+    let body = r#"let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+    std::fs::write(home.join("left"), "").unwrap();
+    let tmp = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+    std::fs::write(tmp.join("started"), "").unwrap();
+    for _ in 0..600 {
+        if tmp.join("stop").exists() { break; }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }"#;
+    let suites = Suites::new("tc-killed", "", &[("waits", body)]);
+    let mut run = command(&suites.home, &suites.ws)
+        .arg("test")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("run");
+    let tmp = suites.ws.join("target/tmp");
+    for _ in 0..1200 {
+        if tmp.join("started").exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(tmp.join("started").exists(), "the suite did not start");
+    run.kill().expect("kill");
+    run.wait().expect("wait");
+    let scratch = suites.home.join("build/scratch");
+    let left = || -> Vec<PathBuf> {
+        let runs = fs::read_dir(&scratch).into_iter().flatten().flatten();
+        runs.map(|run| run.path().join("home/left"))
+            .filter(|path| path.exists())
+            .collect()
+    };
+    let before = left();
+    write_file(&tmp.join("stop"), "");
+    assert_eq!(before.len(), 1, "control: a killed run leaves its home");
+    ok_json(&suites.home, &suites.outside, &["clean", "--all", "--json"]);
+    assert!(left().is_empty(), "{:?}", left());
 }
 
 /// The proxies of rustup are in the cargo home, next to the user's tokens.
@@ -2532,17 +2861,13 @@ fn tests_run_cargo_home_programs_but_cannot_read_its_secrets() {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 #[test]
-fn pure_suite_replays_under_default() {
-    let suites = Suites::new(
-        "tc-default-replay",
-        "",
-        &[("pure", "assert_eq!(1 + 1, 2);")],
-    );
+fn pure_suite_replays_in_the_sandbox() {
+    let suites = Suites::new("tc-auto-replay", "", &[("pure", "assert_eq!(1 + 1, 2);")]);
     let first = suites.passes(&[]);
     assert_eq!(first["cache_withheld"], 0, "{first}");
     let second = suites.passes(&[]);
     assert_eq!(second["suites_executed"], 0, "{second}");
-    // Without the default sandbox it is another run.
+    // Without the sandbox it is another run.
     let traced = suites.passes(&["--sandbox", "trace"]);
     assert_eq!(traced["suites_replayed"], 0, "{traced}");
 }
@@ -2552,9 +2877,9 @@ fn pure_suite_replays_under_default() {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 #[test]
-fn cache_require_works_with_default() {
-    let table = "[test]\ncache = \"require\"\n";
-    let suites = Suites::new("tc-default-require", table, &[("pure", "")]);
+fn cache_require_works_in_the_sandbox() {
+    let table = "cache = \"require\"\n";
+    let suites = Suites::new("tc-auto-require", table, &[("pure", "")]);
     suites.passes(&[]);
 }
 
@@ -2564,7 +2889,7 @@ fn cache_require_works_with_default() {
 ))]
 #[test]
 fn socket_suite_never_stores() {
-    let suites = Suites::new("tc-default-socket", "", &[("listens", LISTENS)]);
+    let suites = Suites::new("tc-auto-socket", "", &[("listens", LISTENS)]);
     for _ in 0..2 {
         let tests = suites.passes(&[]);
         assert_eq!(tests["cache_withheld"], 1, "{tests}");

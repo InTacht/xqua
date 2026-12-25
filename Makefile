@@ -42,7 +42,6 @@ check:
 dogfood:
 	rm -rf $(CURDIR)/target/dogfood-home
 	mkdir -p $(CURDIR)/target/dogfood-home
-	printf '[test]\nsandbox = "trace"\n' > $(CURDIR)/target/dogfood-home/config.toml
 	XQUA_HOME=$(CURDIR)/target/dogfood-home $(XQUA) lock --check && \
 	XQUA_HOME=$(CURDIR)/target/dogfood-home $(XQUA) fetch && \
 	XQUA_HOME=$(CURDIR)/target/dogfood-home $(XQUA) fmt --toolchain $(FMT_TOOLCHAIN) --all --check && \

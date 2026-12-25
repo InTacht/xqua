@@ -35,28 +35,22 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
     - `[profile.<name>.package."*"]` no longer applies to these path dependencies, as in cargo. They build with other settings where a project uses it, and rebuild once.
   - **Mitigation / Migration**: add `--workspace` to commands, tasks, and gates that have to cover every member, or list them in `default-members`. In the directory of such a path dependency, only `--workspace` or `-p <package>` selects others. To keep a package below an excluded directory, list its own directory in `members`, without a pattern. To run a test with `test = false`, remove that key or add a command with `--test <name>`. Run `xqua lock --update` and commit the result. To keep a path dependency out of the workspace, add its directory to `exclude`. To keep its build settings, use `[profile.<name>.package.<package>]`.
   - **Rollback**: run `xqua daemon stop && xqua upgrade --version 0.10.3`. If it reports `lock.path_unknown`, run `xqua lock --generate` there, or list the root package as `"."` in `members`.
-- `xqua-engine`, `xqua-home`, and `xqua-cli`: `xqua test` runs Rust tests in the sandbox by default, and `xqua.toml` can no longer loosen the sandbox of `xqua test` and `xqua prove`. See [Sandbox of Rust tests](docs/build-engine.md#sandbox-of-rust-tests).
-  - **Impact**:
-    - On Linux and macOS, tests can write only the workspace, their temp directory, and `target/tmp`, and read only those, the toolchain, dependencies, and system paths. Tests that use files in your home or a literal `/tmp` fail. The network stays open. Windows uses a restricted token without path limits.
-    - This also applies to homes whose `config.toml` contains the `sandbox = "trace"` that versions 0.5.2 to 0.10.3 wrote. The file is not changed.
-    - `strict_ro_workspace = true` had no effect under the old default. Now it makes the workspace read-only for tests.
-    - When the cargo config of a repository chooses a target directory outside the workspace, tests cannot write its `target/tmp`.
-    - Tests can read and run `bin` and `registry` of the cargo home, the toolchains of rustup, and programs in `/opt`, `/nix/store`, `/snap`, and Homebrew, and read `/sys`, but not `credentials.toml`, `config.toml`, or `git` of the cargo home.
-    - `HOME` is a new, empty directory for each suite. `CARGO_HOME` and `RUSTUP_HOME` still name the real ones, and `XDG_*_HOME` are removed. So `git` has no user name and email, and tests that expect files in the home do not find them. See [`HOME` in tests](docs/build-engine.md#sandbox-of-rust-tests) for when the real one stays.
-    - Tests that list the directories above their temp directory fail.
-    - Tests that run `cargo`, also through `trybuild`, fail when it has to download a crate, or when the cargo home has a `config.toml`.
-    - Tests that open a terminal (`/dev/ptmx`) fail.
-    - `tests.sandbox` in `--json` and the evidence line `tests:sandbox=` now say `off` under `trace`. Before, they named a sandbox that was not in use.
-    - `[test] sandbox`, `network`, and `strict_ro_workspace`, and `[prove] sandbox` in `xqua.toml` can only tighten what the home config or the default says. A looser value is ignored with a note.
-    - Each suite runs once more after the upgrade.
-    - In a gate with `sandbox = "auto"` or `"require"`, tests get the same paths and the same empty `HOME`.
-    - Otherwise, gates that run `xqua test` or `xqua prove`, their evidence, `--via cargo`, and JavaScript, Python, and Go tests do not change. A task or script that calls `xqua test` gets the new default, also inside a gate, and earlier passes of that gate still count.
-  - **Mitigation / Migration**: use the temp directory in tests. A test that needs a file in the home creates it in `HOME`, and one that commits with `git` sets a user name and email. Run `cargo fetch` before tests that run `cargo`. Skip tests that need a terminal, or run them with `--sandbox trace`. To go back, set `[test] sandbox = "trace"` in the `config.toml` of the xqua home and delete the line `network = false` there, or pass `--sandbox trace`. In CI, write that file before the first `xqua` command. To deny the network too, set `network = false`; in a file from an earlier version, also replace `trace` with `auto`. If a repository set `[prove] sandbox = "off"`, set it in your own `config.toml` or pass `--sandbox off`.
-  - **Rollback**: run `xqua daemon stop && xqua upgrade --version 0.10.3`. The same home works, and tests run without a sandbox again. It refuses `--sandbox trace`, so remove that flag from scripts. Older test results are found again if they were not cleaned up.
+
+- `xqua-engine`, `xqua-home`, and `xqua-cli`: `xqua.toml` can no longer loosen the sandbox of `xqua test` and `xqua prove`. See [Sandbox of Rust tests](docs/build-engine.md#sandbox-of-rust-tests).
+  - **Impact**: `[test] sandbox`, `network`, and `strict_ro_workspace`, and `[prove] sandbox` in `xqua.toml` can only tighten what the home config or the default says. A looser value is ignored with a note. Gates that run `xqua test` or `xqua prove` do not change.
+  - **Mitigation / Migration**: if a repository set `[prove] sandbox = "off"`, `[test] sandbox = "off"`, or `[test] network = true` against your own setting, change it in your own `config.toml`, or pass `--sandbox off`.
+  - **Rollback**: run `xqua daemon stop && xqua upgrade --version 0.10.3`. The same home works, and `xqua.toml` replaces your settings again.
+
+- `xqua-engine`, `xqua-home`, and `xqua-cli`: Rust tests that run with `sandbox = "auto"` or `"require"` have an open network and an empty `HOME`. See [Sandbox of Rust tests](docs/build-engine.md#sandbox-of-rust-tests).
+  - **Impact**: apart from gates, this concerns only runs with `--sandbox auto` or `require`, or with one of them as `[test] sandbox` in the `config.toml` of the xqua home or in `xqua.toml`. Without one, tests run without a sandbox as before.
+    - The network is open unless `[test]` has `network = false`. Before, it was closed unless `network = true`. A note says so when your `config.toml` or `--sandbox` asks for the sandbox and `network` is set nowhere. Gates keep their own `network`. Versions 0.5.2 to 0.10.3 wrote `network = false` into every new `config.toml`, and there it stays closed. Elsewhere, a home with `sandbox = "auto"` and `env_isolation = "strict"` shares test results over a remote cache only with `network = false`.
+    - `HOME` is a new, empty directory for each suite. `CARGO_HOME` and `RUSTUP_HOME` still name the real ones, and `XDG_*_HOME` are removed. So `git` has no user name and email, and tests that expect files in the home do not find them. See [`HOME` in tests](docs/build-engine.md#sandbox-of-rust-tests) for when the real one stays. This also applies in gates, whose `sandbox` is `"auto"` unless they set another.
+  - **Mitigation / Migration**: to keep the network closed, set `network = false` under `[test]` in `config.toml` or `xqua.toml` before you upgrade. A test that needs a file in the home creates it in `HOME`, and one that commits with `git` sets a user name and email.
+  - **Rollback**: run `xqua daemon stop && xqua upgrade --version 0.10.3`. The same home works. The network is closed again without `network = true`, and tests get your real `HOME`, whose files the sandbox closes.
 
 ### Added
 
-- `xqua-cli`: `xqua test --sandbox trace` runs Rust tests without a sandbox for one run and still records what they read.
+- `xqua-cli`: `xqua test --sandbox trace` runs Rust tests without a sandbox for one run, where a setting turned it on, and still records what they read. `xqua` 0.10.3 and earlier refuse it.
 - `xqua-engine`: when a sandboxed Rust suite fails, a note names a write or network attempt that the sandbox does not allow, or up to three paths outside what the suite may read. For those it cannot tell a lookup, which works, from a read, which does not. `--json` and MCP have it as `data.tests.sandbox_note`. `xqua doctor` shows the sandbox of tests as `test_sandbox`.
 - `xqua-cli`: `xqua workspace ls --json` prints the `gate_digest` of every gate, and gate records list their settings as `gate:<setting>=<value>`.
 - `xqua-cli`: `xqua task ls` marks tasks with `sandbox=off` and `network=true`, and `xqua init` prints the `[[grants]]` entry for the tasks it creates (`grants_entry` with `--json`).
@@ -65,6 +59,16 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
   - `xqua` 0.10.3 and earlier refuse an `xqua.toml` with these keys, so upgrade everyone who uses the workspace before you commit them. They ignore `[[grants]]` with a warning.
 - `xqua-workspace` and `xqua-cli`: `ro_paths` on `[[gates.checks]]` lets a gate read paths outside the workspace that the user listed for it under `[[grants]]`. It works for plain commands and for the run of an `xqua exec` gate, not for its build. Such a gate runs every time, and its evidence names the paths and says that their content is not recorded. `rw_paths`, variables, `sandbox = "off"`, and other `xqua` commands are refused. See [Gates with path grants](docs/workspaces-and-sessions.md#gates-with-path-grants).
   - `xqua` 0.10.3 and earlier refuse an `xqua.toml` with this key.
+
+### Changed
+
+- `xqua-engine`, `xqua-home`, and `xqua-cli`: more Rust tests work in the sandbox of `xqua test`. It is still off by default: without a setting, tests run as in 0.10.3, also with a `config.toml` from an earlier version. Turn it on with `--sandbox auto` or `require`, or with `[test] sandbox` in the `config.toml` of the xqua home or in `xqua.toml`. See [Sandbox of Rust tests](docs/build-engine.md#sandbox-of-rust-tests).
+  - **Impact**, only where it is on, and in gates with `sandbox = "auto"` or `"require"` (for the network and `HOME` see Breaking Changes):
+    - Tests can read and run `bin` and `registry` of the cargo home, the toolchains of rustup, and programs in `/opt`, `/nix/store`, `/snap`, and Homebrew, and read `/sys`, but not `credentials.toml`, `config.toml`, or `git` of the cargo home. A suite that reads them runs every time, also one that asks for its memory limit in `/sys/fs/cgroup`; only the number of CPUs and the CPU quota do not count.
+    - When the cargo config of a repository chooses a target directory outside the workspace, tests cannot write its `target/tmp`.
+    - Known limits: tests fail that open a terminal (`/dev/ptmx`), that list the directories above their temp directory, or that run `cargo`, also through `trybuild`, when it has to download a crate or the cargo home has a `config.toml`.
+    - `tests.sandbox` in `--json` and the evidence line `tests:sandbox=` now say `off` under `trace`, so also by default. Before, they named a sandbox that was not in use.
+  - **Mitigation / Migration**: run `cargo fetch` before tests that run `cargo`. Run tests that need a terminal with `--sandbox trace`.
 
 ### Fixed
 

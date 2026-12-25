@@ -345,6 +345,7 @@ impl PyPrepared {
                     allowed_rw_dirs: &[&self.scratch_dir, &self.tmp_dir],
                     exempt_home_root: !self.read_patch.sense_impurities,
                     sense_impurities: self.read_patch.sense_impurities,
+                    sysfs: xqua_build::SysfsReads::Dropped,
                     pre_output_parent_stats: &BTreeMap::new(),
                     t0,
                     staged_snapshots: None,

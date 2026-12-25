@@ -215,9 +215,10 @@ pub fn merge_posture(
         }
     }
     if let Some(asked) = repo.network {
-        let user_chose_nothing = home.sandbox.is_none()
-            && !matches!(flag, Some(TestSandboxMode::Auto | TestSandboxMode::Require));
-        if may == RepoMay::Override || !asked || home.network.unwrap_or(user_chose_nothing) {
+        // The `network = false` of older versions holds for the sandbox of the user.
+        let closed = home.generated_posture
+            && matches!(flag, Some(TestSandboxMode::Auto | TestSandboxMode::Require));
+        if may == RepoMay::Override || !asked || home.network.unwrap_or(!closed) {
             network = Some(asked);
             changed.network = true;
         } else {
@@ -1048,7 +1049,6 @@ mod tests {
     #[test]
     fn repo_cannot_loosen() {
         for (home, repo, want) in [
-            (None, TRACE, None),
             (None, OFF, None),
             (AUTO, TRACE, AUTO),
             (REQUIRE, AUTO, REQUIRE),
@@ -1060,6 +1060,7 @@ mod tests {
             assert!(!changed.sandbox);
         }
         for (home, repo) in [
+            (None, TRACE),
             (None, AUTO),
             (None, REQUIRE),
             (AUTO, AUTO),
@@ -1072,17 +1073,18 @@ mod tests {
             assert_eq!(changed.refused_sandbox, None);
         }
 
-        // The network opens only where the user chose nothing, or chose it open.
+        // The network opens only where the user did not close it.
         for (home, repo_mode, flag, want) in [
             ((None, None), None, None, Some(true)),
             ((None, None), AUTO, None, Some(true)),
             ((None, None), None, TRACE, Some(true)),
             ((AUTO, Some(true)), None, None, Some(true)),
-            ((None, None), None, AUTO, None),
-            ((None, None), None, REQUIRE, None),
-            ((AUTO, None), None, None, None),
-            ((TRACE, None), AUTO, None, None),
+            ((None, None), None, AUTO, Some(true)),
+            ((AUTO, None), None, None, Some(true)),
+            ((TRACE, None), AUTO, None, Some(true)),
             ((None, Some(false)), None, None, Some(false)),
+            ((AUTO, Some(false)), None, None, Some(false)),
+            ((TRACE, Some(false)), AUTO, None, Some(false)),
         ] {
             let repo = (repo_mode, Some(true));
             let (_, network, changed) = merged(home, repo, flag, RepoMay::Tighten);
@@ -1093,6 +1095,26 @@ mod tests {
             let repo = (None, Some(false));
             let (_, network, changed) = merged(home, repo, None, RepoMay::Tighten);
             assert_eq!((network, changed.network), (Some(false), true));
+        }
+    }
+
+    /// 0.5.2 to 0.10.3 wrote `network = false`, and it closed the network of
+    /// `--sandbox auto`.
+    #[test]
+    fn repo_cannot_open_the_network_of_a_flag_in_an_old_home() {
+        let home = TestConfig {
+            generated_posture: true,
+            ..TestConfig::default()
+        };
+        let repo = WorkspaceTestSpec {
+            sandbox: AUTO,
+            network: Some(true),
+            ..WorkspaceTestSpec::default()
+        };
+        for (flag, refused) in [(None, false), (TRACE, false), (AUTO, true), (REQUIRE, true)] {
+            let (_, network, changed) = merge_posture(&home, &repo, flag, RepoMay::Tighten);
+            assert_eq!(changed.refused_network, refused, "{flag:?}");
+            assert_eq!(network, (!refused).then_some(true), "{flag:?}");
         }
     }
 

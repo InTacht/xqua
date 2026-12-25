@@ -50,10 +50,11 @@ pub use readpatch::{
     MAX_OUTSIDE_ROOT_SAMPLES, MAX_READPATCH_ENTRIES, MAX_SYMLINK_DEPTH, NormalizeConfig,
     READ_PATCH_PARENTS_VERSION, READ_PATCH_TRACKED_VERSION, READ_PATCH_VERSION,
     READPATCH_DIR_DOMAIN, ReadPatch, ReadPatchEntry, ReadPatchVerification, ReplayPolicy,
-    StagedSnapshot, UnitSandbox, WarmFileHasher, capture_confined_manifest, hash_dir_listing,
-    hash_regular_file_blob, materialize_read_patch, materialize_read_patch_tracked,
-    materialize_read_patch_with_parents, read_patch_status_allows_replay, record_replay_policy,
-    verify_read_patch, verify_read_patch_sandboxed,
+    StagedSnapshot, SysfsReads, UnitSandbox, WarmFileHasher, capture_confined_manifest,
+    hash_dir_listing, hash_regular_file_blob, materialize_read_patch,
+    materialize_read_patch_tracked, materialize_read_patch_with_parents,
+    read_patch_status_allows_replay, record_replay_policy, verify_read_patch,
+    verify_read_patch_sandboxed,
 };
 pub use remote::*;
 pub use result::{ResultRecord, load_result, store_result};
