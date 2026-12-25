@@ -1829,6 +1829,11 @@ impl io::Write for UnixIpcStream {
 pub type LocalIpcListener = UnixIpcListener;
 pub type LocalIpcStream = UnixIpcStream;
 
+/// For tests that change or check which descriptors of the whole process an `exec`
+/// closes: tests are threads of one process.
+#[cfg(test)]
+pub(crate) static DESCRIPTOR_FLAGS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1836,6 +1841,9 @@ mod tests {
     /// The macOS supervisor uses this; the call itself works on any Unix.
     #[test]
     fn only_kept_descriptors_survive_an_exec() {
+        let _alone = DESCRIPTOR_FLAGS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = xqua_test_support::scratch("fd-keep");
         let open = |name: &str| {
             let file = File::create(dir.join(name)).expect("file");

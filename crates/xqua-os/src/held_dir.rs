@@ -473,7 +473,8 @@ mod tests {
         writer.try_lock().expect("lock");
         fs::create_dir(path.join(part('c'))).expect("directory");
         std::os::unix::fs::symlink(&live, path.join(part('d'))).expect("link");
-        for name in [".abc.xqua-part", &part('A'), &part('g'), &part('a')[1..]] {
+        // Upper case, but no letter from above: macOS ignores case in file names.
+        for name in [".abc.xqua-part", &part('E'), &part('g'), &part('a')[1..]] {
             fs::write(path.join(name), "").expect("other name");
         }
         let count = || fs::read_dir(&path).expect("list").count();
@@ -486,8 +487,13 @@ mod tests {
         assert!(!path.join(&left).exists());
         assert_eq!(count(), 8);
         drop(writer);
-        dir.remove_old_parts(Duration::ZERO);
-        assert!(!path.join(&live).exists());
+        // A process that another test starts meanwhile has the lock until its `exec`.
+        let start = std::time::Instant::now();
+        while path.join(&live).exists() {
+            assert!(start.elapsed() < Duration::from_secs(20), "still there");
+            dir.remove_old_parts(Duration::ZERO);
+            std::thread::yield_now();
+        }
         assert_eq!(count(), 7);
     }
 

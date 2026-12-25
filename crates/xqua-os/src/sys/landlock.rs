@@ -818,6 +818,9 @@ mod tests {
     fn live_direct_tool_gets_only_passed_descriptors() {
         use std::io::Read;
 
+        let _alone = crate::sys::unix::DESCRIPTOR_FLAGS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = xqua_test_support::scratch("landlock-fds");
         let open = |name: &str| {
             let file = std::fs::File::create(dir.join(name)).unwrap();
