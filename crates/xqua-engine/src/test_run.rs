@@ -38,6 +38,7 @@ use xqua_os::{
 
 use crate::{
     GateTestCacheMode,
+    argv::NativeCeiling,
     exec::WhyRerunEntry,
     graph::{Target, UnitGraph},
     keys::{self, Tokens},
@@ -1977,14 +1978,27 @@ fn map_test_sandbox(mode: SandboxMode) -> TestSandboxMode {
 /// Non-gate `xqua test` honors an explicit CLI `--sandbox` override and
 /// otherwise keeps `[test].sandbox`. A gate keeps the sandbox passed in with
 /// the gate spec. A CLI override that is weaker than that spec is
-/// `gate.override_forbidden`. A stronger CLI override is ignored.
+/// `gate.override_forbidden`. A stronger CLI override is ignored. A `ceiling`
+/// then raises the mode and limits the network of whatever was chosen.
 pub(crate) fn resolve_test_execution_sandbox(
     is_gate: bool,
     sandbox_mode: SandboxMode,
     sandbox_network: bool,
     test_cfg: &xqua_home::TestConfig,
     cli_override: Option<SandboxMode>,
+    ceiling: Option<NativeCeiling>,
 ) -> Result<(TestSandboxMode, bool)> {
+    if let Some(ceiling) = ceiling {
+        let (mode, network) = resolve_test_execution_sandbox(
+            is_gate,
+            sandbox_mode,
+            sandbox_network,
+            test_cfg,
+            cli_override,
+            None,
+        )?;
+        return Ok((ceiling.tighten_test(mode), network && ceiling.network));
+    }
     if is_gate {
         if let Some(cli) = cli_override
             && os_sandbox_rank(cli) < os_sandbox_rank(sandbox_mode)
@@ -2046,6 +2060,7 @@ pub(crate) fn run(
         sandbox_network,
         test_cfg,
         plan.args.sandbox_override(),
+        plan.args.ceiling(),
     )?;
     let effective_rp_mode = if test_sandbox_mode == TestSandboxMode::Off {
         ReadPatchMode::Off
@@ -3937,6 +3952,7 @@ mod tests {
             true,
             &cfg,
             Some(SandboxMode::Off),
+            None,
         )
         .expect("dev off");
         assert_eq!(mode, TestSandboxMode::Off);
@@ -3948,12 +3964,14 @@ mod tests {
             true,
             &cfg,
             Some(SandboxMode::Require),
+            None,
         )
         .expect("dev require");
         assert_eq!(mode, TestSandboxMode::Require);
 
-        let (mode, _) = resolve_test_execution_sandbox(false, SandboxMode::Auto, true, &cfg, None)
-            .expect("dev config");
+        let (mode, _) =
+            resolve_test_execution_sandbox(false, SandboxMode::Auto, true, &cfg, None, None)
+                .expect("dev config");
         assert_eq!(mode, TestSandboxMode::Require);
 
         let err = resolve_test_execution_sandbox(
@@ -3962,12 +3980,13 @@ mod tests {
             false,
             &cfg,
             Some(SandboxMode::Off),
+            None,
         )
         .expect_err("gate weaken");
         assert_eq!(err.code, "gate.override_forbidden");
 
         let (mode, network) =
-            resolve_test_execution_sandbox(true, SandboxMode::Require, false, &cfg, None)
+            resolve_test_execution_sandbox(true, SandboxMode::Require, false, &cfg, None, None)
                 .expect("gate spec");
         assert_eq!(mode, TestSandboxMode::Require);
         assert!(!network);
@@ -3978,9 +3997,43 @@ mod tests {
             true,
             &cfg,
             Some(SandboxMode::Require),
+            None,
         )
         .expect("gate ignores stronger override");
         assert_eq!(mode, TestSandboxMode::Auto);
+    }
+
+    #[test]
+    fn ceiling_bounds_the_test_sandbox() {
+        for (sandbox, network) in [
+            (TestSandboxMode::Off, true),
+            (TestSandboxMode::Trace, true),
+            (TestSandboxMode::Trace, false),
+        ] {
+            let cfg = xqua_home::TestConfig {
+                sandbox,
+                network,
+                ..xqua_home::TestConfig::default()
+            };
+            for cli in [None, Some(SandboxMode::Off)] {
+                for allowed in [false, true] {
+                    let ceiling = NativeCeiling {
+                        mode: crate::argv::CeilingMode::Auto,
+                        network: allowed,
+                    };
+                    let got = resolve_test_execution_sandbox(
+                        false,
+                        SandboxMode::Off,
+                        true,
+                        &cfg,
+                        cli,
+                        Some(ceiling),
+                    )
+                    .expect("resolve");
+                    assert_eq!(got, (TestSandboxMode::Auto, network && allowed));
+                }
+            }
+        }
     }
 
     #[test]

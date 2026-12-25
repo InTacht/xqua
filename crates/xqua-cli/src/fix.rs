@@ -451,6 +451,7 @@ pub(crate) fn run_in_with_daemon(
                             args.json,
                             sandbox_mode,
                             cwd,
+                            crate::remote::RemoteFlags::default(),
                         )?;
                         selected_check_targets = built.done.selected_check_targets;
                         Ok(built.done.run.into())

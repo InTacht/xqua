@@ -1791,7 +1791,7 @@ fn non_exited_read_patch_fields(
 fn map_spawn(error: std::io::Error) -> Error {
     let message = error.to_string();
     if let Some((code, rest)) = message.split_once(": ")
-        && code.starts_with("grant.")
+        && (code.starts_with("grant.") || code.starts_with("native."))
     {
         Error::operational(code, rest)
     } else if let Some(rest) = message.strip_prefix("readpatch.unsupported:") {

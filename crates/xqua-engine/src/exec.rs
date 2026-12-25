@@ -581,6 +581,12 @@ struct Slot {
     read_patch_backend: String,
     #[serde(default)]
     read_patch: Option<ReadPatch>,
+    /// Sandbox label of the action that made the outputs. Empty in entries of
+    /// older versions and then counts as no sandbox.
+    #[serde(default)]
+    sandbox: String,
+    #[serde(default)]
+    sandbox_network: bool,
 }
 
 struct ExecJob {
@@ -2932,6 +2938,39 @@ impl Coordinator<'_> {
         }
     }
 
+    /// Whether running `unit` executes code or a program that the project
+    /// chooses: a build script, a proc macro, or a configured linker. Any extra
+    /// flag of a linking unit counts, because it can name a program too.
+    fn runs_project_code(&self, unit: usize) -> bool {
+        let graph = self.graph();
+        let key = &graph.units[unit].key;
+        key.target == Target::Run
+            || self
+                .closure(unit)
+                .iter()
+                .any(|&d| graph.pkg(d).is_proc_macro())
+            || (rustc_args::links(graph, unit)
+                && (self.plan.linker_for(key.kind).is_some()
+                    || !self.plan.rustflags_for(key.kind).is_empty()
+                    || !key.extra_rustc_args.is_empty()))
+    }
+
+    /// Whether a native run must not reuse outputs made under `label`, because
+    /// project code ran for them with more rights than this run allows.
+    fn sandbox_unenforced(&self, unit: usize, label: &str, network: bool) -> bool {
+        self.plan.args.ceiling().is_some()
+            && self.runs_project_code(unit)
+            && !xqua_build::label_ok(
+                label,
+                network,
+                &SandboxPolicy {
+                    mode: self.sandbox_mode,
+                    network: self.sandbox_network,
+                    ..SandboxPolicy::default()
+                },
+            )
+    }
+
     fn unit_read_patch_root(&self, unit: usize) -> PathBuf {
         let pkg_idx = self.graph().units[unit].key.pkg;
         match &self.graph().packages[pkg_idx].registry {
@@ -3261,6 +3300,10 @@ impl Coordinator<'_> {
             .is_some_and(|patch| !patch.is_shareable())
         {
             return Ok(unusable());
+        }
+        let (label, network) = entry.sandbox();
+        if self.sandbox_unenforced(unit, label, network) {
+            return Ok(Some(SharedReject::new("sandbox_unenforced", None)));
         }
         if self.read_patch_mode == ReadPatchMode::Off {
             return Ok(None);
@@ -3683,6 +3726,8 @@ impl Coordinator<'_> {
             read_patch_status: entry.read_patch_status.clone(),
             read_patch_backend: entry.read_patch_backend.clone(),
             read_patch: entry.read_patch.clone(),
+            sandbox: entry.sandbox.clone(),
+            sandbox_network: entry.sandbox_network,
         };
         self.write_slot(unit, &slot)?;
         self.directives[unit] = Some(directives);
@@ -3763,6 +3808,8 @@ impl Coordinator<'_> {
             read_patch_status: entry.read_patch_status.clone(),
             read_patch_backend: entry.read_patch_backend.clone(),
             read_patch: slot_read_patch,
+            sandbox: entry.sandbox.clone(),
+            sandbox_network: entry.sandbox_network,
         };
         self.write_slot(unit, &slot)?;
         self.produced[unit] = Some(Produced {
@@ -4869,6 +4916,12 @@ impl Coordinator<'_> {
                 details,
             }));
         }
+        if self.sandbox_unenforced(unit, &slot.sandbox, slot.sandbox_network) {
+            return Ok(Freshness::Stale(RerunReason {
+                code: "sandbox_unenforced".to_string(),
+                details: Vec::new(),
+            }));
+        }
         let mut manifest = BTreeMap::new();
         let mut absent_inputs = Vec::new();
         for name in slot.manifest.keys() {
@@ -5929,6 +5982,8 @@ impl Coordinator<'_> {
             read_patch_status: slot_rp_status.clone(),
             read_patch_backend: slot_rp_backend.clone(),
             read_patch: slot_read_patch,
+            sandbox: record.sandbox.clone(),
+            sandbox_network: record.network,
         };
         if !shared {
             if racy {
@@ -6008,6 +6063,8 @@ impl Coordinator<'_> {
                 read_patch_status: slot_rp_status,
                 read_patch_backend: slot_rp_backend,
                 read_patch: shared_read_patch.take(),
+                sandbox: slot.sandbox.clone(),
+                sandbox_network: slot.sandbox_network,
             };
             self.pending_slot[unit] = Some(slot);
             return Ok(Some(Job::Publish {
@@ -6051,6 +6108,8 @@ impl Coordinator<'_> {
             read_patch_status: slot_rp_status,
             read_patch_backend: slot_rp_backend,
             read_patch: shared_read_patch.take(),
+            sandbox: slot.sandbox.clone(),
+            sandbox_network: slot.sandbox_network,
         };
         let srcs = self.output_paths(unit);
         // The compile is done for its consumers; publication runs beside them.
@@ -6914,6 +6973,8 @@ mod tests {
             read_patch_status: "verified".to_string(),
             read_patch_backend: "seccomp-trace-v1".to_string(),
             read_patch: None,
+            sandbox: String::new(),
+            sandbox_network: false,
         };
         let forbidden: [&Path; 4] = [&home_dir, &run_root, &vendor_dir, &ws_root];
         assert!(is_portable_run_entry(

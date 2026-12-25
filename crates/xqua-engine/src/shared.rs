@@ -168,6 +168,12 @@ pub(crate) struct CompileEntry {
     pub(crate) read_patch_backend: String,
     #[serde(default)]
     pub(crate) read_patch: Option<xqua_build::ReadPatch>,
+    /// Sandbox label of the action that made the outputs. Empty in entries of
+    /// older versions and then counts as no sandbox.
+    #[serde(default)]
+    pub(crate) sandbox: String,
+    #[serde(default)]
+    pub(crate) sandbox_network: bool,
 }
 
 /// `r/<pre2>/<bs_pre>/meta/entry.json`.
@@ -194,6 +200,12 @@ pub(crate) struct RunEntry {
     pub(crate) read_patch_backend: String,
     #[serde(default)]
     pub(crate) read_patch: Option<xqua_build::ReadPatch>,
+    /// Sandbox label of the action that made the outputs. Empty in entries of
+    /// older versions and then counts as no sandbox.
+    #[serde(default)]
+    pub(crate) sandbox: String,
+    #[serde(default)]
+    pub(crate) sandbox_network: bool,
 }
 
 /// A published entry of either kind.
@@ -208,6 +220,14 @@ impl Entry {
         match self {
             Entry::Compile(e) => &e.key,
             Entry::Run(e) => &e.key,
+        }
+    }
+
+    /// Sandbox label of the recorded action and whether it had network access.
+    pub(crate) fn sandbox(&self) -> (&str, bool) {
+        match self {
+            Entry::Compile(e) => (&e.sandbox, e.sandbox_network),
+            Entry::Run(e) => (&e.sandbox, e.sandbox_network),
         }
     }
 
@@ -2263,6 +2283,8 @@ mod tests {
             read_patch_status: String::new(),
             read_patch_backend: String::new(),
             read_patch: None,
+            sandbox: String::new(),
+            sandbox_network: false,
         };
         (entry, srcs)
     }
@@ -2315,6 +2337,8 @@ mod tests {
             read_patch_status: String::new(),
             read_patch_backend: String::new(),
             read_patch: None,
+            sandbox: String::new(),
+            sandbox_network: false,
         };
         (entry, directives, out)
     }

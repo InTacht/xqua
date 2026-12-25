@@ -49,9 +49,10 @@ mod uplift;
 pub const REPLAY_STAMP_FILE: &str = "cli-replay-v2.json";
 
 pub use argv::{
-    AffectedCheckTarget, AffectedFilter, AffectedTarget, AffectedTargetKind, CheckTargetKind,
-    EngineArgs, GateTestCacheMode, ParsedTestFilter, parse_engine_argv,
-    parse_engine_argv_for_purpose, parse_libtest_filter, reject_gate_test_overrides,
+    AffectedCheckTarget, AffectedFilter, AffectedTarget, AffectedTargetKind, CeilingMode,
+    CheckTargetKind, EngineArgs, GateTestCacheMode, NativeCeiling, ParsedTestFilter,
+    parse_engine_argv, parse_engine_argv_for_purpose, parse_libtest_filter,
+    reject_gate_test_overrides,
 };
 pub use diag::{FixCandidate, FixSkipReason, SpanEdit};
 pub use exec::{

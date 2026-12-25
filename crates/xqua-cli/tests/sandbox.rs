@@ -9,6 +9,10 @@ use std::{
 use serde_json::Value;
 
 mod common;
+/// Tasks and gates that run `xqua` itself. They are here because this file also runs
+/// on macOS and Windows in CI.
+#[path = "native/sandbox.rs"]
+mod native;
 
 const BIN: &str = env!("CARGO_BIN_EXE_xqua");
 

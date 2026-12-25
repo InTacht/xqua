@@ -136,3 +136,24 @@ pub fn printed_entry(error: &Value) -> String {
     let message = error["error"]["message"].as_str().expect("message");
     message[message.find("[[grants]]").expect("entry")..].to_string()
 }
+
+/// An `xqua.toml` table for the task `name`. `extra` holds further keys.
+pub fn task(name: &str, argv: &[&str], extra: &str) -> String {
+    let argv = serde_json::json!(argv);
+    format!("\n[[tasks]]\nname = \"{name}\"\nargv = {argv}\n{extra}\n")
+}
+
+/// The first JSON value in the output of a command that prints more after it.
+pub fn first_json(output: &Output) -> Value {
+    serde_json::Deserializer::from_slice(&output.stdout)
+        .into_iter()
+        .next()
+        .and_then(Result::ok)
+        .unwrap_or_else(|| {
+            panic!(
+                "no JSON in stdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )
+        })
+}

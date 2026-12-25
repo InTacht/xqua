@@ -26,6 +26,7 @@ mod readpatch;
 mod real;
 mod sandbox;
 mod seam;
+mod self_exe;
 mod sharing;
 mod short;
 mod sys;
@@ -79,6 +80,7 @@ pub use sandbox::{
 pub use seam::{
     Clock, DirEntry, Failpoints, Fault, FileMode, Fs, FsKind, Host, LockHandle, LockMode, Meta,
 };
+pub use self_exe::{SelfExe, self_command, self_exe};
 pub use sharing::{
     DirLink, FsCaps, Sharing, copy_file_exclusive, is_single_link, nlink, probe, reflink_new,
     share_file, share_file_with_mode,
@@ -87,8 +89,8 @@ pub use short::short_path;
 pub use sys::{
     FileStat, PreparedSandbox, WINDOWS_FALLBACK_LABEL, file_nlink, file_stat, inherit_in_child,
     install_termination_flag, kill_group, open_read_nonblocking, predict_status, prepare_sandbox,
-    probe_landlock_abi, require_satisfiable, run_supervisor_if_requested, self_command,
-    set_inheritable, terminate_pid, termination_flag_installed, termination_requested,
+    probe_landlock_abi, require_satisfiable, run_supervisor_if_requested, set_inheritable,
+    take_env, terminate_pid, termination_flag_installed, termination_requested,
 };
 pub use trash::trash;
 pub use vsock::{

@@ -55,6 +55,19 @@ fn fixture(tag: &str) -> Fixture {
 }
 
 impl Fixture {
+    /// Run `xqua <args>` as a task of the repository, which starts it natively.
+    fn native(&self, args: &[&str]) -> std::process::Output {
+        let argv = [&["xqua"], args].concat();
+        write(
+            &self.ws.join("xqua.toml"),
+            &format!(
+                "[workspace]\nschema = 1\nname = \"demo\"\nmembers = []\n{}",
+                common::task("native", &argv, "")
+            ),
+        );
+        xqua(&self.home, &self.ws, &["task", "run", "native"])
+    }
+
     fn adopt_toolchain(&self) {
         ok(
             &xqua(
@@ -126,6 +139,12 @@ fn test_repo_fsmonitor_never_runs() {
         "task run",
     );
     fx.assert_not_run("xqua task run");
+    ok(&fx.native(&["check"]), "native check");
+    ok(
+        &fx.native(&["check", "--affected"]),
+        "native affected check",
+    );
+    fx.assert_not_run("a native task");
 }
 
 #[test]
@@ -149,6 +168,8 @@ fn test_repo_clean_filter_never_runs() {
         "check --affected",
     );
     fx.assert_not_run("xqua check --affected");
+    ok(&fx.native(&["check", "--affected"]), "native check");
+    fx.assert_not_run("a native task");
 }
 
 #[test]
@@ -180,6 +201,13 @@ fn test_repo_toolchain_path_needs_consent() {
             "{args:?}: {text}"
         );
         assert!(text.contains("XQUA_TRUSTED_TOOLCHAINS"), "{args:?}: {text}");
+    }
+    for args in [&["check"][..], &["fmt", "--check"]] {
+        let out = fx.native(args);
+        fx.assert_not_run("a native task");
+        assert!(!out.status.success(), "{args:?} must refuse");
+        let text = String::from_utf8_lossy(&out.stderr);
+        assert!(text.contains("toolchain.path_untrusted"), "{text}");
     }
     // The user, and only the user, can allow it through the environment.
     let out = command(&fx.home, &fx.ws)
@@ -293,6 +321,9 @@ fn test_build_script_cannot_choose_probed_linker() {
         "build",
     );
     fx.assert_not_run("a build-script PATH");
+    fs::remove_dir_all(fx.ws.join("target")).expect("remove target");
+    ok(&fx.native(&["build"]), "native build");
+    fx.assert_not_run("a native task");
 
     // The build still links with that `cc`, so its content must key the link.
     let key = |label: &str| {
@@ -341,6 +372,10 @@ fn test_repo_promisor_uploadpack_never_runs() {
     fx.assert_not_run("a lazy fetch");
     let text = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success());
+    assert!(text.contains("git fetch --refetch --no-filter"), "{text}");
+    let out = fx.native(&["check", "--affected"]);
+    fx.assert_not_run("a native task");
+    let text = String::from_utf8_lossy(&out.stderr);
     assert!(text.contains("git fetch --refetch --no-filter"), "{text}");
 }
 

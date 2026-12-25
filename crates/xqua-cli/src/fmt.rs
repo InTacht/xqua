@@ -15,6 +15,7 @@ use xqua_eco_rust::{
     toolchain::{self, RealProbe},
     xqua_lock::XquaLock,
 };
+use xqua_engine::NativeCeiling;
 use xqua_home::Home;
 use xqua_os::{Error, Host, Result, SandboxMode, SandboxPolicy};
 
@@ -51,6 +52,9 @@ pub struct FmtArgs {
     /// Arguments passed through to `rustfmt` after `--`.
     #[arg(last = true, allow_hyphen_values = true, value_name = "RUSTFMT_ARG")]
     pub rustfmt_args: Vec<String>,
+    /// The bound of a native run.
+    #[arg(skip)]
+    pub ceiling: Option<NativeCeiling>,
 }
 
 /// Scoped scratch directory under `<home>/build/scratch/ephemeral/<rand16>`.
@@ -71,6 +75,16 @@ impl TempDirGuard {
     /// The scratch directory path.
     pub(crate) fn path(&self) -> &Path {
         &self.0
+    }
+
+    /// Make it the temporary directory of a program with the environment `env`.
+    pub(crate) fn set_in(&self, env: &mut BTreeMap<String, String>) {
+        let path = self.0.to_string_lossy().into_owned();
+        if cfg!(windows) {
+            xqua_os::env_upsert(env, "TEMP", path.clone());
+            xqua_os::env_upsert(env, "TMP", path.clone());
+        }
+        xqua_os::env_upsert(env, "TMPDIR", path);
     }
 }
 
@@ -101,6 +115,9 @@ pub fn run_in(home: &Home, host: &Host<'_>, args: &FmtArgs, cwd: &Path) -> Resul
         },
     };
     let detected = xqua_eco_js::discover_workspace(host, cwd, None, None).ok();
+    if let Some(found) = &detected {
+        crate::native::require_inside(host, "the workspace root", &found.root)?;
+    }
     let kind = detected.as_ref().map(|d| d.kind);
     let has_js = detected
         .as_ref()
@@ -257,6 +274,7 @@ fn run_go_fmt(home: &Home, host: &Host<'_>, args: &FmtArgs, cwd: &Path) -> Resul
         allow_daemon_auto_start: true,
         no_failure_context: false,
         context_budget_bytes: None,
+        ceiling: args.ceiling,
     };
     crate::build::run_bridge(home, host, &cli)
 }
@@ -289,6 +307,7 @@ fn run_py_fmt(home: &Home, host: &Host<'_>, args: &FmtArgs, cwd: &Path) -> Resul
         allow_daemon_auto_start: true,
         no_failure_context: false,
         context_budget_bytes: None,
+        ceiling: args.ceiling,
     };
     crate::build::run_bridge(home, host, &cli)
 }
@@ -301,6 +320,9 @@ fn run_rust_fmt(home: &Home, host: &Host<'_>, args: &FmtArgs, cwd: &Path) -> Res
         })?,
         None => config.build_sandbox,
     };
+    let sandbox_mode = args
+        .ceiling
+        .map_or(sandbox_mode, |ceiling| ceiling.tighten(sandbox_mode));
 
     let context = resolve_context(home, host, args.in_session.as_deref(), cwd)?;
     let (discovered_root, _) = xqua_eco_rust::manifest::discover_root(host, Some(cwd))?;
@@ -308,6 +330,7 @@ fn run_rust_fmt(home: &Home, host: &Host<'_>, args: &FmtArgs, cwd: &Path) -> Res
         .fs
         .canonicalize(&discovered_root)
         .unwrap_or(discovered_root);
+    crate::native::require_inside(host, "the Cargo workspace root", &workspace_root)?;
     // M1: when a session is active, never allow Cargo workspace discovery to
     // escape the session worktree (critical when check == false mutates files).
     if context.session.is_some()
@@ -464,6 +487,9 @@ fn run_js_fmt(home: &Home, host: &Host<'_>, args: &FmtArgs, cwd: &Path) -> Resul
         })?,
         None => config.build_sandbox,
     };
+    let sandbox_mode = args
+        .ceiling
+        .map_or(sandbox_mode, |ceiling| ceiling.tighten(sandbox_mode));
     let context = resolve_context(home, host, args.in_session.as_deref(), cwd)?;
     let detected = xqua_eco_js::discover_workspace(
         host,

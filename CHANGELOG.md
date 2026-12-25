@@ -21,8 +21,8 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
   - **Rollback**: run `xqua daemon stop && xqua upgrade --version 0.10.3`. Records written by this version stay valid there, except those of gates with `ro_paths`, and landing compares only the `argv` again. 0.10.3 counts approvals only on the first pass of a gate with the same `argv` and tree: if it reports `record.approval_missing` or `record.approvals_insufficient`, approve the oldest matching pass again.
 
 - `xqua-cli` and `xqua-home`: tasks and gates with `sandbox = "off"` or `network = true` in `xqua.toml` run only when the user allowed them by name. See [Approval for sandbox off and network access](docs/workspaces-and-sessions.md#approval-for-sandbox-off-and-network-access).
-  - **Impact**: `xqua task run`, `xqua run --gate`, the merge queue, and MCP refuse them with `grant.not_allowed` (exit `2`) until every such task (`"name"`) and gate (`"gate:name"`) is listed under `[[grants]]` in the `config.toml` of the xqua home. This includes the tasks `check-affected`, `lint-affected`, and `test-affected` that `xqua init` wrote into Rust projects, and CI jobs. An xqua home inside a workspace cannot approve any. Flags that you type, such as `xqua run --sandbox off`, need no entry.
-  - **Mitigation / Migration**: paste the entry that the error prints. In CI, write it before the run. Move a home that lies inside a workspace. Where they are enough, use `ro_paths`, `rw_paths`, or `sandbox = "auto"` instead, which need less or no trust.
+  - **Impact**: `xqua task run`, `xqua run --gate`, the merge queue, and MCP refuse them with `grant.not_allowed` (exit `2`) until every such task (`"name"`) and gate (`"gate:name"`) is listed under `[[grants]]` in the `config.toml` of the xqua home. This includes the tasks `check-affected`, `lint-affected`, and `test-affected` that `xqua init` of earlier versions wrote into Rust projects, and CI jobs. An xqua home inside a workspace cannot approve any. Flags that you type, such as `xqua run --sandbox off`, need no entry.
+  - **Mitigation / Migration**: paste the entry that the error prints. In CI, write it before the run. Move a home that lies inside a workspace. Where they are enough, use `ro_paths`, `rw_paths`, or `sandbox = "auto"` instead, which need less or no trust. Tasks and gates that run `xqua` itself mostly work with `"auto"` now: delete their `sandbox = "off"`.
   - **Rollback**: run `xqua daemon stop && xqua upgrade --version 0.10.3`. It ignores the entries with the warning `unknown config key [grants]` and runs such tasks and gates without asking again.
 
 - `xqua-eco-rust`, `xqua-engine`, and `xqua-cli`: workspace members and the packages that a command without package flags selects are those of cargo.
@@ -38,13 +38,24 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ### Added
 
+- `xqua-cli`: tasks that run `xqua fmt`, `lint`, `clippy`, `check`, `build`, `test`, `sim`, or `exec`, and gates that run `xqua fmt` or `sim`, work with `sandbox = "auto"` and `"require"`. `xqua` itself runs without a sandbox, and the settings of the entry limit everything the project runs, whatever the repository, the environment, or `config.toml` say. The tasks that `xqua init` writes use `"auto"` and need no approval. See [Tasks and gates that run xqua](docs/workspaces-and-sessions.md#tasks-and-gates-that-run-xqua).
+  - `xqua` 0.10.3 and earlier read such entries but fail with `home.create_dir`, so upgrade everyone who uses the workspace before you delete `sandbox = "off"`.
+- `xqua-engine`: stored compile and build script results record the sandbox they were made in. Native tasks run units again whose project code ran with less (`sandbox_unenforced`).
+- `xqua-cli`: `xqua exec --no-remote` and `--remote-require`, for the build of the binary.
 - `xqua-cli`: `xqua workspace ls --json` prints the `gate_digest` of every gate, and gate records list their settings as `gate:<setting>=<value>`.
-- `xqua-cli`: `xqua task ls` marks tasks with `sandbox=off` and `network=true`, and `xqua init` prints the `[[grants]]` entry for the tasks it creates (`grants_entry` with `--json`).
+- `xqua-cli`: `xqua task ls` marks tasks with `sandbox=off` and `network=true`.
 - `xqua-cli`: `xqua exec --ro-path <PATH>` and `--rw-path <PATH>` open a path outside the workspace to the sandboxed run of the binary. Both can be repeated. The build never sees them.
 - `xqua-workspace`: `ro_paths` and `rw_paths` on `[[tasks]]` ask for such paths. They count only when the user lists them for that workspace under `[[grants]]` in the `config.toml` of the xqua home; the error `grant.not_allowed` prints the entry to add. Tasks with these keys are never cached. See [Path grants](docs/workspaces-and-sessions.md#path-grants).
   - `xqua` 0.10.3 and earlier refuse an `xqua.toml` with these keys, so upgrade everyone who uses the workspace before you commit them. They ignore `[[grants]]` with a warning.
 - `xqua-workspace` and `xqua-cli`: `ro_paths` on `[[gates.checks]]` lets a gate read paths outside the workspace that the user listed for it under `[[grants]]`. It works for plain commands and for the run of an `xqua exec` gate, not for its build. Such a gate runs every time, and its evidence names the paths and says that their content is not recorded. `rw_paths`, variables, `sandbox = "off"`, and other `xqua` commands are refused. See [Gates with path grants](docs/workspaces-and-sessions.md#gates-with-path-grants).
   - `xqua` 0.10.3 and earlier refuse an `xqua.toml` with this key.
+
+### Changed
+
+- `xqua-cli`: `xqua sim` tasks and gates with `sandbox = "auto"` or `"require"` are no longer replayed from cache. They run every time, and tasks now seal evidence.
+  - **Impact**: `xqua sim` and `xqua fmt` gates refuse `read_patch = "require"`, also from `[build]` (`readpatch.unsupported`). In such tasks and gates, flags outside the list of the verb are refused (`native.flag_refused`), and so is an `xqua sim` task inside an `xqua task run` gate (`native.in_action`).
+  - **Mitigation / Migration**: set `read_patch = "auto"` on the gate, name the `xqua` command in the `argv` of the gate itself, or keep `sandbox = "off"` with your approval.
+  - **Rollback**: restore `sandbox = "off"` where you deleted it, then run `xqua daemon stop && xqua upgrade --version 0.10.3`.
 
 ### Fixed
 

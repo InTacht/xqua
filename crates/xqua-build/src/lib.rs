@@ -43,7 +43,7 @@ pub use diag::{
     parse_tsc_diagnostics_with_shadow, span_from_failure_location, strip_ansi_escapes,
     truncate_utf8_bytes,
 };
-pub use policy::{inflight_ok, inflight_read_patch_ok, replay_ok};
+pub use policy::{inflight_ok, inflight_read_patch_ok, label_ok, replay_ok};
 pub use readpatch::{
     CROSS_DEV_MARGIN_NS, CaptureClock, CapturedReadPatch, DirDigestResult, MARGIN_NS,
     MAX_CONFINED_INPUT_ENTRIES, MAX_DIR_ENTRIES_HASH, MAX_IMPURITY_SAMPLES,

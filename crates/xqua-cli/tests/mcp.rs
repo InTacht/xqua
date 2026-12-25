@@ -1479,6 +1479,34 @@ argv = ["sh", "-c", "printf 'STDERR_SECRET=%s\n' \"$MCP_API_TOKEN\" >&2; exit 6"
     );
 }
 
+/// The output of a native task is not mixed into the answers of the server.
+#[test]
+fn test_mcp_task_run_native_keeps_stdout_clean() {
+    let dir = xqua_test_support::scratch("mcp-native");
+    let home = fresh_home(&dir);
+    let ws = dir.join("ws");
+    let sim = ["xqua", "sim", "--seeds", "1", "--ticks", "2", "--json"];
+    write(
+        &ws.join("xqua.toml"),
+        &format!(
+            "[workspace]\nschema = 1\nname = \"w\"\nmembers = []\n{}",
+            common::task("t", &sim, "")
+        ),
+    );
+    let mut client = McpClient::spawn(&home, &ws, &["--cwd", ws.to_str().unwrap()]);
+    client.initialize();
+    let ran = client.call_tool("xqua_workspace", json!({"op": "task_run", "task": "t"}));
+    assert_eq!(ran["result"]["isError"], false, "{ran}");
+    let task = &ran["result"]["structuredContent"]["data"]["waves"][0]["tasks"][0];
+    assert_eq!(task["mode"], "native", "{ran}");
+    let (code, _, stderr) = client.close_and_wait();
+    assert_eq!(code, 0);
+    assert!(
+        stderr.contains("root_seed_hex"),
+        "the output goes to stderr: {stderr}"
+    );
+}
+
 /// `XQUA_GATE_COMMAND` in the server's environment: a stored result is ignored,
 /// and is not mistaken for a run in progress that has to be waited out.
 #[cfg(unix)]

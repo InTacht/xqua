@@ -16,10 +16,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
-    sync::{
-        OnceLock,
-        atomic::{AtomicBool, AtomicI32, Ordering},
-    },
+    sync::atomic::{AtomicBool, AtomicI32, Ordering},
 };
 
 use crate::seam::FsKind;
@@ -596,65 +593,13 @@ fn supervision_pipe() -> io::Result<(File, File)> {
     Ok(unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) })
 }
 
-/// Set once this process is known to be `xqua` or `xquad`, whose supervisor is
-/// always the program already running.
-static RUNNING_EXE: OnceLock<RunningExe> = OnceLock::new();
-
-/// The executable this process started from.
-struct RunningExe {
-    #[cfg(not(target_os = "linux"))]
-    file: Option<(PathBuf, u64, u64)>,
-}
-
-impl RunningExe {
-    fn capture() -> Self {
-        Self {
-            #[cfg(not(target_os = "linux"))]
-            file: std::env::current_exe().ok().and_then(|path| {
-                let meta = std::fs::metadata(&path).ok()?;
-                Some((path, meta.dev(), meta.ino()))
-            }),
-        }
-    }
-
-    /// A path that executes the running program, never a file that has taken
-    /// its place on disk.
-    #[cfg(target_os = "linux")]
-    fn program(&self) -> io::Result<PathBuf> {
-        Ok(PathBuf::from("/proc/self/exe"))
-    }
-
-    /// `ceiling: without /proc/self/exe the file is checked, then executed by
-    /// path, so a swap between the two is not seen, revisit: when macOS can
-    /// execute an open descriptor`.
-    #[cfg(not(target_os = "linux"))]
-    fn program(&self) -> io::Result<PathBuf> {
-        if let Some((path, dev, ino)) = &self.file
-            && std::fs::metadata(path).is_ok_and(|now| (now.dev(), now.ino()) == (*dev, *ino))
-        {
-            return Ok(path.clone());
-        }
-        Err(io::Error::other(
-            "supervisor.replaced: the running xqua binary was replaced or removed; run the command again (and `xqua daemon stop` if a daemon is running)",
-        ))
-    }
-}
-
 /// The program to start as supervisor when the caller configured `configured`.
 /// Only a process that is not `xqua` itself (a library test) uses the path.
 fn supervisorprogram(configured: &Path) -> io::Result<PathBuf> {
-    match RUNNING_EXE.get() {
+    match crate::self_exe::captured() {
         Some(running) => running.program(),
         None => Ok(configured.to_path_buf()),
     }
-}
-
-/// A command that starts this same program again.
-pub fn self_command() -> io::Result<Command> {
-    let path = std::env::current_exe()?;
-    let mut command = Command::new(RUNNING_EXE.get_or_init(RunningExe::capture).program()?);
-    command.arg0(path);
-    Ok(command)
 }
 
 /// The tool environment as the supervisor reads it: a byte length, then one
@@ -745,7 +690,7 @@ extern "C" fn fg_signal_handler(_signal: libc::c_int) {
 /// mirrors its exit status. In foreground mode (`InheritForeground`), it tracks
 /// the direct child PID in `FG_STATE` so cancellation kills only that child.
 pub fn run_supervisor_if_requested() {
-    RUNNING_EXE.get_or_init(RunningExe::capture);
+    crate::self_exe::self_exe();
     let mut args = std::env::args_os();
     let _program = args.next();
     // Started through /proc/self/exe the kernel would list this process as `exe`.

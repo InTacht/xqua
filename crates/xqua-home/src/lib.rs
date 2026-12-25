@@ -322,6 +322,11 @@ impl Home {
         self.lock_deadline_ns
     }
 
+    /// The `--lock-timeout` duration, when one was set.
+    pub fn lock_timeout_ns(&self) -> Option<u64> {
+        self.lock_timeout_ns
+    }
+
     /// Join a relative path under the root.
     pub fn path(&self, rel: impl AsRef<Path>) -> PathBuf {
         self.root.join(rel)

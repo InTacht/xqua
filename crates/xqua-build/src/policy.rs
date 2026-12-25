@@ -19,15 +19,29 @@ pub(crate) fn replay_ok_for_status(
     request: Option<&SandboxPolicy>,
     predicted: Option<&SandboxStatus>,
 ) -> bool {
-    let Some(request) = request else {
-        return true;
-    };
+    request.is_none_or(|request| {
+        label_ok_for_status(&record.sandbox, record.network, request, predicted)
+    })
+}
+
+/// True when output made under the sandbox `label`, with or without `network`,
+/// may stand in for a run under `request`. An empty label means no sandbox.
+pub fn label_ok(label: &str, network: bool, request: &SandboxPolicy) -> bool {
+    let predicted = xqua_os::predict_status(request).ok();
+    label_ok_for_status(label, network, request, predicted.as_ref())
+}
+
+fn label_ok_for_status(
+    label: &str,
+    network: bool,
+    request: &SandboxPolicy,
+    predicted: Option<&SandboxStatus>,
+) -> bool {
     if matches!(request.mode, SandboxMode::Auto | SandboxMode::Require) {
-        let off = record.sandbox.is_empty() || record.sandbox == "off";
-        if off {
+        if label.is_empty() || label == "off" {
             return false;
         }
-        let enforced = xqua_os::is_enforced_sandbox_label(&record.sandbox);
+        let enforced = xqua_os::is_enforced_sandbox_label(label);
         if request.mode == SandboxMode::Require && !enforced {
             return false;
         }
@@ -35,7 +49,7 @@ pub(crate) fn replay_ok_for_status(
             match predicted {
                 Some(SandboxStatus::Enforced { .. }) | None => return false,
                 Some(SandboxStatus::Fallback { kind }) => {
-                    if record.sandbox != *kind {
+                    if label != *kind {
                         return false;
                     }
                 }
@@ -43,7 +57,7 @@ pub(crate) fn replay_ok_for_status(
             }
         }
     }
-    !(!request.network && record.network)
+    !(!request.network && network)
 }
 
 /// True when an in-flight execution started under `running` may be attached

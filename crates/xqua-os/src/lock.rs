@@ -51,7 +51,8 @@ pub fn rank_floor(floor: u8) -> RankFloor {
 }
 
 /// Ranks held by this thread, in acquisition order. Unranked locks never
-/// appear. Test and debug-assert use only.
+/// appear. A native task checks this before it starts its child, because the
+/// child takes its own locks.
 pub fn held_ranks() -> Vec<u8> {
     HELD_RANKS.with(|held| held.borrow().iter().map(|&(rank, _)| rank).collect())
 }

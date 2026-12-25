@@ -8,9 +8,61 @@ use std::{
 };
 
 use xqua_bridge::Purpose;
+use xqua_home::TestSandboxMode;
 use xqua_os::{Error, ReadPatchMode, Result, SandboxMode};
 
 use crate::{Mode, progress::ProgressMode, test_run::os_sandbox_rank};
+
+/// The sandbox that the task or gate of a native `xqua` run declares. It has no
+/// `off`, because such an entry never runs natively.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CeilingMode {
+    Auto,
+    Require,
+}
+
+/// Upper bound on what project code may do in a native `xqua` run: a stricter
+/// setting stays as it is, a weaker one is raised to the bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeCeiling {
+    pub mode: CeilingMode,
+    /// Whether settings and flags may allow network access. It allows none by
+    /// itself.
+    pub network: bool,
+}
+
+impl NativeCeiling {
+    /// The declared mode as an OS sandbox mode.
+    pub fn sandbox(self) -> SandboxMode {
+        match self.mode {
+            CeilingMode::Auto => SandboxMode::Auto,
+            CeilingMode::Require => SandboxMode::Require,
+        }
+    }
+
+    /// The stronger of the bound and `mode`.
+    pub fn tighten(self, mode: SandboxMode) -> SandboxMode {
+        stronger(self.sandbox(), mode)
+    }
+
+    /// Like [`NativeCeiling::tighten`] for test programs. `trace` confines
+    /// nothing, so it is weaker than `auto`.
+    pub fn tighten_test(self, mode: TestSandboxMode) -> TestSandboxMode {
+        match (self.mode, mode) {
+            (CeilingMode::Require, _) | (_, TestSandboxMode::Require) => TestSandboxMode::Require,
+            (CeilingMode::Auto, _) => TestSandboxMode::Auto,
+        }
+    }
+}
+
+/// The stronger of two OS sandbox modes.
+fn stronger(a: SandboxMode, b: SandboxMode) -> SandboxMode {
+    if os_sandbox_rank(b) > os_sandbox_rank(a) {
+        b
+    } else {
+        a
+    }
+}
 
 /// The name that keeps a gate's compile results apart from a plain build's
 /// (`None` shares its keys). A gate runs under its own `sandbox`, so they are
@@ -23,7 +75,7 @@ use crate::{Mode, progress::ProgressMode, test_run::os_sandbox_rank};
 /// may have network access and those of a `--sandbox` run never do.
 /// `ceiling: results that auto stored on a host without a sandbox, for example
 /// through a shared remote, are reused under require elsewhere, revisit: when
-/// slots and shared entries record their sandbox label`.
+/// gates check the sandbox label of slots and shared entries`.
 pub(crate) fn gate_sandbox_scope(gate: SandboxMode, build: SandboxMode) -> Option<&'static str> {
     let apart = (gate == SandboxMode::Off) != (build == SandboxMode::Off);
     apart.then_some(match gate {
@@ -178,6 +230,8 @@ pub struct EngineArgs {
     /// Explicit CLI `--sandbox` of a dev run, or a `[prove] sandbox` that
     /// differs from `[build] sandbox`. Gates leave this unset.
     pub(crate) sandbox_override: Option<SandboxMode>,
+    /// The bound of a native task on the sandbox of all project code.
+    pub(crate) ceiling: Option<NativeCeiling>,
     /// Targets pruned by `-- <filter>` AST analysis (`xqua-intel`).
     pub pruned_targets: BTreeSet<AffectedTarget>,
     /// Package names whose doctests were pruned by `-- <filter>` AST analysis.
@@ -279,6 +333,7 @@ impl EngineArgs {
             gate_test_cache: None,
             gate_allow_quarantined: false,
             sandbox_override: None,
+            ceiling: None,
             pruned_targets: BTreeSet::new(),
             pruned_doctests: BTreeSet::new(),
         })
@@ -411,6 +466,7 @@ impl EngineArgs {
             gate_test_cache: None,
             gate_allow_quarantined: false,
             sandbox_override: None,
+            ceiling: None,
             pruned_targets: BTreeSet::new(),
             pruned_doctests: BTreeSet::new(),
         })
@@ -473,6 +529,16 @@ impl EngineArgs {
         self.sandbox_override
     }
 
+    /// Bound the sandbox of all project code in this run.
+    pub fn set_ceiling(&mut self, ceiling: NativeCeiling) {
+        self.ceiling = Some(ceiling);
+    }
+
+    /// The bound set by [`EngineArgs::set_ceiling`].
+    pub fn ceiling(&self) -> Option<NativeCeiling> {
+        self.ceiling
+    }
+
     /// The sandbox of a dev run's rustc units, build scripts, and proc macros,
     /// and the name that keeps their results apart from other runs' (`None`
     /// shares the keys of a run without `--sandbox`).
@@ -485,12 +551,19 @@ impl EngineArgs {
     /// that differs from `configured` gets its own keys, and `require` always
     /// does: older results under the shared keys can come from `off`.
     /// `ceiling: enforced auto results are built again under require, revisit:
-    /// when slots and shared entries record their sandbox label`.
+    /// when every run checks the sandbox label of slots and shared entries`.
+    ///
+    /// Under a [`NativeCeiling`] the keys stay shared, because such a run does
+    /// check the labels.
     pub(crate) fn unit_sandbox(
         &self,
         requested: SandboxMode,
         configured: SandboxMode,
     ) -> (SandboxMode, Option<&'static str>) {
+        if let Some(ceiling) = self.ceiling {
+            let asked = self.sandbox_override.unwrap_or(SandboxMode::Off);
+            return (ceiling.tighten(stronger(requested, asked)), None);
+        }
         let Some(explicit) = self.sandbox_override else {
             return (requested, None);
         };
@@ -853,6 +926,7 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
         gate_test_cache: None,
         gate_allow_quarantined: false,
         sandbox_override: None,
+        ceiling: None,
         pruned_targets: BTreeSet::new(),
         pruned_doctests: BTreeSet::new(),
     };
@@ -2344,6 +2418,56 @@ mod tests {
             (Require, Off, Some("gate-require")),
         ] {
             assert_eq!(gate_sandbox_scope(gate, build), want, "{gate:?} {build:?}");
+        }
+    }
+
+    #[test]
+    fn tighten_never_weakens() {
+        use SandboxMode::{Auto, Off, Require};
+        for (mode, network) in [
+            (CeilingMode::Auto, false),
+            (CeilingMode::Auto, true),
+            (CeilingMode::Require, false),
+        ] {
+            let ceiling = NativeCeiling { mode, network };
+            let floor = os_sandbox_rank(ceiling.sandbox());
+            for asked in [Off, Auto, Require] {
+                let got = os_sandbox_rank(ceiling.tighten(asked));
+                assert_eq!(got, floor.max(os_sandbox_rank(asked)), "{mode:?} {asked:?}");
+                // Neither the config nor `--sandbox` weakens the units.
+                for explicit in [None, Some(Off), Some(Auto), Some(Require)] {
+                    for sub in ["build", "test"] {
+                        let mut args = parse_engine_argv(&argv(&format!("xqua {sub}")))
+                            .unwrap()
+                            .unwrap();
+                        args.set_ceiling(ceiling);
+                        if let Some(explicit) = explicit {
+                            args.set_sandbox_override(explicit);
+                        }
+                        let (got, scope) = args.unit_sandbox(asked, asked);
+                        let want = floor
+                            .max(os_sandbox_rank(asked))
+                            .max(explicit.map_or(0, os_sandbox_rank));
+                        assert_eq!(os_sandbox_rank(got), want, "{sub} {asked:?} {explicit:?}");
+                        assert_eq!(scope, None);
+                    }
+                }
+            }
+            let rank = |mode| match mode {
+                TestSandboxMode::Off => 0,
+                TestSandboxMode::Trace => 1,
+                TestSandboxMode::Auto => 2,
+                TestSandboxMode::Require => 3,
+            };
+            for asked in [
+                TestSandboxMode::Off,
+                TestSandboxMode::Trace,
+                TestSandboxMode::Auto,
+                TestSandboxMode::Require,
+            ] {
+                let got = rank(ceiling.tighten_test(asked));
+                assert_eq!(got, (floor + 1).max(rank(asked)), "{mode:?} {asked:?}");
+            }
         }
     }
 

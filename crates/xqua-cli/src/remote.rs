@@ -275,6 +275,35 @@ pub struct RemoteFlags {
     pub remote_require: bool,
 }
 
+/// [`ResolvedRemote`] as a task passes it to a native run of the same program.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeRemote {
+    url: Option<String>,
+    mode: String,
+    require: bool,
+    source: String,
+    missing_token_env: Option<String>,
+    connect_timeout_secs: u64,
+    read_timeout_secs: u64,
+    request_timeout_secs: u64,
+    retries: u32,
+    max_blob_bytes: u64,
+    max_concurrency: u32,
+    require_attestation: bool,
+    /// Key id and public key in hex.
+    trusted_keys: Vec<(String, String)>,
+    allow_insecure_http: bool,
+    s3_path_style: bool,
+    token: Option<String>,
+    s3_endpoint: Option<String>,
+    aws_region: Option<String>,
+    aws_access_key_id: Option<String>,
+    aws_secret_access_key: Option<String>,
+    aws_session_token: Option<String>,
+    ssh_bin: Option<PathBuf>,
+}
+
 /// Resolved effective remote CAS configuration.
 #[derive(Clone, Debug)]
 pub struct ResolvedRemote {
@@ -298,6 +327,123 @@ impl ResolvedRemote {
     /// True when a remote URL is configured and mode is not `Off`.
     pub fn is_active(&self) -> bool {
         self.parsed_url.is_some() && self.mode != RemoteMode::Off
+    }
+
+    /// The settings as JSON for a native run. Without an active remote they hold no
+    /// credentials.
+    pub(crate) fn to_native(&self) -> Result<String> {
+        let active = self.is_active();
+        let client = &self.client_config;
+        let secret = |value: &Option<RedactedSecret>| {
+            value
+                .as_ref()
+                .filter(|_| active)
+                .map(|secret| secret.expose().to_string())
+        };
+        let native = NativeRemote {
+            url: self
+                .parsed_url
+                .as_ref()
+                .filter(|_| active)
+                .map(ToString::to_string),
+            mode: self.mode.as_str().to_string(),
+            require: self.require,
+            source: self.source.to_string(),
+            missing_token_env: self.missing_token_env.clone(),
+            connect_timeout_secs: self.connect_timeout_secs,
+            read_timeout_secs: self.read_timeout_secs,
+            request_timeout_secs: self.request_timeout_secs,
+            retries: self.retries,
+            max_blob_bytes: self.max_blob_bytes,
+            max_concurrency: self.max_concurrency,
+            require_attestation: self.require_attestation,
+            trusted_keys: self
+                .trusted_keys
+                .iter()
+                .map(|(id, key)| (id.clone(), hex_encode(key)))
+                .collect(),
+            allow_insecure_http: client.allow_insecure_http,
+            s3_path_style: client.s3_path_style,
+            token: secret(&client.token),
+            s3_endpoint: client.s3_endpoint.clone(),
+            aws_region: client.aws_region.clone(),
+            aws_access_key_id: client.aws_access_key_id.clone().filter(|_| active),
+            aws_secret_access_key: secret(&client.aws_secret_access_key),
+            aws_session_token: secret(&client.aws_session_token),
+            ssh_bin: client.ssh_bin.clone(),
+        };
+        serde_json::to_string(&native).map_err(|error| {
+            Error::operational(
+                "native.remote",
+                format!("encoding remote settings: {error}"),
+            )
+        })
+    }
+
+    /// Read what [`ResolvedRemote::to_native`] wrote.
+    pub(crate) fn from_native(text: &str) -> Result<Self> {
+        // The text can hold a token, so no message repeats it.
+        let malformed = || Error::usage("native.bad_prefix", "the remote settings are malformed");
+        let native: NativeRemote = serde_json::from_str(text).map_err(|_| malformed())?;
+        let trusted_keys = native
+            .trusted_keys
+            .into_iter()
+            .map(|(id, key)| Ok((id, hex_decode_32(&key).map_err(|_| malformed())?)))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self {
+            parsed_url: native
+                .url
+                .map(|url| parse_url(&url, native.allow_insecure_http))
+                .transpose()?,
+            mode: RemoteMode::parse(&native.mode).ok_or_else(malformed)?,
+            require: native.require,
+            source: match native.source.as_str() {
+                "env" => "env",
+                "workspace" => "workspace",
+                "config" => "config",
+                _ => "none",
+            },
+            missing_token_env: native.missing_token_env,
+            connect_timeout_secs: native.connect_timeout_secs,
+            read_timeout_secs: native.read_timeout_secs,
+            request_timeout_secs: native.request_timeout_secs,
+            retries: native.retries,
+            max_blob_bytes: native.max_blob_bytes,
+            max_concurrency: native.max_concurrency,
+            require_attestation: native.require_attestation,
+            trusted_keys,
+            client_config: ClientConfig {
+                allow_insecure_http: native.allow_insecure_http,
+                connect_timeout: Duration::from_secs(native.connect_timeout_secs),
+                read_timeout: Duration::from_secs(native.read_timeout_secs),
+                request_timeout: Duration::from_secs(native.request_timeout_secs),
+                retries: native.retries,
+                max_blob_bytes: native.max_blob_bytes,
+                max_concurrency: native.max_concurrency as usize,
+                s3_path_style: native.s3_path_style,
+                token: native.token.and_then(RedactedSecret::new),
+                s3_endpoint: native.s3_endpoint,
+                aws_region: native.aws_region,
+                aws_access_key_id: native.aws_access_key_id,
+                aws_secret_access_key: native.aws_secret_access_key.and_then(RedactedSecret::new),
+                aws_session_token: native.aws_session_token.and_then(RedactedSecret::new),
+                ssh_bin: native.ssh_bin,
+            },
+        })
+    }
+
+    /// The settings after `--no-remote` or `--remote-require`.
+    fn with_flags(mut self, flags: RemoteFlags) -> Result<Self> {
+        if flags.no_remote {
+            self.parsed_url = None;
+            self.mode = RemoteMode::Off;
+            self.require = false;
+        }
+        self.require |= flags.remote_require;
+        if self.require && !self.is_active() {
+            return Err(not_configured());
+        }
+        Ok(self)
     }
 
     fn token_configured(&self) -> bool {
@@ -371,6 +517,16 @@ pub fn resolve_remote(
             "--no-remote cannot be combined with --remote-require",
         ));
     }
+    if let Some(child) = crate::native::child() {
+        // A task that ran before may have changed the `[remote]` table since.
+        let resolved = child.remote.clone().ok_or_else(|| {
+            Error::invariant(
+                "native.no_remote",
+                "this native command was started without remote settings",
+            )
+        })?;
+        return resolved.with_flags(flags);
+    }
 
     let env_mode = match std::env::var("XQUA_REMOTE_MODE") {
         Ok(val) if !val.trim().is_empty() => {
@@ -441,10 +597,7 @@ pub fn resolve_remote(
     };
 
     if require && (parsed_url.is_none() || mode == RemoteMode::Off) {
-        return Err(Error::operational(
-            "remote.not_configured",
-            "remote CAS is required (--remote-require) but remote URL or mode is not configured",
-        ));
+        return Err(not_configured());
     }
 
     let token_env = ws_remote
@@ -525,6 +678,13 @@ pub fn resolve_remote(
         trusted_keys,
         client_config,
     })
+}
+
+fn not_configured() -> Error {
+    Error::operational(
+        "remote.not_configured",
+        "remote CAS is required (--remote-require) but remote URL or mode is not configured",
+    )
 }
 
 /// Bridge adapter between `xqua_remote::RemoteCas` and `xqua-build` / `xqua-engine`.

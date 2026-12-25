@@ -399,7 +399,7 @@ fn with_need<'a>(asks: &[&'a Ask], need: Need) -> Vec<&'a Ask> {
 }
 
 /// The entry that allows all of `asks`.
-pub(crate) fn entry_for(workspace: &Path, asks: &[&Ask]) -> String {
+fn entry_for(workspace: &Path, asks: &[&Ask]) -> String {
     let mut lists = Vec::new();
     for (key, need) in [
         ("sandbox_off", Need::SandboxOff),
@@ -415,11 +415,10 @@ pub(crate) fn entry_for(workspace: &Path, asks: &[&Ask]) -> String {
 }
 
 /// What everyone has to know who allows `sandbox = "off"`.
-pub(crate) const NO_SANDBOX_WARNING: &str =
-    "Without a sandbox a command can read and change all your files.";
+const NO_SANDBOX_WARNING: &str = "Without a sandbox a command can read and change all your files.";
 
 /// What everyone has to know who allows a task or gate by name.
-pub(crate) const LATER_VERSIONS_WARNING: &str =
+const LATER_VERSIONS_WARNING: &str =
     "This also allows whatever these names run in later versions of this repository.";
 
 /// Check that the user allowed the `xqua.toml` in `asked_by` each of `asks`. `dirs`

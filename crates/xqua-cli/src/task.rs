@@ -15,12 +15,13 @@ use std::{
 use clap::{Args, Subcommand};
 use serde_json::{Map, Value, json};
 use xqua_build::{
-    ActionSpec, Budget, CancelToken, EphemeralRequest, EphemeralStdio, Mount, Outcome,
-    ProcessOutcome, RelPath, RunRequest, Scheduler, Sink, SlotWait, StagedSnapshot, Stream,
-    default_env, hash_regular_file_blob, last_read_patch_racy, load_result, outputs_tree,
+    ActionSpec, Budget, CancelToken, EphemeralOutcome, EphemeralRequest, EphemeralStdio, Mount,
+    Outcome, ProcessOutcome, RelPath, RunRequest, Scheduler, Sink, SlotWait, StagedSnapshot,
+    Stream, default_env, hash_regular_file_blob, last_read_patch_racy, load_result, outputs_tree,
     tree_from_paths,
 };
 use xqua_cas::{BlobKey, Cas, TreeHash, validate_tree_entry_path};
+use xqua_engine::NativeCeiling;
 use xqua_home::Home;
 use xqua_mcp::truncate_utf8;
 use xqua_os::{
@@ -35,6 +36,7 @@ use crate::{
     build::sandbox_enforced,
     fmt::TempDirGuard,
     grants::{self, Ask, TaskGrants},
+    native::{self, Lane, NativeCommand, NativeRequest, NativeVerb},
     output::Output,
     run::{
         Context, action_sandbox, actor_for, list_files, resolve_action_tool, resolve_context,
@@ -279,6 +281,9 @@ pub fn run_ls_in(
                 "sandbox": t.sandbox.as_str(),
                 "params": t.params,
             });
+            if matches!(native::classify_task(t), Lane::Native { .. }) {
+                entry["native"] = json!(true);
+            }
             for (key, paths) in [("ro_paths", &t.ro_paths), ("rw_paths", &t.rw_paths)] {
                 if !paths.is_empty() {
                     entry[key] = grants::declared_json(paths);
@@ -993,6 +998,32 @@ pub fn run_task_in(
         },
     )?;
     let remote_adapter = crate::remote::open_remote_adapter(&remote_resolved)?;
+    // Every native command is checked before the first task starts, and again just
+    // before it starts itself.
+    let mut natives: BTreeMap<&str, NativeVerb> = BTreeMap::new();
+    for &task in &closure {
+        match native::classify_task(task) {
+            Lane::Native { verb, ceiling } => {
+                let rendered = &rendered[&task.name];
+                check_native(
+                    home,
+                    host,
+                    &tc,
+                    task,
+                    rendered,
+                    (verb, ceiling),
+                    &req,
+                    &remote_resolved,
+                )?;
+                natives.insert(&task.name, verb);
+            }
+            Lane::Sandboxed { note } => {
+                if let Some(note) = note {
+                    eprintln!("{note}");
+                }
+            }
+        }
+    }
     let budget = Budget::from_config(&config);
     let jobs = validate_jobs(req.jobs, budget.max_jobs())?;
 
@@ -1005,7 +1036,13 @@ pub fn run_task_in(
                 let cached = t.is_cacheable();
                 let mut entry = json!({
                     "name": t.name,
-                    "mode": if cached { "cached" } else { "ephemeral" },
+                    "mode": if natives.contains_key(t.name.as_str()) {
+                        "native"
+                    } else if cached {
+                        "cached"
+                    } else {
+                        "ephemeral"
+                    },
                     "argv": r.argv,
                     "cwd": r.cwd_str,
                     "depends_on": t.depends_on,
@@ -1047,6 +1084,11 @@ pub fn run_task_in(
     }
 
     drop(granted);
+    if req.remote_require {
+        for (name, verb) in &natives {
+            native::note_no_remote(name, *verb);
+        }
+    }
     xqua_os::install_termination_flag();
     let cancel = CancelToken::new();
     let _signal_bridge = SignalBridge::new(cancel.clone());
@@ -1082,7 +1124,9 @@ pub fn run_task_in(
     let mut primary_excerpt: Option<(String, usize)> = None;
     let mut fatal_err: Option<Error> = None;
 
-    let has_cacheable = closure.iter().any(|t| t.is_cacheable());
+    let has_cacheable = closure
+        .iter()
+        .any(|t| t.is_cacheable() && !natives.contains_key(t.name.as_str()));
     let use_daemon = if remote_adapter.is_some() {
         false
     } else if has_cacheable {
@@ -1151,6 +1195,7 @@ pub fn run_task_in(
                             &cancel,
                             use_daemon,
                             remote_adapter.clone(),
+                            &remote_resolved,
                         );
                         let trigger_cancel = match &res {
                             Ok(r) => r.exit != 0,
@@ -1337,6 +1382,38 @@ fn check_task_grants(
     grants::resolve_requested(home, host, &roots, &tc.config_root, &asks.own)
 }
 
+/// Check a native task as it would run now.
+#[allow(clippy::too_many_arguments)]
+fn check_native(
+    home: &Home,
+    host: &Host<'_>,
+    tc: &TaskContext,
+    task: &TaskSpec,
+    rendered: &RenderedTask,
+    (verb, ceiling): (NativeVerb, NativeCeiling),
+    req: &TaskRunRequest<'_>,
+    remote: &crate::remote::ResolvedRemote,
+) -> Result<NativeCommand> {
+    native::check(
+        home,
+        host,
+        verb,
+        ceiling,
+        &NativeRequest {
+            rendered: &rendered.argv,
+            ws_root: &tc.ws_root,
+            cwd: &tc.ws_root.join(rendered.cwd_rel.as_str()),
+            read_patch: req.read_patch.or(task.read_patch),
+            remote,
+            flags: crate::remote::RemoteFlags {
+                no_remote: req.no_remote,
+                remote_require: req.remote_require,
+            },
+            allow_daemon: req.allow_daemon_auto_start,
+        },
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_worker_guarded(
     home: &Home,
@@ -1358,6 +1435,7 @@ fn run_worker_guarded(
     cancel: &CancelToken,
     use_daemon: bool,
     remote_adapter: Option<Arc<crate::remote::CliRemoteAdapter>>,
+    remote_resolved: &crate::remote::ResolvedRemote,
 ) -> Result<TaskExecutionResult> {
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut guard = WorkerPanicGuard {
@@ -1387,6 +1465,7 @@ fn run_worker_guarded(
                 cancel,
                 use_daemon,
                 remote_adapter.clone(),
+                remote_resolved,
             );
             if let Some(res) = attempt.transpose() {
                 break res;
@@ -1430,10 +1509,41 @@ fn execute_single_task(
     cancel: &CancelToken,
     use_daemon: bool,
     remote_adapter: Option<Arc<crate::remote::CliRemoteAdapter>>,
+    remote_resolved: &crate::remote::ResolvedRemote,
 ) -> Result<Option<TaskExecutionResult>> {
     let use_cache = task.is_cacheable();
     let buffer_output = wave_len > 1 || req.json || !task.secrets.is_empty();
     let cwd_abs = tc.ws_root.join(rendered.cwd_rel.as_str());
+
+    let cap = budget.output_bytes.min(usize::MAX as u64) as usize;
+    let (sink_box, sink_state): (Box<dyn Sink>, Option<Arc<Mutex<RedactingBufferState>>>) =
+        if buffer_output {
+            let (sink, state) = RedactingBufferSink::new(redact_values.to_vec(), cap);
+            (Box::new(sink), Some(state))
+        } else {
+            (Box::new(crate::run::CliSink), None)
+        };
+
+    if let Lane::Native { verb, ceiling } = native::classify_task(task) {
+        let asks = TaskGrants::of(task, &rendered.argv, &rendered.env)?;
+        check_task_grants(home, host, tc, &asks)?;
+        let command = check_native(
+            home,
+            host,
+            tc,
+            task,
+            rendered,
+            (verb, ceiling),
+            req,
+            remote_resolved,
+        )?;
+        let ran = native::run(home, host, *budget, &command, cancel.clone(), sink_box)?;
+        native::warn_unenforced(&format!("task {}", task.name), verb, &ran.sandbox);
+        return finish_uncached_task(
+            home, host, tc, task, rendered, req, "native", &ran, sink_state,
+        )
+        .map(Some);
+    }
 
     let mut env = default_env(&rendered.env);
     let tool = resolve_action_tool(&rendered.argv[0], &cwd_abs, &mut env, &rendered.env)?;
@@ -1446,15 +1556,6 @@ fn execute_single_task(
     if let Some(remote) = remote_adapter {
         scheduler = scheduler.with_remote(remote);
     }
-
-    let cap = budget.output_bytes.min(usize::MAX as u64) as usize;
-    let (sink_box, sink_state): (Box<dyn Sink>, Option<Arc<Mutex<RedactingBufferState>>>) =
-        if buffer_output {
-            let (sink, state) = RedactingBufferSink::new(redact_values.to_vec(), cap);
-            (Box::new(sink), Some(state))
-        } else {
-            (Box::new(crate::run::CliSink), None)
-        };
 
     if use_cache {
         debug_assert!(task.secrets.is_empty());
@@ -1836,13 +1937,7 @@ fn execute_single_task(
     }
 
     let temp_dir = TempDirGuard::new(home, host)?;
-    let tmp_str = temp_dir.path().to_string_lossy().into_owned();
-    #[cfg(windows)]
-    {
-        xqua_os::env_upsert(&mut env, "TEMP", tmp_str.clone());
-        xqua_os::env_upsert(&mut env, "TMP", tmp_str.clone());
-    }
-    xqua_os::env_upsert(&mut env, "TMPDIR", tmp_str);
+    temp_dir.set_in(&mut env);
     let mut eph_sandbox = sandbox;
     if let Some(ref mut sb) = eph_sandbox {
         sb.rw_paths.push(temp_dir.path().to_path_buf());
@@ -1870,7 +1965,39 @@ fn execute_single_task(
     );
     drop(temp_dir);
     let eph = eph_res?;
+    let mut done = finish_uncached_task(
+        home,
+        host,
+        tc,
+        task,
+        rendered,
+        req,
+        "ephemeral",
+        &eph,
+        sink_state,
+    )?;
+    if let Some(path_grants) = &path_grants {
+        grants::warn_unenforced(&command, &eph.sandbox);
+        done.json_entry["path_grants"] = grants::to_json(path_grants, &eph.sandbox);
+    }
+    Ok(Some(done))
+}
 
+/// Check the declared outputs of a task that ran past the action cache, and report
+/// the run as `mode`.
+#[allow(clippy::too_many_arguments)]
+fn finish_uncached_task(
+    home: &Home,
+    host: &Host<'_>,
+    tc: &TaskContext,
+    task: &TaskSpec,
+    rendered: &RenderedTask,
+    req: &TaskRunRequest<'_>,
+    mode: &str,
+    eph: &EphemeralOutcome,
+    sink_state: Option<Arc<Mutex<RedactingBufferState>>>,
+) -> Result<TaskExecutionResult> {
+    let streamed_live = sink_state.is_none();
     // Read captured output EXCLUSIVELY from RedactingBufferSink, never `eph.stdout`/`eph.stderr`.
     let (redacted_stdout, redacted_stderr) = finish_sink_state(sink_state);
     let exit = eph.outcome.exit_code();
@@ -1910,18 +2037,13 @@ fn execute_single_task(
 
     let mut entry = Map::new();
     entry.insert("name".to_string(), json!(task.name));
-    entry.insert("mode".to_string(), json!("ephemeral"));
+    entry.insert("mode".to_string(), json!(mode));
     entry.insert("exit".to_string(), json!(exit));
     entry.insert("state".to_string(), json!(eph.outcome.as_str()));
     entry.insert("restored_outputs".to_string(), json!(false));
     entry.insert("output_tree".to_string(), json!(output_tree_hex));
     entry.insert("duration_ms".to_string(), json!(eph.duration_ms));
     entry.insert("sandbox".to_string(), json!(eph.sandbox));
-    if let Some(path_grants) = &path_grants {
-        grants::warn_unenforced(&command, &eph.sandbox);
-        let report = grants::to_json(path_grants, &eph.sandbox);
-        entry.insert("path_grants".to_string(), report);
-    }
     if exit != 0 {
         let stdout_lossy = String::from_utf8_lossy(&redacted_stdout);
         let (out_ex, _) = truncate_utf8(&stdout_lossy, req.excerpt_budget);
@@ -1935,7 +2057,7 @@ fn execute_single_task(
         }
     }
 
-    Ok(Some(TaskExecutionResult {
+    Ok(TaskExecutionResult {
         name: task.name.clone(),
         json_entry: Value::Object(entry),
         exit,
@@ -1944,9 +2066,9 @@ fn execute_single_task(
         executed_without_output_tree,
         redacted_stdout,
         redacted_stderr,
-        streamed_live: !buffer_output,
+        streamed_live,
         why_rerun: None,
-    }))
+    })
 }
 
 fn finish_sink_state(state: Option<Arc<Mutex<RedactingBufferState>>>) -> (Vec<u8>, Vec<u8>) {

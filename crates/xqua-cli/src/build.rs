@@ -118,9 +118,18 @@ pub struct BridgeCli {
     pub no_failure_context: bool,
     /// `--context-budget-bytes <N>` (`xqua test` only, `1024..=32768`).
     pub context_budget_bytes: Option<usize>,
+    /// The bound of a native run.
+    pub ceiling: Option<xqua_engine::NativeCeiling>,
 }
 
 impl BridgeCli {
+    /// The sandbox of JavaScript, Python, and Go tools, `configured` without
+    /// `--sandbox`.
+    fn tool_sandbox(&self, configured: SandboxMode) -> SandboxMode {
+        let mode = self.sandbox.unwrap_or(configured);
+        self.ceiling.map_or(mode, |ceiling| ceiling.tighten(mode))
+    }
+
     /// The one-shot failure-context budget for a failing `xqua test`, or
     /// `None` when the run is not a test or the caller disabled it.
     fn failure_budget(&self) -> Option<usize> {
@@ -457,6 +466,7 @@ fn split_argv_inner(raw: &[OsString], allow_run: bool) -> Option<BridgeCli> {
         allow_daemon_auto_start: true,
         no_failure_context,
         context_budget_bytes,
+        ceiling: None,
     })
 }
 
@@ -937,6 +947,9 @@ fn run_rust_bridge(
         if let Some(mode) = cli.sandbox {
             engine.set_sandbox_override(mode);
         }
+        if let Some(ceiling) = cli.ceiling {
+            engine.set_ceiling(ceiling);
+        }
         if engine.quarantine_list() || engine.quarantine_clear().is_some() {
             return run_quarantine_cmd(home, host, cli, &engine);
         }
@@ -944,6 +957,12 @@ fn run_rust_bridge(
             return run_engine_affected(home, host, cli, &mut engine, seal);
         }
         return run_engine(home, host, cli, &engine, seal);
+    }
+    if cli.ceiling.is_some() {
+        return Err(Error::operational(
+            "native.flag_refused",
+            "a sandboxed task or gate uses the native engine only",
+        ));
     }
     let args = xqua_bridge::parse_bridge_argv(&cli.argv)?.ok_or_else(|| {
         Error::operational(
@@ -1041,6 +1060,7 @@ fn classify_eco(home: &Home, host: &Host<'_>, cli: &BridgeCli) -> Result<EcoClas
         }
         Err(err) => return Err(err),
     };
+    crate::native::require_inside(host, "the workspace root", &detected.root)?;
     if sub == "rustc" {
         if cli.eco == EcosystemFilter::Js
             || cli.eco == EcosystemFilter::Python
@@ -1669,7 +1689,7 @@ fn run_js_bridge_inner(
         }
     }
     let config = home.config(host)?;
-    let sandbox = cli.sandbox.unwrap_or(config.build_sandbox);
+    let sandbox = cli.tool_sandbox(config.build_sandbox);
     let read_patch = cli.read_patch.unwrap_or(config.build_read_patch);
     let mut options = xqua_engine::js::JsRunOptions::new(mode, &cwd);
     options.ceiling = ceiling;
@@ -2012,7 +2032,7 @@ fn run_py_bridge_inner(
         }
     }
     let config = home.config(host)?;
-    let sandbox = cli.sandbox.unwrap_or(config.build_sandbox);
+    let sandbox = cli.tool_sandbox(config.build_sandbox);
     let read_patch = cli.read_patch.unwrap_or(config.build_read_patch);
     let mut options = xqua_engine::PyRunOptions::new(mode, &cwd);
     options.manifest_path = manifest.clone().or(detected.py_manifest.clone());
@@ -2320,7 +2340,7 @@ fn run_go_bridge_inner(
         }
     }
     let config = home.config(host)?;
-    let sandbox = cli.sandbox.unwrap_or(config.build_sandbox);
+    let sandbox = cli.tool_sandbox(config.build_sandbox);
     let read_patch = cli.read_patch.unwrap_or(config.build_read_patch);
     let mut options = xqua_engine::GoRunOptions::new(mode, &cwd);
     options.manifest_path = manifest.clone().or(detected.go_mod.clone());
@@ -2967,6 +2987,15 @@ pub fn execute_engine_with_opts(
     let workspace_root = plan.workspace_root().to_path_buf();
     let target_dir = plan.target_dir().to_path_buf();
     let withheld_target_dir = plan.withheld_target_dir();
+    crate::native::require_build_dirs(
+        home,
+        host,
+        &root,
+        &workspace_root,
+        &target_dir,
+        args.target_dir().is_some(),
+        withheld_target_dir.as_ref(),
+    )?;
     let enginekey = plan.enginekey().to_string();
     let actor = actor_for(context);
     let subject = subject_for(context);
@@ -3702,6 +3731,7 @@ fn io_value() -> Value {
 /// write-ahead barrier and dropping all engine locks before returning.
 /// This is the only production site that constructs
 /// [`xqua_os::WriteAhead`] and [`xqua_os::WalFs`].
+#[allow(clippy::too_many_arguments)]
 pub fn run_engine_exec(
     home: &Home,
     host: &Host<'_>,
@@ -3710,22 +3740,7 @@ pub fn run_engine_exec(
     json: bool,
     sandbox_mode: xqua_os::SandboxMode,
     cwd: &Path,
-) -> Result<ExecBuild> {
-    run_engine_exec_with_affected(home, host, context, args, json, sandbox_mode, cwd, None)
-}
-
-/// Like [`run_engine_exec`], attaching optional `--affected` proof metadata
-/// onto [`EngineDone`] before sealing the evidence record.
-#[allow(clippy::too_many_arguments)]
-pub fn run_engine_exec_with_affected(
-    home: &Home,
-    host: &Host<'_>,
-    context: &Context,
-    args: &xqua_engine::EngineArgs,
-    json: bool,
-    sandbox_mode: xqua_os::SandboxMode,
-    cwd: &Path,
-    affected: Option<AffectedProofMeta>,
+    remote_flags: crate::remote::RemoteFlags,
 ) -> Result<ExecBuild> {
     run_engine_exec_with_opts(
         home,
@@ -3735,14 +3750,15 @@ pub fn run_engine_exec_with_affected(
         json,
         sandbox_mode,
         cwd,
-        affected,
-        crate::remote::RemoteFlags::default(),
+        None,
+        remote_flags,
         true,
         None,
     )
 }
 
-/// Like [`run_engine_exec_with_affected`], passing explicit [`crate::remote::RemoteFlags`].
+/// Like [`run_engine_exec`], attaching optional `--affected` proof metadata
+/// onto [`EngineDone`] before sealing the evidence record.
 ///
 /// With `seal` and a `failure_budget`, a failing run flushes the write-ahead
 /// barrier, assembles the one-shot failure context on the raw `host` (intel
@@ -4934,6 +4950,7 @@ mod tests {
                 allow_daemon_auto_start: true,
                 no_failure_context: false,
                 context_budget_bytes: None,
+                ceiling: None,
             })
         );
 
@@ -4979,6 +4996,7 @@ mod tests {
                 allow_daemon_auto_start: true,
                 no_failure_context: false,
                 context_budget_bytes: None,
+                ceiling: None,
             })
         );
 
@@ -5007,6 +5025,7 @@ mod tests {
                 allow_daemon_auto_start: true,
                 no_failure_context: false,
                 context_budget_bytes: None,
+                ceiling: None,
             })
         );
 
@@ -5036,6 +5055,7 @@ mod tests {
                 allow_daemon_auto_start: true,
                 no_failure_context: false,
                 context_budget_bytes: None,
+                ceiling: None,
             })
         );
 
@@ -5066,6 +5086,7 @@ mod tests {
                 allow_daemon_auto_start: true,
                 no_failure_context: false,
                 context_budget_bytes: None,
+                ceiling: None,
             })
         );
 
@@ -5105,6 +5126,7 @@ mod tests {
                 allow_daemon_auto_start: true,
                 no_failure_context: false,
                 context_budget_bytes: None,
+                ceiling: None,
             })
         );
 

@@ -86,6 +86,7 @@ side_effect = true
   - `outputs`: optional array of concrete `RelPath`-safe file or directory paths (trailing `/` allowed; `*`, `?`, and `**` are refused at parse time with `workspace.invalid_schema` so `build_key` can hash declared outputs pre-execution). Overlapping segment-prefix `outputs` across DAG-unordered tasks are rejected statically (`workspace.task_output_conflict`).
   - `secrets` and `cache`: `secrets` lists environment variable names (unique, disjoint from `env`, and disallowed from colliding with `default_env` keys `HOME`, `PATH`, `TERM`, `LANG`, `LC_ALL`, `TZ`, `CARGO_HOME`, `RUSTUP_HOME`). When `cache` is omitted, it defaults to `secrets.is_empty() && !side_effect`. Explicit `cache = true` fails statically with `workspace.task_secret_cache_forbidden` when `secrets` is non-empty or `workspace.task_side_effect_cache_forbidden` when `side_effect = true`.
   - `ro_paths` and `rw_paths`: optional arrays of paths outside the workspace that the sandboxed command may use. The user must allow each one; see [Path grants](#path-grants).
+- **`xqua` commands**: a task whose `argv` starts with `"xqua"` runs natively; see [Tasks and gates that run xqua](#tasks-and-gates-that-run-xqua).
 - **Typed `[[tasks.params]]`**:
   - Each parameter declares `name` (`[A-Za-z0-9_-]+`, unique per task via `workspace.task_param_duplicate`), `type` (`"string"`, `"bool"`, `"int"`, or `"enum"`), `values` (required non-empty deduplicated array for `enum`, forbidden for other types), `default` (optional TOML string, bool, or `i64` integer validated against `type`), and `required` (optional bool defaulting to `default.is_none()`; `required = false` requires `default`, and `required = true` forbids `default`).
 - **Single-pass `{{param}}` templates**:
@@ -134,7 +135,7 @@ rw_paths = ["~/.cache/tool"]
 - **Errors**: a wrong flag exits `1`, a wrong entry in `xqua.toml` or `config.toml` exits `2`. All grants of a task and its dependencies are checked before the first task starts, and again just before the command starts. `grant.unverifiable` means that something the check needs cannot be read, such as the mount table, an xqua home, or a directory of yours below the path; the message names it, and nothing runs.
 - **Gates**: a `[[gates.checks]]` entry can have `ro_paths`; see [Gates with path grants](#gates-with-path-grants).
 - `xqua` 0.10.3 and earlier refuse an `xqua.toml` with these keys. Upgrade everyone who uses the workspace before you commit them.
-- `ceiling: grants are refused only one action level deep, revisit: nested-xqua slice`. A cached task cannot use a grant through an `xqua` that it starts (`grant.nested_action`), but an uncached task in between hides that. This needs an outer task without an enforced sandbox, which can read those files anyway.
+- `ceiling: grants are refused only one action level deep, revisit: when a cached task records the commands it starts`. A cached task cannot use a grant through an `xqua` that it starts (`grant.nested_action`), but an uncached task in between hides that. This needs an outer task without an enforced sandbox, which can read those files anyway.
 - `ceiling: tasks with path grants are never cached, revisit: when ReadPatch can record external entries by content`.
 
 #### Gates with path grants
@@ -157,6 +158,50 @@ The gate can read and execute what is below the path. The rules above for paths,
 - **Binding**: adding, removing, changing, or reordering paths makes earlier passes stop counting ([Gate settings](#gate-settings)). In the record of such a gate, `argv_digest` holds the gate digest, so that `xqua` 0.10 never takes it for a pass without grants.
 - **Output**: `xqua workspace ls --json` lists `ro_paths`, `xqua run --gate --json` reports `path_grants`, and the `run.requested` event lists the requests.
 
+### Tasks and gates that run xqua
+
+```toml
+[[tasks]]
+name = "check"
+argv = ["xqua", "check", "--workspace"]   # sandbox = "auto" is the default
+```
+
+`xqua` needs its home, which a sandbox closes. So a task whose `argv` is `["xqua", <verb>, ...]` starts the same `xqua` program again without a sandbox around it, and `sandbox` and `network` of the task limit everything the project runs: build scripts, proc macros, linkers, tests, doctests, binaries, and tools such as rustfmt. This applies when all of these hold:
+
+- The first word is exactly `xqua`, not a path, a template, or a shell. The second is `fmt`, `lint`, `clippy`, `check`, `build`, `test`, `sim`, or `exec`. For gates this section covers `fmt` and `sim`; gates with the other verbs run in the calling process.
+- `sandbox` is `"auto"` or `"require"`. With `"off"` the task runs the `xqua` on `PATH`, as before.
+- The entry sets no `env`, `secrets`, `stage_inputs`, `ro_paths`, or `rw_paths`. Otherwise the command stays inside its sandbox, where it cannot use the home, and a note names the key.
+
+**Limits**: the settings of the entry are the least that applies. Nothing in the repository, the environment, or your `config.toml` makes a run weaker:
+
+| Code | Runs with |
+| --- | --- |
+| Build scripts, macros, linkers, tools | the stronger of `sandbox` and `[build] sandbox` |
+| Tests and doctests | the stronger of `sandbox` and `[test] sandbox`, and network only if the task and `[test]` both set `network = true` |
+| The binary of `xqua exec` | the stronger of `sandbox` and `[build] sandbox`, and network only with `network = true` and `--network` |
+
+**Refused before the first task starts** (exit `2`):
+
+| Code | Cause |
+| --- | --- |
+| `native.flag_refused` | A flag before `--` that is not on the list of the verb, such as `--in`, `--via`, or `--lock-timeout`, or a joined short flag such as `-pname`. |
+| `native.sandbox_conflict`, `native.network_conflict`, `native.read_patch_conflict` | `--sandbox`, `--network`, or `--read-patch` in the `argv` asks for less protection than the entry. |
+| `native.path_refused` | `--manifest-path`, `--target-dir`, or the Cargo workspace lies outside the workspace; `.cargo/config.toml` in the repository names a target directory outside; the workspace contains the xqua home; or, on macOS and Windows, it contains the running `xqua`. |
+| `native.in_action` | The command would run inside another `xqua` action, such as an `xqua task run` gate. |
+| `readpatch.unsupported` | `read_patch = "require"` on `fmt` or `sim`, which trace no inputs. |
+
+`native.exe_changed` means that the `xqua` file was replaced during the run (macOS and Windows). Run the command again.
+
+- **Consent** does not change: `network = true` and `--ro-path` or `--rw-path` in the `argv` of `xqua exec` need the same `[[grants]]` entry as before.
+- **Caching**: such a task runs every time, also with `cache = true`; the caches of `xqua` keep it fast. `outputs` still feed cached tasks that depend on it. `xqua task ls --json` shows `"native": true`, and runs report `"mode": "native"`.
+- **First run**: results of build scripts, macros, and linkers that an older version stored have no record of their sandbox. A native task runs those units once more (`sandbox_unenforced`).
+- **Environment**: the command gets the default variables, the home of the caller, `XQUA_TRUSTED_TOOLCHAINS`, `XQUA_DAEMON`, and `XQUA_NO_DAEMON`, and `CI=true` on a CI system. Without `network = true`, rustup installs no toolchain. The remote cache is the one configured when `xqua task run` started, and code of the project never sees its settings. `fmt` and `sim` use no remote cache.
+- **Gates**: `fmt` and `sim` gates always run. Their action evidence contains the assumption `native:<verb>`; `sim` runs no project code and has the sandbox label `not_applicable`.
+- **Systems**: on Windows, and on Linux without Landlock, `auto` does not limit paths, so code of the project can change the xqua home. A warning says so, and `require` is refused.
+- Code of the project can still write the workspace, including `xqua.toml`.
+- `ceiling: native tasks take no env or secrets, revisit: a way to give them only to the binary of xqua exec`.
+- `ceiling: ssh:// remotes get no agent socket in native tasks, revisit: first user who needs it`.
+
 ### Approval for sandbox off and network access
 
 A repository can ask to run a task or gate with `sandbox = "off"` or `network = true`. It runs only when you list it by name in the `config.toml` of your xqua home, in the same table as path grants:
@@ -175,8 +220,8 @@ network = ["site-deploy"]
 - **What you approve**: the name, not the command. The approval also covers whatever that name runs in later versions of the repository. See [SECURITY.md](../SECURITY.md) for the limits.
 - **No entry needed**: for flags that you type yourself, such as `xqua run --sandbox off --network`. `xqua task run` has no such flags.
 - **Where it applies**: `xqua task run`, `xqua run --gate`, the merge queue, and the MCP operations `task_run` and `run`. A gate that runs `xqua task run` needs the approval of its tasks too. A queue step that has to run an unapproved gate again returns the error and keeps the queue entry; run the step again after you added the approval. Landing itself runs nothing and needs none.
-- **Output**: `xqua task ls` marks such tasks with `sandbox=off` and `network=true`. `xqua init` prints the entry for the tasks it creates in a Rust project (`grants_entry` with `--json`); it never edits `config.toml`.
-- `ceiling: with a custom XQUA_HOME, an xqua task run inside a task or gate reads ~/.xqua instead, revisit: nested-xqua slice`. Tasks and gates forward `HOME`, not `XQUA_HOME`. The inner `xqua` then finds no session in `~/.xqua` and uses the nearest `xqua.toml`, so its workspace is the session worktree, and one entry no longer serves all sessions. Use the default home for such gates.
+- **Output**: `xqua task ls` marks such tasks with `sandbox=off` and `network=true`. The tasks that `xqua init` creates need no approval.
+- `ceiling: with a custom XQUA_HOME, an xqua task run inside a task or gate reads ~/.xqua instead, revisit: when xqua task run is a native command`. Tasks and gates forward `HOME`, not `XQUA_HOME`. The inner `xqua` then finds no session in `~/.xqua` and uses the nearest `xqua.toml`, so its workspace is the session worktree, and one entry no longer serves all sessions. Use the default home for such gates.
 
 **In CI**, write the entry after the first `xqua` command of the job and before the task. There is no flag or variable for this, because a repository could set it.
 
@@ -328,7 +373,7 @@ Landing (`xqua session land <id>`) enforces cryptographic and git preconditions:
      - A failed build, a non-zero exit, a signal, or a changed tree or `HEAD` seals no gate evidence.
      - The run never replays from the action cache or a remote cache, because its reads outside the committed tree are not recorded. The build still reuses units as any build gate does.
      - `XQUA_IN_ACTION` stays set for the binary, so a gate command that starts another native engine run is refused with `conformance.nested_engine`.
-   - `ceiling: xqua fmt gates run as plain child processes and need sandbox = "off", because the child must write $XQUA_HOME, revisit: the native lane for fmt and sim gates`.
+   - `xqua fmt` and `xqua sim` gates run natively ([Tasks and gates that run xqua](#tasks-and-gates-that-run-xqua)) and refuse `read_patch = "require"` (`readpatch.unsupported`), also when it comes from `[build]`.
 3. **Separate review approval**: Each required gate evidence ID must have a chain-present `approval` record authored by a different `review` session (`created` or `active`) scoped to the same workspace and containing the gate subject's commit (`evidence.workspace_mismatch`, `evidence.review_subject`). Self-approval fails with `evidence.self_approval` (exit `4`). Reviewers may attach an Ed25519 signature (`ApprovalSignature` over domain `"xqua/approval-sig/v1"` binding `(gate_id, approver_session, canonical_json(subject), key_id)`) via `xqua evidence approve <gate_id> --session <review_id> --sign-key <key_id>` or `xqua_gate(op="evidence_approve", sign_key="<key_id>")`. When frozen `signing_required == false`, unsigned approvals (`body: {"gate": "<gate_id>"}`) continue to satisfy gates and landing, while any present `"signature"` is still cryptographically verified. When frozen `signing_required == true`, `xqua evidence approve` without `--sign-key` remains permitted (producing an unsigned record), and `session gate|land|reconcile` enforces that each required gate and repository has `min_approvals` approvals with distinct `approver_session`s, valid signatures, `key_id` membership in frozen `trusted_keys` with matching `public` key, and `min_approvals` distinct trusted `key_id`s (`record.signature_missing`, `record.signature_untrusted`, `record.signature_duplicate_key`, `record.signature_key_mismatch`, `record.signature_invalid`, exit `4`). Approvals are counted per gate record: when a gate passed more than once, one record alone needs enough approvals, with distinct signing keys if signing is required. Approve the record that is meant to land. Approvals carried from before a queue rebase (`carry-disjoint`) are added to it, whichever pre-rebase pass of the gate they approved.
 4. **Freshness checks**: Adding a commit after gating returns the session to `active` (`land.stale_gate`); changing the required gates, or any setting that a gate is bound to, in `xqua.toml` refuses (`land.gates_changed`, exit `1`): the session stays gated, and a queue entry is ejected. Restore the settings, or run the gate again on the same commit, approve the new record, and land or queue again; no new commit is needed. Before gating, the same change reports `record.gate_missing` (exit `4`). Changing `[scope]` after session creation refuses with `land.scope_changed`, and changing `[gates.signing]` refuses with `land.signing_changed` (exit `1`). A diff that touches a frozen `protected` glob refuses with `session.protected_path_modified` and moves no ref. A diff that touches a frozen `high_risk` glob stays gated until two distinct review sessions (and two distinct trusted `key_id`s when `signing_required == true`) have approved every required gate.
 5. **Gate completion payload**: `session.gate.completed` records `high_risk_paths` and `extra_approval_required`. `session recover` toward `gated` clears `high_risk_paths` when it settles back to `active`.
@@ -351,7 +396,7 @@ A gate record counts only under the settings it was made with. `xqua run --gate`
 - An `xqua task run` gate always executes, with every task in it, also those with `cache = true`. It never replays a stored result and never takes over a run in progress. The same holds for an `xqua prove` gate that names `xqua` by a path or puts `--lock-timeout` before the command. An `xqua test` gate written that way is refused for Rust, as before (`conformance.nested_engine`). For other languages its command runs again, but may reuse its own stored test results. Other gates replay as before. `ceiling: no limit on the wait, only a steady stream of competing runs of the same command can starve a gate, revisit: a no-attach mode in the scheduler`.
 - An `xqua prove` gate takes `[prove]` from the `xqua.toml` in the gated commit. If the commit has none, the registered table governs, even if the worktree has an `xqua.toml` that git ignores.
 - A gate run applies the `xqua.toml` it read at the start. If a bound setting is different when the run ends, nothing is sealed for the gate and the command exits `1` with `gate.settings_changed`; the record of the run itself remains.
-- `ceiling: a script or task of a gate that itself calls xqua task, xqua test, or xqua prove is treated as a plain command, revisit: nested-xqua slice`. For example, a task whose `argv` is `xqua task run sub` executes again, but `sub` can replay. Name the `xqua` command in the gate's `argv`.
+- `ceiling: a script or task of a gate that itself calls xqua task, xqua test, or xqua prove is treated as a plain command, revisit: when xqua task run is a native command`. For example, a task whose `argv` is `xqua task run sub` executes again, but `sub` can replay. Name the `xqua` command in the gate's `argv`.
 - `xqua run --gate` tells such a command that it runs for a gate through `XQUA_GATE_COMMAND=1`. If your shell exports it, `xqua task run` stops using cached results and `xqua prove` ignores an `xqua.toml` that is not committed. It only makes runs stricter.
 - The `[js]`, `[python]`, and `[go]` settings are not bound to gate evidence. `[go]` and the `projects` lists come from the `xqua.toml` in the worktree, even if git ignores that file.
 - `ceiling: a setting that is changed and restored between the two readings is not noticed, revisit: sandboxed materialized inputs`.
