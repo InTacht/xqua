@@ -296,6 +296,11 @@ fn discover_host_toolchain() -> PathBuf {
     panic!("could not discover an installed host Rust toolchain");
 }
 
+/// For a run whose `RUSTUP_HOME` or `HOME` is not the one of the toolchain.
+fn trust_toolchain(cmd: &mut Command) {
+    cmd.env("XQUA_TRUSTED_TOOLCHAINS", discover_host_toolchain());
+}
+
 fn adopt_toolchain(home: &Path, ws: &Path) {
     let sysroot = discover_host_toolchain();
     let escaped =
@@ -2352,32 +2357,89 @@ fn note_names_lookups_and_reads_without_calling_them_denied() {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 #[test]
-fn note_for_git_names_what_helps() {
+fn git_in_tests_does_not_see_the_users_config() {
     let git = |env: &str| {
         format!(
             r#"let out = std::process::Command::new("git")
-        .args(["init", "-q"]).arg(std::env::temp_dir().join("repo"))
-        .env("HOME", "{{outside}}").env_remove("GIT_CONFIG_GLOBAL"){env}
+        .args(["init", "-q"]).arg(std::env::temp_dir().join("repo")){env}
         .output().unwrap();
     assert!(out.status.success(), "{{:?}}", out);"#
         )
     };
-    for (tag, env, helped) in [
-        ("tc-note-git", "", false),
-        (
-            "tc-note-git-null",
-            r#".env("GIT_CONFIG_GLOBAL", "/dev/null")"#,
-            true,
-        ),
+    let suites = Suites::new("tc-git", "", &[("git", &git(""))]);
+    write_file(&suites.outside.join(".gitconfig"), "[user]\nname = x\n");
+    let run = |vars: &[(&str, &str)]| {
+        let mut cmd = command(&suites.home, &suites.ws);
+        cmd.args(["test", "--json"]);
+        cmd.env_remove("GIT_CONFIG_GLOBAL")
+            .env("HOME", &suites.outside);
+        cmd.envs(vars.iter().copied());
+        trust_toolchain(&mut cmd);
+        let out = cmd.output().expect("run");
+        let tests = json_stdout(&out)["data"]["tests"].clone();
+        (out.status.code(), tests, stderr_str(&out))
+    };
+    let (code, tests, stderr) = run(&[]);
+    assert_eq!(code, Some(0), "{tests}\n{stderr}");
+
+    // What the user sets stays.
+    let config = suites.outside.join(".gitconfig");
+    let (code, tests, stderr) = run(&[("GIT_CONFIG_GLOBAL", config.to_str().expect("utf8"))]);
+    assert_eq!(code, Some(101), "{tests}\n{stderr}");
+
+    // A program that ignores the variable, as libgit2 does.
+    let removed = git(r#".env_remove("GIT_CONFIG_GLOBAL")"#);
+    suites.file(
+        "tests/git.rs",
+        &format!("#[test]\nfn t() {{ {removed} }}\n"),
+    );
+    let (code, tests, _) = run(&[]);
+    assert_eq!(code, Some(101), "{tests}");
+    let note = tests["sandbox_note"].as_str().expect("note");
+    assert!(note.contains("set GIT_CONFIG_GLOBAL=/dev/null"), "{note}");
+}
+
+/// The proxies of rustup are in the cargo home, next to the user's tokens.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn tests_run_cargo_home_programs_but_cannot_read_its_secrets() {
+    use std::os::unix::fs::PermissionsExt;
+    let body = r#"let dir = std::path::Path::new("{outside}");
+    let run = |name: &str| std::process::Command::new(dir.join(name)).status().unwrap();
+    assert!(run("cargo/bin/tool").success());
+    std::fs::read(dir.join("rustup/settings.toml")).unwrap();
+    std::fs::read(dir.join("rustup/toolchains/t/x")).unwrap();
+    std::fs::read(dir.join("cargo/registry/index/x")).unwrap();
+    for closed in ["credentials.toml", "credentials", "config.toml", "git/db"] {
+        assert!(std::fs::read(dir.join("cargo").join(closed)).is_err(), "{closed}");
+    }
+    assert!(std::fs::write(dir.join("cargo/bin/new"), "x").is_err());
+    assert!(std::fs::write(dir.join("rustup/settings.toml"), "x").is_err());"#;
+    let suites = Suites::new("tc-cargo-home", "", &[("tools", body)]);
+    for name in [
+        "cargo/credentials.toml",
+        "cargo/credentials",
+        "cargo/config.toml",
+        "cargo/git/db",
+        "cargo/registry/index/x",
+        "rustup/settings.toml",
+        "rustup/toolchains/t/x",
     ] {
-        let suites = Suites::new(tag, "", &[("git", &git(env))]);
-        write_file(&suites.outside.join(".gitconfig"), "[user]\nname = x\n");
-        if helped {
-            suites.passes(&[]);
-        } else {
-            let note = suites.failing_note(&[]);
-            assert!(note.contains("Set GIT_CONFIG_GLOBAL=/dev/null"), "{note}");
-        }
+        write_file(&suites.outside.join(name), "");
+    }
+    let tool = suites.outside.join("cargo/bin/tool");
+    write_file(&tool, "#!/bin/sh\nexit 0\n");
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).expect("mode");
+    let mut cmd = command(&suites.home, &suites.ws);
+    cmd.args(["test", "--json"]);
+    cmd.env("CARGO_HOME", suites.outside.join("cargo"));
+    cmd.env("RUSTUP_HOME", suites.outside.join("rustup"));
+    trust_toolchain(&mut cmd);
+    let out = cmd.output().expect("run");
+    ok(&out, "tools of the cargo home");
+    if NAMES_PATHS {
+        let tests = &json_stdout(&out)["data"]["tests"];
+        assert_eq!(tests["cache_withheld"], 1, "{tests}");
     }
 }
 

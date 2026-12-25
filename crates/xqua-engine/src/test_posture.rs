@@ -159,10 +159,22 @@ impl FailedSuite<'_> {
                 ),
                 None => outside.describe_reads(),
             };
-            let instead = if outside.write.is_none() && outside.git_config {
-                "Set GIT_CONFIG_GLOBAL=/dev/null for git in the tests"
-            } else {
-                "Use the temp directory"
+            let instead = match (&outside.write, outside.config) {
+                (Some(path), _) if is_terminal(path) => {
+                    "The sandbox gives tests no terminal. Skip those that need one"
+                }
+                (Some(path), _) if is_cargo_lock(path) => {
+                    "cargo cannot download anything in the tests. Run cargo fetch first"
+                }
+                (None, Some(Config::Git)) => {
+                    "In the tests, set GIT_CONFIG_GLOBAL=/dev/null for git, and an empty \
+                     git2::opts::set_search_path for the git2 crate, which ignores it"
+                }
+                (None, Some(Config::Cargo)) => {
+                    "cargo stops at a config that it may not read. In the tests, set CARGO_HOME \
+                     for it to a directory without one"
+                }
+                _ => "Use the temp directory",
             };
             let mut note = format!(
                 "note: tests ran in a sandbox and {what} {instead}, or run once with \
@@ -231,11 +243,31 @@ fn internet_socket(event: &RawTraceEvent) -> Option<&str> {
 struct Outside {
     /// The first write.
     write: Option<PathBuf>,
-    /// Distinct paths that were looked up or read, the user's git config first. The
-    /// trace does not tell the two apart, and a lookup succeeds in the sandbox.
+    /// Distinct paths that were looked up or read, a [`Config`] first. The trace does
+    /// not tell the two apart, and a lookup succeeds in the sandbox.
     reads: Vec<PathBuf>,
-    /// `reads` has the user's git config.
-    git_config: bool,
+    /// The kind of the first of `reads`.
+    config: Option<Config>,
+}
+
+/// A config of the user that a program stops at when it may not read it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Config {
+    Git,
+    Cargo,
+}
+
+impl Config {
+    fn of(path: &Path) -> Option<Self> {
+        // `git` only warns about `ignore` and `attributes`.
+        if path.ends_with(".gitconfig") || path.ends_with("git/config") {
+            Some(Self::Git)
+        } else if path.ends_with(".cargo/config.toml") || path.ends_with(".cargo/config") {
+            Some(Self::Cargo)
+        } else {
+            None
+        }
+    }
 }
 
 impl Outside {
@@ -262,10 +294,13 @@ impl Outside {
                 .filter(|path| path.is_absolute())
         };
 
-        let write = paths_of(&[RawTraceKind::WriteMutation])
-            .map(|path| resolve(host, path).0)
-            .find(|path| !inside(path, &writable));
-        let (mut git, mut other) = (Vec::new(), Vec::new());
+        // cargo goes on without its lock when it has nothing to download.
+        let (locks, writes): (Vec<PathBuf>, Vec<PathBuf>) =
+            paths_of(&[RawTraceKind::WriteMutation])
+                .map(|path| resolve(host, path).0)
+                .filter(|path| !inside(path, &writable))
+                .partition(|path| is_cargo_lock(path));
+        let (mut configs, mut other) = (Vec::new(), Vec::new());
         let mut seen = BTreeSet::new();
         for named in paths_of(&[RawTraceKind::Path, RawTraceKind::Content]) {
             let (path, exists) = resolve(host, named);
@@ -280,18 +315,23 @@ impl Outside {
             {
                 // By the name that was used, which is often a link into a dotfiles
                 // repository.
-                match is_git_config(named) {
-                    true => git.push(path),
-                    false => other.push(path),
+                match Config::of(named) {
+                    Some(config) => configs.push((config, path)),
+                    None => other.push(path),
                 }
             }
         }
-        let git_config = !git.is_empty();
-        git.append(&mut other);
+        let config = configs.first().map(|(config, _)| *config);
+        let mut write = writes.into_iter().next();
+        if write.is_none() && config.is_none() {
+            write = locks.into_iter().next();
+        }
+        let mut reads: Vec<PathBuf> = configs.into_iter().map(|(_, path)| path).collect();
+        reads.append(&mut other);
         Self {
             write,
-            reads: git,
-            git_config,
+            reads,
+            config,
         }
     }
 
@@ -314,12 +354,13 @@ impl Outside {
     }
 }
 
-/// `~/.gitconfig`, or a file in `~/.config/git`.
-fn is_git_config(path: &Path) -> bool {
-    path.ends_with(".gitconfig")
-        || path
-            .parent()
-            .is_some_and(|dir| dir.ends_with(".config/git"))
+/// What cargo locks or updates in its home before it downloads.
+fn is_cargo_lock(path: &Path) -> bool {
+    path.ends_with(".package-cache") || path.ends_with(".global-cache")
+}
+
+fn is_terminal(path: &Path) -> bool {
+    path.starts_with("/dev/pts") || path == Path::new("/dev/ptmx") || path == Path::new("/dev/tty")
 }
 
 fn is_probed_by_any_program(path: &Path) -> bool {
@@ -610,17 +651,50 @@ mod tests {
         let other = dir.0.join("other");
         let xdg = other.join(".config").join("git");
         std::fs::create_dir_all(&xdg).expect("dir");
-        for path in [other.join(".gitconfig"), xdg.join("ignore")] {
+        for path in [other.join(".gitconfig"), xdg.join("config")] {
             std::fs::write(&path, "").expect("file");
             let named = reads(&policy, &[other.join("there"), path.clone()]);
             assert!(
                 named.contains(&format!(": {}, ", path.display())),
                 "{named}"
             );
-            assert!(named.contains("Set GIT_CONFIG_GLOBAL=/dev/null"), "{named}");
+            assert!(named.contains("set GIT_CONFIG_GLOBAL=/dev/null"), "{named}");
+            assert!(named.contains("git2::opts::set_search_path"), "{named}");
         }
-        let plain = reads(&policy, &[other.join("there")]);
+        std::fs::write(xdg.join("ignore"), "").expect("file");
+        let plain = reads(&policy, &[other.join("there"), xdg.join("ignore")]);
         assert!(plain.contains("Use the temp directory"), "{plain}");
+    }
+
+    #[test]
+    fn lock_of_cargo_does_not_hide_the_cause() {
+        let (dir, policy) = dirs("note-cargo");
+        let other = dir.0.join("other");
+        std::fs::create_dir_all(other.join(".cargo")).expect("dir");
+        let config = other.join(".cargo/config.toml");
+        std::fs::write(&config, "").expect("file");
+        let write = |name: &str| event(RawTraceKind::WriteMutation, other.join(name));
+        let lock = write(".cargo/.package-cache");
+        let read = |path: &Path| event(RawTraceKind::Path, path);
+        for (events, want) in [
+            (vec![read(&other.join("there"))], "Run cargo fetch first"),
+            (vec![read(&config)], "In the tests, set CARGO_HOME"),
+            (vec![read(&config), write("x")], "Use the temp directory"),
+        ] {
+            let events = [vec![lock.clone()], events].concat();
+            let named = notes(&policy, enforced(false), Some(events), &by_default(), false);
+            assert!(named[0].contains(want), "{want}: {named:?}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn terminal_gets_its_own_advice() {
+        let (_dir, policy) = dirs("note-terminal");
+        let events = vec![event(RawTraceKind::WriteMutation, "/dev/ptmx")];
+        let named = notes(&policy, enforced(false), Some(events), &by_default(), false);
+        assert!(named[0].contains("no terminal. Skip those that need one, or run once"));
+        assert!(!named[0].contains("temp directory"), "{named:?}");
     }
 
     #[cfg(unix)]
