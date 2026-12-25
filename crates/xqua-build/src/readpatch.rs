@@ -73,14 +73,10 @@ const SYSFS: &str = "/sys";
 /// What programs read there to count CPUs, as the C library does.
 const SYSFS_CPUS: &str = "/sys/devices/system/cpu";
 const CGROUPS: &str = "/sys/fs/cgroup";
-/// What `std::thread::available_parallelism` reads below [`CGROUPS`].
-const CPU_QUOTA_FILES: &[&str] = &[
-    "cgroup.controllers",
-    "cpu.max",
-    "cpu.cfs_quota_us",
-    "cpu.cfs_period_us",
-    "cgroup.procs",
-];
+/// The CPU quota below [`CGROUPS`], which `std::thread::available_parallelism` reads.
+const CPU_QUOTA_FILES: &[&str] = &["cpu.max", "cpu.cfs_quota_us", "cpu.cfs_period_us"];
+/// What it only looks up, to find the directory with the quota.
+const CPU_QUOTA_LOOKUPS: &[&str] = &["cgroup.controllers", "cgroup.procs"];
 /// Read by the allocator of rustc and rustdoc.
 const HUGE_PAGES: &str = "/sys/kernel/mm/transparent_hugepage";
 const NONDET_HOST_PROBES: &[&str] = &[
@@ -365,7 +361,10 @@ impl StagedSnapshot {
     }
 }
 
-/// What a lookup or read below `/sys`, outside `/sys/devices/system/cpu`, means.
+/// What a lookup or read below `/sys` means. The number of CPUs and the CPU quota
+/// never count, because too many programs ask for them to size their thread pools.
+/// `ceiling: a test that depends on them is replayed after they changed, revisit: when
+/// the trace tells such a test from a thread pool`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SysfsReads {
     /// Nothing: it is dropped, as in every version before 0.11.
@@ -374,31 +373,24 @@ pub enum SysfsReads {
     Dropped,
     /// A nondeterministic host probe.
     Impure,
-    /// The same, except for the CPU quota of the cgroup, which the harness of a test
-    /// binary reads when nobody tells it a number of threads.
-    /// `ceiling: a test that depends on the quota is then replayed after it changed,
-    /// revisit: when the trace tells the harness from its tests`.
-    ImpureExceptCpuQuota,
-    /// The same, except for what `rustdoc` reads in every run: the CPU quota of its
-    /// cgroup and the huge page setting.
-    /// `ceiling: a doctest that depends on these is replayed after they changed,
-    /// revisit: when the trace tells rustdoc from its doctests`.
+    /// The same, except for the huge page setting, which `rustdoc` reads in every run.
+    /// `ceiling: a doctest that depends on it is replayed after it changed, revisit:
+    /// when the trace tells rustdoc from its doctests`.
     ImpureExceptRustdoc,
 }
 
 impl SysfsReads {
-    /// Whether every run of this kind reads `path`, whatever the tests do.
-    fn allows(self, path: &Path) -> bool {
-        let quota = || {
-            let is = |name: &OsStr| CPU_QUOTA_FILES.iter().any(|file| name == *file);
-            path.starts_with(CGROUPS) && path.file_name().is_some_and(is)
+    /// Whether an access to `path` outside [`SYSFS_CPUS`] does not count.
+    fn allows(self, kind: RawTraceKind, path: &Path) -> bool {
+        let named = |files: &[&str]| {
+            files
+                .iter()
+                .any(|file| path.file_name() == Some(file.as_ref()))
         };
-        let known = match self {
-            Self::Dropped | Self::Impure => false,
-            Self::ImpureExceptCpuQuota => quota(),
-            Self::ImpureExceptRustdoc => quota() || path.starts_with(HUGE_PAGES),
-        };
-        known && !path.components().any(|comp| comp == Component::ParentDir)
+        let quota = path.starts_with(CGROUPS)
+            && (named(CPU_QUOTA_FILES) || (kind == RawTraceKind::Path && named(CPU_QUOTA_LOOKUPS)));
+        let huge_pages = self == Self::ImpureExceptRustdoc && path.starts_with(HUGE_PAGES);
+        (quota || huge_pages) && !path.components().any(|comp| comp == Component::ParentDir)
     }
 }
 
@@ -1254,7 +1246,7 @@ fn process_raw_event(
                     && !path_is_inside(&cur, Path::new(SYSFS_CPUS))
                     && !is_strict_ancestor(&cur, Path::new(SYSFS_CPUS))
                 {
-                    if sysfs.allows(&raw_path) {
+                    if sysfs.allows(event.kind, &raw_path) {
                         return Ok(EventEffect::None);
                     }
                     return Ok(EventEffect::NondetProbe(
@@ -2557,7 +2549,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn sysfs_reads_count_where_asked() {
-        use SysfsReads::{Dropped, Impure, ImpureExceptCpuQuota, ImpureExceptRustdoc};
+        use SysfsReads::{Dropped, Impure, ImpureExceptRustdoc};
         let dir = canonicalize_lenient(&xqua_test_support::scratch("rp-sysfs"));
         let (ws, scratch) = (dir.join("ws"), dir.join("scratch"));
         fs::create_dir_all(&ws).expect("ws");
@@ -2566,13 +2558,13 @@ mod tests {
         std::os::unix::fs::symlink("/sys/devices/system/cpu", ws.join("cpu")).expect("link");
         let empty = BTreeMap::new();
         let t0 = clean_clock_for(&ws);
-        let samples = |sysfs: SysfsReads, path: &str| {
+        let seen = |kind: RawTraceKind, sysfs: SysfsReads, path: &str| {
             let mut cfg = cfg(&ws, &scratch, &dir, &[], &[], &empty, t0);
             (cfg.sense_impurities, cfg.sysfs) = (true, sysfs);
             let outcome = TraceOutcome::Captured {
                 backend: ReadPatchBackend::SeccompTraceV1,
                 events: vec![RawTraceEvent {
-                    kind: RawTraceKind::Content,
+                    kind,
                     abs_path: ws.join(path).to_string_lossy().into_owned().into_bytes(),
                 }],
             };
@@ -2583,11 +2575,17 @@ mod tests {
                 .expect("patch")
                 .nondet_probe_samples
         };
+        let samples = |sysfs, path: &str| seen(RawTraceKind::Content, sysfs, path);
         let linked = ws.join("link").display().to_string();
         for path in [
             "/sys",
             "/sys/devices/system",
-            "/sys/fs/cgroup/cpu.max",
+            "/sys/fs/cgroup",
+            "/sys/fs/cgroup/a.slice/memory.max",
+            "/sys/fs/cgroup/cgroup.controllers",
+            "/sys/fs/cgroup/../cpu.max",
+            "/sys/class/cpu.max",
+            "/sys/class/net/eth0/address",
             "/sys/devices/system/cpu/../node",
             linked.as_str(),
         ] {
@@ -2598,19 +2596,31 @@ mod tests {
             "/sys/devices/system/cpu",
             "/sys/devices/system/cpu/online",
             "cpu/online",
+            "/sys/fs/cgroup/cpu.max",
+            "/sys/fs/cgroup/a.slice/cpu.max",
+            "/sys/fs/cgroup/cpu/a/cpu.cfs_quota_us",
+            "/sys/fs/cgroup/cpu/a/cpu.cfs_period_us",
         ] {
             assert!(samples(Impure, path).is_empty(), "{path}");
         }
-        for (path, count) in [
-            ("/sys/fs/cgroup/a.slice/cpu.max", 0),
-            ("/sys/fs/cgroup/a.slice/memory.max", 1),
-            ("/sys/fs/cgroup/../cpu.max", 1),
-            ("/sys/class/cpu.max", 1),
-            ("/sys/kernel/mm/transparent_hugepage/enabled", 0),
+        // The names are only looked up, never read.
+        for name in ["cgroup.controllers", "cgroup.procs", "memory.max"] {
+            let path = format!("/sys/fs/cgroup/a.slice/{name}");
+            let count = usize::from(name == "memory.max");
+            assert_eq!(
+                seen(RawTraceKind::Path, Impure, &path).len(),
+                count,
+                "{path}"
+            );
+            assert_eq!(samples(Impure, &path).len(), 1, "{path}");
+        }
+        for (path, tests, rustdoc) in [
+            ("/sys/fs/cgroup/a.slice/cpu.max", 0, 0),
+            ("/sys/fs/cgroup/a.slice/memory.max", 1, 1),
+            ("/sys/kernel/mm/transparent_hugepage/enabled", 1, 0),
         ] {
-            assert_eq!(samples(ImpureExceptRustdoc, path).len(), count, "{path}");
-            let harness = usize::from(path.contains("hugepage")) + count;
-            assert_eq!(samples(ImpureExceptCpuQuota, path).len(), harness, "{path}");
+            assert_eq!(samples(Impure, path).len(), tests, "{path}");
+            assert_eq!(samples(ImpureExceptRustdoc, path).len(), rustdoc, "{path}");
         }
     }
 

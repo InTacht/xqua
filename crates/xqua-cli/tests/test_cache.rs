@@ -2503,22 +2503,29 @@ fn tests_can_read_sys() {
     assert_eq!(again["suites_executed"], 0, "{again}");
 }
 
-/// The harness of a lone suite reads the CPU quota itself, so only the reads of a suite
-/// that is told its number of threads count.
+/// Too many programs size their thread pools by the CPU quota. Other facts about the
+/// cgroup and the machine count.
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 #[test]
-fn cpu_quota_counts_where_only_tests_read_it() {
-    let body = "std::thread::available_parallelism().unwrap();";
-    let suites = Suites::new("tc-quota", "", &[("asks", body)]);
-    let withheld = |args: &[&str]| {
-        let tests = suites.passes(&[&["--test", "asks"], args].concat());
-        tests["cache_withheld"].clone()
-    };
-    assert_eq!(withheld(&[]), 0);
-    assert_eq!(withheld(&["--", "--test-threads=1"]), 1);
+fn cpu_quota_does_not_count_and_the_memory_limit_does() {
+    let quota = "std::thread::available_parallelism().unwrap();";
+    let memory = r#"let _ = std::fs::read("/sys/fs/cgroup/memory.max");"#;
+    let net = r#"let _ = std::fs::read_dir("/sys/class/net");"#;
+    let suites = Suites::new(
+        "tc-quota",
+        "",
+        &[("quota", quota), ("memory", memory), ("net", net)],
+    );
+    for (suite, count) in [("quota", 0), ("memory", 1), ("net", 1)] {
+        // The harness reads the quota itself unless it is told a number of threads.
+        for args in [&[][..], &["--", "--test-threads=1"]] {
+            let tests = suites.passes(&[&["--test", suite], args].concat());
+            assert_eq!(tests["cache_withheld"], count, "{suite} {args:?}: {tests}");
+        }
+    }
 }
 
 /// Only the temp directory itself is the suite's own, not the one around it.
