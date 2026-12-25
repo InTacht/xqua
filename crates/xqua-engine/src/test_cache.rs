@@ -574,6 +574,7 @@ pub(crate) fn normalize_test_env(
         }
         if isolation_mode == TestEnvIsolation::Strict
             && name == "HOME"
+            && !Path::new(value).starts_with(scratch_dir)
             && !env_allowlist.iter().any(|k| k == "HOME")
         {
             continue;

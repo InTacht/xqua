@@ -16,6 +16,7 @@ use crate::{
     lints::lint_flags,
     plan::EnginePlan,
     script::{Directives, LinkArgTarget, cfg_env, envify, is_artifact_path, search_path},
+    test_access::OwnHome,
 };
 
 /// Output artifact kind for target-specific filename formatting.
@@ -1243,6 +1244,8 @@ pub(crate) struct ResolvedTestEnv {
     pub(crate) exec: BTreeMap<String, String>,
     pub(crate) env_isolated: bool,
     pub(crate) isolation_mode: TestEnvIsolation,
+    /// Each run gets an empty `HOME`; `exec` names a path that stands for it.
+    pub(crate) own_home: Option<OwnHome>,
 }
 
 fn strip_volatile_env(env: &mut BTreeMap<String, String>) {
@@ -1394,6 +1397,7 @@ pub(crate) fn resolve_test_env(
         exec: env,
         env_isolated,
         isolation_mode,
+        own_home: None,
     }
 }
 

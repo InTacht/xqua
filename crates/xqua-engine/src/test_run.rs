@@ -48,6 +48,7 @@ use crate::{
     rustc_args::{self, BuildMap, Layout, ResolvedTestEnv},
     script::Directives,
     statcache::StatCache,
+    test_access,
     test_cache::{
         self, BinTestKeyInputs, CacheLookup, DoctestKeyInputs, MAX_EVIDENCE_TEST_KEYS,
         TEST_RESULT_SCHEMA, TestResultRecord, TestSuiteKey,
@@ -1003,10 +1004,10 @@ fn ensure_tmp_and_barrier(
     Ok(())
 }
 
-/// The temp directory of one execution of a test suite,
-/// `<home>/build/scratch/<random>/tmp`, removed on drop. Reads in there are not
-/// recorded, so it has to be empty and out of reach of every other run. What a
-/// killed run leaves goes with `xqua clean --all`.
+/// The directories of one execution of a test suite in `<home>/build/scratch/<random>`,
+/// removed on drop: `tmp` for temp files and, for a suite with a home of its own,
+/// `home`. Reads in there are not recorded, so they have to be empty and out of reach
+/// of every other run. What a killed run leaves goes with `xqua clean --all`.
 struct RunTempDir(PathBuf);
 
 impl RunTempDir {
@@ -1019,7 +1020,22 @@ impl RunTempDir {
         std::fs::create_dir_all(&temp.0).map_err(io)?;
         Ok(temp)
     }
+
+    fn create_home(&self) -> Result<()> {
+        std::fs::create_dir_all(self.home())
+            .map_err(|e| Error::invariant("engine.test_io", e.to_string()))
+    }
+
+    fn home(&self) -> PathBuf {
+        self.run().join(HOME_DIR)
+    }
+
+    fn run(&self) -> &Path {
+        self.0.parent().unwrap_or(&self.0)
+    }
 }
+
+const HOME_DIR: &str = "home";
 
 impl Drop for RunTempDir {
     fn drop(&mut self) {
@@ -1153,6 +1169,7 @@ pub(crate) fn build_test_sandbox_policy(
     test_network: bool,
     strict_ro_workspace: bool,
     allowed_external_ro: &[PathBuf],
+    machine_ro: &[PathBuf],
     tmp: &Path,
 ) -> Option<SandboxPolicy> {
     let mode = match test_sandbox_mode {
@@ -1181,16 +1198,46 @@ pub(crate) fn build_test_sandbox_policy(
     } else {
         rw_paths.push(workspace_root.to_path_buf());
     }
+    let mut optional_ro_paths = optional_ro;
+    optional_ro_paths.extend_from_slice(machine_ro);
     Some(SandboxPolicy {
         mode,
         ro_paths,
         rw_paths,
-        optional_ro_paths: optional_ro,
+        optional_ro_paths,
         deny_ro_paths: Vec::new(),
         ro_override_paths: Vec::new(),
         rw_files: vec![xqua_os::dev_null()],
         network: test_network,
     })
+}
+
+/// Keep a sandboxed suite away from what it may not read in the user's home: with a home
+/// of its own, unless the user or the project chose one for the tests.
+fn confine_home(
+    host: &Host<'_>,
+    plan: &EnginePlan,
+    env: &mut ResolvedTestEnv,
+    own_directive_envs: &[(String, String)],
+    placeholder_scratch: &Path,
+) {
+    let allowed = &plan.test_policy.config.env_allowlist;
+    let chosen = |name: &str| {
+        env.isolation_mode == xqua_home::TestEnvIsolation::Inherit
+            || plan.config_env.iter().any(|(key, _)| key == name)
+            || own_directive_envs.iter().any(|(key, _)| key == name)
+            || (env.isolation_mode == xqua_home::TestEnvIsolation::Strict
+                && allowed.iter().any(|key| key == name))
+    };
+    env.own_home = test_access::OwnHome::replace(
+        host,
+        &mut env.exec,
+        &chosen,
+        &placeholder_scratch.join(HOME_DIR),
+    );
+    if env.own_home.is_none() {
+        test_access::hide_git_config(host, &mut env.exec, &plan.inputs.workspace_root);
+    }
 }
 
 fn validate_test_input_pattern(pattern: &str) -> Result<()> {
@@ -1610,7 +1657,7 @@ fn evaluate_executed_capture(
     } else {
         let empty_parent_stats = BTreeMap::new();
         let exclude = [tmp.to_path_buf()];
-        let scratch_dir = capture.temp.0.as_path();
+        let scratch_dir = capture.temp.run();
         let allowed_rw = [scratch_dir, tmp];
         let tracked = external_pkg_dirs(plan);
         // ceiling: toolchain, vendor, and build output directories stay exempt
@@ -1921,6 +1968,13 @@ fn execute_suite_traced(
     if let Some(policy) = sandbox_policy.as_mut() {
         policy.rw_paths.push(temp.0.clone());
     }
+    if let Some(own) = &env.own_home {
+        temp.create_home()?;
+        own.enter(&mut child_env, &temp.home());
+        if let Some(policy) = sandbox_policy.as_mut() {
+            policy.rw_paths.push(temp.home());
+        }
+    }
     if needs_tmp
         && plan.withheld_target_dir().is_none()
         && tmp.exists()
@@ -2174,6 +2228,16 @@ pub(crate) fn run(
     };
 
     let external_pkgs = external_pkg_dirs(plan);
+    let machine_ro = test_access::Machine {
+        env: if is_gate {
+            &plan.default_env
+        } else {
+            &plan.caller_env
+        },
+        workspace_root: &plan.inputs.workspace_root,
+        xqua_home: home.root(),
+    }
+    .readable(host, test_network);
     let mut suites = Vec::with_capacity(test_units.len());
     for unit in test_units {
         let Some(exe) = rustc_args::artifacts(graph, layout, unit).link else {
@@ -2219,7 +2283,7 @@ pub(crate) fn run(
                 .collect();
         // Stands for the temp directory, which every execution makes anew.
         let placeholder_scratch = home.path("build/scratch");
-        let base_env = rustc_args::resolve_test_env(
+        let mut base_env = rustc_args::resolve_test_env(
             plan,
             layout,
             u.key.pkg,
@@ -2232,6 +2296,15 @@ pub(crate) fn run(
             is_it,
             Some(&placeholder_scratch),
         );
+        if posture.confines() {
+            confine_home(
+                host,
+                plan,
+                &mut base_env,
+                own_directive_envs,
+                &placeholder_scratch,
+            );
+        }
         let target_label = target_label_for_unit(graph, unit);
         let eff_confinement =
             confined_enabled.then(|| resolve_effective_confinement(test_cfg.confinement, is_it));
@@ -2327,6 +2400,7 @@ pub(crate) fn run(
                     test_network,
                     test_cfg.strict_ro_workspace,
                     &allowed_external_ro,
+                    &machine_ro,
                     &tmp,
                 ),
                 None,
@@ -2413,7 +2487,7 @@ pub(crate) fn run(
                 .collect();
         // Stands for the temp directory, which every execution makes anew.
         let placeholder_scratch = home.path("build/scratch");
-        let (inv, base_env, rustdoc_flags) = rustc_args::rustdoc_invocation_with_env(
+        let (inv, mut base_env, rustdoc_flags) = rustc_args::rustdoc_invocation_with_env(
             plan,
             layout,
             dt,
@@ -2421,6 +2495,15 @@ pub(crate) fn run(
             outs,
             Some(&placeholder_scratch),
         );
+        if posture.confines() {
+            confine_home(
+                host,
+                plan,
+                &mut base_env,
+                own_directive_envs,
+                &placeholder_scratch,
+            );
+        }
         let mut extern_digests = BTreeMap::new();
         if let Some(key) = unit_keys.get(dt.lib_unit) {
             extern_digests.insert(dt.crate_name.clone(), key.clone());
@@ -2457,7 +2540,7 @@ pub(crate) fn run(
                 test_name: plan.args.test_name.as_deref(),
                 test_args: &plan.args.test_args,
                 workers: 1,
-                env_exec: &inv.env,
+                env_exec: &base_env.exec,
                 tokens,
                 pkg_dir: &pkg_manifest.dir,
                 scratch_dir: &placeholder_scratch,
@@ -2520,6 +2603,7 @@ pub(crate) fn run(
                     test_network,
                     test_cfg.strict_ro_workspace,
                     &allowed_external_ro,
+                    &machine_ro,
                     &tmp,
                 ),
                 None,
@@ -2945,7 +3029,16 @@ pub(crate) fn run(
                     }
 
                     if initial_failed_meta.is_some() && !flaky && !is_gate {
-                        add_sandbox_notes(&mut sandbox_notes, host, home, &posture, test_cfg, &cap);
+                        let real_home = spec.env.own_home.as_ref().map(|own| own.real.as_path());
+                        add_sandbox_notes(
+                            &mut sandbox_notes,
+                            host,
+                            home,
+                            &posture,
+                            test_cfg,
+                            real_home,
+                            &cap,
+                        );
                     }
                     let evaluated = evaluate_executed_capture(
                         host,
@@ -3353,7 +3446,16 @@ pub(crate) fn run(
                     }
 
                     if initial_failed_meta.is_some() && !flaky && !is_gate {
-                        add_sandbox_notes(&mut sandbox_notes, host, home, &posture, test_cfg, &cap);
+                        let real_home = spec.env.own_home.as_ref().map(|own| own.real.as_path());
+                        add_sandbox_notes(
+                            &mut sandbox_notes,
+                            host,
+                            home,
+                            &posture,
+                            test_cfg,
+                            real_home,
+                            &cap,
+                        );
                     }
                     let evaluated = evaluate_executed_capture(
                         host,
@@ -3588,6 +3690,7 @@ fn add_sandbox_notes(
     home: &Home,
     posture: &TestPosture,
     config: &TestConfig,
+    real_home: Option<&Path>,
     capture: &ExecutedCapture,
 ) {
     let Some(policy) = &capture.sandbox_policy else {
@@ -3597,6 +3700,7 @@ fn add_sandbox_notes(
         policy,
         status: &capture.sandbox_status,
         trace: &capture.trace,
+        real_home,
     };
     let config_toml = home.path("config.toml");
     for note in suite.notes(host, posture, config.generated_posture, &config_toml) {
@@ -4380,9 +4484,16 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
         ];
         allowed.extend(xqua_os::system_optional_ro(false));
 
-        let pol =
-            build_test_sandbox_policy(&ws, TestSandboxMode::Auto, false, false, &allowed, &tmp)
-                .expect("Auto returns Some");
+        let pol = build_test_sandbox_policy(
+            &ws,
+            TestSandboxMode::Auto,
+            false,
+            false,
+            &allowed,
+            &[],
+            &tmp,
+        )
+        .expect("Auto returns Some");
         assert!(pol.ro_paths.contains(&existing_ro));
         assert!(!pol.ro_paths.contains(&missing_ro));
         assert!(!pol.ro_paths.contains(&PathBuf::from("/rustc")));
