@@ -473,6 +473,7 @@ struct FileSnapshot {
 
 #[derive(Clone, Debug)]
 struct CachedFile {
+    /// Canonical.
     abs_path: PathBuf,
     bytes: Vec<u8>,
     unix_mode: u32,
@@ -481,8 +482,8 @@ struct CachedFile {
 
 fn restore_snapshot(host: &Host<'_>, snapshot: &BTreeMap<PathBuf, FileSnapshot>) -> Result<()> {
     for (abs_path, snap) in snapshot {
-        let tmp_dir = abs_path.parent().unwrap_or_else(|| Path::new("."));
-        xqua_os::atomic_write_mode(host.fs, tmp_dir, abs_path, &snap.bytes, snap.unix_mode)
+        host.fs
+            .write_below(None, abs_path, &snap.bytes, snap.unix_mode)
             .map_err(|e| {
                 Error::invariant(
                     "fix.rollback_failed",
@@ -726,7 +727,7 @@ fn load_cached_file<'a>(
                 .map_err(|_| FixSkipReason::InvalidSpan)?;
             let unix_mode = host.fs.file_mode(&abs_path).ok().flatten().unwrap_or(0o644);
             Ok(CachedFile {
-                abs_path,
+                abs_path: canon_abs,
                 bytes,
                 unix_mode,
                 protected,
@@ -1072,15 +1073,10 @@ pub fn run_fix_with_transaction(
                 tx.rollback_all(host)?;
                 return Err(err);
             }
-            let tmp_dir = cached.abs_path.parent().unwrap_or(ws_root);
-            if xqua_os::atomic_write_mode(
-                host.fs,
-                tmp_dir,
-                &cached.abs_path,
-                text.as_bytes(),
-                cached.unix_mode,
-            )
-            .is_err()
+            if host
+                .fs
+                .write_below(None, &cached.abs_path, text.as_bytes(), cached.unix_mode)
+                .is_err()
             {
                 tx.rollback_all(host)?;
                 return Ok(build_rollback_report(

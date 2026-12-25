@@ -3,14 +3,15 @@
 //! Never hardlinked: a later compile must never mutate a delivered binary.
 
 use std::{
-    fs::{File, OpenOptions},
+    ffi::{OsStr, OsString},
+    fs::File,
     io::{self, Read, Write},
-    path::{Path, PathBuf},
+    path::Path,
     sync::atomic::{AtomicU64, Ordering},
 };
 
 use xqua_cas::hash::{hash, hex_trunc};
-use xqua_os::{Error, Host, Result};
+use xqua_os::{Error, HeldDir, Host, Result};
 
 use crate::{
     graph::Target,
@@ -40,7 +41,7 @@ fn same_bytes(a: &Path, b: &Path) -> io::Result<bool> {
     }
 }
 
-fn unique_temp_path(host: &Host<'_>, dir: &Path, dst: &Path) -> PathBuf {
+fn unique_temp_name(host: &Host<'_>, name: &OsStr) -> OsString {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
@@ -50,17 +51,13 @@ fn unique_temp_path(host: &Host<'_>, dir: &Path, dst: &Path) -> PathBuf {
         &[&pid.to_le_bytes(), &seq.to_le_bytes(), &mono.to_le_bytes()],
     );
     let rand16 = hex_trunc(&digest, 8);
-    let filename = dst
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    dir.join(format!(".{filename}.{rand16}.xqua-uplift"))
+    format!(".{}.{rand16}.xqua-uplift", name.to_string_lossy()).into()
 }
 
-fn open_unique_temp(host: &Host<'_>, dir: &Path, dst: &Path) -> io::Result<(PathBuf, File)> {
+fn open_unique_temp(host: &Host<'_>, dir: &HeldDir, name: &OsStr) -> io::Result<(OsString, File)> {
     for _ in 0..8 {
-        let tmp = unique_temp_path(host, dir, dst);
-        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+        let tmp = unique_temp_name(host, name);
+        match dir.create_new(&tmp) {
             Ok(file) => return Ok((tmp, file)),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(err),
@@ -72,18 +69,6 @@ fn open_unique_temp(host: &Host<'_>, dir: &Path, dst: &Path) -> io::Result<(Path
     ))
 }
 
-fn cleanup_temp(tmp: &Path) {
-    if let Ok(meta) = std::fs::symlink_metadata(tmp) {
-        let mut perms = meta.permissions();
-        if perms.readonly() {
-            #[allow(clippy::permissions_set_readonly_false)]
-            perms.set_readonly(false);
-            let _ = std::fs::set_permissions(tmp, perms);
-        }
-    }
-    let _ = std::fs::remove_file(tmp);
-}
-
 fn copy_bytes(
     host: &Host<'_>,
     containment_root: Option<&Path>,
@@ -91,54 +76,47 @@ fn copy_bytes(
     src: &Path,
     dst: &Path,
 ) -> Result<()> {
-    let dir = dst
-        .parent()
-        .ok_or_else(|| Error::from_io("engine.uplift", io::Error::other("no parent")))?;
-    std::fs::create_dir_all(dir).map_err(|e| Error::from_io("engine.uplift", e))?;
+    let failed = |e| Error::from_io("engine.uplift", e);
+    let (Some(dir), Some(name)) = (dst.parent(), dst.file_name()) else {
+        return Err(failed(io::Error::other("no parent")));
+    };
+    let held = HeldDir::create(dir).map_err(failed)?;
     xqua_bridge::validate_target_dir_chain(containment_root, target_dir, dst, false)?;
-    let (tmp, mut output) =
-        open_unique_temp(host, dir, dst).map_err(|e| Error::from_io("engine.uplift", e))?;
-    let write_res = (|| -> io::Result<()> {
-        {
-            let mut input = File::open(src)?;
-            let mut buffer = vec![0u8; 1 << 16];
-            loop {
-                let n = input.read(&mut buffer)?;
-                if n == 0 {
-                    break;
-                }
-                output.write_all(&buffer[..n])?;
-            }
-            xqua_os::sync_handle(&output)?;
-        }
-        // Copy the source mode, but never leave `tmp` read-only before
-        // `replace_file`. On Windows a read-only temp fails the rename with
-        // os error 5 (Access is denied). Tighten the destination afterward
-        // only when the built artifact itself was read-only.
-        let src_meta = std::fs::metadata(src)?;
-        #[cfg(windows)]
-        let perms = {
-            let mut perms = src_meta.permissions();
-            #[allow(clippy::permissions_set_readonly_false)]
-            perms.set_readonly(false);
-            perms
-        };
-        #[cfg(not(windows))]
-        let perms = src_meta.permissions();
-        std::fs::set_permissions(&tmp, perms)?;
-        xqua_os::replace_file(&tmp, dst)?;
-        #[cfg(windows)]
-        if src_meta.permissions().readonly() {
-            let _ = std::fs::set_permissions(dst, src_meta.permissions());
-        }
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        cleanup_temp(&tmp);
-        return Err(Error::from_io("engine.uplift", err));
+    copy_into_held(host, &held, src, name).map_err(failed)?;
+    #[cfg(windows)]
+    if let Ok(meta) = std::fs::metadata(src)
+        && meta.permissions().readonly()
+    {
+        let _ = std::fs::set_permissions(dst, meta.permissions());
     }
-    xqua_os::sync_dir_path(dir).map_err(|e| Error::from_io("engine.uplift", e))?;
     Ok(())
+}
+
+/// Copy `src` to the file `name` in `dir` through a temp file there.
+fn copy_into_held(host: &Host<'_>, dir: &HeldDir, src: &Path, name: &OsStr) -> io::Result<()> {
+    let (tmp, mut output) = open_unique_temp(host, dir, name)?;
+    let written = (|| {
+        let mut input = File::open(src)?;
+        let mut buffer = vec![0u8; 1 << 16];
+        loop {
+            let n = input.read(&mut buffer)?;
+            if n == 0 {
+                break;
+            }
+            output.write_all(&buffer[..n])?;
+        }
+        xqua_os::sync_handle(&output)?;
+        // Not on Windows, where renaming a read-only file fails with os error 5
+        // (Access is denied). There the caller sets that bit on the destination.
+        #[cfg(not(windows))]
+        output.set_permissions(input.metadata()?.permissions())?;
+        dir.replace(&tmp, name)
+    })();
+    if let Err(err) = written {
+        let _ = dir.remove_file(&tmp);
+        return Err(err);
+    }
+    dir.sync()
 }
 
 /// Copy `src` to `dst` through a temp file in `dst`'s directory.
@@ -351,5 +329,37 @@ mod tests {
             assert_eq!(err.code, "target_dir.symlink_refused");
             assert_eq!(std::fs::read(&outside).unwrap(), b"binary two");
         }
+    }
+
+    /// A directory above the target directory that turned into a link after it was
+    /// resolved does not redirect the copy.
+    #[cfg(unix)]
+    #[test]
+    fn uplift_refuses_a_swapped_parent() {
+        let dir = std::fs::canonicalize(xqua_test_support::scratch("uplift-swap")).unwrap();
+        let (src, outside) = (dir.join("built"), dir.join("outside"));
+        std::fs::write(&src, b"binary").unwrap();
+        std::fs::create_dir_all(outside.join("target/debug")).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("sub")).unwrap();
+        let target = dir.join("sub/target");
+        let dst = target.join("debug/app");
+        copy_bytes(&Host::real(), None, &target, &src, &dst).unwrap_err();
+        assert!(!outside.join("target/debug/app").exists());
+    }
+
+    /// The same when the directory is replaced between the check and the copy.
+    #[cfg(unix)]
+    #[test]
+    fn uplift_stays_in_the_checked_directory() {
+        let dir = std::fs::canonicalize(xqua_test_support::scratch("uplift-held")).unwrap();
+        let (src, outside) = (dir.join("built"), dir.join("outside"));
+        std::fs::write(&src, b"binary").unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let held = HeldDir::create(&dir.join("target/debug")).unwrap();
+        std::fs::rename(dir.join("target/debug"), dir.join("moved")).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("target/debug")).unwrap();
+        copy_into_held(&Host::real(), &held, &src, OsStr::new("app")).unwrap();
+        assert_eq!(std::fs::read(dir.join("moved/app")).unwrap(), b"binary");
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
     }
 }

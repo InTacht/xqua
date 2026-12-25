@@ -21,6 +21,8 @@ use sha2::{Digest, Sha256};
 use xqua_eco_rust::lock::CargoLock;
 use xqua_test_support::registry::{RegistryEntry, RegistryServer};
 
+mod common;
+
 const BIN: &str = env!("CARGO_BIN_EXE_xqua");
 const TOOLCHAIN: &str = "1.97.1-x86_64-unknown-linux-gnu";
 const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
@@ -382,7 +384,8 @@ fn fixture(tag: &str) -> Fx {
     std::fs::create_dir_all(&home).expect("home");
     std::fs::write(
         home.join("config.toml"),
-        "[gc]\ngrace_secs = 0\n\n[daemon]\nenabled = false\n",
+        // A test of this workspace starts `xqua`, which reads the user's toolchains.
+        "[gc]\ngrace_secs = 0\n\n[daemon]\nenabled = false\n\n[test]\nsandbox = \"trace\"\n",
     )
     .expect("config");
     let alpha = reg_alpha();
@@ -1353,7 +1356,7 @@ fn test_test_oracle_cargo_1971() {
     // The recorder rustc and rustdoc write argv logs beside the workspace.
     std::fs::write(
         fx.home.join("config.toml"),
-        "[gc]\ngrace_secs = 0\n\n[daemon]\nenabled = false\n[build]\nsandbox = \"off\"\n",
+        "[gc]\ngrace_secs = 0\n\n[daemon]\nenabled = false\n[build]\nsandbox = \"off\"\n[test]\nsandbox = \"trace\"\n",
     )
     .expect("config");
     let scratch = fx.dir.join("oracle");
@@ -1394,11 +1397,13 @@ fn test_test_oracle_cargo_1971() {
     let receipt = &json(&out)["data"]["receipt"];
     let engine_raw = PathBuf::from(receipt["engine_dir"].as_str().expect("engine_dir"));
     let engine_dir = std::fs::canonicalize(&engine_raw).expect("engine_dir");
-    let vendor_raw = fx
-        .home
-        .join("build/vendor/dirs")
-        .join(receipt["vendor_id"].as_str().expect("vendor_id"));
-    let vendor = std::fs::canonicalize(&vendor_raw).expect("vendor");
+    let vendor = common::cargo_source(&fx.home, &scratch.join("cargo-source"));
+    let home = std::fs::canonicalize(&fx.home).expect("home");
+    let crates: Vec<PathBuf> = [&fx.home, &home]
+        .into_iter()
+        .flat_map(|home| common::crate_dirs(home))
+        .map(|(top, _)| top)
+        .collect();
     let plain_target = scratch.join("plain-target");
 
     let plain = Command::new("cargo")
@@ -1439,7 +1444,7 @@ fn test_test_oracle_cargo_1971() {
     let pws = std::fs::canonicalize(&plain_ws).expect("pws");
     let ews_target = ews.join("target");
     let fx_target = fx.ws.join("target");
-    let norm = Norm::new(&[
+    let mut pairs: Vec<(&Path, &str)> = vec![
         (&ews_target, "<TARGET>"),
         (&fx_target, "<TARGET>"),
         (&plain_target, "<TARGET>"),
@@ -1448,11 +1453,12 @@ fn test_test_oracle_cargo_1971() {
         (&ews, "<WS>"),
         (&pws, "<WS>"),
         (&vendor, "<VENDOR>"),
-        (&vendor_raw, "<VENDOR>"),
         (&engine_tc, "<TOOLCHAIN>"),
         (&plain_tc, "<TOOLCHAIN>"),
         (&sysroot, "<SYSROOT>"),
-    ]);
+    ];
+    pairs.extend(crates.iter().map(|top| (top.as_path(), "<VENDOR>")));
+    let norm = Norm::new(&pairs);
 
     let commands = parse_vv(&stderr(&plain));
     let recorded = read_recorder(&plain_rustc_log);
@@ -1892,7 +1898,7 @@ fn test_parallel_suites_overlap_and_do_not_interleave_output() {
         overlap_suite("suite_a", "suite_b"),
         overlap_suite("suite_b", "suite_a"),
     );
-    let (dir, home, ws) = local_ws_fixture(
+    let (_, home, ws) = local_ws_fixture(
         "native-par-overlap",
         &[("suite_a", &suite_a), ("suite_b", &suite_b)],
     );
@@ -1901,7 +1907,7 @@ fn test_parallel_suites_overlap_and_do_not_interleave_output() {
         "precompile parallel overlap",
     );
     let run = |mode: &str, flags: &[&str]| {
-        let marks = dir.join(mode);
+        let marks = ws.join(mode);
         std::fs::create_dir(&marks).expect("marks");
         let mut args = vec!["test", "--workspace", "-j", "2"];
         args.extend_from_slice(flags);
@@ -1925,9 +1931,61 @@ fn test_parallel_suites_overlap_and_do_not_interleave_output() {
     }
 }
 
+/// The results of suites wait until all are done, so they must not keep files open.
+/// One suite fails and is retried, and one is stopped by a signal.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_many_suites_need_few_open_files() {
+    const SUITES: usize = 64;
+    let (_, home, ws) = local_ws_fixture("native-open-files", &[("many", "")]);
+    for n in 0..SUITES {
+        let body = match n {
+            0 => "panic!(\"fails\")",
+            1 => "std::process::abort()",
+            _ => "std::fs::write(std::env::temp_dir().join(\"x\"), \"\").unwrap()",
+        };
+        write(
+            &ws.join(format!("many/tests/s{n:02}.rs")),
+            &format!("#[test]\nfn t() {{ {body}; }}\n"),
+        );
+    }
+    let config = home.join("config.toml");
+    let settings = std::fs::read_to_string(&config).expect("config");
+    let retry = "[test]\nflake_detect = \"on\"\nflake_retries = 1\n";
+    write(&config, &format!("{settings}\n{retry}"));
+    ok(
+        &xqua(&home, &ws, &["test", "--tests", "--no-run", "--json"]),
+        "precompile the suites",
+    );
+    // `ulimit` limits the command only, and it cannot raise the limit again.
+    for mode in [&["-j", "2"][..], &["--sequential"]] {
+        let mut limited = Command::new("sh");
+        let plain = command(&home, &ws);
+        for (key, value) in plain.get_envs() {
+            match value {
+                Some(value) => limited.env(key, value),
+                None => limited.env_remove(key),
+            };
+        }
+        let out = limited
+            .current_dir(&ws)
+            .args(["-c", "ulimit -n 64 && exec \"$0\" \"$@\""])
+            .arg(plain.get_program())
+            .args(["test", "--tests", "--no-fail-fast", "--no-test-cache"])
+            .args(mode)
+            .output()
+            .expect("run xqua");
+        let text = format!("{}{}", stdout(&out), stderr(&out));
+        assert_eq!(out.status.code(), Some(101), "{text}");
+        let want = format!("passed={} failed=1", SUITES - 2);
+        assert!(text.contains(&want), "{want}: {text}");
+        assert!(!text.contains("Too many open files"), "{text}");
+    }
+}
+
 #[test]
 fn test_parallel_fail_fast_cancels_slow_sibling() {
-    let (dir, home, ws) = local_ws_fixture(
+    let (_, home, ws) = local_ws_fixture(
         "native-par-ff",
         &[
             (
@@ -1955,7 +2013,7 @@ fn sleep_forever() {
         &xqua(&home, &ws, &["test", "--workspace", "--no-run", "--json"]),
         "precompile fail-fast",
     );
-    let marker = dir.join("slow.marker");
+    let marker = ws.join("slow.marker");
     let start = Instant::now();
     let out = xqua_env(
         &home,

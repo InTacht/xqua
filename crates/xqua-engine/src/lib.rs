@@ -36,7 +36,9 @@ mod rustc_args;
 mod script;
 mod shared;
 mod statcache;
+mod test_access;
 mod test_cache;
+mod test_posture;
 mod test_run;
 #[cfg(test)]
 mod testkit;
@@ -49,9 +51,10 @@ mod uplift;
 pub const REPLAY_STAMP_FILE: &str = "cli-replay-v2.json";
 
 pub use argv::{
-    AffectedCheckTarget, AffectedFilter, AffectedTarget, AffectedTargetKind, CheckTargetKind,
-    EngineArgs, GateTestCacheMode, ParsedTestFilter, parse_engine_argv,
-    parse_engine_argv_for_purpose, parse_libtest_filter, reject_gate_test_overrides,
+    AffectedCheckTarget, AffectedFilter, AffectedTarget, AffectedTargetKind, CeilingMode,
+    CheckTargetKind, EngineArgs, GateTestCacheMode, NativeCeiling, ParsedTestFilter,
+    parse_engine_argv, parse_engine_argv_for_purpose, parse_libtest_filter,
+    reject_gate_test_overrides,
 };
 pub use diag::{FixCandidate, FixSkipReason, SpanEdit};
 pub use exec::{
@@ -101,6 +104,7 @@ pub use shared::{SharedPushItem, SharedReject, list_entries_for_push};
 pub use test_cache::{
     MAX_EVIDENCE_TEST_KEYS, TEST_RESULT_DOMAIN, TEST_RESULT_SCHEMA, TestResultRecord, TestSuiteKey,
 };
+pub use test_posture::{DEFAULT_TEST_NETWORK, PostureSource, TestPosture};
 pub use test_run::{TestCacheRoots, TestProofCounts, TestSuiteReport, TestSummary};
 
 /// Check, build, test, clippy, or rustc.

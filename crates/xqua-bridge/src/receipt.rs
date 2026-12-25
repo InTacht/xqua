@@ -382,6 +382,7 @@ mod tests {
             trees: vec![LockedTree {
                 name: "alpha".to_string(),
                 version: "1.0.0".to_string(),
+                source: "registry+https://github.com/rust-lang/crates.io-index".to_string(),
                 checksum: "a".repeat(64),
                 tree: TreeHash::parse("0".repeat(64)).expect("tree"),
             }],

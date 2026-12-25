@@ -558,9 +558,8 @@ pub fn sync_agents(home: &Home, host: &Host<'_>, req: &SyncRequest) -> Result<Sy
         if let Ok(m) = host.fs.metadata(&abs)
             && !m.is_dir
         {
-            let _ = host.fs.set_readonly(&abs, false);
             host.fs
-                .remove_file(&abs)
+                .remove_below(&workspace_root, &abs)
                 .map_err(|e| Error::from_io("loops.io", e))?;
         }
         host.fs
@@ -580,12 +579,9 @@ pub fn sync_agents(home: &Home, host: &Host<'_>, req: &SyncRequest) -> Result<Sy
                 .remove_dir_all(&abs)
                 .map_err(|e| Error::from_io("loops.io", e))?;
         }
-        let parent = abs.parent().expect("target file has parent");
+        let mode = xqua_os::mode_or(host.fs, &abs, 0o644);
         host.fs
-            .create_dir_all(parent)
-            .map_err(|e| Error::from_io("loops.io", e))?;
-        // Stage .part in each target file's own parent dir (avoids EXDEV across filesystems).
-        xqua_os::atomic_write_mode(host.fs, parent, &abs, bytes, 0o644)
+            .write_below(Some(&workspace_root), &abs, bytes, mode)
             .map_err(|e| Error::from_io("loops.io", e))?;
         written.push(rel.clone());
     }
@@ -598,9 +594,8 @@ pub fn sync_agents(home: &Home, host: &Host<'_>, req: &SyncRequest) -> Result<Sy
         if let Ok(m) = host.fs.metadata(&abs)
             && !m.is_dir
         {
-            let _ = host.fs.set_readonly(&abs, false);
             host.fs
-                .remove_file(&abs)
+                .remove_below(&workspace_root, &abs)
                 .map_err(|e| Error::from_io("loops.io", e))?;
             removed.push(rel);
         }
@@ -853,9 +848,8 @@ fn clear_file_blocking_ancestors(host: &Host<'_>, workspace_root: &Path, rel: &s
         if let Ok(m) = host.fs.metadata(&cur)
             && !m.is_dir
         {
-            let _ = host.fs.set_readonly(&cur, false);
             host.fs
-                .remove_file(&cur)
+                .remove_below(workspace_root, &cur)
                 .map_err(|e| Error::from_io("loops.io", e))?;
         }
     }

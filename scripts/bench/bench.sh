@@ -144,6 +144,8 @@ setup() {
   fi
   log "warming the corpus, copy 2, and tiny workspaces"
   engine "$CORPUS" "$RUN_DIR/setup.json" check || die "engine corpus check"
+  # Stock cargo needs the directory source, which only --via cargo writes.
+  engine "$CORPUS" "$RUN_DIR/setup-cargo.json" check --via cargo || die "corpus directory source"
   vendor_dir "$RUN_DIR/setup.json" | sed "s|^|$H/build/vendor/dirs/|" >"$B/vendor-dir"
   engine "$CORPUS" "$RUN_DIR/setup.json" build || die "engine corpus build"
   engine "$COPY2" "$RUN_DIR/setup.json" check || die "engine copy 2 check"

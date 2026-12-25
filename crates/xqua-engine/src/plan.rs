@@ -8,6 +8,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use xqua_bridge::{
@@ -27,7 +28,7 @@ use xqua_eco_rust::{
     manifest::Member,
 };
 use xqua_home::{Config, Home};
-use xqua_os::{Error, Host, ReadPatchMode, Result, replace_unsynced};
+use xqua_os::{Error, HeldDir, Host, ReadPatchMode, Result, replace_unsynced};
 
 use crate::{
     AffectedTarget, AffectedTargetKind, EngineArgs, GateTestCacheMode,
@@ -140,10 +141,15 @@ pub struct EnginePlan {
     /// Applied `[env]` entries, name to final value.
     pub(crate) config_env: BTreeMap<String, String>,
     pub(crate) default_env: BTreeMap<String, String>,
+    /// The `TERM` an `[env]` table declares, whatever the caller has.
+    pub(crate) config_term: Option<String>,
     /// The caller's environment, forwarded beneath every rustc unit's own
     /// environment as cargo does; keyed as env-dep values and
     /// through [`EnginePlan::rustc_reads`]. Empty for a gate.
     pub(crate) caller_env: BTreeMap<String, String>,
+    /// `HOME`, `CARGO_HOME`, and `RUSTUP_HOME` of this process, for a gate too. They say
+    /// which files are the user's and are part of no key.
+    pub(crate) user_env: BTreeMap<String, String>,
     /// The forwarded names rustc reads without listing them in dep-info
     /// (`RUSTC_*`, `SOURCE_DATE_EPOCH`), folded into every `rustc_pre` and
     /// recorded in the receipt.
@@ -297,6 +303,26 @@ impl EnginePlan {
     pub(crate) fn is_external_path_pkg(&self, pkg: usize) -> bool {
         let p = &self.graph.packages[pkg];
         p.registry.is_none() && !p.manifest.dir.starts_with(&self.inputs.workspace_root)
+    }
+
+    /// The workspace root and the path packages of the checkout outside of it, open for
+    /// sandbox rules, because another task could replace them later. A directory outside
+    /// the checkout is out of its reach, and one named through a link keeps its path.
+    pub(crate) fn hold_roots(&self, host: &Host<'_>) -> Result<Vec<Arc<HeldDir>>> {
+        let mut dirs = BTreeSet::from([self.workspace_root()]);
+        for (index, package) in self.graph.packages.iter().enumerate() {
+            let dir = package.manifest.dir.as_path();
+            if self.is_external_path_pkg(index)
+                && dir.starts_with(canon_simplified(host, &self.ctx.root))
+                && canon_simplified(host, dir) == dir
+            {
+                dirs.insert(dir);
+            }
+        }
+        dirs.into_iter()
+            .map(|dir| HeldDir::open(dir).map(Arc::new))
+            .collect::<std::io::Result<_>>()
+            .map_err(|error| Error::from_io("sandbox.setup_failed", error))
     }
 
     /// Count of resolved path packages whose canonical manifest directory lies
@@ -522,11 +548,22 @@ pub fn plan_with_cwd(
         }
     }
     check_rustc_override_env(&process_env)?;
+    let user_env = ["HOME", "CARGO_HOME", "RUSTUP_HOME"]
+        .into_iter()
+        .filter_map(|name| {
+            Some((
+                name.to_string(),
+                xqua_os::env_get(&process_env, name)?.into(),
+            ))
+        })
+        .collect();
     // A gate builds from the engine's fixed environment only.
     let mut caller_env = match ctx.purpose {
         Purpose::Gate => BTreeMap::new(),
         Purpose::Dev => process_env,
     };
+    // A parent xqua sets this for its tests. It is no input of anything.
+    xqua_os::env_remove(&mut caller_env, xqua_bridge::CRATES_HELD_ENV);
     check_env(&caller_env, args.mode)?;
     if inputs.toolchain.cargo.is_none() {
         xqua_os::env_remove(&mut caller_env, "CARGO");
@@ -668,6 +705,11 @@ pub fn plan_with_cwd(
         &inputs.workspace_root,
     );
     let engine_dir = home.path("build/engine/dirs").join(&enginekey);
+    let config_term = xqua_os::env_get(
+        &config_env(&inputs, &home_configs, &BTreeMap::new()),
+        "TERM",
+    )
+    .map(str::to_string);
     let config_env = config_env(&inputs, &home_configs, &caller_env);
     if args.mode == crate::Mode::Clippy {
         check_clippy_env(&config_env)?;
@@ -738,8 +780,10 @@ pub fn plan_with_cwd(
         enginekey,
         engine_dir,
         config_env,
+        config_term,
         default_env,
         caller_env,
+        user_env,
         rustc_reads,
         jobs,
         rustdoc,
@@ -757,7 +801,7 @@ pub fn plan_with_cwd(
     })
 }
 
-/// Load every package from the member manifests and the verified vendor dir,
+/// Load every package from the member manifests and the verified crate dirs,
 /// refuse what the engine does not support, select, resolve features, and
 /// build the unit graph. Called with ranks 21 and 26 held, before any compile.
 pub(crate) fn resolve(host: &Host<'_>, home: &Home, plan: &mut EnginePlan) -> Result<()> {
@@ -792,7 +836,7 @@ pub(crate) fn resolve(host: &Host<'_>, home: &Home, plan: &mut EnginePlan) -> Re
             host,
             home,
             &xqua_bridge::plan_cache::PlanCacheStore {
-                vendor_dir: &inputs.vendor_dir,
+                crates: &inputs.crates,
                 vendor_id: &inputs.vendor_id,
                 lock_bytes: &inputs.lock_bytes,
                 target: &plan.target,
@@ -1388,43 +1432,23 @@ fn load_packages(
                 )
             }
             Some(LockSource::Registry { .. } | LockSource::Sparse { .. }) => {
-                let dir = inputs
-                    .vendor_dir
-                    .join(format!("{}-{}", entry.name, entry.version));
+                let krate = inputs.crates.of_package(entry)?;
                 let key = format!("{}-{}", entry.name, entry.version);
                 let manifest = if let Some(hit) = cached.and_then(|map| map.get(&key)) {
                     hit.clone()
                 } else {
-                    build_manifest::parse_build_manifest(host, &dir.join("Cargo.toml"), None)?
+                    build_manifest::parse_build_manifest(
+                        host,
+                        &krate.pkg_dir.join("Cargo.toml"),
+                        None,
+                    )?
                 };
-                let tree = inputs
-                    .trees
-                    .iter()
-                    .find(|tree| {
-                        tree.name == entry.name && tree.version == entry.version.to_string()
-                    })
-                    .map(|tree| tree.tree.as_str().to_string())
-                    .ok_or_else(|| {
-                        Error::operational(
-                            "conformance.sources_missing",
-                            format!(
-                                "{} {} is not fetched; run xqua fetch",
-                                entry.name, entry.version
-                            ),
-                        )
-                    })?;
                 let source = entry
                     .source
                     .as_ref()
                     .map(|s| s.url().to_string())
                     .unwrap_or_default();
-                (
-                    manifest,
-                    Some(RegistryPkg { dir, tree }),
-                    source,
-                    false,
-                    None,
-                )
+                (manifest, Some(RegistryPkg::new(krate)), source, false, None)
             }
             Some(LockSource::Git { .. }) => {
                 return Err(refuse(

@@ -748,6 +748,7 @@ pub fn build_prove_sandbox_policy(
         ro_override_paths: Vec::new(),
         rw_files: vec![dev_null()],
         network: false,
+        held_dirs: Vec::new(),
     })
 }
 
@@ -861,9 +862,11 @@ pub fn materialize_prove_read_patch(
         allowed_rw_dirs,
         exempt_home_root: false,
         sense_impurities,
+        sysfs: xqua_build::SysfsReads::Dropped,
         pre_output_parent_stats: &empty_parent_stats,
         t0,
         staged_snapshots: None,
+        crate_reads: None,
     };
     let captured = materialize_read_patch(traced.trace.clone(), mode, &cfg)?;
     let mut impurities = Vec::new();

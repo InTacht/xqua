@@ -25,6 +25,21 @@ pub struct Consent {
     pub sandbox_off: Vec<String>,
     /// Items that may use the network inside their sandbox.
     pub network: Vec<String>,
+    /// Remote caches that `[remote]` may name.
+    pub remotes: Vec<RemoteConsent>,
+}
+
+/// One remote cache that the user allowed. This crate has no network code, so the
+/// URL stays text.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RemoteConsent {
+    /// The number of the entry in the file, from 1.
+    pub entry: usize,
+    pub url: String,
+    /// The variable whose value the cache may receive as a token.
+    pub token_env: Option<String>,
+    /// Whether results may also be uploaded.
+    pub write: bool,
 }
 
 impl Home {
@@ -70,11 +85,11 @@ fn parse(bytes: &[u8], workspace: &Path) -> Result<Consent> {
     let text = std::str::from_utf8(bytes).map_err(invalid)?;
     let doc: DocumentMut = text.parse().map_err(invalid)?;
     let mut consent = Consent::default();
-    for entry in entries(doc.get("grants"))? {
+    for (index, entry) in entries(doc.get("grants"))?.into_iter().enumerate() {
         for (key, _) in entry.iter() {
             if !matches!(
                 key,
-                "workspace" | "ro_paths" | "rw_paths" | "sandbox_off" | "network"
+                "workspace" | "ro_paths" | "rw_paths" | "sandbox_off" | "network" | "remote"
             ) {
                 return Err(invalid(format!("unknown key {key}")));
             }
@@ -89,6 +104,10 @@ fn parse(bytes: &[u8], workspace: &Path) -> Result<Consent> {
         let rw = strings(entry, "rw_paths")?;
         let sandbox_off = names(entry, "sandbox_off")?;
         let network = names(entry, "network")?;
+        let remote = entry
+            .get("remote")
+            .map(|item| remote(index + 1, item))
+            .transpose()?;
         // Links are not resolved. Whoever controls one could make this entry count
         // for another workspace.
         if root != workspace {
@@ -106,6 +125,7 @@ fn parse(bytes: &[u8], workspace: &Path) -> Result<Consent> {
         }
         consent.sandbox_off.extend(sandbox_off);
         consent.network.extend(network);
+        consent.remotes.extend(remote);
     }
     Ok(consent)
 }
@@ -148,6 +168,38 @@ fn names(entry: &dyn TableLike, key: &str) -> Result<Vec<String>> {
         )));
     }
     Ok(names.into_iter().map(str::to_string).collect())
+}
+
+fn remote(entry: usize, item: &Item) -> Result<RemoteConsent> {
+    let table = item
+        .as_table_like()
+        .ok_or_else(|| invalid("remote must be a table"))?;
+    for (key, _) in table.iter() {
+        if !matches!(key, "url" | "token_env" | "mode") {
+            return Err(invalid(format!("unknown key remote.{key}")));
+        }
+    }
+    let text = |key: &str| {
+        table
+            .get(key)
+            .map(|item| {
+                item.as_str()
+                    .ok_or_else(|| invalid(format!("remote.{key} must be a string")))
+            })
+            .transpose()
+    };
+    Ok(RemoteConsent {
+        entry,
+        url: text("url")?
+            .ok_or_else(|| invalid("remote needs a url"))?
+            .to_string(),
+        token_env: text("token_env")?.map(str::to_string),
+        write: match text("mode")? {
+            None | Some("read") => false,
+            Some("read-write") => true,
+            Some(_) => return Err(invalid("remote.mode must be read or read-write")),
+        },
+    })
 }
 
 #[cfg(test)]
@@ -201,6 +253,25 @@ mod tests {
     }
 
     #[test]
+    fn remotes_of_all_entries_for_the_workspace_add_up() {
+        let text = "[[grants]]\nworkspace = \"ROOT\"\nremote = { url = \"u\" }\n\
+                    [[grants]]\nworkspace = \"ROOT/sub\"\nremote = { url = \"x\" }\n\
+                    [[grants]]\nworkspace = \"ROOT\"\n[grants.remote]\nurl = \"v\"\n\
+                    token_env = \"T\"\nmode = \"read-write\"\n";
+        let consent = parse(text.replace("ROOT", ROOT).as_bytes(), Path::new(ROOT)).unwrap();
+        let expected = [(1, "u", None, false), (3, "v", Some("T"), true)];
+        assert_eq!(
+            consent.remotes,
+            expected.map(|(entry, url, token_env, write)| RemoteConsent {
+                entry,
+                url: url.to_string(),
+                token_env: token_env.map(str::to_string),
+                write,
+            })
+        );
+    }
+
+    #[test]
     fn bad_consent_is_refused() {
         for text in [
             "grants = 1",
@@ -221,6 +292,12 @@ mod tests {
             "[[grants]]\nworkspace = \"ROOT\"\nsandbox_off = [true]",
             "[[grants]]\nworkspace = \"ROOT\"\nsandbox_off = true",
             "[[grants]]\nworkspace = \"ROOT\"\nnetwork = true",
+            "[[grants]]\nworkspace = \"ROOT\"\nremote = \"https://a.example\"",
+            "[[grants]]\nworkspace = \"ROOT\"\nremote = {}",
+            "[[grants]]\nworkspace = \"ROOT\"\nremote = { url = 1 }",
+            "[[grants]]\nworkspace = \"ROOT\"\nremote = { url = \"u\", token = \"t\" }",
+            "[[grants]]\nworkspace = \"ROOT\"\nremote = { url = \"u\", token_env = 1 }",
+            "[[grants]]\nworkspace = \"ROOT\"\nremote = { url = \"u\", mode = \"off\" }",
         ] {
             assert_eq!(listed(text).unwrap_err(), "grant.consent_invalid", "{text}");
         }

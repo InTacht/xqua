@@ -1479,6 +1479,34 @@ argv = ["sh", "-c", "printf 'STDERR_SECRET=%s\n' \"$MCP_API_TOKEN\" >&2; exit 6"
     );
 }
 
+/// The output of a native task is not mixed into the answers of the server.
+#[test]
+fn test_mcp_task_run_native_keeps_stdout_clean() {
+    let dir = xqua_test_support::scratch("mcp-native");
+    let home = fresh_home(&dir);
+    let ws = dir.join("ws");
+    let sim = ["xqua", "sim", "--seeds", "1", "--ticks", "2", "--json"];
+    write(
+        &ws.join("xqua.toml"),
+        &format!(
+            "[workspace]\nschema = 1\nname = \"w\"\nmembers = []\n{}",
+            common::task("t", &sim, "")
+        ),
+    );
+    let mut client = McpClient::spawn(&home, &ws, &["--cwd", ws.to_str().unwrap()]);
+    client.initialize();
+    let ran = client.call_tool("xqua_workspace", json!({"op": "task_run", "task": "t"}));
+    assert_eq!(ran["result"]["isError"], false, "{ran}");
+    let task = &ran["result"]["structuredContent"]["data"]["waves"][0]["tasks"][0];
+    assert_eq!(task["mode"], "native", "{ran}");
+    let (code, _, stderr) = client.close_and_wait();
+    assert_eq!(code, 0);
+    assert!(
+        stderr.contains("root_seed_hex"),
+        "the output goes to stderr: {stderr}"
+    );
+}
+
 /// `XQUA_GATE_COMMAND` in the server's environment: a stored result is ignored,
 /// and is not mistaken for a run in progress that has to be waited out.
 #[cfg(unix)]
@@ -3367,4 +3395,88 @@ fn mcp_task_run_and_gate_need_approval() {
         let allowed = client.call_tool(tool, call);
         assert_eq!(allowed["result"]["isError"], false, "{allowed}");
     }
+}
+
+/// In a session the registered workspace asks for the remote, whatever the worktree
+/// says, and the decision through MCP is that of the command line.
+#[test]
+fn mcp_session_uses_only_the_approved_remote_of_the_registered_workspace() {
+    use xqua_test_support::registry::RegistryServer;
+
+    let world = pin_world("mcp-remote-consent");
+    let [registered, edited] = [(), ()].map(|()| RegistryServer::start(Vec::new()).unwrap());
+    let table = |server: &RegistryServer| {
+        format!(
+            "\n[gates]\nrequired = []\n\n\
+             [[gates.checks]]\nname = \"one\"\nargv = [\"echo\", \"gate-one\"]\n\n\
+             [[gates.checks]]\nname = \"two\"\nargv = [\"echo\", \"gate-two\"]\n\n\
+             [[tasks]]\nname = \"one\"\nargv = [\"echo\", \"task-one\"]\n\n\
+             [[tasks]]\nname = \"two\"\nargv = [\"echo\", \"task-two\"]\n\n\
+             [remote]\nurl = \"{}\"\n",
+            server.url()
+        )
+    };
+    let toml = world.wsdir.join("xqua.toml");
+    let text = std::fs::read_to_string(&toml).unwrap();
+    write(&toml, &format!("{text}{}", table(&registered)));
+    let (id, worktree) = pin_session(&world, "s", "default");
+    ok(
+        &xqua(&world.home, &worktree, &["session", "open", &id]),
+        "session open",
+    );
+    write(
+        &worktree.join("xqua.toml"),
+        &format!(
+            "[workspace]\nschema = 1\nname = \"x\"\nmembers = []\n{}",
+            table(&edited)
+        ),
+    );
+    common::commit_all(&worktree, "edit");
+    let entry = |server: &RegistryServer| format!("remote = {{ url = \"{}\" }}", server.url());
+    allow(&world.home, &worktree, &entry(&edited));
+
+    let mut client = McpClient::spawn(&world.home, &world.dir, &[]);
+    client.initialize();
+    let calls = |name: &str| {
+        [
+            (
+                "xqua_workspace",
+                json!({"op": "task_run", "task": name, "session": id}),
+            ),
+            (
+                "xqua_gate",
+                json!({"op": "run", "gate": name, "session": id}),
+            ),
+        ]
+    };
+    // Every result says it, although the note on stderr comes once.
+    for _ in 0..2 {
+        for (tool, call) in calls("one") {
+            let done = client.call_tool(tool, call);
+            assert_eq!(done["result"]["isError"], false, "{done}");
+            let found = &done["result"]["structuredContent"]["data"]["remote_unapproved"];
+            assert_eq!(
+                found["url"],
+                registered.url().trim_end_matches('/'),
+                "{done}"
+            );
+            let root = common::canonical(&world.wsdir);
+            assert_eq!(found["workspace"], root.to_str().unwrap(), "{done}");
+        }
+    }
+    assert!(registered.requests().is_empty());
+    allow(&world.home, &world.wsdir, &entry(&registered));
+    for (tool, call) in calls("two") {
+        let done = client.call_tool(tool, call);
+        assert_eq!(done["result"]["isError"], false, "{done}");
+        assert!(!done.to_string().contains("remote_unapproved"), "{done}");
+        assert!(!registered.requests().is_empty(), "{done}");
+        registered.clear();
+    }
+    assert!(
+        edited.requests().is_empty(),
+        "the worktree chose the remote"
+    );
+    let (_, _, stderr) = client.close_and_wait();
+    assert_eq!(stderr.matches("[[grants]]").count(), 1, "{stderr}");
 }

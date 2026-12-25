@@ -1,7 +1,8 @@
 //! The bridge preflight GC. It reads only sidecars (owner and `used` files),
 //! never walks a build dir, and never races a run: a build dir is evicted only
 //! under its rank 27 lock taken try-exclusive, a vendor dir only under rank 20
-//! plus its rank 21 lock taken try-exclusive. A busy lock means skip.
+//! plus its rank 21 lock taken try-exclusive. A busy lock means skip. Crate
+//! directories follow the lock sets, see [`crate::crate_gc`].
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -18,7 +19,7 @@ use xqua_os::{Error, Host, LockMode, Result, try_lock_with};
 use crate::{
     Note, Plan,
     build_dir::{self, Owner},
-    trash, vendor,
+    crate_gc, crate_stat, trash, vendor,
 };
 
 const RECEIPT_RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1000;
@@ -106,10 +107,21 @@ pub(crate) fn collect(
 
     // Vendor dirs: rank 20 once, then rank 21 try-exclusive per candidate.
     let mut used = vendor_candidates(host, home, config.gc_grace_secs.saturating_mul(1000));
-    let mut vendor_total: u64 = used.iter().map(|candidate| candidate.bytes).sum();
+    let interval = config.build_shared_gc_interval_secs;
+    let low = under_low_disk();
+    let measured = low || crate_gc::measure_due(host, home, interval);
+    if measured {
+        crate_gc::clean_staging(host, home)?;
+    }
+    let mut dirs_total: u64 = used.iter().map(|candidate| candidate.bytes).sum();
+    let mut vendor_total = dirs_total + crate_gc::crates_bytes(host, home, interval, low);
     used.sort_by_key(|candidate| candidate.last_used_ms);
-    if vendor_total > config.build_vendor_budget_bytes || under_low_disk() {
+    if vendor_total > config.build_vendor_budget_bytes || low {
         let guard = cas.lock_roots()?;
+        // Crates that no set has go before any set does.
+        if measured && !crate_gc::sweep(host, home, &guard)?.is_empty() {
+            vendor_total = dirs_total + crate_gc::crates_bytes(host, home, interval, false);
+        }
         for candidate in &used {
             let id = candidate.id.as_str();
             if Some(id) == keep_vendor {
@@ -134,15 +146,15 @@ pub(crate) fn collect(
             host.barrier()?;
             let top = vendor::dir(home, id);
             trash::trash(host, home, &top, &format!("vendor-{id}"))?;
+            // If this stops before the sweep, the next run does it.
+            crate_gc::forget_measure(host, home);
             guard.release(&vendor::root_id(id)?)?;
-            let _ = host
-                .fs
-                .remove_file(&home.path("build/vendor/used").join(id));
-            let _ = host
-                .fs
-                .remove_file(&crate::vendor_stat::entry_path(home, id));
+            remove_set_files(host, home, id);
             drop(handle);
-            vendor_total = vendor_total.saturating_sub(candidate.bytes);
+            // Crates of this set that no other set has go with it.
+            crate_gc::sweep(host, home, &guard)?;
+            dirs_total = dirs_total.saturating_sub(candidate.bytes);
+            vendor_total = dirs_total + crate_gc::crates_bytes(host, home, interval, false);
             notes.push(Note {
                 kind: "build.evicted",
                 data: json!({"vendor_id": id, "bytes": candidate.bytes, "reason": "budget"}),
@@ -204,6 +216,17 @@ pub(crate) fn collect(
         ));
     }
     Ok(notes)
+}
+
+/// Remove the use record and the stat caches of one lock set.
+fn remove_set_files(host: &Host<'_>, home: &Home, id: &str) {
+    for path in [
+        vendor::used_path(home, id),
+        crate::vendor_stat::entry_path(home, id),
+        crate_stat::path(home, id),
+    ] {
+        let _ = host.fs.remove_file(&path);
+    }
 }
 
 fn evict_build(
@@ -325,13 +348,8 @@ fn vendor_candidates(host: &Host<'_>, home: &Home, grace_ms: u64) -> Vec<VendorC
         if now.saturating_sub(modified) < grace_ms {
             continue;
         }
-        let bytes = host
-            .fs
-            .read(&top.join(vendor::MARKER))
-            .ok()
-            .and_then(|marker| serde_json::from_slice::<Value>(&marker).ok())
-            .and_then(|marker| marker.get("bytes").and_then(Value::as_u64))
-            .unwrap_or_else(|| build_dir::tree_bytes(&top));
+        let bytes =
+            vendor::marker_bytes(host, home, &id).unwrap_or_else(|| build_dir::tree_bytes(&top));
         out.push(VendorCandidate {
             id,
             last_used_ms: modified,
@@ -405,7 +423,8 @@ fn paths_match(host: &Host<'_>, candidate: &str, target: &Path) -> bool {
 
 /// Clean bridge build dirs (`build/cargo/dirs`, `build/cargo-homes`) and,
 /// when `scope_checkout` is `None` and `keep_latest` is `None` or `Some(0)`,
-/// materialized vendor dirs (`build/vendor/dirs`). Busy locks are skipped.
+/// materialized vendor dirs (`build/vendor/dirs`) and the crate directories
+/// (`build/vendor/c`) of every set that is not busy. Busy locks are skipped.
 pub fn clean_bridge(
     host: &Host<'_>,
     home: &Home,
@@ -538,8 +557,9 @@ pub fn clean_bridge(
                 id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
             })
             .collect();
-        if !ids.is_empty() {
+        if !ids.is_empty() || host.fs.metadata(&crate::crates_root(home)).is_ok() {
             if dry_run {
+                report.vendor.bytes = crate_gc::measure(host, home);
                 for id in ids {
                     let top = vendor::dir(home, &id);
                     let size = trash::tree_bytes(&top);
@@ -559,18 +579,17 @@ pub fn clean_bridge(
                     let size = trash::tree_bytes(&top);
                     let trashed = trash::trash_now(host, home, &top, &format!("vendor-{id}"))?;
                     guard.release(&vendor::root_id(&id)?)?;
-                    let _ = host
-                        .fs
-                        .remove_file(&home.path("build/vendor/used").join(&id));
-                    let _ = host
-                        .fs
-                        .remove_file(&crate::vendor_stat::entry_path(home, &id));
+                    remove_set_files(host, home, &id);
                     drop(handle);
                     if let Some(trashed) = trashed {
                         to_delete.push(trashed);
                     }
                     report.vendor.removed += 1;
                     report.vendor.bytes = report.vendor.bytes.saturating_add(size);
+                }
+                for (trashed, bytes) in crate_gc::sweep(host, home, &guard)? {
+                    to_delete.push(trashed);
+                    report.vendor.bytes = report.vendor.bytes.saturating_add(bytes);
                 }
                 drop(guard);
                 for trashed in to_delete {

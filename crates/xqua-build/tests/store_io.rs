@@ -194,6 +194,7 @@ fn execute(dir: &Path, home: &Home, fs: &LogFs, script: &str) -> (String, Vec<Lo
             read_patch: xqua_os::ReadPatchMode::Auto,
             read_patch_allowed_ro: Vec::new(),
             read_patch_root: None,
+            crate_reads: None,
             staged_snapshots: None,
         })
         .expect("run");

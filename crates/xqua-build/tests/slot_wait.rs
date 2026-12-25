@@ -134,6 +134,7 @@ fn test_slot_wait_until_cancelled() {
             read_patch: xqua_os::ReadPatchMode::Auto,
             read_patch_allowed_ro: Vec::new(),
             read_patch_root: None,
+            crate_reads: None,
             staged_snapshots: None,
         });
         finished.store(true, Ordering::SeqCst);
@@ -184,6 +185,7 @@ fn test_slot_wait_until_cancelled_needs_token() {
         read_patch: xqua_os::ReadPatchMode::Auto,
         read_patch_allowed_ro: Vec::new(),
         read_patch_root: None,
+        crate_reads: None,
         staged_snapshots: None,
     }) {
         Ok(_) => panic!("an untimed wait without a token is refused"),
@@ -235,6 +237,7 @@ fn test_execute_renews_lock_deadline() {
         read_patch: xqua_os::ReadPatchMode::Auto,
         read_patch_allowed_ro: Vec::new(),
         read_patch_root: None,
+        crate_reads: None,
         staged_snapshots: None,
     });
     holder.join().expect("holder");

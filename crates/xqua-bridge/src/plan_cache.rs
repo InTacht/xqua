@@ -1,14 +1,14 @@
 //! Dev-only cache of registry plan inputs.
 //!
 //! ```text
-//! <home>/build/engine/plancache/<vendor>-<lock>-<target>-<cfgs>.json
-//! <home>/build/engine/plancache/clock
+//! <home>/build/engine/plancache/p3-<vendor>-<lock>-<target>-<cfgs>.json
 //! ```
 //!
 //! Keyed by the vendor id, the BLAKE3 of `Cargo.lock`, the target, and the
-//! cfg digest. Workspace and member manifests are never stored. A gate run
-//! never reads or writes this cache. A missing, torn, or racy file is a miss.
-//! Writes are unsynced renames.
+//! cfg digest. A registry manifest is a function of its verified crate tree,
+//! so nothing on disk is checked again. Workspace and member manifests are
+//! never stored. A gate run never reads or writes this cache. A missing or
+//! torn file is a miss. Writes are unsynced renames.
 
 use std::{
     collections::BTreeMap,
@@ -23,10 +23,9 @@ use xqua_fetch::LockedTree;
 use xqua_home::Home;
 use xqua_os::{Host, replace_unsynced};
 
-use crate::{BridgeContext, vendor::MARKER, vendor_id};
+use crate::{BridgeContext, CrateSet, vendor_id};
 
-const VERSION: u32 = 2;
-const MARGIN_NS: i128 = 1_000_000_000;
+const VERSION: u32 = 3;
 
 /// Parsed registry inputs reused by [`crate::plan_inputs_with`].
 pub struct PlanReuse {
@@ -47,19 +46,12 @@ pub struct PlanCacheHit {
 }
 
 #[derive(Serialize, Deserialize)]
-struct MarkerSnap {
-    dev: u64,
-    ino: u64,
-    size: u64,
-    mtime_ns: i128,
-    ctime_ns: i128,
-}
-
-#[derive(Serialize, Deserialize)]
 struct TreeSnap {
     name: String,
     version: String,
+    source: String,
     checksum: String,
+    crate_id: String,
     tree: String,
 }
 
@@ -70,7 +62,7 @@ struct FileSnap {
     lock_blake3: String,
     target: String,
     cfgs_digest: String,
-    marker: MarkerSnap,
+    crates_root: PathBuf,
     lock: Value,
     trees: Vec<TreeSnap>,
     manifests: BTreeMap<String, BuildManifest>,
@@ -96,51 +88,31 @@ pub fn cfgs_digest(cfgs: &[Cfg]) -> String {
 }
 
 fn file_name(vendor_id: &str, lock_blake3: &str, target: &str, cfgs_digest: &str) -> String {
-    format!("{vendor_id}-{lock_blake3}-{target}-{cfgs_digest}.json")
+    format!("p{VERSION}-{vendor_id}-{lock_blake3}-{target}-{cfgs_digest}.json")
 }
 
-fn snap_meta(path: &Path) -> Option<MarkerSnap> {
-    let stat = xqua_os::file_stat(path).ok()??;
-    if stat.is_symlink || stat.is_dir {
-        return None;
-    }
-    Some(MarkerSnap {
-        dev: stat.dev,
-        ino: stat.ino,
-        size: stat.size,
-        mtime_ns: stat.mtime_ns,
-        ctime_ns: stat.ctime_ns,
-    })
-}
-
-fn trees_from(snaps: Vec<TreeSnap>) -> Option<Vec<LockedTree>> {
-    snaps
+/// The trees of one file, when each still gives the crate id it was stored with.
+fn trees_from(snaps: Vec<TreeSnap>, crates_root: &Path) -> Option<Vec<LockedTree>> {
+    let ids: Vec<String> = snaps.iter().map(|snap| snap.crate_id.clone()).collect();
+    let trees: Vec<LockedTree> = snaps
         .into_iter()
         .map(|snap| {
             Some(LockedTree {
                 name: snap.name,
                 version: snap.version,
+                source: snap.source,
                 checksum: snap.checksum,
                 tree: xqua_cas::TreeHash::parse(snap.tree).ok()?,
             })
         })
-        .collect()
-}
-
-fn marker_trusted(
-    recorded: &MarkerSnap,
-    live: &MarkerSnap,
-    clock_dev: u64,
-    clock_ns: i128,
-) -> bool {
-    recorded.dev == live.dev
-        && recorded.ino == live.ino
-        && recorded.size == live.size
-        && recorded.mtime_ns == live.mtime_ns
-        && recorded.ctime_ns == live.ctime_ns
-        && live.dev == clock_dev
-        && live.mtime_ns < clock_ns - MARGIN_NS
-        && live.ctime_ns < clock_ns - MARGIN_NS
+        .collect::<Option<_>>()?;
+    let crates = CrateSet::new(crates_root.to_path_buf(), &trees).ok()?;
+    let same = trees.iter().zip(&ids).all(|(tree, id)| {
+        crates
+            .of_tree(tree)
+            .is_some_and(|krate| krate.id.as_str() == id)
+    });
+    same.then_some(trees)
 }
 
 /// Read every fresh cache file for this lock and the host target. `None` on a miss.
@@ -172,10 +144,8 @@ pub fn load_for_target_at(
     let vendor = vendor_id(&lock_bytes);
     let digest = lock_blake3(&lock_bytes);
     let cache_dir = dir(home);
-    let clock = snap_meta(&cache_dir.join("clock"))?;
-    let vendor_dir = home.path("build/vendor/dirs").join(&vendor);
-    let live = snap_meta(&vendor_dir.join(MARKER))?;
-    let prefix = format!("{vendor}-{digest}-{target}-");
+    let crates_root = crate::crates_root(home);
+    let prefix = format!("p{VERSION}-{vendor}-{digest}-{target}-");
     let mut lock = None;
     let mut trees = None;
     let mut manifests = BTreeMap::new();
@@ -194,12 +164,12 @@ pub fn load_for_target_at(
             || file.vendor_id != vendor
             || file.lock_blake3 != digest
             || file.target != target
-            || !marker_trusted(&file.marker, &live, clock.dev, clock.mtime_ns)
+            || file.crates_root != crates_root
         {
             continue;
         }
         let parsed = xqua_eco_rust::lock::from_cache_value(file.lock)?;
-        let parsed_trees = trees_from(file.trees)?;
+        let parsed_trees = trees_from(file.trees, &crates_root)?;
         if let Some(existing) = &lock
             && existing != &parsed
         {
@@ -218,8 +188,8 @@ pub fn load_for_target_at(
 
 /// The registry inputs written into one dev plan-cache file.
 pub struct PlanCacheStore<'a> {
-    /// Vendor directory that holds the marker.
-    pub vendor_dir: &'a Path,
+    /// The per-crate directories of the lock.
+    pub crates: &'a CrateSet,
     /// Vendor id.
     pub vendor_id: &'a str,
     /// Exact `Cargo.lock` bytes.
@@ -236,26 +206,10 @@ pub struct PlanCacheStore<'a> {
     pub manifests: &'a BTreeMap<String, BuildManifest>,
 }
 
-/// Write one cache file. A racy marker or any I/O error writes nothing.
+/// Write one cache file. Any I/O error writes nothing.
 pub fn store(host: &Host<'_>, home: &Home, cached: &PlanCacheStore<'_>) {
     let cache_dir = dir(home);
     if std::fs::create_dir_all(&cache_dir).is_err() {
-        return;
-    }
-    let clock_path = cache_dir.join("clock");
-    if xqua_os::touch_mtime(&clock_path).is_err() {
-        return;
-    }
-    let Some(clock) = snap_meta(&clock_path) else {
-        return;
-    };
-    let Some(marker) = snap_meta(&cached.vendor_dir.join(MARKER)) else {
-        return;
-    };
-    if marker.dev != clock.dev
-        || marker.mtime_ns >= clock.mtime_ns - MARGIN_NS
-        || marker.ctime_ns >= clock.mtime_ns - MARGIN_NS
-    {
         return;
     }
     let digest = lock_blake3(cached.lock_bytes);
@@ -265,16 +219,20 @@ pub fn store(host: &Host<'_>, home: &Home, cached: &PlanCacheStore<'_>) {
         lock_blake3: digest.clone(),
         target: cached.target.to_string(),
         cfgs_digest: cached.cfgs_digest.to_string(),
-        marker,
+        crates_root: cached.crates.root().to_path_buf(),
         lock: xqua_eco_rust::lock::cache_value(cached.lock),
         trees: cached
             .trees
             .iter()
-            .map(|tree| TreeSnap {
-                name: tree.name.clone(),
-                version: tree.version.clone(),
-                checksum: tree.checksum.clone(),
-                tree: tree.tree.as_str().to_string(),
+            .filter_map(|tree| {
+                Some(TreeSnap {
+                    name: tree.name.clone(),
+                    version: tree.version.clone(),
+                    source: tree.source.clone(),
+                    checksum: tree.checksum.clone(),
+                    crate_id: cached.crates.of_tree(tree)?.id.as_str().to_string(),
+                    tree: tree.tree.as_str().to_string(),
+                })
             })
             .collect(),
         manifests: cached.manifests.clone(),
@@ -289,21 +247,4 @@ pub fn store(host: &Host<'_>, home: &Home, cached: &PlanCacheStore<'_>) {
         cached.cfgs_digest,
     ));
     let _ = replace_unsynced(host.raw_fs(), &home.cas_tmp(), &path, &body);
-}
-
-/// Drop one cache file after a vendor repair.
-pub fn invalidate(
-    home: &Home,
-    vendor_id: &str,
-    lock_bytes: &[u8],
-    target: &str,
-    cfgs_digest: &str,
-) {
-    let path = dir(home).join(file_name(
-        vendor_id,
-        &lock_blake3(lock_bytes),
-        target,
-        cfgs_digest,
-    ));
-    let _ = std::fs::remove_file(path);
 }

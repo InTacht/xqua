@@ -170,13 +170,15 @@ Canonical JSON (`canonical_json`) encodes UTF-8 with lexicographically sorted ke
 | `xqua/buildflags/v1` | 64 | Cargo config + `RUSTFLAGS` digest |
 | `xqua/buildkey/v1` | 32 | `--via cargo` build directory key |
 | `xqua/vendor/v1` | 32 | Vendored `Cargo.lock` digest (`vendor_id`) |
+| `xqua/vendor-crate/v1` | 32 | Registry crate directory (`crate_id`): source, name, version, checksum, and content |
+| `xqua/vendor-crates/v1` | 64 | Digest over the crates of one lock (`files_digest` of the native engine) |
 | `xqua/vendor-files/v2` | 64 | Vendored directory content and mode digest |
 | `xqua/enginekey/v1` | 16 | Native engine directory key |
 | `xqua/rustc-meta/v1` | 16 | Unit `-C metadata` suffix |
 | `xqua/rustc-extra/v1` | 16 | Unit `-C extra-filename` suffix |
-| `xqua/rustc-pre/v1` | 64 | Pre-dep-info rustc compilation key |
+| `xqua/rustc-pre/v2` | 64 | Pre-dep-info rustc compilation key |
 | `xqua/rustc/v1` | 64 | Full rustc compilation key |
-| `xqua/bs-pre/v1` | 64 | Pre-rerun-if build script run key |
+| `xqua/bs-pre/v2` | 64 | Pre-rerun-if build script run key |
 | `xqua/bs/v1` | 64 | Full build script run key |
 | `xqua/linker/v1` | 64 | Linker driver + args + `PATH` digest |
 | `xqua/script-out/v1` | 64 | Build script directives + `OUT_DIR` digest |
@@ -213,11 +215,12 @@ Contended blocking waits (`lock_with`) block in the kernel (on a duplicate file 
 | --- | --- | --- |
 | `10` | `<home>/.migrate.lock` | Home initialization and v1-to-v2 migration |
 | `15` | `registry/locks/crate/<name>-<version>.lock` | Single crate download, checksum verify, extraction, and staging cleanup |
+| `16` | `build/vendor/crates.lock` | Crate directories `build/vendor/c`: held shared by a native run to its end, and exclusive to remove a damaged crate |
 | `17` | `bridge-workspaces/locks/<ws_key>.lock` | Per-workspace bridge materialize and exec (`xqua remote bridge`). `xqua clean --all` try-locks one workspace at a time and drops the guard before the next |
 | `18` | `prove/locks/<ws_key>.lock` | Per-workspace `xqua prove` corpus, crash index, formal index, and CAS GC root commits |
 | `19` | `build/shared/turnstile.lock` | Shared output store turnstile (queues new runs during forced shared GC) |
 | `20` | `state/roots.lock` | GC root registration/release (`Exclusive`), GC turnstile (`Exclusive`), and fetch publish entry gate (`Shared`) |
-| `21` | `build/vendor/locks/<vendor_id>.lock` and `build/js/nm/locks/*` | Vendor directory verification, and virtual `node_modules` materialization |
+| `21` | `build/vendor/locks/<vendor_id>.lock` and `build/js/nm/locks/*` | Use of the crates of one `Cargo.lock` (native engine) and its vendor directory (`--via cargo`), and virtual `node_modules` materialization |
 | `22` | `state/xqua-lock.lock` | `xqua.lock` read-modify-write and toolchain adoption |
 | `23` | `build/shared/store.lock` and `build/js/store/locks/*` | Shared registry output store and per-package unpacked JS store |
 | `24` | `registry/locks/index/<host>[...].lock` | Sparse index `config.json` and per-crate index cache |
@@ -289,8 +292,10 @@ Additional rules:
   token_env = "XQUA_SEED_READ_TOKEN"
   [test]
   sandbox = "auto"
+  network = false
   env_isolation = "strict"
   ```
+- **Which remote counts**: `XQUA_REMOTE_URL`, then `[remote]` in `xqua.toml`, then `[remote]` in the home `config.toml`. The one in `xqua.toml` counts only with a `[[grants]]` entry of the user ([Approval for remote caches](workspaces-and-sessions.md#approval-for-remote-caches)). The decision is made once per command in `crates/xqua-cli/src/remote.rs`, before any token variable of the repository is read, and a native task receives it from its parent.
 - **RBAC, bind safety & LRU eviction**: Non-loopback `xqua server --listen` binds without `--write-token-env` and without `--read-only` refuse startup (`server.insecure_bind`). Bearer tokens are compared via constant-time BLAKE3 + `ring::constant_time::verify_slices_are_equal`, separating read-only pull tokens from read-write push tokens. Storage uses a lock-free sharded `ObjectStore` (`v1/{blobs,trees,records,shared,tmp}`) with `StorageIndex` referencer-first LRU eviction (`shared -> records -> trees -> blobs`) that skips objects pinned by `inflight_reads`.
 - **Lazy startup & 2-fsync warm no-op preservation**: Remote clients connect lazily on cache miss or push; warm local no-op builds issue zero network requests and preserve the 2-fsync budget.
 - **Opt-in remote execution (`exec-v1`, `xqua server --exec` / `xqua remote exec`)**: Executes offloaded commands over HTTP/HTTPS (`file://`, `s3://`, `ssh://`, and `--stdio` fail closed) inside isolated `v1/exec-tmp/<pid>-<nonce>` workspaces using `xqua_os::ProcessTree` with `network = false`, Landlock (`--exec-sandbox require` default, requiring ABI >= 4), and `seccomp-trace-v1` `ReadPatch`, separating `read_token < write_token < exec_token` (`--exec` on non-loopback or alongside read/write tokens requires `--exec-token-env`), capping workspace/stream/concurrency/timeout budgets, and BLAKE3-verifying stdout, stderr, and declared `--out` files before local writes (`ceiling: exec-v1 responses are transport-authenticated and CAS-hash-verified but not producer-signed, revisit: Wave 3c/Wave 4 attested remote records`).

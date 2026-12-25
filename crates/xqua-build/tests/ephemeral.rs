@@ -306,6 +306,7 @@ fn test_run_ephemeral_sandbox_and_stdio() {
         ro_override_paths: Vec::new(),
         rw_files: vec![xqua_os::dev_null()],
         network: false,
+        held_dirs: Vec::new(),
     };
     let require_policy = SandboxPolicy {
         mode: SandboxMode::Require,

@@ -1032,15 +1032,8 @@ pub fn set_inheritable(file: &File, inheritable: bool) -> io::Result<()> {
 /// Windows needs no supervisor mode: the caller's Job Object is created with
 /// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, so closing it (including on process
 /// death) terminates the whole tree.
-pub fn run_supervisor_if_requested() {}
-
-/// A command that starts this same program again. Windows refuses to overwrite
-/// or delete the file of a running program.
-///
-/// `ceiling: a running program can still be renamed and another file put at its
-/// path, revisit: when the daemon start verifies the file it launches`.
-pub fn self_command() -> io::Result<Command> {
-    Ok(Command::new(std::env::current_exe()?))
+pub fn run_supervisor_if_requested() {
+    crate::self_exe::self_exe();
 }
 
 /// Terminate a single process by id. Group semantics are provided by the Job

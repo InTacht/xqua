@@ -68,6 +68,19 @@ const CERTIFICATE_DIRS: &[&str] = &["/var/ssl", "/opt/etc/ssl"];
 /// `cc`. Their absence is common to most hosts and says nothing about one
 /// checkout, so an entry with it can be shared.
 const HOST_PATHS: &[&str] = &["/opt/rh", "/include"];
+/// Where the kernel tells facts about the machine that can change at any time.
+const SYSFS: &str = "/sys";
+/// What programs read there to count CPUs, as the C library does.
+const SYSFS_CPUS: &str = "/sys/devices/system/cpu";
+const CGROUPS: &str = "/sys/fs/cgroup";
+/// The CPU quota below [`CGROUPS`], which `std::thread::available_parallelism` reads.
+const CPU_QUOTA_FILES: &[&str] = &["cpu.max", "cpu.cfs_quota_us", "cpu.cfs_period_us"];
+/// What it only looks up, to find the directory with the quota.
+const CPU_QUOTA_LOOKUPS: &[&str] = &["cgroup.controllers", "cgroup.procs"];
+/// `libselinux` looks here when `ls`, `cp`, `mkdir`, and other programs start.
+const SELINUX: &str = "/sys/fs/selinux";
+/// Read by the allocator of rustc and rustdoc.
+const HUGE_PAGES: &str = "/sys/kernel/mm/transparent_hugepage";
 const NONDET_HOST_PROBES: &[&str] = &[
     "/etc/machine-id",
     "/var/lib/dbus/machine-id",
@@ -350,6 +363,268 @@ impl StagedSnapshot {
     }
 }
 
+/// Which crate directories below `build/vendor/c` an action may read. Every
+/// project of a home has its crates there, so a crate that the action key does
+/// not cover, or a listing, sets `outside_root`.
+#[derive(Clone, Debug, Default)]
+pub struct CrateReads {
+    /// The directory that holds every crate directory.
+    pub root: PathBuf,
+    /// The crate ids the action key covers.
+    pub ids: BTreeSet<String>,
+    /// Set for a registry unit, which may read nothing else below the home
+    /// than its allowed paths.
+    pub unit: Option<RegistryUnitReads>,
+}
+
+/// What only a registry unit needs.
+#[derive(Clone, Debug, Default)]
+pub struct RegistryUnitReads {
+    /// Library search directories. A library that is missing there is not a
+    /// fact about the unit; an existing file needs an allowed path.
+    pub search_dirs: Vec<PathBuf>,
+    /// The directory a compiler writes to, shared with other units, and the
+    /// text that is in the name of everything this unit writes there.
+    pub outputs: Option<(PathBuf, String)>,
+}
+
+/// [`CrateReads`] with resolved prefixes.
+struct CrateRule<'a> {
+    roots: Vec<PathBuf>,
+    ids: &'a BTreeSet<String>,
+    unit: bool,
+    search: Vec<PathBuf>,
+    outputs: Vec<PathBuf>,
+    output_stem: &'a str,
+}
+
+/// What tools look for in every directory above the one they start in: cargo,
+/// rustc, git, and the like. xqua gives nothing in its home such a name, so in
+/// a directory above a crate it stays missing.
+const LOOKED_UP: [&str; 23] = [
+    "Cargo.toml",
+    "Cargo.lock",
+    ".cargo",
+    "rust-toolchain",
+    "rust-toolchain.toml",
+    "rustfmt.toml",
+    ".rustfmt.toml",
+    "clippy.toml",
+    ".clippy.toml",
+    ".git",
+    ".gitignore",
+    ".gitattributes",
+    ".gitmodules",
+    "HEAD",
+    "commondir",
+    "objects",
+    "refs",
+    ".hg",
+    ".jj",
+    ".svn",
+    ".ignore",
+    ".editorconfig",
+    ".env",
+];
+
+/// Subdirectories in which the loader looks for a library variant.
+const LOADER_DIRS: [&str; 5] = ["glibc-hwcaps", "tls", "haswell", "avx512_1", "x86_64"];
+
+/// What the rule says about one resolved path outside the root.
+enum CrateVerdict {
+    Allowed,
+    Outside,
+    /// Not in its area: the other rules decide.
+    Other,
+}
+
+impl<'a> CrateRule<'a> {
+    fn new(reads: &'a CrateReads) -> Self {
+        let search = reads
+            .unit
+            .as_ref()
+            .map_or(&[][..], |unit| &unit.search_dirs);
+        let outputs = reads.unit.as_ref().and_then(|unit| unit.outputs.as_ref());
+        let search: Vec<&Path> = search.iter().map(PathBuf::as_path).collect();
+        CrateRule {
+            roots: expand_prefixes(&[&reads.root]),
+            ids: &reads.ids,
+            unit: reads.unit.is_some(),
+            search: expand_prefixes(&search),
+            outputs: outputs.map_or_else(Vec::new, |(dir, _)| expand_prefixes(&[dir])),
+            output_stem: outputs.map_or("", |(_, stem)| stem),
+        }
+    }
+
+    /// True for a file the unit writes itself, also in a temporary directory
+    /// that rustc makes next to its outputs and removes again. One that is still
+    /// there has another author, such as a macro that keeps a file. The unit's
+    /// own names are all of this run, because the engine removes older ones.
+    fn is_output(&self, path: &Path) -> bool {
+        let first = self.outputs.iter().find_map(|dir| {
+            let name = path.strip_prefix(dir).ok()?.components().next()?;
+            Some((dir, name.as_os_str().to_str()?))
+        });
+        first.is_some_and(|(dir, name)| {
+            // `rmetaAbCd12`, `.tmpAbCd12.temp-archive`.
+            let is_temp = ["rmeta", "rustc", ".tmp"].iter().any(|prefix| {
+                let rest = name.strip_prefix(prefix).unwrap_or_default();
+                let random = rest.split('.').next().unwrap_or_default();
+                random.len() == 6 && is_alphanumeric(random)
+            });
+            name.contains(self.output_stem)
+                || (is_temp && std::fs::symlink_metadata(dir.join(name)).is_err())
+        })
+    }
+
+    /// True for a missing name in a search directory that no artifact of
+    /// another unit can take later: those have a hash. A library with a hash
+    /// is looked for in every search directory before the one that has it.
+    fn is_loader_miss(&self, name: &str) -> bool {
+        if LOADER_DIRS.contains(&name) {
+            return true;
+        }
+        let Some((stem, _)) = name.split_once(".so") else {
+            return false;
+        };
+        let hashed = stem
+            .rsplit_once('-')
+            .is_some_and(|(_, hash)| hash.len() >= 8 && is_hex(hash));
+        !hashed || self.search.iter().any(|dir| dir.join(name).is_file())
+    }
+
+    fn verdict(
+        &self,
+        path: &Path,
+        kind: RawTraceKind,
+        home: &[PathBuf],
+        allowed: &[PathBuf],
+        scratch: &[PathBuf],
+    ) -> CrateVerdict {
+        if let Some(rel) = self
+            .roots
+            .iter()
+            .find_map(|root| path.strip_prefix(root).ok())
+            && let Some(id) = rel.components().next()
+        {
+            let known = id
+                .as_os_str()
+                .to_str()
+                .is_some_and(|id| self.ids.contains(id));
+            if known {
+                return CrateVerdict::Allowed;
+            }
+        } else if !self.unit {
+            // A test may see that `c` exists, but not which crates are in it.
+            let listed = kind == RawTraceKind::Dir && self.roots.iter().any(|root| root == path);
+            return if listed {
+                CrateVerdict::Outside
+            } else {
+                CrateVerdict::Other
+            };
+        }
+        if self.unit && !matches_any_prefix(path, home) {
+            return CrateVerdict::Other;
+        }
+        let in_crates = matches_any_prefix(path, &self.roots);
+        // A path that contains the home would allow all of it.
+        let below_home = |root: &&PathBuf| matches_any_prefix(root, home);
+        let covers = |root: &PathBuf| path.starts_with(root);
+        let is_allowed = || self.is_output(path) || allowed.iter().filter(below_home).any(covers);
+        if !in_crates && is_allowed() {
+            return CrateVerdict::Allowed;
+        }
+        if kind == RawTraceKind::Dir {
+            return CrateVerdict::Outside;
+        }
+        // Tools stat the directories on the way to a file and look for
+        // `Cargo.toml` and the like in each of them. Any other missing name
+        // can be there later, as a crate or as an artifact of another unit.
+        //
+        // `ceiling: the times and link count of such a directory are not a
+        // fact, revisit: when the trace tells a stat for them apart`.
+        let on_the_way = |dir: &Path| {
+            matches_any_prefix(dir, home)
+                && (self.roots.iter().any(|root| root.starts_with(dir))
+                    || self.outputs.iter().any(|out| out.starts_with(dir))
+                    || is_strict_ancestor_of_any(dir, allowed)
+                    || is_strict_ancestor_of_any(dir, scratch))
+        };
+        match first_missing(path) {
+            None if path.is_dir()
+                && (on_the_way(path) || self.search.iter().any(|dir| dir == path)) =>
+            {
+                CrateVerdict::Allowed
+            }
+            Some((dir, name))
+                if (on_the_way(&dir) && LOOKED_UP.contains(&name.as_str()))
+                    || (self.search.contains(&dir) && self.is_loader_miss(&name)) =>
+            {
+                CrateVerdict::Allowed
+            }
+            _ => CrateVerdict::Outside,
+        }
+    }
+}
+
+/// The deepest existing directory of `path` and the first name that is missing
+/// in it; `None` when `path` exists.
+fn first_missing(path: &Path) -> Option<(PathBuf, String)> {
+    let mut missing = None;
+    for dir in path.ancestors() {
+        if std::fs::symlink_metadata(dir).is_ok() {
+            return missing.map(|name| (dir.to_path_buf(), name));
+        }
+        missing = dir
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned());
+    }
+    None
+}
+
+fn is_hex(text: &str) -> bool {
+    text.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_alphanumeric(text: &str) -> bool {
+    text.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// What a lookup or read below `/sys` means. The number of CPUs and the CPU quota
+/// never count, because too many programs ask for them to size their thread pools.
+/// `ceiling: a test that depends on them is replayed after they changed, revisit: when
+/// the trace tells such a test from a thread pool`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SysfsReads {
+    /// Nothing: it is dropped, as in every version before 0.11.
+    /// `ceiling: a result that depends on it is replayed after it changed, revisit:
+    /// when such reads can be recorded`.
+    Dropped,
+    /// A nondeterministic host probe.
+    Impure,
+    /// The same, except for the huge page setting, which `rustdoc` reads in every run.
+    /// `ceiling: a doctest that reads anything in its directory is replayed after that
+    /// changed, revisit: when the trace tells rustdoc from its doctests`.
+    ImpureExceptRustdoc,
+}
+
+impl SysfsReads {
+    /// Whether an access to `path` outside [`SYSFS_CPUS`] does not count.
+    fn allows(self, kind: RawTraceKind, path: &Path) -> bool {
+        let named = |files: &[&str]| {
+            files
+                .iter()
+                .any(|file| path.file_name() == Some(file.as_ref()))
+        };
+        let quota = path.starts_with(CGROUPS)
+            && (named(CPU_QUOTA_FILES) || (kind == RawTraceKind::Path && named(CPU_QUOTA_LOOKUPS)));
+        let selinux = kind == RawTraceKind::Path && path == Path::new(SELINUX);
+        let huge_pages = self == Self::ImpureExceptRustdoc && path.starts_with(HUGE_PAGES);
+        (quota || selinux || huge_pages)
+            && !path.components().any(|comp| comp == Component::ParentDir)
+    }
+}
+
 /// Configuration for normalizing raw trace events into a canonical [`ReadPatch`].
 pub struct NormalizeConfig<'a> {
     /// Canonical root against which workspace/package entries are relativized
@@ -376,6 +651,8 @@ pub struct NormalizeConfig<'a> {
     /// When `true` (test suites), classify `WriteMutation`, `NetAttempt`, `NondetProbe`,
     /// and nondeterministic host probes into `ReadPatch` impurity flags.
     pub sense_impurities: bool,
+    /// Sandboxed test suites do not drop reads below `/sys`.
+    pub sysfs: SysfsReads,
     /// Pre-spawn `Option<FileStat>` map for declared output ancestor directories
     /// under `root`: `Some(st)` when the directory existed before spawn, or
     /// `None` when a strict subdirectory ancestor (`!= "."`) did not yet exist.
@@ -387,6 +664,8 @@ pub struct NormalizeConfig<'a> {
     /// only when every snapshot has `unshared == true` and post-exit
     /// stat+BLAKE3 matches.
     pub staged_snapshots: Option<&'a BTreeMap<String, StagedSnapshot>>,
+    /// The crate directories the action may read; `None` applies no rule.
+    pub crate_reads: Option<&'a CrateReads>,
 }
 
 /// Materialized trace capture ready for CAS storage and `ResultRecord` persistence.
@@ -643,6 +922,7 @@ fn materialize(
     let allowed_ro_prefixes = expand_allowed_ro(&canonical_root, cfg.allowed_external_ro);
     let tracked_prefixes = expand_allowed_ro(&canonical_root, tracked);
     let allowed_rw_prefixes = expand_prefixes(cfg.allowed_rw_dirs);
+    let crate_rule = cfg.crate_reads.map(CrateRule::new);
 
     let mut observed_symlinks: BTreeMap<String, (String, FileStat)> = BTreeMap::new();
     let mut observed_paths: BTreeMap<String, ObservedFlags> = BTreeMap::new();
@@ -672,6 +952,8 @@ fn materialize(
             &allowed_rw_prefixes,
             cfg.exempt_home_root,
             cfg.sense_impurities,
+            cfg.sysfs,
+            crate_rule.as_ref(),
             &mut observed_symlinks,
             &mut observed_paths,
             lookups.as_mut(),
@@ -737,6 +1019,8 @@ fn materialize(
             &allowed_rw_prefixes,
             cfg.exempt_home_root,
             cfg.sense_impurities,
+            cfg.sysfs,
+            crate_rule.as_ref(),
             &mut BTreeMap::new(),
             &mut paths,
             lookups.as_mut(),
@@ -1064,6 +1348,8 @@ fn process_raw_event(
     allowed_rw_prefixes: &[PathBuf],
     exempt_home_root: bool,
     sense_impurities: bool,
+    sysfs: SysfsReads,
+    crate_rule: Option<&CrateRule<'_>>,
     observed_symlinks: &mut BTreeMap<String, (String, FileStat)>,
     observed_paths: &mut BTreeMap<String, ObservedFlags>,
     mut lookups: Option<&mut ParentLookups<'_>>,
@@ -1189,9 +1475,25 @@ fn process_raw_event(
                 if sense_impurities && is_nondet_host_probe(&cur) {
                     return Ok(EventEffect::NondetProbe(cur.to_string_lossy().into_owned()));
                 }
+                // Followed to its end, because links in there lead out of the CPU directory.
+                let in_sysfs = sysfs != SysfsReads::Dropped
+                    && path_is_inside(&cur, Path::new(SYSFS))
+                    && !path_is_inside(&cur, canonical_root);
+                if in_sysfs
+                    && !path_is_inside(&cur, Path::new(SYSFS_CPUS))
+                    && !is_strict_ancestor(&cur, Path::new(SYSFS_CPUS))
+                {
+                    if sysfs.allows(event.kind, &raw_path) {
+                        return Ok(EventEffect::None);
+                    }
+                    return Ok(EventEffect::NondetProbe(
+                        raw_path.to_string_lossy().into_owned(),
+                    ));
+                }
                 let toward_shared_memory =
                     !queue.is_empty() && Path::new(SHARED_MEMORY).starts_with(&cur);
                 if is_kernel_pseudo_fs(&cur)
+                    && !in_sysfs
                     && !toward_shared_memory
                     && !path_is_inside(&cur, canonical_root)
                     && !(sense_impurities && is_nondet_probe_prefix(&cur))
@@ -1370,6 +1672,31 @@ fn process_raw_event(
 
     if sense_impurities && is_nondet_host_probe(&cur) {
         return Ok(EventEffect::NondetProbe(cur.to_string_lossy().into_owned()));
+    }
+    if sysfs != SysfsReads::Dropped
+        && is_strict_ancestor(&cur, Path::new(SYSFS_CPUS))
+        && cur != Path::new("/")
+    {
+        return Ok(EventEffect::NondetProbe(cur.to_string_lossy().into_owned()));
+    }
+
+    if let Some(rule) = crate_rule
+        && !matches_any_prefix(&cur, scratch_prefixes)
+        && !matches_any_prefix(&cur, exclude_prefixes)
+    {
+        match rule.verdict(
+            &cur,
+            event.kind,
+            home_prefixes,
+            allowed_ro_prefixes,
+            scratch_prefixes,
+        ) {
+            CrateVerdict::Allowed => return Ok(EventEffect::None),
+            CrateVerdict::Outside => {
+                return Ok(EventEffect::OutsideRoot(cur.to_string_lossy().into_owned()));
+            }
+            CrateVerdict::Other => {}
+        }
     }
 
     // ceiling: listing an ancestor of the root, scratch, home, or an exempt or
@@ -1698,7 +2025,13 @@ where
             let top = path.ancestors().last().unwrap_or(&path).to_path_buf();
             (path, top)
         } else {
-            let rel = RelPath::parse(entry.path()).map_err(|e| {
+            let rel = entry.path();
+            // Outside Windows, a backslash is a character of a name, not a separator.
+            let checked = match cfg!(windows) {
+                true => RelPath::parse(rel),
+                false => RelPath::parse(rel.replace('\\', "_")),
+            };
+            checked.map_err(|e| {
                 Error::invariant(
                     "readpatch.corrupt",
                     format!(
@@ -1708,10 +2041,10 @@ where
                     ),
                 )
             })?;
-            let candidate = if rel.as_str() == "." {
+            let candidate = if rel == "." {
                 root.to_path_buf()
             } else {
-                root.join(rel.as_str())
+                root.join(rel)
             };
             (candidate, canonical_root.clone())
         };
@@ -2291,7 +2624,9 @@ fn matches_any_prefix(path: &Path, prefixes: &[PathBuf]) -> bool {
 // ceiling: system trees (`/usr`, `/etc`, `/lib*`, ...) are exempt although a
 // package upgrade or an `/etc` or `/usr/local` edit changes them without
 // changing the key, revisit: if a cheap system-image identity can enter the key.
-pub(crate) fn is_immutable_system_tree(path: &Path) -> bool {
+/// Whether `path` is in a directory of the operating system, whose content is
+/// no fact about a project.
+pub fn is_immutable_system_tree(path: &Path) -> bool {
     SYSTEM_TREES
         .iter()
         .any(|tree| path_is_inside(path, Path::new(tree)))
@@ -2462,9 +2797,208 @@ mod tests {
             allowed_rw_dirs: &[],
             exempt_home_root: true,
             sense_impurities: false,
+            sysfs: SysfsReads::Dropped,
             pre_output_parent_stats,
             t0,
             staged_snapshots: None,
+            crate_reads: None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sysfs_reads_count_where_asked() {
+        use SysfsReads::{Dropped, Impure, ImpureExceptRustdoc};
+        let dir = canonicalize_lenient(&xqua_test_support::scratch("rp-sysfs"));
+        let (ws, scratch) = (dir.join("ws"), dir.join("scratch"));
+        fs::create_dir_all(&ws).expect("ws");
+        fs::create_dir_all(&scratch).expect("scratch");
+        std::os::unix::fs::symlink("/sys/class/net", ws.join("link")).expect("link");
+        std::os::unix::fs::symlink("/sys/devices/system/cpu", ws.join("cpu")).expect("link");
+        let empty = BTreeMap::new();
+        let t0 = clean_clock_for(&ws);
+        let seen = |kind: RawTraceKind, sysfs: SysfsReads, path: &str| {
+            let mut cfg = cfg(&ws, &scratch, &dir, &[], &[], &empty, t0);
+            (cfg.sense_impurities, cfg.sysfs) = (true, sysfs);
+            let outcome = TraceOutcome::Captured {
+                backend: ReadPatchBackend::SeccompTraceV1,
+                events: vec![RawTraceEvent {
+                    kind,
+                    abs_path: ws.join(path).to_string_lossy().into_owned().into_bytes(),
+                }],
+            };
+            let captured = materialize_read_patch(outcome, ReadPatchMode::Auto, &cfg);
+            captured
+                .expect("capture")
+                .patch
+                .expect("patch")
+                .nondet_probe_samples
+        };
+        let samples = |sysfs, path: &str| seen(RawTraceKind::Content, sysfs, path);
+        let linked = ws.join("link").display().to_string();
+        for path in [
+            "/sys",
+            "/sys/devices/system",
+            "/sys/fs/cgroup",
+            "/sys/fs/cgroup/a.slice/memory.max",
+            "/sys/fs/cgroup/cgroup.controllers",
+            "/sys/fs/cgroup/../cpu.max",
+            "/sys/class/cpu.max",
+            "/sys/class/net/eth0/address",
+            "/sys/devices/system/cpu/../node",
+            linked.as_str(),
+        ] {
+            assert_eq!(samples(Impure, path).len(), 1, "{path}");
+            assert!(samples(Dropped, path).is_empty(), "{path}");
+        }
+        for path in [
+            "/sys/devices/system/cpu",
+            "/sys/devices/system/cpu/online",
+            "cpu/online",
+            "/sys/fs/cgroup/cpu.max",
+            "/sys/fs/cgroup/a.slice/cpu.max",
+            "/sys/fs/cgroup/cpu/a/cpu.cfs_quota_us",
+            "/sys/fs/cgroup/cpu/a/cpu.cfs_period_us",
+        ] {
+            assert!(samples(Impure, path).is_empty(), "{path}");
+        }
+        // The names are only looked up, never read.
+        for (path, count) in [
+            ("/sys/fs/cgroup/a.slice/cgroup.controllers", 0),
+            ("/sys/fs/cgroup/a.slice/cgroup.procs", 0),
+            ("/sys/fs/cgroup/a.slice/memory.max", 1),
+            ("/sys/fs/selinux", 0),
+            ("/sys/fs/selinux/enforce", 1),
+        ] {
+            assert_eq!(
+                seen(RawTraceKind::Path, Impure, path).len(),
+                count,
+                "{path}"
+            );
+            assert_eq!(samples(Impure, path).len(), 1, "{path}");
+        }
+        for (path, tests, rustdoc) in [
+            ("/sys/fs/cgroup/a.slice/cpu.max", 0, 0),
+            ("/sys/fs/cgroup/a.slice/memory.max", 1, 1),
+            ("/sys/kernel/mm/transparent_hugepage/enabled", 1, 0),
+        ] {
+            assert_eq!(samples(Impure, path).len(), tests, "{path}");
+            assert_eq!(samples(ImpureExceptRustdoc, path).len(), rustdoc, "{path}");
+        }
+    }
+
+    #[test]
+    fn test_crate_reads_rule() {
+        let dir = xqua_test_support::scratch("rp-crate-reads");
+        let dir = canonicalize_lenient(&dir);
+        let home = dir.join("home");
+        let root = home.join("build/vendor/c");
+        let (own, other) = ("a".repeat(32), "b".repeat(32));
+        for id in [&own, &other] {
+            fs::create_dir_all(root.join(id).join("pkg")).expect("crate");
+            fs::write(root.join(id).join("pkg/lib.rs"), "").expect("lib");
+        }
+        let (out, deps) = (home.join("engine/out"), home.join("engine/deps"));
+        let writes = home.join("writes/w1");
+        fs::create_dir_all(home.join("shared/scratch/s1")).expect("scratch");
+        for path in [&out, &deps, &writes, &home.join("engine/other")] {
+            fs::create_dir_all(path).expect("dir");
+            fs::write(path.join("f"), "").expect("file");
+        }
+        fs::write(writes.join("rmetaXyXyXy"), "").expect("kept");
+        let mut reads = CrateReads {
+            root: root.clone(),
+            ids: BTreeSet::from([own.clone()]),
+            unit: Some(RegistryUnitReads {
+                search_dirs: vec![deps.clone()],
+                outputs: Some((writes.clone(), "own-0123456789abcdef".into())),
+            }),
+        };
+        let verdict = |reads: &CrateReads, path: PathBuf, kind: RawTraceKind| {
+            let allowed = expand_prefixes(&[&out]);
+            let homes = expand_prefixes(&[&home]);
+            let scratch = expand_prefixes(&[&home.join("shared/scratch/s1")]);
+            match CrateRule::new(reads).verdict(&path, kind, &homes, &allowed, &scratch) {
+                CrateVerdict::Allowed => "allowed",
+                CrateVerdict::Outside => "outside",
+                CrateVerdict::Other => "other",
+            }
+        };
+        let file = RawTraceKind::Path;
+        let list = RawTraceKind::Dir;
+        for (path, kind, want) in [
+            (root.join(&own).join("pkg/lib.rs"), file, "allowed"),
+            (root.join(&own), list, "allowed"),
+            (root.join(&other).join("pkg/lib.rs"), file, "outside"),
+            (root.join(&other), file, "outside"),
+            // A walk up from the crate finds nothing, but may not list.
+            (root.join("Cargo.toml"), file, "allowed"),
+            (home.join("build/Cargo.toml"), file, "allowed"),
+            (home.join("Cargo.toml"), file, "allowed"),
+            (root.clone(), file, "allowed"),
+            (root.clone(), list, "outside"),
+            (home.join("build/vendor"), list, "outside"),
+            (home.clone(), list, "outside"),
+            // Another project can add this crate later.
+            (root.join("c".repeat(32)), file, "outside"),
+            // A compiler looks at the parents of its temporary directory.
+            (home.join("shared/scratch"), file, "allowed"),
+            (home.join("shared/scratch"), list, "outside"),
+            (home.join("shared/scratch/.git"), file, "allowed"),
+            (home.join("shared/scratch/0a"), file, "outside"),
+            // Names that something in the home can get later.
+            (home.join("config.toml"), file, "outside"),
+            (home.join("engine/new-0123456789abcdef"), file, "outside"),
+            // The rest of the home.
+            (out.join("f"), file, "allowed"),
+            // The loader looks for libraries. An artifact has a hash.
+            (deps.clone(), file, "allowed"),
+            (deps.clone(), list, "outside"),
+            (deps.join("libc.so.6"), file, "allowed"),
+            (
+                deps.join("glibc-hwcaps/x86-64-v3/libc.so.6"),
+                file,
+                "allowed",
+            ),
+            (deps.join("libz-0123456789abcdef.so"), file, "outside"),
+            (deps.join("libz-0123456789abcdef.rmeta"), file, "outside"),
+            (deps.join("missing"), file, "outside"),
+            (deps.join("f"), file, "outside"),
+            // What the compiler writes next to the artifacts of others.
+            (home.join("writes"), file, "allowed"),
+            (writes.clone(), file, "allowed"),
+            (writes.clone(), list, "outside"),
+            (writes.join("f"), file, "outside"),
+            (
+                writes.join("libown-0123456789abcdef.rmeta"),
+                file,
+                "allowed",
+            ),
+            (writes.join("rmetaAbCd12/full.rmeta"), file, "allowed"),
+            (writes.join("rustcAbCd12"), list, "allowed"),
+            (
+                writes.join(".tmpAbCd12.temp-archive/tmp.a"),
+                file,
+                "allowed",
+            ),
+            // A name like those of rustc that is still there.
+            (writes.join("rmetaXyXyXy"), file, "outside"),
+            (home.join("engine/other/f"), file, "outside"),
+            (home.join("engine/other/missing"), file, "outside"),
+            (dir.join("elsewhere"), file, "other"),
+        ] {
+            assert_eq!(verdict(&reads, path.clone(), kind), want, "{path:?}");
+        }
+        // A test: only the crates have a rule.
+        reads.unit = None;
+        for (path, kind, want) in [
+            (root.join(&own).join("pkg/lib.rs"), file, "allowed"),
+            (root.join(&other).join("pkg/lib.rs"), file, "outside"),
+            (root.clone(), list, "outside"),
+            (root.clone(), file, "other"),
+            (home.join("engine/other/f"), file, "other"),
+        ] {
+            assert_eq!(verdict(&reads, path.clone(), kind), want, "test {path:?}");
         }
     }
 
@@ -4154,9 +4688,11 @@ mod tests {
             allowed_rw_dirs: &rw_dirs,
             exempt_home_root: false,
             sense_impurities: true,
+            sysfs: SysfsReads::Impure,
             pre_output_parent_stats: &empty,
             t0,
             staged_snapshots: None,
+            crate_reads: None,
         };
 
         // 1. Clean run: writes in scratch/target_tmp, /dev/null, allowed unix sock in scratch,

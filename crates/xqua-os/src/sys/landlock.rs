@@ -124,7 +124,7 @@ pub(crate) fn grants_without_sandbox() -> io::Error {
     )
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn setup(error: io::Error) -> io::Error {
     io::Error::new(error.kind(), format!("sandbox.setup_failed: {error}"))
 }
@@ -224,6 +224,12 @@ pub fn prepare_sandbox(
 ) -> io::Result<PreparedSandbox> {
     if grants.is_some() && policy.mode == SandboxMode::Off {
         return Err(grants_without_sandbox());
+    }
+    #[cfg(unix)]
+    if policy.mode != SandboxMode::Off {
+        for dir in &policy.held_dirs {
+            dir.check_path().map_err(setup)?;
+        }
     }
     #[cfg(target_os = "linux")]
     {
@@ -366,6 +372,7 @@ fn build_ruleset(
         add_path(
             ruleset.as_raw_fd(),
             path,
+            policy.held(path),
             false,
             false,
             handled_fs,
@@ -377,6 +384,7 @@ fn build_ruleset(
         add_path(
             ruleset.as_raw_fd(),
             path,
+            None,
             false,
             true,
             handled_fs,
@@ -388,6 +396,7 @@ fn build_ruleset(
         add_path(
             ruleset.as_raw_fd(),
             path,
+            policy.held(path),
             true,
             false,
             handled_fs,
@@ -465,10 +474,13 @@ fn set_cloexec(fd: std::os::fd::RawFd) -> io::Result<()> {
     Ok(())
 }
 
+/// Add the rule for `held`, else for what `path` names now.
 #[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
 fn add_path(
     ruleset: std::os::fd::RawFd,
     path: &Path,
+    held: Option<&crate::HeldDir>,
     write: bool,
     optional: bool,
     handled_fs: u64,
@@ -476,6 +488,9 @@ fn add_path(
     granted: &mut Granted,
 ) -> io::Result<()> {
     use std::os::fd::AsFd;
+    if let Some(dir) = held {
+        return add_fd(ruleset, dir.as_fd(), write, handled_fs, rule_type, granted);
+    }
     match open_path(path) {
         Ok(fd) => add_fd(ruleset, fd.as_fd(), write, handled_fs, rule_type, granted),
         Err(error) if optional && is_missing(&error) => Ok(()),
@@ -679,6 +694,7 @@ mod tests {
             ro_override_paths: Vec::new(),
             rw_files: vec![crate::sandbox::dev_null()],
             network: false,
+            held_dirs: Vec::new(),
         };
         let tool = std::env::current_exe().unwrap();
         let prepared = prepare_sandbox(&policy, None, &tool, None).expect("ruleset");
@@ -705,6 +721,7 @@ mod tests {
             ro_override_paths: Vec::new(),
             rw_files: vec![crate::sandbox::dev_null()],
             network,
+            held_dirs: Vec::new(),
         };
 
         let ok = spawn_status(
@@ -742,6 +759,57 @@ mod tests {
         let allowed = spawn_status(&python, &policy(true), &["-c", script, &port]);
         assert_eq!(allowed, 0, "TCP connect with network=true");
         drop(listener);
+    }
+
+    /// A held directory gets the rule itself, whatever its path names by then.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn live_held_dir_is_not_replaced_by_its_path() {
+        let root = xqua_test_support::scratch("landlock-held");
+        let root = std::fs::canonicalize(root).unwrap();
+        let (dir, moved, other) = (root.join("tmp"), root.join("moved"), root.join("other"));
+        std::fs::create_dir(&other).unwrap();
+        let mut policy = SandboxPolicy {
+            mode: SandboxMode::Require,
+            rw_paths: vec![dir.clone()],
+            optional_ro_paths: crate::sandbox::system_optional_ro(false),
+            rw_files: vec![crate::sandbox::dev_null()],
+            ..SandboxPolicy::default()
+        };
+        policy.hold(crate::HeldDir::create(&dir).unwrap());
+        let sh = Path::new("/bin/sh");
+        let write = |policy: &SandboxPolicy, dir: &Path| {
+            let dir = dir.to_string_lossy();
+            spawn_status(sh, policy, &["-c", "printf x > \"$1/file\"", "sh", &dir])
+        };
+        assert_eq!(write(&policy, &dir), 0, "the held directory");
+
+        std::fs::rename(&dir, &moved).unwrap();
+        for swap in ["link", "directory", "missing"] {
+            match swap {
+                "link" => std::os::unix::fs::symlink(&other, &dir).unwrap(),
+                "directory" => std::fs::create_dir(&dir).unwrap(),
+                _ => {}
+            }
+            let error = prepare_sandbox(&policy, None, sh, None)
+                .err()
+                .unwrap_or_else(|| panic!("{swap}: prepared for another directory"));
+            assert!(
+                error.to_string().starts_with("sandbox.setup_failed"),
+                "{swap}: {error}"
+            );
+            match swap {
+                "link" => std::fs::remove_file(&dir).unwrap(),
+                "directory" => std::fs::remove_dir(&dir).unwrap(),
+                _ => {}
+            }
+        }
+
+        // The rule is made from the open directory, so a path that leads back to it
+        // opens nothing else.
+        std::os::unix::fs::symlink(&moved, &dir).unwrap();
+        assert_eq!(write(&policy, &moved), 0, "the same directory");
+        assert_ne!(write(&policy, &other), 0, "another directory");
     }
 
     /// The path without a supervisor, which `xqua exec` and `xqua test` use.

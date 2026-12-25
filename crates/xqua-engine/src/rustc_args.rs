@@ -16,6 +16,7 @@ use crate::{
     lints::lint_flags,
     plan::EnginePlan,
     script::{Directives, LinkArgTarget, cfg_env, envify, is_artifact_path, search_path},
+    test_access::OwnHome,
 };
 
 /// Output artifact kind for target-specific filename formatting.
@@ -395,10 +396,73 @@ pub(crate) fn uses_rmeta(graph: &UnitGraph, consumer: usize, dep: usize) -> bool
         || (graph.is_pure_rlib(consumer) && c.key.mode == UnitMode::Build)
 }
 
+/// The one file of `dep` that `consumer` reads.
+pub(crate) fn dep_file(
+    graph: &UnitGraph,
+    layout: &Layout,
+    consumer: usize,
+    dep: usize,
+) -> Option<PathBuf> {
+    let art = artifacts(graph, layout, dep);
+    if uses_rmeta(graph, consumer, dep) {
+        art.rmeta.or(art.link)
+    } else {
+        art.link.or(art.rmeta)
+    }
+}
+
+/// Make `dir` the only `-L dependency` directory of `argv`. rustc lists these
+/// directories, so a listing by a macro cannot be told from its own, and the
+/// shared ones hold the artifacts of every other unit.
+#[cfg(target_os = "linux")]
+pub(crate) fn search_only(argv: &mut Vec<String>, layout: &Layout, dir: &Path) {
+    let arg = |dir: &Path| format!("dependency={}", dir.display());
+    let shared = [arg(&layout.target_deps), arg(&layout.host_deps)];
+    let mut own = Some(arg(dir));
+    let mut out: Vec<String> = Vec::with_capacity(argv.len());
+    for value in argv.drain(..) {
+        if !shared.contains(&value) || out.last().is_none_or(|flag| flag != "-L") {
+            out.push(value);
+        } else if let Some(own) = own.take() {
+            out.push(own);
+        } else {
+            out.pop();
+        }
+    }
+    *argv = out;
+}
+
 /// True when the unit links: it needs every transitive rlib complete.
 pub(crate) fn links(graph: &UnitGraph, unit: usize) -> bool {
     let u = &graph.units[unit];
     u.key.target != Target::Run && u.key.mode == UnitMode::Build && !graph.is_pure_rlib(unit)
+}
+
+/// Whether `unit` gets a `rustc-link-arg*` of `run` that names `target`.
+pub(crate) fn link_arg_applies(
+    graph: &UnitGraph,
+    unit: usize,
+    run: usize,
+    target: &LinkArgTarget,
+) -> bool {
+    let u = &graph.units[unit];
+    graph.units[run].key.pkg == u.key.pkg
+        && match target {
+            LinkArgTarget::All => true,
+            LinkArgTarget::Bins => matches!(u.key.target, Target::Bin(_) | Target::BinTest(_)),
+            LinkArgTarget::Bin(name) => matches!(
+                u.key.target,
+                Target::Bin(i) | Target::BinTest(i) if &graph.pkg(unit).manifest.bins[i].name == name
+            ),
+            LinkArgTarget::Tests => graph.is_integration_test(unit),
+            LinkArgTarget::Examples => {
+                matches!(u.key.target, Target::Test(_)) && !graph.is_integration_test(unit)
+            }
+            LinkArgTarget::Cdylib => {
+                u.root && u.key.target == Target::Lib && graph.has_cdylib(unit)
+            }
+            LinkArgTarget::Inert => false,
+        }
 }
 
 /// True when this unit invokes `link.exe` (or `lld-link`) rather than `lib.exe`
@@ -821,13 +885,7 @@ pub(crate) fn compile(
         let Some(name) = &dep.extern_name else {
             continue;
         };
-        let dart = artifacts(graph, layout, dep.unit);
-        let file = if uses_rmeta(graph, unit, dep.unit) {
-            dart.rmeta.or(dart.link)
-        } else {
-            dart.link.or(dart.rmeta)
-        };
-        if let Some(file) = file {
+        if let Some(file) = dep_file(graph, layout, unit, dep.unit) {
             push(&["--extern", &format!("{name}={}", file.display())]);
         }
     }
@@ -855,25 +913,7 @@ pub(crate) fn compile(
             }
         }
         for (target, arg) in &directives.link_args {
-            let applies = match target {
-                LinkArgTarget::All => true,
-                LinkArgTarget::Bins => matches!(u.key.target, Target::Bin(_) | Target::BinTest(_)),
-                LinkArgTarget::Bin(name) => {
-                    matches!(
-                        u.key.target,
-                        Target::Bin(i) | Target::BinTest(i) if &m.bins[i].name == name
-                    )
-                }
-                LinkArgTarget::Tests => graph.is_integration_test(unit),
-                LinkArgTarget::Examples => {
-                    matches!(u.key.target, Target::Test(_)) && !graph.is_integration_test(unit)
-                }
-                LinkArgTarget::Cdylib => {
-                    u.root && u.key.target == Target::Lib && graph.has_cdylib(unit)
-                }
-                LinkArgTarget::Inert => false,
-            };
-            if applies && own {
+            if link_arg_applies(graph, unit, run, target) {
                 push(&["-C", &format!("link-arg={arg}")]);
             }
         }
@@ -905,10 +945,26 @@ pub(crate) fn compile(
             ]);
         }
     } else {
-        push(&[
-            "--remap-path-prefix",
-            &format!("{}=/xq/vendor", plan.inputs.vendor_dir.display()),
-        ]);
+        // The crate id stays out of the text, so outputs show the same short
+        // path as before. A crate can compile a file of one that gave it the
+        // path as a `DEP_*` value.
+        //
+        // `ceiling: a file of any other crate shows its real path, because
+        // one argument for each crate of the closure is too long for Windows,
+        // revisit: when rustc reads its arguments from a file`.
+        let mut dirs = BTreeSet::from([m.dir.parent()]);
+        for run in own_run.map_or_else(Vec::new, |run| graph.links_providers(run)) {
+            let provider = graph.pkg(run);
+            if provider.registry.is_some() {
+                dirs.insert(provider.manifest.dir.parent());
+            }
+        }
+        for top in dirs.into_iter().flatten() {
+            push(&[
+                "--remap-path-prefix",
+                &format!("{}=/xq/vendor", top.display()),
+            ]);
+        }
     }
     if let Some(linker) = plan.linker_for(u.key.kind) {
         a.push("-C".into());
@@ -920,7 +976,7 @@ pub(crate) fn compile(
         a.extend(plan.args.clippy_args.iter().cloned());
     }
 
-    let mut env = plan.default_env.clone();
+    let mut env = unit_base_env(plan);
     if let Some(cargo) = cargo_exe(plan) {
         xqua_os::env_upsert(&mut env, "CARGO", cargo);
     } else {
@@ -954,9 +1010,7 @@ pub(crate) fn compile(
             xqua_os::env_upsert(&mut env, name, value.clone());
         }
     }
-    for (name, value) in &plan.config_env {
-        xqua_os::env_upsert(&mut env, name, value.clone());
-    }
+    apply_unit_config_env(plan, &mut env);
     let dylib_var = dylib_path_envvar();
     let mut search = plugin_search_paths(plan, layout, &map.plugins[unit], runs, true);
     if cfg!(windows)
@@ -986,6 +1040,30 @@ pub(crate) fn compile(
         argv: a,
         cwd,
         env,
+    }
+}
+
+/// `TERM` of every compiler and build script process. They write to pipes, so
+/// the caller's terminal is no input of theirs, and forwarding it would build
+/// everything again for each kind of terminal.
+pub(crate) const UNIT_TERM: &str = "dumb";
+
+/// The fixed environment every unit starts from.
+fn unit_base_env(plan: &EnginePlan) -> BTreeMap<String, String> {
+    let mut env = plan.default_env.clone();
+    xqua_os::env_upsert(&mut env, "TERM", UNIT_TERM.into());
+    env
+}
+
+/// Apply the `[env]` tables of the cargo config. An unforced entry yields to
+/// the caller's value, except `TERM`: units never see the caller's.
+fn apply_unit_config_env(plan: &EnginePlan, env: &mut BTreeMap<String, String>) {
+    let kept = xqua_os::env_get(env, "TERM").map(str::to_string);
+    for (name, value) in &plan.config_env {
+        xqua_os::env_upsert(env, name, value.clone());
+    }
+    if let Some(term) = plan.config_term.clone().or(kept) {
+        xqua_os::env_upsert(env, "TERM", term);
     }
 }
 
@@ -1075,7 +1153,7 @@ pub(crate) fn script_env(
     let u = &graph.units[run];
     let m = &graph.pkg(run).manifest;
     let profile = &u.key.profile;
-    let mut env = plan.default_env.clone();
+    let mut env = unit_base_env(plan);
     if let Some(cargo) = cargo_exe(plan) {
         xqua_os::env_upsert(&mut env, "CARGO", cargo);
     } else {
@@ -1197,9 +1275,7 @@ pub(crate) fn script_env(
     for (name, value) in &plan.flags.cross_script_env {
         xqua_os::env_upsert(&mut env, name, value.clone());
     }
-    for (name, value) in &plan.config_env {
-        xqua_os::env_upsert(&mut env, name, value.clone());
-    }
+    apply_unit_config_env(plan, &mut env);
     xqua_os::env_upsert(&mut env, "CARGO_MAKEFLAGS", layout.jobserver_auth.clone());
     if layout.naming_for(u.key.kind).env != "msvc" {
         let flags = format!(
@@ -1243,6 +1319,8 @@ pub(crate) struct ResolvedTestEnv {
     pub(crate) exec: BTreeMap<String, String>,
     pub(crate) env_isolated: bool,
     pub(crate) isolation_mode: TestEnvIsolation,
+    /// Each run gets an empty `HOME`; `exec` names a path that stands for it.
+    pub(crate) own_home: Option<OwnHome>,
 }
 
 fn strip_volatile_env(env: &mut BTreeMap<String, String>) {
@@ -1394,6 +1472,7 @@ pub(crate) fn resolve_test_env(
         exec: env,
         env_isolated,
         isolation_mode,
+        own_home: None,
     }
 }
 
@@ -1679,6 +1758,7 @@ mod tests {
                 trees: Vec::new(),
                 vendor_id: "0".repeat(32),
                 vendor_dir: root.join("vendor"),
+                crates: xqua_bridge::CrateSet::new(root.join("vendor"), &[]).expect("names"),
                 flags_digest: "0".repeat(64),
             },
             root: RootInfo {
@@ -1696,12 +1776,14 @@ mod tests {
             enginekey: "0".repeat(16),
             engine_dir: root.join("engine"),
             config_env: BTreeMap::from([("CFG_ENV".into(), "1".into())]),
+            config_term: None,
             default_env: BTreeMap::from([("PATH".into(), "/bin".into())]),
             caller_env: BTreeMap::from([
                 ("CALLER_ONLY".into(), "yes".into()),
                 (dylib_path_envvar().into(), "/caller/lib".into()),
                 (IN_ACTION_ENV.into(), "1".into()),
             ]),
+            user_env: BTreeMap::new(),
             rustc_reads: BTreeMap::new(),
             jobs: 1,
             rustdoc: PathBuf::from("/toolchain/bin/rustdoc"),

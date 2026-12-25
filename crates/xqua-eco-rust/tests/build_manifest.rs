@@ -932,6 +932,96 @@ inherits = "test"
     assert_eq!(err.code, "manifest.parse");
 }
 
+/// Names become parts of paths below the build directories.
+#[test]
+fn test_names_are_plain_file_names() {
+    let dir = xqua_test_support::scratch("plain-names");
+    for source in ["src/lib.rs", "src/main.rs", "tests/t.rs", "examples/e.rs"] {
+        write(&dir, source, "");
+    }
+    let parse = |package: &str, lib: &str, bin: &str, test: &str, example: &str| {
+        let text = format!(
+            "[package]\nname = {package:?}\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [lib]\nname = {lib:?}\n[[bin]]\nname = {bin:?}\npath = \"src/main.rs\"\n\
+             [[test]]\nname = {test:?}\npath = \"tests/t.rs\"\n\
+             [[example]]\nname = {example:?}\npath = \"examples/e.rs\"\ntest = true\n"
+        );
+        let manifest = write(&dir, "Cargo.toml", &text);
+        parse_build_manifest(&Host::real(), &manifest, None)
+    };
+    for ok in [
+        "a",
+        "a-b_c",
+        "_a",
+        "caf\u{00e9}",
+        "a..b",
+        "a b",
+        "a.b",
+        "...",
+        "--",
+    ] {
+        parse(ok, ok, ok, ok, ok).unwrap_or_else(|error| panic!("{ok:?}: {error:?}"));
+    }
+    for bad in [
+        "", " ", ".", "..", "/a", "../a", "a/b", "a/..", "a/", "a\\b",
+    ] {
+        for (place, what) in ["package", "lib", "bin", "test", "example"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut names = ["a", "b", "c", "d", "e"];
+            names[place] = bad;
+            let [package, lib, bin, test, example] = names;
+            let error = parse(package, lib, bin, test, example)
+                .err()
+                .unwrap_or_else(|| panic!("{what} {bad:?} was accepted"));
+            assert_eq!(error.code, "manifest.parse", "{what} {bad:?}");
+            let expected = format!("{what} name {bad:?}");
+            assert!(error.message.contains(&expected), "{}", error.message);
+        }
+    }
+}
+
+/// cargo skips dot files, and any other name is accepted until its target is built.
+#[test]
+fn test_discovered_names() {
+    let parse = |tag: &str, files: &[&str]| {
+        let dir = xqua_test_support::scratch(tag);
+        let text = "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+        for file in files {
+            write(&dir, file, "");
+        }
+        parse_build_manifest(&Host::real(), &write(&dir, "Cargo.toml", text), None)
+    };
+    let mut files = vec!["src/lib.rs".to_string()];
+    for dir in ["src/bin", "tests"] {
+        for name in [
+            ".rs",
+            "..rs",
+            "...rs",
+            ".hidden.rs",
+            ".dir/main.rs",
+            "a.b.rs",
+            "ok.rs",
+        ] {
+            files.push(format!("{dir}/{name}"));
+        }
+    }
+    let files: Vec<&str> = files.iter().map(String::as_str).collect();
+    let parsed = parse("discovered-dots", &files).expect("dot files");
+    let bins: Vec<&str> = parsed.bins.iter().map(|bin| bin.name.as_str()).collect();
+    let tests: Vec<&str> = parsed.tests.iter().map(|test| test.name.as_str()).collect();
+    assert_eq!((bins, tests), (vec!["a.b", "ok"], vec!["a.b", "ok"]));
+
+    // Only Unix can have such a file. It matters when the target is built.
+    #[cfg(unix)]
+    parse(
+        "discovered-paths",
+        &["src/lib.rs", "src/bin/a\\b.rs", "tests/a\\b.rs"],
+    )
+    .expect("not refused at parsing");
+}
+
 #[test]
 fn test_validate_profile_name() {
     for ok in [

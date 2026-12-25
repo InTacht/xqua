@@ -34,15 +34,15 @@ use crate::{
     config, gc, parse_bridge_argv, plan, plan_cache, receipt, vendor,
 };
 
-static REAL_FS: RealFs = RealFs;
-static CLOCK: RealClock = RealClock;
+pub(crate) static REAL_FS: RealFs = RealFs;
+pub(crate) static CLOCK: RealClock = RealClock;
 static NO_FP: NoFailpoints = NoFailpoints;
 
-fn real_host() -> Host<'static> {
+pub(crate) fn real_host() -> Host<'static> {
     Host::new(&REAL_FS, &CLOCK, &NO_FP)
 }
 
-fn home_at(dir: &Path, config: &str) -> Home {
+pub(crate) fn home_at(dir: &Path, config: &str) -> Home {
     std::fs::create_dir_all(dir).expect("home dir");
     std::fs::write(dir.join("config.toml"), config).expect("config");
     let host = real_host();
@@ -61,12 +61,12 @@ thread_local! {
     };
 }
 
-fn scratch(tag: &str) -> PathBuf {
+pub(crate) fn scratch(tag: &str) -> PathBuf {
     xqua_test_support::scratch(&format!("bridge-{tag}"))
 }
 
 /// Two fetched-looking packages in the CAS.
-fn trees(cas: &Cas<'_>) -> Vec<LockedTree> {
+pub(crate) fn trees(cas: &Cas<'_>) -> Vec<LockedTree> {
     let make = |name: &str, files: &[(&str, &[u8], bool)]| {
         let inputs: Vec<TreeInput> = files
             .iter()
@@ -79,6 +79,7 @@ fn trees(cas: &Cas<'_>) -> Vec<LockedTree> {
         LockedTree {
             name: name.to_string(),
             version: "1.0.0".to_string(),
+            source: "registry+https://github.com/rust-lang/crates.io-index".to_string(),
             checksum: format!("{:0>64}", name.len()),
             tree: tree_from_inputs(cas, &inputs).expect("tree"),
         }
@@ -114,13 +115,13 @@ fn mode(path: &Path) -> u32 {
 }
 
 #[cfg(unix)]
-fn set_mode(path: &Path, bits: u32) {
+pub(crate) fn set_mode(path: &Path, bits: u32) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(bits)).expect("chmod");
 }
 
 #[cfg(not(unix))]
-fn set_mode(path: &Path, bits: u32) {
+pub(crate) fn set_mode(path: &Path, bits: u32) {
     let mut perms = std::fs::metadata(path).expect("meta").permissions();
     perms.set_readonly(bits & 0o200 == 0);
     std::fs::set_permissions(path, perms).expect("set_permissions");
@@ -128,7 +129,7 @@ fn set_mode(path: &Path, bits: u32) {
 
 const VID: &str = "0123456789abcdef0123456789abcdef";
 
-fn kinds(notes: &[crate::Note]) -> Vec<&'static str> {
+pub(crate) fn kinds(notes: &[crate::Note]) -> Vec<&'static str> {
     notes.iter().map(|note| note.kind).collect()
 }
 
@@ -714,7 +715,7 @@ fn test_vendor_dev_walker_fault_rehashes() {
     let ensure = || {
         let mut notes = Vec::new();
         let hold = vendor::ensure(&host, &home, &cas, VID, &trees, Purpose::Dev, &mut notes);
-        let hold = hold.map(|hold| (hold.verify(), hold.files_digest.clone()));
+        let hold = hold.map(|hold| (hold.verify, hold.files_digest.clone()));
         (hold, kinds(&notes).join(","))
     };
     let (first, first_notes) = ensure();
@@ -751,7 +752,7 @@ fn test_vendor_dev_stat_cache() {
     let ensure = |purpose: Purpose, notes: &mut Vec<crate::Note>| {
         notes.clear();
         let hold = vendor::ensure(&host, &home, &cas, VID, &trees, purpose, notes).expect("ensure");
-        (hold.verify(), hold.files_digest.clone())
+        (hold.verify, hold.files_digest.clone())
     };
     // Cold dev materialize settles and records the stat cache under rank 21,
     // so Invocation 1 reports Verify::Full and Invocation 2 hits Verify::Stat
@@ -771,14 +772,26 @@ fn test_vendor_dev_stat_cache() {
         vendor::Verify::Full,
         "a gate always rehashes"
     );
-    // A touched file with unchanged bytes rehashes and needs no repair.
+    // A touched file with unchanged bytes rehashes and needs no repair. Its mtime lies
+    // ahead, so no run may record it, however slowly the run starts.
     let lib = vendor::dir(&home, VID).join("alpha-1.0.0/src/lib.rs");
     let bytes = std::fs::read(&lib).expect("read");
     set_mode(&lib, 0o644);
     std::fs::write(&lib, &bytes).expect("rewrite");
     set_mode(&lib, 0o644);
-    assert_eq!(ensure(Purpose::Dev, &mut notes).0, vendor::Verify::Full);
-    assert!(notes.is_empty(), "{:?}", kinds(&notes));
+    let set_modified = |at: std::time::SystemTime| {
+        std::fs::File::options()
+            .write(true)
+            .open(&lib)
+            .and_then(|file| file.set_modified(at))
+            .expect("set mtime");
+    };
+    set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(3600));
+    for _ in 0..2 {
+        assert_eq!(ensure(Purpose::Dev, &mut notes).0, vendor::Verify::Full);
+        assert!(notes.is_empty(), "{:?}", kinds(&notes));
+    }
+    set_modified(std::time::SystemTime::now());
     // Edits whose size and mtime match the recorded tuple. A
     // rename-replace changes only the inode (and ctimes), with the parent's
     // mtime restored too; a same-size in-place edit changes only the ctime.
@@ -1135,10 +1148,10 @@ fn test_vendor_shared_concurrent() {
 }
 
 /// Failpoints that run a hook when one point is checked.
-struct Hook {
-    point: &'static str,
-    fired: AtomicBool,
-    action: Box<dyn Fn() + Send + Sync>,
+pub(crate) struct Hook {
+    pub(crate) point: &'static str,
+    pub(crate) fired: AtomicBool,
+    pub(crate) action: Box<dyn Fn() + Send + Sync>,
 }
 
 impl Failpoints for Hook {
@@ -1640,7 +1653,7 @@ fn test_gate_fingerprint_rule() {
 
 /// Run `f` on a fresh thread with its own rank tracker, as a peer process
 /// would.
-fn on_thread<T: Send + 'static>(
+pub(crate) fn on_thread<T: Send + 'static>(
     home: &Home,
     f: impl FnOnce(&Host<'_>, &Home, &Cas<'_>) -> T + Send + 'static,
 ) -> T {
@@ -1878,6 +1891,7 @@ fn test_vendor_materialize_dot_dot_filenames_and_rejects_unsafe_or_colliding() {
         LockedTree {
             name: "rolldown".to_string(),
             version: "1.2.13".to_string(),
+            source: "registry+https://github.com/rust-lang/crates.io-index".to_string(),
             checksum: "a".repeat(64),
             tree: cas.put_tree(&manifest).expect("put_tree"),
         }
@@ -2042,7 +2056,7 @@ fn test_vendor_dev_cold_zero_rehash_reads() {
     let mut notes = Vec::new();
     let hold1 = vendor::ensure(&host, &home, &cas, VID, &trees, Purpose::Dev, &mut notes)
         .expect("cold dev");
-    assert_eq!(hold1.verify(), vendor::Verify::Full);
+    assert_eq!(hold1.verify, vendor::Verify::Full);
     assert_eq!(kinds(&notes), ["vendor.materialized"]);
     assert_eq!(
         counting.count(),
@@ -2056,7 +2070,7 @@ fn test_vendor_dev_cold_zero_rehash_reads() {
     notes.clear();
     let hold2 = vendor::ensure(&host, &home, &cas, VID, &trees, Purpose::Dev, &mut notes)
         .expect("warm dev");
-    assert_eq!(hold2.verify(), vendor::Verify::Stat);
+    assert_eq!(hold2.verify, vendor::Verify::Stat);
     assert_eq!(hold2.files_digest, digest);
     assert!(notes.is_empty(), "{:?}", kinds(&notes));
     assert_eq!(
@@ -2070,7 +2084,7 @@ fn test_vendor_dev_cold_zero_rehash_reads() {
     notes.clear();
     let hold3 =
         vendor::ensure(&host, &home, &cas, VID, &trees, Purpose::Gate, &mut notes).expect("gate");
-    assert_eq!(hold3.verify(), vendor::Verify::Full);
+    assert_eq!(hold3.verify, vendor::Verify::Full);
     assert!(
         counting.count() > 0,
         "gate run must rehash vendored files through Host::fs"

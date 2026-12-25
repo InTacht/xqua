@@ -25,13 +25,12 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicUsize, Ordering},
 };
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use xqua_cas::{
-    BlobKey, Cas, RootConfirm, RootId, canonical_json,
+    BlobKey, Cas, RootId, TreeHash, canonical_json,
     hash::{hash, hex_encode},
 };
 use xqua_fetch::LockedTree;
@@ -53,7 +52,8 @@ pub struct VendorHold {
     pub(crate) bytes: u64,
     /// Wall time of the verification, in milliseconds.
     pub(crate) verify_ms: u64,
-    /// How the directory was verified.
+    /// How the directory was verified. Only tests ask.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) verify: Verify,
 }
 
@@ -76,127 +76,6 @@ impl Verify {
     }
 }
 
-impl VendorHold {
-    /// The verified `files_digest`.
-    pub fn files_digest(&self) -> &str {
-        &self.files_digest
-    }
-
-    /// Summed file bytes of the verified dir.
-    pub fn bytes(&self) -> u64 {
-        self.bytes
-    }
-
-    /// Wall milliseconds the verification took.
-    pub fn verify_ms(&self) -> u64 {
-        self.verify_ms
-    }
-
-    /// How the directory was verified.
-    pub fn verify(&self) -> Verify {
-        self.verify
-    }
-
-    /// Record this use for budget eviction, then release rank 21.
-    pub fn finish(self, host: &Host<'_>, home: &Home, vendor_id: &str) -> Result<()> {
-        touch_used(host, home, vendor_id, self.bytes)
-    }
-}
-
-/// Which vendor phase is reporting progress.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum VendorPhase {
-    /// Full file-hash verification (`walk` in `verify_files`).
-    Verifying,
-    /// Fresh staging materialization (`materialize`).
-    Materializing,
-}
-
-/// Progress snapshot emitted during vendor verification or materialization.
-#[derive(Clone, Copy, Debug)]
-pub struct VendorProgress<'a> {
-    /// Verification or materialization phase.
-    pub phase: VendorPhase,
-    /// Units completed so far (files for verifying, crates for materializing).
-    pub done: usize,
-    /// Total units in this phase.
-    pub total: usize,
-    /// `"<name>-<version>"` during `Materializing`, `None` for start/finish or `Verifying`.
-    pub crate_label: Option<&'a str>,
-    /// Elapsed milliseconds since this phase began.
-    pub elapsed_ms: u64,
-    /// True on the final summary event for this phase.
-    pub finished: bool,
-}
-
-type VendorProgressCb<'a> = &'a (dyn Fn(VendorProgress<'_>) + Send + Sync);
-
-fn elapsed_ms(host: &Host<'_>, start_ns: u64) -> u64 {
-    host.clock.mono_ns().saturating_sub(start_ns) / 1_000_000
-}
-
-/// Verify or materialize the vendor dir for `inputs` and hold it shared
-/// (rank 21), deferring the `state/roots` directory confirm when the root
-/// bytes already match (the confirm overlaps the run).
-pub fn hold_vendor_deferred(
-    host: &Host<'_>,
-    home: &Home,
-    cas: &Cas<'_>,
-    inputs: &crate::PlanInputs,
-    purpose: Purpose,
-    notes: &mut Vec<Note>,
-) -> Result<(VendorHold, RootConfirm)> {
-    hold_vendor_deferred_with_progress(host, home, cas, inputs, purpose, notes, None)
-}
-
-/// [`hold_vendor_deferred`] with an optional progress callback invoked during
-/// full verification or materialization.
-pub fn hold_vendor_deferred_with_progress(
-    host: &Host<'_>,
-    home: &Home,
-    cas: &Cas<'_>,
-    inputs: &crate::PlanInputs,
-    purpose: Purpose,
-    notes: &mut Vec<Note>,
-    on_progress: Option<VendorProgressCb<'_>>,
-) -> Result<(VendorHold, RootConfirm)> {
-    let (hold, confirm) = ensure_inner(
-        host,
-        home,
-        cas,
-        &inputs.vendor_id,
-        &inputs.trees,
-        purpose,
-        notes,
-        true,
-        on_progress,
-    )?;
-    let confirm = confirm
-        .ok_or_else(|| Error::invariant("cas.root_write", "deferred retain returned no confirm"))?;
-    Ok((hold, confirm))
-}
-
-/// Verify or materialize the vendor dir for `inputs` and hold it shared
-/// (rank 21). The bridge vendor protocol, with the dev stat cache for a dev run.
-pub fn hold_vendor(
-    host: &Host<'_>,
-    home: &Home,
-    cas: &Cas<'_>,
-    inputs: &crate::PlanInputs,
-    purpose: Purpose,
-    notes: &mut Vec<Note>,
-) -> Result<VendorHold> {
-    ensure(
-        host,
-        home,
-        cas,
-        &inputs.vendor_id,
-        &inputs.trees,
-        purpose,
-        notes,
-    )
-}
-
 /// The vendor dir for one id.
 pub(crate) fn dir(home: &Home, vendor_id: &str) -> PathBuf {
     home.path("build/vendor/dirs").join(vendor_id)
@@ -210,7 +89,7 @@ pub(crate) fn root_id(vendor_id: &str) -> Result<RootId> {
     RootId::parse(format!("vendor-{vendor_id}"))
 }
 
-fn step(host: &Host<'_>, point: &str) -> Result<()> {
+pub(crate) fn step(host: &Host<'_>, point: &str) -> Result<()> {
     host.fp
         .check(&format!("vendor.{point}"))
         .map_err(Error::from_fault)
@@ -225,11 +104,11 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// directories are rematerialized.
 pub(crate) const MARKER_VERSION: u64 = 3;
 /// Mode of every directory below the top.
-const DIR_MODE: u32 = 0o755;
+pub(crate) const DIR_MODE: u32 = 0o755;
 /// Mode of every non-executable vendored file and metadata file.
-const FILE_MODE: u32 = 0o644;
+pub(crate) const FILE_MODE: u32 = 0o644;
 /// Mode of every executable vendored file.
-const EXEC_FILE_MODE: u32 = 0o755;
+pub(crate) const EXEC_FILE_MODE: u32 = 0o755;
 
 /// One vendored file: relative path, permission bits, sha256 hex.
 pub(crate) type FileEntry = (String, u32, String);
@@ -275,7 +154,7 @@ struct Walked {
     modes_ok: bool,
 }
 
-fn walk(host: &Host<'_>, top: &Path, on_progress: Option<VendorProgressCb<'_>>) -> Result<Walked> {
+fn walk(host: &Host<'_>, top: &Path) -> Result<Walked> {
     let read = |e: std::io::Error| Error::from_io("vendor.read", e);
     let mut found = Walked {
         files: Vec::new(),
@@ -309,9 +188,6 @@ fn walk(host: &Host<'_>, top: &Path, on_progress: Option<VendorProgressCb<'_>>) 
     }
     // Every file is read and hashed in full, by up to eight threads; the
     // digest folds the sorted list, so the result equals a serial walk.
-    let total = pending.len();
-    let phase_start = host.clock.mono_ns();
-    let done = AtomicUsize::new(0);
     let threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
@@ -321,26 +197,12 @@ fn walk(host: &Host<'_>, top: &Path, on_progress: Option<VendorProgressCb<'_>>) 
         let handles: Vec<_> = pending
             .chunks(chunk)
             .map(|part| {
-                let done = &done;
                 scope.spawn(move || {
                     part.iter()
                         .map(|(rel, path)| {
                             let data = host.fs.read(path).map_err(read)?;
                             let mode = host.fs.file_mode(path).map_err(read)?.unwrap_or(FILE_MODE);
                             let entry = ((rel.clone(), mode, sha256_hex(&data)), data.len() as u64);
-                            if let Some(cb) = on_progress {
-                                let n = done.fetch_add(1, Ordering::Relaxed) + 1;
-                                if n.is_multiple_of(64) || n == total {
-                                    cb(VendorProgress {
-                                        phase: VendorPhase::Verifying,
-                                        done: n,
-                                        total,
-                                        crate_label: None,
-                                        elapsed_ms: elapsed_ms(host, phase_start),
-                                        finished: false,
-                                    });
-                                }
-                            }
                             Ok(entry)
                         })
                         .collect::<Result<Vec<_>>>()
@@ -366,18 +228,6 @@ fn walk(host: &Host<'_>, top: &Path, on_progress: Option<VendorProgressCb<'_>>) 
             found.files.push(entry);
         }
     }
-    if total > 0
-        && let Some(cb) = on_progress
-    {
-        cb(VendorProgress {
-            phase: VendorPhase::Verifying,
-            done: total,
-            total,
-            crate_label: None,
-            elapsed_ms: elapsed_ms(host, phase_start),
-            finished: true,
-        });
-    }
     Ok(found)
 }
 
@@ -389,7 +239,7 @@ pub(crate) fn verify(
     home: &Home,
     vendor_id: &str,
 ) -> Result<Option<(String, u64)>> {
-    Ok(verify_files(host, home, vendor_id, None)?.map(|(digest, bytes, _)| (digest, bytes)))
+    Ok(verify_files(host, home, vendor_id)?.map(|(digest, bytes, _)| (digest, bytes)))
 }
 
 /// [`verify`] plus the hashed file list.
@@ -397,7 +247,6 @@ fn verify_files(
     host: &Host<'_>,
     home: &Home,
     vendor_id: &str,
-    on_progress: Option<VendorProgressCb<'_>>,
 ) -> Result<Option<(String, u64, Vec<FileEntry>)>> {
     let top = dir(home, vendor_id);
     if host.fs.metadata(&top).is_err() {
@@ -409,7 +258,7 @@ fn verify_files(
     let Ok(marker) = serde_json::from_slice::<Value>(&marker) else {
         return Ok(None);
     };
-    let walked = match walk(host, &top, on_progress) {
+    let walked = match walk(host, &top) {
         Ok(found) => found,
         Err(_) => return Ok(None),
     };
@@ -422,6 +271,18 @@ fn verify_files(
     Ok(good.then_some((digest, bytes, walked.files)))
 }
 
+/// A missing tree means that the sources were not fetched.
+pub(crate) fn map_retain_err(error: Error) -> Error {
+    if error.code == "cas.root_missing" {
+        Error::operational(
+            "conformance.sources_missing",
+            format!("{}; run xqua fetch", error.message),
+        )
+    } else {
+        error
+    }
+}
+
 /// Make sure a verified vendor dir exists and hold its lock shared.
 pub(crate) fn ensure(
     host: &Host<'_>,
@@ -432,24 +293,6 @@ pub(crate) fn ensure(
     purpose: Purpose,
     notes: &mut Vec<Note>,
 ) -> Result<VendorHold> {
-    ensure_inner(
-        host, home, cas, vendor_id, trees, purpose, notes, false, None,
-    )
-    .map(|(hold, _)| hold)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn ensure_inner(
-    host: &Host<'_>,
-    home: &Home,
-    cas: &Cas<'_>,
-    vendor_id: &str,
-    trees: &[LockedTree],
-    purpose: Purpose,
-    notes: &mut Vec<Note>,
-    defer_retain: bool,
-    on_progress: Option<VendorProgressCb<'_>>,
-) -> Result<(VendorHold, Option<RootConfirm>)> {
     let dev = purpose == Purpose::Dev;
     let root = root_id(vendor_id)?;
     let lock_path = crate::vendor_lock_path(home, vendor_id);
@@ -457,18 +300,7 @@ fn ensure_inner(
         .iter()
         .map(|tree| tree.tree.as_str().to_string())
         .collect();
-    let map_retain_err = |error: Error| {
-        if error.code == "cas.root_missing" {
-            Error::operational(
-                "conformance.sources_missing",
-                format!("{}; run xqua fetch", error.message),
-            )
-        } else {
-            error
-        }
-    };
     let mut home = home.clone();
-    let mut confirm = None;
     let empty = keys.is_empty();
     let mut just_materialized = false;
     for _round in 0..ROUNDS {
@@ -476,13 +308,7 @@ fn ensure_inner(
         // inside. An empty vendor set references no CAS object, so the root
         // lock and its directory fsync are skipped. The vendor dir is still
         // verified below, including the empty-dir read.
-        if empty {
-            if defer_retain {
-                confirm = Some(RootConfirm::empty());
-            }
-        } else if defer_retain {
-            confirm = Some(cas.retain_deferred(&root, &keys).map_err(map_retain_err)?);
-        } else {
+        if !empty {
             cas.retain(&root, &keys).map_err(map_retain_err)?;
         }
         step(host, "after_retain")?;
@@ -504,42 +330,34 @@ fn ensure_inner(
         let started = host.clock.mono_ns();
         let top = dir(&home, vendor_id);
         if dev && let Some((files_digest, bytes)) = vendor_stat::verify(&home, vendor_id, &top) {
-            return Ok((
-                VendorHold {
-                    _lock: shared,
-                    files_digest,
-                    bytes,
-                    verify_ms: host.clock.mono_ns().saturating_sub(started) / 1_000_000,
-                    verify: if just_materialized {
-                        Verify::Full
-                    } else {
-                        Verify::Stat
-                    },
+            return Ok(VendorHold {
+                _lock: shared,
+                files_digest,
+                bytes,
+                verify_ms: host.clock.mono_ns().saturating_sub(started) / 1_000_000,
+                verify: if just_materialized {
+                    Verify::Full
+                } else {
+                    Verify::Stat
                 },
-                confirm,
-            ));
+            });
         }
         let clock = if dev {
             vendor_stat::touch_clock(&home)
         } else {
             None
         };
-        if let Some((files_digest, bytes, files)) =
-            verify_files(host, &home, vendor_id, on_progress)?
-        {
+        if let Some((files_digest, bytes, files)) = verify_files(host, &home, vendor_id)? {
             if let Some(clock) = clock {
                 vendor_stat::record(&home, vendor_id, &top, clock, &files, &files_digest);
             }
-            return Ok((
-                VendorHold {
-                    _lock: shared,
-                    files_digest,
-                    bytes,
-                    verify_ms: host.clock.mono_ns().saturating_sub(started) / 1_000_000,
-                    verify: Verify::Full,
-                },
-                confirm,
-            ));
+            return Ok(VendorHold {
+                _lock: shared,
+                files_digest,
+                bytes,
+                verify_ms: host.clock.mono_ns().saturating_sub(started) / 1_000_000,
+                verify: Verify::Full,
+            });
         }
         // 4. Escalate: release, take exclusive fresh, and re-check everything.
         let mut shared = shared;
@@ -570,8 +388,7 @@ fn ensure_inner(
                     data: json!({"vendor_id": vendor_id}),
                 });
             }
-            let (files_digest, bytes, files) =
-                materialize_with_progress(host, &home, cas, vendor_id, trees, on_progress)?;
+            let (files_digest, bytes, files) = materialize(host, &home, cas, vendor_id, trees)?;
             notes.push(Note {
                 kind: "vendor.materialized",
                 data: json!({
@@ -604,24 +421,12 @@ fn ensure_inner(
 
 /// Materialize every tree into staging, fsync bottom-up, write the marker
 /// last, and rename into place. Called only under the exclusive lock.
-#[cfg(test)]
 pub(crate) fn materialize(
     host: &Host<'_>,
     home: &Home,
     cas: &Cas<'_>,
     vendor_id: &str,
     trees: &[LockedTree],
-) -> Result<(String, u64, Vec<FileEntry>)> {
-    materialize_with_progress(host, home, cas, vendor_id, trees, None)
-}
-
-fn materialize_with_progress(
-    host: &Host<'_>,
-    home: &Home,
-    cas: &Cas<'_>,
-    vendor_id: &str,
-    trees: &[LockedTree],
-    on_progress: Option<VendorProgressCb<'_>>,
 ) -> Result<(String, u64, Vec<FileEntry>)> {
     let fs = host.fs;
     let io = |e: std::io::Error| Error::from_io("vendor.write", e);
@@ -637,102 +442,23 @@ fn materialize_with_progress(
     let mut dirs: BTreeSet<PathBuf> = BTreeSet::new();
     let mut total = 0u64;
     let mut packages = Vec::new();
-    let total_crates = trees.len();
-    let phase_start = host.clock.mono_ns();
-    if total_crates > 0
-        && let Some(cb) = on_progress
-    {
-        cb(VendorProgress {
-            phase: VendorPhase::Materializing,
-            done: 0,
-            total: total_crates,
-            crate_label: None,
-            elapsed_ms: 0,
-            finished: false,
-        });
-    }
-    for (idx, tree) in trees.iter().enumerate() {
+    for tree in trees {
         let package = format!("{}-{}", tree.name, tree.version);
         let package_dir = stage.join(&package);
-        let manifest: Value = serde_json::from_slice(&cas.get_tree(&tree.tree)?)
-            .map_err(|e| Error::invariant("cas.corrupt", format!("tree {}: {e}", tree.tree)))?;
-        let entries = manifest
-            .get("entries")
-            .and_then(Value::as_array)
-            .ok_or_else(|| {
-                Error::invariant("cas.corrupt", format!("tree {} has no entries", tree.tree))
-            })?;
         let mut checks = BTreeMap::new();
-        let mut seen_dirs: BTreeSet<String> = BTreeSet::new();
-        fs.create_dir_all(&package_dir).map_err(io)?;
-        dirs.insert(package_dir.clone());
-        for entry in entries {
-            let path = entry.get("path").and_then(Value::as_str).unwrap_or("");
-            let kind = entry.get("kind").and_then(Value::as_str).unwrap_or("");
-            if kind != "file" {
-                return Err(Error::invariant(
-                    "cas.corrupt",
-                    format!("tree {} has an unusable entry {path:?}", tree.tree),
-                ));
-            }
-            let components = xqua_cas::validate_crate_entry_path(path).map_err(|why| {
-                Error::invariant(
-                    "cas.corrupt",
-                    format!("tree {} has an unusable entry {path:?}: {why}", tree.tree),
-                )
-            })?;
-            if checks.contains_key(path) || seen_dirs.contains(path) {
-                return Err(Error::invariant(
-                    "cas.corrupt",
-                    format!("tree {} has a conflicting entry {path:?}", tree.tree),
-                ));
-            }
-            let mut prefix = String::new();
-            for component in &components[..components.len().saturating_sub(1)] {
-                if !prefix.is_empty() {
-                    prefix.push('/');
-                }
-                prefix.push_str(component);
-                if checks.contains_key(&prefix) {
-                    return Err(Error::invariant(
-                        "cas.corrupt",
-                        format!("tree {} has a conflicting entry {path:?}", tree.tree),
-                    ));
-                }
-                seen_dirs.insert(prefix.clone());
-            }
-            let blob = BlobKey::parse(
-                entry
-                    .get("blob")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-            )?;
-            let exec = entry.get("exec").and_then(Value::as_bool).unwrap_or(false);
-            let bytes = cas.get_blob(&blob)?;
-            let dest = package_dir.join(components.iter().collect::<PathBuf>());
-            if let Some(parent) = dest.parent() {
-                fs.create_dir_all(parent).map_err(io)?;
-                let mut current = parent.to_path_buf();
-                while current.starts_with(&package_dir) && dirs.insert(current.clone()) {
-                    if !current.pop() {
-                        break;
-                    }
-                }
-            }
-            #[cfg(unix)]
-            let mode = if exec { EXEC_FILE_MODE } else { FILE_MODE };
-            #[cfg(not(unix))]
-            let mode = {
-                let _ = exec;
-                FILE_MODE
-            };
-            write_file(host, &dest, &bytes, mode)?;
-            let sha = sha256_hex(&bytes);
-            total += bytes.len() as u64;
-            checks.insert(path.to_string(), sha.clone());
-            files.push((format!("{package}/{path}"), mode, sha));
-        }
+        write_package(
+            host,
+            cas,
+            &tree.tree,
+            &package_dir,
+            &mut dirs,
+            |entry, bytes| {
+                let sha = sha256_hex(bytes);
+                total += bytes.len() as u64;
+                checks.insert(entry.path.clone(), sha.clone());
+                files.push((format!("{package}/{}", entry.path), entry.mode(), sha));
+            },
+        )?;
         let checksum = serde_json::to_vec(&json!({"files": checks, "package": tree.checksum}))
             .map_err(|e| Error::invariant("vendor.encode", e.to_string()))?;
         write_file(
@@ -753,25 +479,8 @@ fn materialize_with_progress(
             "checksum": tree.checksum,
             "tree": tree.tree.as_str(),
         }));
-        if let Some(cb) = on_progress {
-            cb(VendorProgress {
-                phase: VendorPhase::Materializing,
-                done: idx + 1,
-                total: total_crates,
-                crate_label: Some(&package),
-                elapsed_ms: elapsed_ms(host, phase_start),
-                finished: false,
-            });
-        }
     }
-    // Directories normalized to DIR_MODE and durable, deepest first.
-    let mut ordered: Vec<&PathBuf> = dirs.iter().collect();
-    ordered.sort_by_key(|dir| std::cmp::Reverse(dir.components().count()));
-    for dir in ordered {
-        fs.set_file_mode(dir, DIR_MODE).map_err(io)?;
-        fs.sync_dir(dir).map_err(io)?;
-        step(host, "sync_dir")?;
-    }
+    seal_dirs(host, &dirs)?;
     let dir_modes: Vec<DirEntryMode> = dirs
         .iter()
         .filter_map(|dir| dir.strip_prefix(&stage).ok())
@@ -809,19 +518,117 @@ fn materialize_with_progress(
         fs.sync_dir(parent).map_err(io)?;
     }
     step(host, "parents_sync")?;
-    if total_crates > 0
-        && let Some(cb) = on_progress
-    {
-        cb(VendorProgress {
-            phase: VendorPhase::Materializing,
-            done: total_crates,
-            total: total_crates,
-            crate_label: None,
-            elapsed_ms: elapsed_ms(host, phase_start),
-            finished: true,
+    Ok((files_digest, total, files))
+}
+
+/// One file of a crate tree.
+pub(crate) struct TreeEntry {
+    /// Relative path with `/`.
+    pub(crate) path: String,
+    pub(crate) components: Vec<String>,
+    pub(crate) blob: BlobKey,
+    exec: bool,
+}
+
+impl TreeEntry {
+    /// The mode of the written file.
+    pub(crate) fn mode(&self) -> u32 {
+        if cfg!(unix) && self.exec {
+            EXEC_FILE_MODE
+        } else {
+            FILE_MODE
+        }
+    }
+}
+
+/// The files of a crate tree. Refuses a path that is unsafe or that is both a
+/// file and a directory.
+pub(crate) fn tree_entries(cas: &Cas<'_>, tree: &TreeHash) -> Result<Vec<TreeEntry>> {
+    let corrupt = |what: String| Error::invariant("cas.corrupt", format!("tree {tree} {what}"));
+    let manifest: Value =
+        serde_json::from_slice(&cas.get_tree(tree)?).map_err(|e| corrupt(format!(": {e}")))?;
+    let entries = manifest
+        .get("entries")
+        .and_then(Value::as_array)
+        .ok_or_else(|| corrupt("has no entries".into()))?;
+    let mut out: Vec<TreeEntry> = Vec::with_capacity(entries.len());
+    let mut seen_files: BTreeSet<&str> = BTreeSet::new();
+    let mut seen_dirs: BTreeSet<String> = BTreeSet::new();
+    for entry in entries {
+        let text = |name: &str| entry.get(name).and_then(Value::as_str).unwrap_or("");
+        let path = text("path");
+        if text("kind") != "file" {
+            return Err(corrupt(format!("has an unusable entry {path:?}")));
+        }
+        let components = xqua_cas::validate_crate_entry_path(path)
+            .map_err(|why| corrupt(format!("has an unusable entry {path:?}: {why}")))?;
+        if seen_files.contains(path) || seen_dirs.contains(path) {
+            return Err(corrupt(format!("has a conflicting entry {path:?}")));
+        }
+        let mut prefix = String::new();
+        for component in &components[..components.len().saturating_sub(1)] {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(component);
+            if seen_files.contains(prefix.as_str()) {
+                return Err(corrupt(format!("has a conflicting entry {path:?}")));
+            }
+            seen_dirs.insert(prefix.clone());
+        }
+        seen_files.insert(path);
+        out.push(TreeEntry {
+            path: path.to_string(),
+            components: components.iter().map(|part| part.to_string()).collect(),
+            blob: BlobKey::parse(text("blob").to_string())?,
+            exec: entry.get("exec").and_then(Value::as_bool).unwrap_or(false),
         });
     }
-    Ok((files_digest, total, files))
+    Ok(out)
+}
+
+/// Write every file of a crate tree below `package_dir`, durable, and add each
+/// directory from `package_dir` down to `dirs`.
+pub(crate) fn write_package(
+    host: &Host<'_>,
+    cas: &Cas<'_>,
+    tree: &TreeHash,
+    package_dir: &Path,
+    dirs: &mut BTreeSet<PathBuf>,
+    mut on_file: impl FnMut(&TreeEntry, &[u8]),
+) -> Result<()> {
+    let io = |e: std::io::Error| Error::from_io("vendor.write", e);
+    host.fs.create_dir_all(package_dir).map_err(io)?;
+    dirs.insert(package_dir.to_path_buf());
+    for entry in tree_entries(cas, tree)? {
+        let bytes = cas.get_blob(&entry.blob)?;
+        let dest = package_dir.join(entry.components.iter().collect::<PathBuf>());
+        if let Some(parent) = dest.parent() {
+            host.fs.create_dir_all(parent).map_err(io)?;
+            let mut current = parent.to_path_buf();
+            while current.starts_with(package_dir) && dirs.insert(current.clone()) {
+                if !current.pop() {
+                    break;
+                }
+            }
+        }
+        write_file(host, &dest, &bytes, entry.mode())?;
+        on_file(&entry, &bytes);
+    }
+    Ok(())
+}
+
+/// Give every directory [`DIR_MODE`] and make it durable, deepest first.
+pub(crate) fn seal_dirs(host: &Host<'_>, dirs: &BTreeSet<PathBuf>) -> Result<()> {
+    let io = |e: std::io::Error| Error::from_io("vendor.write", e);
+    let mut ordered: Vec<&PathBuf> = dirs.iter().collect();
+    ordered.sort_by_key(|dir| std::cmp::Reverse(dir.components().count()));
+    for dir in ordered {
+        host.fs.set_file_mode(dir, DIR_MODE).map_err(io)?;
+        host.fs.sync_dir(dir).map_err(io)?;
+        step(host, "sync_dir")?;
+    }
+    Ok(())
 }
 
 fn write_file(host: &Host<'_>, path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
@@ -835,10 +642,24 @@ fn write_file(host: &Host<'_>, path: &Path, bytes: &[u8], mode: u32) -> Result<(
     step(host, "sync_file")
 }
 
+/// The `used` file of one lock set.
+pub(crate) fn used_path(home: &Home, vendor_id: &str) -> PathBuf {
+    home.path("build/vendor/used").join(vendor_id)
+}
+
+/// The size a vendor dir's marker records.
+pub(crate) fn marker_bytes(host: &Host<'_>, home: &Home, vendor_id: &str) -> Option<u64> {
+    let marker = host.fs.read(&dir(home, vendor_id).join(MARKER)).ok()?;
+    serde_json::from_slice::<Value>(&marker)
+        .ok()?
+        .get("bytes")?
+        .as_u64()
+}
+
 /// Record the last use of a vendor dir for budget eviction.
 pub(crate) fn touch_used(host: &Host<'_>, home: &Home, vendor_id: &str, bytes: u64) -> Result<()> {
     let body = canonical_json(&json!({"last_used_ms": host.clock.wall_ms(), "bytes": bytes}))?;
-    let path = home.path("build/vendor/used").join(vendor_id);
+    let path = used_path(home, vendor_id);
     // First creation is durable, so GC always discovers the dir. A later
     // update is a recency hint: a lost or torn one leaves the old
     // record or an unparsable file, and GC falls back to the vendor dir's

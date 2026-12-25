@@ -13,14 +13,11 @@ use xqua_cas::{Cas, RootId};
 use xqua_home::Home;
 use xqua_intel::{index_status, index_workspace};
 use xqua_loops::workspace_cfg::load_effective_workspace_config;
-use xqua_os::{Error, FileMode, Host, Result, atomic_write};
+use xqua_os::{Error, Host, Result};
 use xqua_record::EventLog;
 use xqua_workspace::{Workspaces, parse_toml, validate_name};
 
-use crate::{
-    events,
-    grants::{self, Ask},
-};
+use crate::events;
 
 const START_MARKER: &str = "<!-- xqua:start -->";
 const END_MARKER: &str = "<!-- xqua:end -->";
@@ -289,7 +286,6 @@ fn execute_init(
     };
 
     let toml_path = root.join("xqua.toml");
-    let mut asks = Vec::new();
     let (ws_name, xqua_toml_write, loops_managed) = match host.fs.read(&toml_path) {
         Ok(existing) => {
             let text = std::str::from_utf8(&existing).map_err(|_| {
@@ -315,8 +311,7 @@ fn execute_init(
                 None => derive_workspace_name(root),
             };
             let rendered = render_xqua_toml(&name, &stack);
-            let parsed = parse_toml(&rendered)?;
-            asks.extend(parsed.tasks.iter().filter_map(Ask::of_task));
+            parse_toml(&rendered)?;
             (
                 name,
                 PlannedWrite {
@@ -395,12 +390,12 @@ fn execute_init(
     for item in &all_plans {
         let status = match item.action {
             FileAction::Create => {
-                write_workspace_file(home, host, root, &item.rel, &item.bytes)?;
+                write_workspace_file(host, root, &item.rel, &item.bytes)?;
                 created_count += 1;
                 FileStatus::Created
             }
             FileAction::Update => {
-                write_workspace_file(home, host, root, &item.rel, &item.bytes)?;
+                write_workspace_file(host, root, &item.rel, &item.bytes)?;
                 updated_count += 1;
                 FileStatus::Updated
             }
@@ -419,7 +414,7 @@ fn execute_init(
         register_workspace_best_effort(home, host, &ws_name, root)?;
     let intel = warm_intel_index(home, host, root, &stack, args.no_index);
 
-    let mut data = json!({
+    let data = json!({
         "root": root.display().to_string(),
         "workspace": ws_name,
         "registered": registered,
@@ -442,27 +437,9 @@ fn execute_init(
             .join(",")
     };
     let intel_label = intel["status"].as_str().unwrap_or("unknown");
-    let mut human = format!(
+    let human = format!(
         "initialized workspace {ws_name} (created={created_count}, updated={updated_count}, unchanged={unchanged_count}, agents={target_summary}, intel={intel_label})"
     );
-    if !asks.is_empty() {
-        let root = host
-            .fs
-            .canonicalize(root)
-            .map(xqua_os::simplify_windows_verbatim)
-            .map_err(|e| Error::from_io("init.dir", e))?;
-        // An entry cannot name another path.
-        if root.to_str().is_some() {
-            let entry = grants::entry_for(&root, &asks.iter().collect::<Vec<_>>());
-            human.push_str(&format!(
-                "\n\nSome tasks in the new xqua.toml run without a sandbox. {} To allow them on this machine, add the entry below to {}. {}\n\n{entry}",
-                grants::NO_SANDBOX_WARNING,
-                home.path("config.toml").display(),
-                grants::LATER_VERSIONS_WARNING,
-            ));
-            data["grants_entry"] = json!(entry);
-        }
-    }
     Ok(InitResult::Exit {
         data,
         human,
@@ -698,13 +675,13 @@ fn render_xqua_toml(name: &str, stack: &DetectedStack) -> String {
             "[[gates.checks]]\nname = \"test\"\nargv = {test_argv}\nsandbox = \"auto\"\nnetwork = false\n\n"
         ));
         out.push_str(&format!(
-            "[[tasks]]\nname = \"check-affected\"\ndescription = \"Typecheck targets affected by current workspace edits\"\nargv = {check_eff_argv}\ncache = false\nsandbox = \"off\"\nnetwork = false\n\n"
+            "[[tasks]]\nname = \"check-affected\"\ndescription = \"Typecheck targets affected by current workspace edits\"\nargv = {check_eff_argv}\ncache = false\nsandbox = \"auto\"\nnetwork = false\n\n"
         ));
         out.push_str(&format!(
-            "[[tasks]]\nname = \"lint-affected\"\ndescription = \"Lint targets affected by current workspace edits\"\nargv = {lint_eff_argv}\ncache = false\nsandbox = \"off\"\nnetwork = false\n\n"
+            "[[tasks]]\nname = \"lint-affected\"\ndescription = \"Lint targets affected by current workspace edits\"\nargv = {lint_eff_argv}\ncache = false\nsandbox = \"auto\"\nnetwork = false\n\n"
         ));
         out.push_str(&format!(
-            "[[tasks]]\nname = \"test-affected\"\ndescription = \"Run tests affected by current workspace edits\"\nargv = {test_eff_argv}\ncache = false\nsandbox = \"off\"\nnetwork = false\n"
+            "[[tasks]]\nname = \"test-affected\"\ndescription = \"Run tests affected by current workspace edits\"\nargv = {test_eff_argv}\ncache = false\nsandbox = \"auto\"\nnetwork = false\n"
         ));
     } else {
         out.push_str("required = []\n");
@@ -1106,21 +1083,11 @@ fn check_rel_path_safe(host: &Host<'_>, root: &Path, rel: &str) -> Result<()> {
     Ok(())
 }
 
-fn write_workspace_file(
-    home: &Home,
-    host: &Host<'_>,
-    root: &Path,
-    rel: &str,
-    bytes: &[u8],
-) -> Result<()> {
+fn write_workspace_file(host: &Host<'_>, root: &Path, rel: &str, bytes: &[u8]) -> Result<()> {
     check_rel_path_safe(host, root, rel)?;
     let abs = root.join(rel);
-    if let Some(parent) = abs.parent() {
-        host.fs
-            .create_dir_all(parent)
-            .map_err(|e| Error::from_io("init.dir", e))?;
-    }
-    atomic_write(host.fs, &home.cas_tmp(), &abs, bytes, FileMode::Private)
+    host.fs
+        .write_below(Some(root), &abs, bytes, 0o600)
         .map_err(|e| Error::from_io("init.write", e))
 }
 

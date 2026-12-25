@@ -13,7 +13,7 @@
 │   ├── trees/<k[0..2]>/<k>  # Canonical tree manifests (0444)
 │   ├── packs/<id>.pack      # Append-only record packs
 │   ├── packs/<id>.end       # "v2 <end> <start>\n" tail hint
-│   ├── packs/index/<id>.idx # "<pack> <offset> <len> <nonce_hex>"
+│   ├── packs/index/<k[0..2]>/<k> # "<pack> <offset> <len> <nonce_hex>"
 │   ├── locks/<k[0..2]>/<k>  # Rank 50 CAS object locks
 │   ├── notices/             # Outbox for pack-cut notices
 │   ├── tmp/                 # Staging for atomic CAS writes
@@ -44,6 +44,15 @@
 └── run/                     # slots/, xquad.sock, xquad.lock, xquad.instance.lock
 ```
 
+Registry sources are unpacked below `build/vendor/`:
+
+- `c/<crate_id>/<name>-<version>/`: one directory per crate for the native engine, shared by every `Cargo.lock` that contains the crate. `.xqua-crate.json` beside it names the crate. 0.10.3 and earlier ignore `c/`.
+- `dirs/<vendor_id>/`: one directory per `Cargo.lock`, only for `--via cargo`.
+- `used/`, `locks/`, `statcache/`: last use, lock, and check records per `Cargo.lock`. `crates.lock` guards all of `c/`; `crates.measured` holds its last measured size.
+- `staging/`: directories that are being written. Leftovers of a killed run are removed later.
+
+A crate directory is removed when no `Cargo.lock` that the home still keeps needs it. Do not delete parts of `c/` by hand while `xqua` runs. A missing crate is written again from the store.
+
 `HOME_VERSION` remains `2` across `v0.4.0+` releases. Pre-existing `~/.xqua` homes without `<home>/keys/` open on the `Home::ensure_with` fast path without migration: `xqua key ls` treats an absent `keys/` directory as empty, `xqua key show` and `approve --sign-key` return `key.not_found`, and `xqua key keygen` creates `<home>/keys/` lazily (`0o700` on Unix) and publishes each 32-byte Ed25519 seed locklessly via `cas/tmp/<rand>.part` (`0o600`) and `hard_link`, refusing symlinks or group/world permissions (`key.insecure_perms`, exit `4`).
 
 ## Content-Addressed Store (`xqua-cas`)
@@ -65,7 +74,7 @@ Small structured records (such as action `ResultRecord`s up to 1 MiB) are packed
   ```
 - **Pack incarnation header**: Every newly created pack begins with an 84-byte header frame (`PACK_HEADER_BYTES = 84`) using the all-zero key (rejected for normal `put_record` calls) and a 16-byte random incarnation nonce as its payload. Its hash field covers `(len, key, nonce)` under `xqua/pack-header/v1`, so a damaged header slot is never mistaken for a pre-header legacy pack. The header and the first record frame are written in one append and covered by one pack fsync.
 - **Pack index and end hint**:
-  - After the covering pack fsync succeeds, `put_record` updates `cas/packs/index/<id>.idx` unsynced (`replace_unsynced`) with `<pack> <offset> <len> <nonce_hex>`. An index line proves a durable frame and locates a record only when its `<nonce_hex>` matches the pack header's current incarnation nonce.
+  - After the covering pack fsync succeeds, `put_record` updates `cas/packs/index/<k[0..2]>/<k>` (one file per record key) unsynced (`replace_unsynced`) with `<pack> <offset> <len> <nonce_hex>`. An index line proves a durable frame and locates a record only when its `<nonce_hex>` matches the pack header's current incarnation nonce.
   - End hint `<id>.end` stores `v2 <end> <start>\n`, trusted only when `<end>` equals the pack file length and the single frame in `start..end` parses and verifies completely.
 - **Durable floor**:
   - The durable floor of a pack is the maximum frame end proven durable by an on-disk index entry of the same pack incarnation or by a verified `v2` end hint.

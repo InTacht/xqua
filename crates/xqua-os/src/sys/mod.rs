@@ -11,6 +11,17 @@ pub use landlock::{
 pub use trace::probe_read_patch;
 pub use windows_sandbox::WINDOWS_FALLBACK_LABEL;
 
+/// Read `name` and remove it from this process, so that no child inherits it.
+/// Call it only while the process has one thread.
+#[allow(unsafe_code)]
+pub fn take_env(name: &str) -> Option<std::ffi::OsString> {
+    let value = std::env::var_os(name)?;
+    // SAFETY: the caller runs on the only thread, so nothing reads the
+    // environment at the same time.
+    unsafe { std::env::remove_var(name) };
+    Some(value)
+}
+
 /// Cross-platform symlink-safe file metadata with nanosecond timestamps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileStat {

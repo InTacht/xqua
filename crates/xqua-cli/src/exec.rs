@@ -19,6 +19,7 @@ use xqua_build::{
     Budget, CancelToken, EphemeralOutcome, EphemeralRequest, EphemeralStdio, IN_ACTION_ENV,
     Scheduler, Sink, Stream,
 };
+use xqua_engine::NativeCeiling;
 use xqua_home::Home;
 use xqua_os::{Error, Host, PathGrants, ReadPatchMode, Result, SandboxMode, SandboxPolicy};
 
@@ -74,6 +75,12 @@ pub struct ExecArgs {
     /// sees it.
     #[arg(long = "rw-path", value_name = "PATH")]
     pub rw_path: Vec<OsString>,
+    /// Disable the remote cache for the build.
+    #[arg(long = "no-remote")]
+    pub no_remote: bool,
+    /// Fail if the remote cache is missing or does not answer during the build.
+    #[arg(long = "remote-require")]
+    pub remote_require: bool,
     /// Progress output mode: auto, plain, or off.
     #[arg(long, value_enum, default_value_t = ProgressArg::Auto)]
     pub progress: ProgressArg,
@@ -86,6 +93,9 @@ pub struct ExecArgs {
     /// Arguments passed through to the executed binary after `--`.
     #[arg(last = true, allow_hyphen_values = true, value_name = "ARG")]
     pub args: Vec<String>,
+    /// The bound of a native run.
+    #[arg(skip)]
+    pub ceiling: Option<NativeCeiling>,
 }
 
 /// `xqua xtask` arguments: shorthand for `xqua exec -p xtask --bin xtask -- <args>...`.
@@ -159,10 +169,13 @@ impl XtaskArgs {
             network: self.network,
             ro_path: Vec::new(),
             rw_path: Vec::new(),
+            no_remote: false,
+            remote_require: false,
             progress: self.progress,
             quiet: self.quiet,
             json: self.json,
             args: self.args,
+            ceiling: None,
         }
     }
 }
@@ -191,10 +204,12 @@ pub(crate) fn parse_gate_argv(argv: &[String]) -> Result<Option<ExecArgs>> {
         || args.network
         || !args.ro_path.is_empty()
         || !args.rw_path.is_empty()
+        || args.no_remote
+        || args.remote_require
     {
         return Err(Error::usage(
             "gate.override_forbidden",
-            "a gate argv never accepts --in, --sandbox, --read-patch, --network, --ro-path, or --rw-path on xqua exec; set sandbox, network, and ro_paths on the gate",
+            "a gate argv never accepts --in, --sandbox, --read-patch, --network, --ro-path, --rw-path, --no-remote, or --remote-require on xqua exec; set sandbox, network, and ro_paths on the gate",
         ));
     }
     Ok(Some(args))
@@ -240,7 +255,12 @@ pub fn run(home: &Home, host: &Host<'_>, args: &ExecArgs) -> Result<(Value, i32)
         })?),
         None => None,
     };
-    let sandbox_mode = cli_sandbox.unwrap_or(config.build_sandbox);
+    let mut sandbox_mode = cli_sandbox.unwrap_or(config.build_sandbox);
+    let mut network = args.network;
+    if let Some(ceiling) = args.ceiling {
+        sandbox_mode = ceiling.tighten(sandbox_mode);
+        network &= ceiling.network;
+    }
 
     let cli_read_patch = match &args.read_patch {
         Some(text) => Some(ReadPatchMode::parse(text).ok_or_else(|| {
@@ -258,6 +278,9 @@ pub fn run(home: &Home, host: &Host<'_>, args: &ExecArgs) -> Result<(Value, i32)
     }
     if let Some(mode) = cli_sandbox {
         engine_args.set_sandbox_override(mode);
+    }
+    if let Some(ceiling) = args.ceiling {
+        engine_args.set_ceiling(ceiling);
     }
 
     let cwd = std::env::current_dir().map_err(|e| Error::from_io("run.cwd", e))?;
@@ -282,7 +305,7 @@ pub fn run(home: &Home, host: &Host<'_>, args: &ExecArgs) -> Result<(Value, i32)
         }
         xqua_os::predict_status(&SandboxPolicy {
             mode: sandbox_mode,
-            network: args.network,
+            network,
             ..SandboxPolicy::default()
         })
         .map_err(|error| Error::from_io("sandbox.unsupported", error))?;
@@ -302,6 +325,10 @@ pub fn run(home: &Home, host: &Host<'_>, args: &ExecArgs) -> Result<(Value, i32)
         args.json,
         sandbox_mode,
         &cwd,
+        crate::remote::RemoteFlags {
+            no_remote: args.no_remote,
+            remote_require: args.remote_require,
+        },
     )?;
     if built.done.run.exit != 0 {
         let exit = built.done.run.exit;
@@ -352,7 +379,7 @@ pub fn run(home: &Home, host: &Host<'_>, args: &ExecArgs) -> Result<(Value, i32)
             cwd,
             env,
             sandbox: sandbox_mode,
-            network: args.network,
+            network,
             stdio,
             sink: Box::new(NullSink),
             kill_leftovers: false,
@@ -376,7 +403,7 @@ pub fn run(home: &Home, host: &Host<'_>, args: &ExecArgs) -> Result<(Value, i32)
         "bin": root_bin.name,
         "bin_path": root_bin.path.to_string_lossy(),
         "sandbox": outcome.sandbox,
-        "network": args.network,
+        "network": network,
         "duration_ms": outcome.duration_ms,
         "stdout": String::from_utf8_lossy(&outcome.stdout),
         "stderr": String::from_utf8_lossy(&outcome.stderr),
@@ -620,7 +647,8 @@ fn exec_sandbox(
         ro_paths.push(cwd.to_path_buf());
     }
     let mut rw_paths = vec![root.to_path_buf()];
-    if workspace_root != root {
+    // Below `root` the rule of `root` covers it.
+    if !workspace_root.starts_with(root) {
         rw_paths.push(workspace_root.to_path_buf());
     }
     let outside = |path: &Path| !path.starts_with(root) && !path.starts_with(workspace_root);
@@ -639,6 +667,7 @@ fn exec_sandbox(
         ro_override_paths: Vec::new(),
         rw_files: vec![xqua_os::dev_null()],
         network,
+        held_dirs: Vec::new(),
     }
 }
 
@@ -706,6 +735,7 @@ mod tests {
         assert!(pol.ro_paths.is_empty());
         assert_eq!(pol.rw_files, [xqua_os::dev_null()]);
 
+        // A Cargo root below the workspace needs no rule of its own.
         let sub_ws = PathBuf::from("/tmp/ws/crates/sub");
         let outside_cwd = PathBuf::from("/tmp/other");
         let ext_target = PathBuf::from("/tmp/ext-target");
@@ -723,7 +753,7 @@ mod tests {
         assert_eq!(sub_pol.mode, SandboxMode::Auto);
         assert_eq!(
             sub_pol.rw_paths,
-            [ws.clone(), sub_ws, ext_target.clone(), tmp.clone()]
+            [ws.clone(), ext_target.clone(), tmp.clone()]
         );
         assert_eq!(sub_pol.ro_paths, [outside_cwd]);
 

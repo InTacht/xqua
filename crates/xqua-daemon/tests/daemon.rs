@@ -1469,11 +1469,15 @@ fn test_daemon_submit_outcome_cancel_and_replay() {
     assert!(matches!(second, Outcome::Replayed(_)));
 
     // 3. In-flight CancelToken cancels action and yields Outcome::Executed(Cancelled).
-    let long_spec = sleep_action(10_000, "cancel-token-inflight");
+    // It must run by then: a queued action is refused with `run.cancelled` instead.
+    let started = dir.join("cancel-started");
+    let long_spec = append_and_sleep_action(&started, "started", 60_000);
     let token = CancelToken::new();
     let token_trigger = token.clone();
     thread::spawn(move || {
-        thread::sleep(Duration::from_millis(250));
+        while !started.exists() {
+            thread::sleep(Duration::from_millis(20));
+        }
         token_trigger.cancel();
     });
     let outcome = xqua_daemon::submit_outcome(

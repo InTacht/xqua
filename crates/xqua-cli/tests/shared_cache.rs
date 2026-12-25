@@ -666,8 +666,8 @@ fn test_shared_foreign_content() {
         fx.engine_ok(&a, &["build"]);
         assert_eq!(run_bin(&a, "debug"), "1");
     }
-    // 2d: a script reading a file outside every checkout: two keys under
-    // one `bs_pre`, so the second is a fallback.
+    // 2d: a script reading a file of the home that is not an input xqua gave
+    // it: never shared, although the script declares the file.
     {
         let dir = xqua_test_support::scratch("shared-oracle-2d");
         let input = dir.join("home/ext/input.txt");
@@ -694,15 +694,13 @@ fn test_shared_foreign_content() {
         settle();
         let run = "extfile 0.1.0 (build-script run)";
         let da = fx.engine_ok(&a, &["build"]);
-        assert_eq!(unit(&da, run)["placement"], "shared");
+        assert_eq!(unit(&da, run)["shared"], "withheld:outside_root");
         assert_eq!(run_bin(&a, "debug"), "one");
         write(&input, "two\n");
         touch_old(&input);
+        settle();
         let db = fx.engine_ok(&b, &["build"]);
-        // `other_key`: B's lookup found A's entry under the same shared
-        // `bs_pre` with another key. A fallback run reports its own
-        // checkout-scoped pre, since its `OUT_DIR` is in the checkout.
-        assert_eq!(unit(&db, run)["placement"], "fallback:other_key");
+        assert_eq!(unit(&db, run)["shared"], "withheld:outside_root");
         assert_ne!(unit(&da, run)["key"], unit(&db, run)["key"]);
         assert_eq!(run_bin(&b, "debug"), "two");
         remove_tree(&fx.home.join("build/engine/dirs"));
@@ -795,6 +793,65 @@ fn test_shared_fixed_env() {
     assert_all_hits(&json(&out)["data"], "copy 2");
 }
 
+/// Compilers and build scripts get one `TERM` whatever the caller has, so
+/// another terminal runs nothing again, not even for a script that watches
+/// `TERM`. A declared `[env]` value wins over it, and the program the user
+/// runs keeps the caller's own.
+#[test]
+fn test_unit_term_is_constant() {
+    let dir = xqua_test_support::scratch("unit-term");
+    let termreg = RegCrate::script_lib(
+        "termreg",
+        "cargo:rerun-if-env-changed=TERM",
+        "std::env::var(\"TERM\").unwrap_or_default()",
+    );
+    let fx = Fx::new(
+        dir.clone(),
+        dir.join("ctl"),
+        vec![termreg],
+        "fn main() {\n    println!(\"{} {} {}\", termreg::get(), option_env!(\"TERM\").unwrap_or(\"none\"), std::env::var(\"TERM\").unwrap_or_default());\n}\n",
+        None,
+    );
+    let run = |ws: &Path, term: Option<&str>| {
+        let with_term = |args: &[&str]| {
+            let mut cmd = command(&fx.home, ws);
+            cmd.args(args);
+            match term {
+                Some(term) => cmd.env("TERM", term),
+                None => cmd.env_remove("TERM"),
+            };
+            let out = cmd.output().expect("xqua");
+            ok(&out, &format!("{args:?} with TERM {term:?}"));
+            out
+        };
+        let data = json(&with_term(&["build", "--json"]))["data"].clone();
+        let ran = units(&data)
+            .iter()
+            .filter(|unit| unit["fresh"] != true && unit["shared"] != "hit")
+            .count();
+        let out = with_term(&["exec", "--sandbox", "off"]);
+        let text = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
+        (ran, text)
+    };
+
+    let one = fx.checkout("one", "");
+    settle();
+    let (ran, text) = run(&one, Some("xterm-256color"));
+    assert!(ran > 0);
+    assert_eq!(text, "dumb dumb xterm-256color");
+    assert_eq!(run(&one, Some("vt100")), (0, "dumb dumb vt100".into()));
+    assert_eq!(run(&one, None).0, 0, "no TERM at all");
+
+    let two = fx.checkout("two", "[env]\nTERM = \"declared\"\n");
+    settle();
+    let (ran, text) = run(&two, Some("xterm-256color"));
+    assert!(ran > 0);
+    assert!(text.starts_with("declared declared "), "{text}");
+    let (ran, text) = run(&two, Some("vt100"));
+    assert_eq!(ran, 0, "the declared value does not depend on the caller");
+    assert!(text.starts_with("declared declared "), "{text}");
+}
+
 /// A portable compile sees no caller environment: an exported name its
 /// crate reads with `option_env!` keys `UNSET`, so another export in the
 /// second copy still hits, and both binaries print `none`.
@@ -885,13 +942,9 @@ fn test_shared_window_rule() {
     let first = fx.engine_ok(&one, &["build"]);
     assert_eq!(unit(&first, GEN_RUN)["shared"], "published");
     // A vendor file of pmreg (no run, read through dep-info) made racy.
-    let vendor = first["receipt"]["vendor_id"]
-        .as_str()
-        .map(|id| fx.home.join("build/vendor/dirs").join(id))
-        .expect("vendor id");
     clear_store(&fx.home);
     remove_tree(&fx.home.join("build/engine/dirs"));
-    let lib = vendor.join("pmreg-0.1.0/src/lib.rs");
+    let lib = common::crate_dir(&fx.home, "pmreg-0.1.0").join("src/lib.rs");
     let mode = std::fs::metadata(&lib).unwrap().permissions();
     std::fs::set_permissions(&lib, std::fs::Permissions::from_mode(0o644)).unwrap();
     // Same bytes, an mtime an hour ahead: the content and keys are
@@ -1999,6 +2052,7 @@ fn test_shared_path_attack_nondeterministic_proc_macro_and_tamper() {
             "use proc_macro::TokenStream;\n\
              #[proc_macro]\n\
              pub fn stamp(_input: TokenStream) -> TokenStream {\n\
+                 std::thread::sleep(std::time::Duration::from_secs(2));\n\
                  let ns = std::time::SystemTime::now()\n\
                      .duration_since(std::time::UNIX_EPOCH)\n\
                      .unwrap()\n\
@@ -2051,73 +2105,42 @@ fn test_shared_path_attack_nondeterministic_proc_macro_and_tamper() {
     setup_path_repo(&home, &wt_e, &refs_sib, lock_pkgs);
     settle();
 
-    // First run in wtA populates claims/ for `app` so we can hold its claim and force a race.
     let (first_a, _) = run_engine_ok(&home, &wt_a, &["build"]);
-    let app_pre = unit(&first_a, "app 0.1.0 (bin app)")["pre"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let app_key_a = unit(&first_a, "app 0.1.0 (bin app)")["key"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let claims_dir = home.join("build/shared/claims");
-    let app_claim_path = std::fs::read_dir(&claims_dir)
-        .expect("claims")
-        .flatten()
-        .map(|e| e.path())
-        .find(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with(&format!("{app_pre}-")) && n.ends_with(".lock"))
-        })
-        .expect("per-(pre, source_fp16) claim for app");
+    let app_a = unit(&first_a, "app 0.1.0 (bin app)");
+    assert_eq!(app_a["shared"], "published", "{app_a}");
+    let app_pre = app_a["pre"].as_str().unwrap().to_string();
+    let app_key_a = app_a["key"].as_str().unwrap().to_string();
+    let app_dir = home
+        .join("build/shared/u")
+        .join(&app_pre[..2])
+        .join(&app_pre);
+    let entry = app_dir.join(&app_key_a);
+    let poison = app_dir.join(format!("{app_key_a}.poisoned"));
 
-    // Remove only `app` from the store (keeping `pm` and `core` published) so
-    // wtA and wtB hit `pm`/`core` immediately and race head-to-head on `app`.
-    remove_tree(
-        &home
-            .join("build/shared/u")
-            .join(&app_pre[..2])
-            .join(&app_pre),
-    );
-    remove_tree(&home.join("build/engine/dirs"));
-    std::fs::write(
-        home.join("config.toml"),
-        "[gc]\ngrace_secs = 0\n\n[daemon]\nenabled = false\n\n[build]\nshared_claim_wait_secs = 1\n",
-    )
-    .expect("config");
-    let held_claim = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&app_claim_path)
-        .expect("open claim");
-    held_claim.lock().expect("lock claim");
-
-    let c1 = command(&home, &wt_a)
-        .args(["build", "--json"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn wtA");
-    let c2 = command(&home, &wt_b)
+    // wtB finds no entry for `app` and compiles it. The entry of wtA is back before
+    // that compile ends, so wtB compares its result with it.
+    let aside = dir.join("entry");
+    writable_tree(&entry);
+    std::fs::rename(&entry, &aside).expect("move aside");
+    let child = command(&home, &wt_b)
         .args(["build", "--json"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn wtB");
-    let o1 = c1.wait_with_output().expect("wait wtA");
-    let o2 = c2.wait_with_output().expect("wait wtB");
-    ok(&o1, "raced wtA");
-    ok(&o2, "raced wtB");
-    drop(held_claim);
-
+    wait_for(&home.join("build/shared/scratch").join(&app_pre));
+    assert!(!poison.exists());
+    std::fs::create_dir_all(&app_dir).expect("emptied by the cleanup");
+    std::fs::rename(&aside, &entry).expect("move back");
+    let out = child.wait_with_output().expect("wait wtB");
+    ok(&out, "wtB");
+    let app_b = unit(&json(&out)["data"], "app 0.1.0 (bin app)");
+    assert_eq!(app_b["shared"], "divergent", "{app_b}");
+    assert!(poison.exists());
     assert!(
         events(&home)
             .iter()
-            .any(|e| e["kind"] == "build.shared_divergent"),
-        "expected build.shared_divergent from nondeterministic proc-macro race"
+            .any(|e| e["kind"] == "build.shared_divergent")
     );
 
     // Hold 23s (`store.lock` shared) so preflight GC does not sweep `<keyA>.poisoned`
@@ -2478,4 +2501,180 @@ fn last_gate_receipt(home: &Path) -> Value {
         .filter(|r: &Value| r["purpose"] == "gate")
         .max_by_key(|r| r["ended_at"].as_u64())
         .expect("gate receipt")
+}
+
+// ---- native tasks
+
+/// Remove the sandbox label from the JSON files below `dir` that match, as in
+/// files of a version that did not record it. Returns how many had one.
+fn strip_labels(dir: &Path, matches: &dyn Fn(&Path) -> bool) -> usize {
+    let mut found = 0;
+    for entry in std::fs::read_dir(dir).expect("read dir") {
+        let path = entry.expect("entry").path();
+        if path.is_symlink() {
+            continue;
+        }
+        if path.is_dir() {
+            found += strip_labels(&path, matches);
+        } else if matches(&path)
+            && let Ok(mut value) =
+                serde_json::from_slice::<Value>(&std::fs::read(&path).expect("read"))
+            && let Some(map) = value.as_object_mut()
+            && map.remove("sandbox").is_some()
+        {
+            map.remove("sandbox_network");
+            let mode = std::fs::metadata(&path).expect("meta").permissions();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+            std::fs::write(&path, value.to_string()).expect("write");
+            std::fs::set_permissions(&path, mode).expect("chmod");
+            found += 1;
+        }
+    }
+    found
+}
+
+/// A native task takes no result of project code without a sandbox label: not from
+/// the checkout, not from the shared store, and not from a remote cache. Results of
+/// other code stay usable.
+#[test]
+fn test_native_task_reruns_unlabelled_project_code() {
+    const APP: &str = "app 0.1.0 (bin app)";
+    const APP_RUN: &str = "app 0.1.0 (build-script run)";
+    let mut fx = standard("shared-native");
+    let checkout = |fx: &Fx, name: &str| {
+        let ws = fx.checkout(name, "");
+        write(
+            &ws.join("xqua.toml"),
+            "[workspace]\nschema = 1\nname = \"n\"\nmembers = []\n\n[[tasks]]\nname = \"t\"\n\
+             argv = [\"xqua\", \"build\", \"--json\"]\n",
+        );
+        ws
+    };
+    let native = |fx: &Fx, ws: &Path, env: &[(&str, &str)]| {
+        let out = command(&fx.home, ws)
+            .envs(env.iter().copied())
+            .args(["task", "run", "t"])
+            .output()
+            .expect("run xqua");
+        ok(&out, "native build");
+        common::first_json(&out)["data"].clone()
+    };
+    let assert_reran = |data: &Value, what: &str| {
+        for label in [GEN_RUN, APP_RUN, APP] {
+            assert!(executed(data, label), "{what}: {label}: {data}");
+        }
+        assert!(!executed(data, PM_LIB), "{what}: {data}");
+    };
+
+    let one = checkout(&fx, "one");
+    settle();
+    fx.engine_ok(&one, &["build"]);
+    let labelled = native(&fx, &one, &[]);
+    assert_eq!(labelled["executed"], 0, "control: {labelled}");
+
+    let slots = strip_labels(&fx.home.join("build/engine"), &|_| true);
+    let store = fx.home.join("build/shared");
+    let entries = strip_labels(&store, &|path| path.ends_with("entry.json"));
+    assert!(slots > 0 && entries > 0, "{slots} slots, {entries} entries");
+    assert_reran(&native(&fx, &one, &[]), "slots");
+    let again = native(&fx, &one, &[]);
+    assert_eq!(again["executed"], 0, "{again}");
+
+    let two = checkout(&fx, "two");
+    settle();
+    assert_reran(&native(&fx, &two, &[]), "shared entries");
+
+    let url = format!("file://{}", fx.dir.join("mirror").display());
+    std::fs::create_dir_all(fx.dir.join("mirror")).expect("mirror");
+    let push = command(&fx.home, &two)
+        .env("XQUA_REMOTE_URL", &url)
+        .env("XQUA_REMOTE_MODE", "read-write")
+        .args(["remote", "push", "--shared", "--json"])
+        .output()
+        .expect("push");
+    ok(&push, "remote push");
+    fx.home = fx.dir.join("other");
+    std::fs::create_dir_all(&fx.home).expect("home");
+    fx.config("");
+    let three = checkout(&fx, "three");
+    settle();
+    let env = [
+        ("XQUA_REMOTE_URL", url.as_str()),
+        ("XQUA_REMOTE_MODE", "read"),
+    ];
+    let remote = native(&fx, &three, &env);
+    assert_reran(&remote, "remote entries");
+    assert!(
+        units(&remote).iter().any(|unit| unit["remote_hit"] == true),
+        "control: the remote serves other units: {remote}"
+    );
+}
+
+/// The remote cache is the one that was configured when the first task started, also
+/// when a task changes `xqua.toml`, and `--no-remote` asks nobody.
+#[test]
+fn test_native_task_keeps_the_remote_of_the_start() {
+    let fx = standard("shared-native-remote");
+    let ws = fx.checkout("one", "");
+    let [first, second] = [(), ()].map(|()| RegistryServer::start(Vec::new()).expect("server"));
+    let configure = |argv: &str| {
+        let point = format!(
+            "sed 's|{}|{}|' xqua.toml > new && cat new > xqua.toml",
+            first.url(),
+            second.url()
+        );
+        write(
+            &ws.join("xqua.toml"),
+            &format!(
+                "[workspace]\nschema = 1\nname = \"n\"\nmembers = []\n\n\
+                 [remote]\nurl = \"{}\"\nmode = \"read\"\n\n\
+                 [[tasks]]\nname = \"point\"\nargv = [\"sh\", \"-c\", {:?}]\ncache = false\n\n\
+                 [[tasks]]\nname = \"t\"\nargv = {argv}\ndepends_on = [\"point\"]\n",
+                first.url(),
+                point,
+            ),
+        );
+        let _ = std::fs::remove_dir_all(ws.join("target"));
+        clear_store(&fx.home);
+        first.clear();
+    };
+    let run = |args: &[&str]| {
+        let out = command(&fx.home, &ws)
+            .env("XQUA_REMOTE_TOKEN", "secret-of-the-user")
+            .args(["task", "run", "t"])
+            .args(args)
+            .output()
+            .expect("run xqua");
+        ok(&out, "native task");
+        assert!(second.requests().is_empty(), "the task chose the remote");
+        first.requests()
+    };
+    let entry = format!("remote = {{ url = \"{}\" }}", first.url());
+    common::allow(&fx.home, &ws, &entry);
+    settle();
+    for argv in ["[\"xqua\", \"build\"]", "[\"xqua\", \"exec\"]"] {
+        configure(argv);
+        assert!(run(&["--no-remote"]).is_empty(), "{argv}: --no-remote");
+        configure(argv);
+        let asked = run(&[]);
+        let changed = std::fs::read_to_string(ws.join("xqua.toml")).expect("xqua.toml");
+        assert!(changed.contains(&second.url()), "control: {changed}");
+        let token = asked
+            .iter()
+            .filter_map(|r| r.header("authorization"))
+            .next();
+        assert_eq!(
+            token,
+            Some("Bearer secret-of-the-user"),
+            "{argv}: {asked:?}"
+        );
+
+        configure(argv);
+        let dead = command(&fx.home, &ws)
+            .env("XQUA_REMOTE_URL", "http://127.0.0.1:9")
+            .args(["task", "run", "t", "--remote-require"])
+            .output()
+            .expect("run xqua");
+        assert!(!dead.status.success(), "{argv}: a remote that is not there");
+    }
 }

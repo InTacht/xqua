@@ -301,6 +301,19 @@ impl Fs for WalFs<'_> {
     fn set_file_mode(&self, p: &Path, bits: u32) -> io::Result<()> {
         self.raw.set_file_mode(p, bits)
     }
+    fn write_below(
+        &self,
+        root: Option<&Path>,
+        dst: &Path,
+        bytes: &[u8],
+        mode: u32,
+    ) -> io::Result<()> {
+        self.before_sync()?;
+        self.raw.write_below(root, dst, bytes, mode)
+    }
+    fn remove_below(&self, root: &Path, path: &Path) -> io::Result<()> {
+        self.raw.remove_below(root, path)
+    }
     fn read_patch_probe(&self) -> crate::readpatch::ReadPatchProbe {
         self.raw.read_patch_probe()
     }

@@ -351,6 +351,7 @@ fn parse_sandbox(value: &Value) -> Result<xqua_os::SandboxPolicy> {
         deny_ro_paths: path_list(value, "deny_ro_paths")?,
         ro_override_paths: path_list(value, "ro_override_paths")?,
         rw_files: path_list(value, "rw_files")?,
+        held_dirs: Vec::new(),
     })
 }
 

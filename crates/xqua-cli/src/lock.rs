@@ -1212,7 +1212,7 @@ fn run_update_via_cargo(
         .create_dir_all(&tmp_dir)
         .map_err(|e| Error::from_io("scratch.create", e))?;
 
-    let sandbox = lock_sandbox(
+    let mut sandbox = lock_sandbox(
         &workspace_root,
         scratch.path(),
         &raw_cargo,
@@ -1223,6 +1223,7 @@ fn run_update_via_cargo(
         opts.sandbox,
     );
     xqua_os::predict_status(&sandbox).map_err(sandbox_error)?;
+    sandbox.hold_path(&workspace_root)?;
 
     let mut env = default_env(&BTreeMap::new());
     if let Some(tc_bin) = canon_cargo.parent() {
@@ -1596,6 +1597,7 @@ fn lock_sandbox(
         ro_override_paths: Vec::new(),
         rw_files: vec![xqua_os::dev_null()],
         network,
+        held_dirs: Vec::new(),
     }
 }
 
