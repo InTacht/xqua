@@ -31,6 +31,9 @@ use xqua_home::Home;
 mod argv;
 mod build_dir;
 mod config;
+mod crate_dir;
+mod crate_gc;
+mod crate_stat;
 mod gc;
 mod plan;
 pub mod plan_cache;
@@ -41,12 +44,19 @@ mod vendor;
 mod vendor_stat;
 
 #[cfg(test)]
+mod crate_tests;
+#[cfg(test)]
 mod tests;
 
 pub use argv::{BridgeArgs, parse_bridge_argv};
 pub use config::{
     ConfigFile, EnvEntry, LinksOverride, TargetDirConfig, TargetLinker, TargetRustflags,
     scan_bounded, scan_cargo_home, scan_for_dir,
+};
+pub use crate_dir::{
+    CRATE_ROUNDS, CRATES_HELD_ENV, CrateDir, CrateHold, CrateId, CrateSet, CratesGuard,
+    HoldOutcome, VendorPhase, VendorProgress, crates_contended, crates_held_value, crates_root,
+    enter_crates, hold_crates, hold_crates_repairing, repair_crates,
 };
 pub use gc::{
     BridgeCleanArea, BridgeCleanReport, Keep, build_dir_bytes, clean_bridge,
@@ -62,10 +72,7 @@ pub use target_dir::{
     WithheldTargetDir, resolve_target_dir, validate_target_dir_chain, validate_target_dir_raw,
 };
 pub use trash::{purge_trash, remove_tree, trash_now, tree_bytes};
-pub use vendor::{
-    VendorHold, VendorPhase, VendorProgress, Verify as VendorVerify, hold_vendor,
-    hold_vendor_deferred, hold_vendor_deferred_with_progress,
-};
+pub use vendor::Verify as VendorVerify;
 
 /// The cargo subcommand a bridge run drives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -51,7 +51,8 @@ pub fn rank_floor(floor: u8) -> RankFloor {
 }
 
 /// Ranks held by this thread, in acquisition order. Unranked locks never
-/// appear. Test and debug-assert use only.
+/// appear. A native task checks this before it starts its child, because the
+/// child takes its own locks.
 pub fn held_ranks() -> Vec<u8> {
     HELD_RANKS.with(|held| held.borrow().iter().map(|&(rank, _)| rank).collect())
 }
@@ -109,6 +110,10 @@ fn lock_rank(path: &Path) -> Option<u8> {
         .is_some_and(|parent| parent.ends_with("registry/locks/crate"))
     {
         return Some(15);
+    }
+    // rank 16: build/vendor/crates.lock
+    if path.ends_with("build/vendor/crates.lock") {
+        return Some(16);
     }
     // rank 17: bridge-workspaces/locks/<ws_key>.lock
     if is_named_lock_in(path, name, "bridge-workspaces/locks") {
@@ -657,6 +662,11 @@ mod tests {
         assert_eq!(lock_rank(Path::new(vendor)), Some(21));
         let build = "/x/build/cargo/locks/0123456789abcdef0123456789abcdef.lock";
         assert_eq!(lock_rank(Path::new(build)), Some(27));
+        assert_eq!(
+            lock_rank(Path::new("/x/build/vendor/crates.lock")),
+            Some(16)
+        );
+        assert_eq!(lock_rank(Path::new("/x/build/crates.lock")), None);
         // Neither pattern leaks into a neighbour directory.
         assert_eq!(lock_rank(Path::new("/x/build/vendor/used/abc")), None);
         assert_eq!(lock_rank(Path::new("/x/build/cargo/owners/a.lock")), None);

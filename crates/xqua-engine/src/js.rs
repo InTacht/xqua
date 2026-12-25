@@ -320,9 +320,11 @@ impl JsPrepared {
             allowed_rw_dirs: &allowed_rw,
             exempt_home_root: !self.read_patch.sense_impurities,
             sense_impurities: self.read_patch.sense_impurities,
+            sysfs: xqua_build::SysfsReads::Dropped,
             pre_output_parent_stats: &parents,
             t0,
             staged_snapshots: None,
+            crate_reads: None,
         };
         let captured = materialize_read_patch(trace_outcome, self.read_patch_mode, &norm)?;
         if self.read_patch_mode == ReadPatchMode::Require
@@ -645,7 +647,8 @@ pub fn prepare_js(
         scratch_dir: &scratch_dir,
         emit_into_worktree,
     };
-    let policy = build_sandbox_policy(&sandbox_inputs)?;
+    let mut policy = build_sandbox_policy(&sandbox_inputs)?;
+    policy.hold_path(&worktree)?;
     let allowed_external_ro = build_allowed_external_ro(&sandbox_inputs);
     let read_patch = JsReadPatch {
         allowed_external_ro,
@@ -1376,6 +1379,7 @@ fn build_sandbox_policy(inputs: &SandboxInputs<'_>) -> Result<SandboxPolicy> {
         ro_override_paths: Vec::new(),
         rw_files: vec![dev_null()],
         network: false,
+        held_dirs: Vec::new(),
     })
 }
 

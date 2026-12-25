@@ -9,6 +9,10 @@ use std::{
 use serde_json::Value;
 
 mod common;
+/// Tasks and gates that run `xqua` itself. They are here because this file also runs
+/// on macOS and Windows in CI.
+#[path = "native/sandbox.rs"]
+mod native;
 
 const BIN: &str = env!("CARGO_BIN_EXE_xqua");
 
@@ -706,8 +710,8 @@ open('made', 'w').write(open('README.md').read())
     std::os::unix::net::UnixStream::connect(fx.home.join("run/xquad.sock")).expect("connect");
 }
 
-/// The sandbox and the trace follow the temp directory that a run gets when the
-/// usual one cannot be emptied.
+/// A run gets its usual temp directory, inside the sandbox and the trace, also
+/// when that one cannot be emptied: what is in it is moved aside.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn test_run_after_a_temp_dir_that_cannot_be_removed() {
@@ -732,7 +736,13 @@ fn test_run_after_a_temp_dir_that_cannot_be_removed() {
         .expect("sh");
     assert!(made.success());
     assert_eq!(run(), key);
-    assert!(usual.exists());
+    assert!(!usual.exists());
+    let aside = fs::read_dir(fx.home.join("build/scratch"))
+        .expect("scratch")
+        .map(|entry| entry.expect("entry").file_name().into_string())
+        .filter(|name| name.as_ref().is_ok_and(|n| n.starts_with(&key)))
+        .count();
+    assert_eq!(aside, 1);
     xqua_test_support::unlock(&fx.home.join("build/scratch"));
 }
 
@@ -1188,7 +1198,7 @@ fn test_sandbox_require_of_exec_fix_and_prove_keeps_its_own_results() {
 }
 
 /// Set `[prove] sandbox` in the home config, or in the workspace's
-/// `xqua.toml`, which wins over it.
+/// `xqua.toml`, which can only tighten it.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn set_prove_sandbox(file: &Path, mode: &str) {
     let text = fs::read_to_string(file).expect("config");
@@ -1208,11 +1218,23 @@ fn test_prove_sandbox_setting_keeps_its_own_results() {
             }
         };
 
-        // A build under `require` takes nothing from an open `prove`.
+        // A build under `require` takes nothing from an open `prove`. A repository
+        // cannot open one.
         let (home, ws, leak) = leaking_package(&format!("prove-off-{place}"), "require");
         set_prove_sandbox(&file(&home, &ws), "off");
         let (_, leaked) = run_leaking(&home, &ws, &leak, &["prove", "sim"]);
-        assert!(leaked, "{place}: the setting leaves the script unconfined");
+        assert_eq!(leaked, !in_workspace, "{place}");
+        if in_workspace {
+            let note = xqua(&home, &ws, &["prove", "sim"]).stderr;
+            let note = String::from_utf8_lossy(&note).into_owned();
+            assert!(
+                note.contains("asks for [prove] sandbox = \"off\""),
+                "{note}"
+            );
+            let off = ["prove", "sim", "--sandbox", "off"];
+            let (_, leaked) = run_leaking(&home, &ws, &leak, &off);
+            assert!(leaked, "the user can open it");
+        }
         let (built, leaked) = run_leaking(&home, &ws, &leak, &["build"]);
         assert!(!leaked, "{place}: the build is confined");
         assert_eq!(built["executed"], built["units"], "{place}: {built}");
@@ -1227,6 +1249,34 @@ fn test_prove_sandbox_setting_keeps_its_own_results() {
         let require = ["build", "--sandbox", "require"];
         let (same, _) = run_leaking(&home, &ws, &leak, &require);
         assert_eq!(same["executed"], 0, "{place}: {same}");
+    }
+}
+
+/// The command of a gate keeps the rule its evidence was made with: `xqua.toml`
+/// replaces the home setting. Elsewhere it can only tighten it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn test_prove_in_a_gate_command_keeps_the_sandbox_of_the_repository() {
+    let (home, ws, leak) = leaking_package("prove-gate-command", "auto");
+    set_prove_sandbox(&ws.join("xqua.toml"), "off");
+    // A gate reads only a committed `xqua.toml`.
+    fs::write(ws.join(".gitignore"), "/target\n").expect("gitignore");
+    common::git(&ws, &["init", "-q", "-b", "main"]);
+    common::commit_all(&ws, "init");
+    for in_gate in [false, true] {
+        let _ = fs::remove_file(&leak);
+        let mut prove = command(&home, &ws);
+        prove.args(["prove", "sim", "--json"]);
+        prove.env_remove("XQUA_GATE_COMMAND");
+        if in_gate {
+            prove.env("XQUA_GATE_COMMAND", "1");
+        }
+        let out = prove.output().expect("run xqua");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{in_gate}: {stderr}");
+        assert_eq!(leak.exists(), in_gate, "{stderr}");
+        let note = stderr.contains("asks for [prove] sandbox = \"off\"");
+        assert_eq!(note, !in_gate, "{stderr}");
     }
 }
 
@@ -2458,6 +2508,21 @@ mod consent {
         let args = ["task", "run", "t", "--json", "--in", &fx.session];
         let result = json_stdout(&output(&fx.home, &fx.worktree, &args));
         assert_eq!(result["error"]["code"], "grant.unverifiable", "{result}");
+        // The same for a remote cache. No entry is offered, because none would help.
+        let text = fs::read_to_string(&file).expect("xqua.toml");
+        let url = "http://127.0.0.1:9";
+        fs::write(&file, format!("{text}\n[remote]\nurl = \"{url}\"\n")).expect("write");
+        common::allow(&fx.home, &other, &format!("remote = {{ url = \"{url}\" }}"));
+        let status = json_stdout(&output(
+            &fx.home,
+            &fx.worktree,
+            &["remote", "status", "--json"],
+        ));
+        assert_eq!(status["data"]["configured"], false, "{status}");
+        let unapproved = &status["data"]["remote_unapproved"];
+        let why = unapproved["why"].as_str().expect("why");
+        assert!(why.contains("grant.unverifiable"), "{why}");
+        assert!(unapproved["entry"].is_null(), "{status}");
     }
 
     #[test]

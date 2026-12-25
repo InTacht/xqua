@@ -7,10 +7,13 @@ use std::{collections::BTreeMap, path::Path};
 use serde::{Deserialize, Serialize};
 use xqua_cas::hash::{hash, hex_encode, hex_trunc};
 
-pub(crate) const RUSTC_PRE: &str = "xqua/rustc-pre/v1";
+/// v2: results stored as v1 may rest on files that an earlier run left in
+/// `TMPDIR`, so they are not used again.
+pub(crate) const RUSTC_PRE: &str = "xqua/rustc-pre/v2";
 pub(crate) const RUSTC_KEY: &str = "xqua/rustc/v1";
 pub(crate) const CLIPPY_WRAPPER: &str = "xqua/clippy-wrapper/v1";
-pub(crate) const BS_PRE: &str = "xqua/bs-pre/v1";
+/// v2 for the same reason as [`RUSTC_PRE`].
+pub(crate) const BS_PRE: &str = "xqua/bs-pre/v2";
 pub(crate) const BS_KEY: &str = "xqua/bs/v1";
 pub(crate) const LINKER: &str = "xqua/linker/v1";
 pub(crate) const SCRIPT_OUT: &str = "xqua/script-out/v1";
@@ -98,8 +101,6 @@ impl Tokens {
                     applied = "<REMAP_WS>=/xq/ws".to_string();
                 } else if applied == "<PKG>=/xq/pkg" {
                     applied = "<REMAP_PKG>=/xq/pkg".to_string();
-                } else if applied == "<VENDOR>=/xq/vendor" {
-                    applied = "<REMAP_VENDOR>=/xq/vendor".to_string();
                 }
                 out.push(applied);
                 index += 2;
@@ -632,39 +633,14 @@ mod tests {
     }
 
     #[test]
-    fn test_vendor_path_in_pre() {
-        // A new Cargo.lock moves the vendor dir (its id is the lock bytes).
-        // Tokens hide the move in argv and env, so only the raw
-        // vendor_pkg_dir field changes a registry unit's pre; a path unit
-        // (empty field) keeps its pre.
-        let old_vendor = PathBuf::from("/h/build/vendor/dirs/aaaa");
-        let new_vendor = PathBuf::from("/h/build/vendor/dirs/bbbb");
-        let argv_in = |vendor: &Path| {
-            strings(&[
-                "--crate-name",
-                "dep",
-                &format!("{}/dep-1.0.0/src/lib.rs", vendor.display()),
-            ])
-        };
-        let norm = |vendor: &Path| Tokens::new(&[(vendor, "<VENDOR>")]).argv(&argv_in(vendor));
-        assert_eq!(
-            norm(&old_vendor),
-            norm(&new_vendor),
-            "tokens hide the vendor dir"
-        );
-        let registry = |vendor: &Path| {
+    fn test_vendor_key_in_pre() {
+        // Another crate id is another registry unit, whether its rustc runs or
+        // its script; a path unit has no such field.
+        let compile = |vendor: &str| {
             let mut fields = Fields::base();
-            fields.argv_norm = norm(vendor);
-            fields.vendor = vendor.join("dep-1.0.0").to_string_lossy().into_owned();
+            fields.vendor = vendor.into();
             fields.key()
         };
-        assert_ne!(registry(&old_vendor), registry(&new_vendor));
-        let path_unit = |vendor: &Path| {
-            let mut fields = Fields::base();
-            fields.argv_norm = norm(vendor);
-            fields.key()
-        };
-        assert_eq!(path_unit(&old_vendor), path_unit(&new_vendor));
         let script = |vendor: &str| {
             BsPre {
                 script_digest: "d",
@@ -675,10 +651,14 @@ mod tests {
             }
             .key()
         };
-        assert_ne!(
-            script("/h/build/vendor/dirs/aaaa/dep-1.0.0"),
-            script("/h/build/vendor/dirs/bbbb/dep-1.0.0")
-        );
+        let keys = [
+            "<VENDOR>/aaaa/dep-1.0.0",
+            "<VENDOR>/bbbb/dep-1.0.0",
+            "<VENDOR>/aaaa/dep-1.0.0#lock=cccc",
+            "<VENDOR>/aaaa/dep-1.0.0#lock=dddd",
+        ];
+        assert_eq!(BTreeSet::from(keys.map(compile)).len(), keys.len());
+        assert_eq!(BTreeSet::from(keys.map(script)).len(), keys.len());
     }
 
     fn portable(env: &BTreeMap<String, String>, run: Option<(&str, &str)>) -> String {
@@ -686,7 +666,7 @@ mod tests {
             script_digest: "d",
             env_norm: env,
             scope: crate::shared::PORTABLE_SCOPE,
-            vendor_pkg_dir: "/h/build/vendor/dirs/aaaa/dep-1.0.0",
+            vendor_pkg_dir: "<VENDOR>/aaaa/dep-1.0.0",
             portable_run: run,
         }
         .key()
@@ -741,7 +721,7 @@ mod tests {
             script_digest: "d",
             env_norm: &one,
             scope: "checkout-1",
-            vendor_pkg_dir: "/h/build/vendor/dirs/aaaa/dep-1.0.0",
+            vendor_pkg_dir: "<VENDOR>/aaaa/dep-1.0.0",
             portable_run: None,
         }
         .key();
@@ -821,20 +801,17 @@ mod tests {
 
     #[test]
     fn test_tokens_remap_vendor_prefix_normalized() {
-        let vendor_a = PathBuf::from("/home/alice/.xqua/build/vendor/dirs/aaaa");
-        let vendor_b = PathBuf::from("/ci/.xqua/build/vendor/dirs/aaaa");
-        let norm = |vendor: &Path, val: &str| {
-            let tokens = Tokens::new(&[(vendor, "<VENDOR>")]);
-            tokens.argv(&["--remap-path-prefix".to_string(), val.to_string()])
+        // The remap of a registry unit names its crate, not the home.
+        let norm = |home: &str| {
+            let root = PathBuf::from(format!("{home}/build/vendor/c"));
+            Tokens::new(&[(&root, "<VENDOR>")]).argv(&[
+                "--remap-path-prefix".to_string(),
+                format!("{home}/build/vendor/c/aaaa=/xq/vendor"),
+            ])
         };
-        let a_norm = norm(
-            &vendor_a,
-            "/home/alice/.xqua/build/vendor/dirs/aaaa=/xq/vendor",
-        );
-        let b_norm = norm(&vendor_b, "/ci/.xqua/build/vendor/dirs/aaaa=/xq/vendor");
-        assert_eq!(a_norm, ["--remap-path-prefix", "<REMAP_VENDOR>=/xq/vendor"]);
-        assert_eq!(a_norm, b_norm);
-        assert!(!a_norm.iter().any(|s| s.contains("<VENDOR>")));
+        let one = norm("/home/alice/.xqua");
+        assert_eq!(one, ["--remap-path-prefix", "<VENDOR>/aaaa=/xq/vendor"]);
+        assert_eq!(one, norm("/ci/.xqua"));
     }
 
     #[test]

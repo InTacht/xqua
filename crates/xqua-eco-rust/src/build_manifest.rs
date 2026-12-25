@@ -15,7 +15,7 @@ use std::{
 use semver::{Version, VersionReq};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use toml_edit::{DocumentMut, Item, TableLike};
-use xqua_os::{Error, Host, Result};
+use xqua_os::{DirEntry, Error, Host, Result};
 
 mod serde_version {
     use super::*;
@@ -362,6 +362,30 @@ pub(crate) fn parse_error(path: &Path, why: impl std::fmt::Display) -> Error {
     Error::operational("manifest.parse", format!("{}: {why}", path.display()))
 }
 
+/// Refuse a name of a package or target that is not one plain file name,
+/// because it becomes part of the paths of build output. cargo refuses it too, or
+/// cannot build the target. Parsing checks declared names. A name taken from a file
+/// is checked when its target is built, so other commands work as with cargo.
+pub fn check_name(path: &Path, what: &str, name: &str) -> Result<()> {
+    let mut parts = Path::new(name).components();
+    let plain = matches!(
+        (parts.next(), parts.next()),
+        (Some(Component::Normal(part)), None) if part == name
+    );
+    if plain && !name.contains(['/', '\\']) && !name.trim().is_empty() {
+        return Ok(());
+    }
+    Err(parse_error(
+        path,
+        format!("{what} name {name:?} must not be empty, a path, `.`, or `..`"),
+    ))
+}
+
+/// cargo finds no target in an entry whose name starts with a dot.
+fn discoverable(entry: &DirEntry) -> bool {
+    !entry.name.starts_with('.')
+}
+
 fn profile_refused(why: impl std::fmt::Display) -> Error {
     Error::operational(
         "conformance.profile_key",
@@ -588,6 +612,7 @@ pub(crate) fn parse_build_manifest_from_docs(
         .and_then(Item::as_str)
         .ok_or_else(|| parse_error(&manifest_path, "no package name"))?
         .to_string();
+    check_name(&manifest_path, "package", &name)?;
     let version = match package_string(package, "version", root, &manifest_path)? {
         Some(text) => Version::parse(&text)
             .map_err(|e| parse_error(&manifest_path, format!("bad package version: {e}")))?,
@@ -827,6 +852,7 @@ fn parse_lib(
         .and_then(Item::as_str)
         .unwrap_or(name)
         .replace('-', "_");
+    check_name(path, "lib", &lib_name)?;
     let proc_macro = table
         .and_then(|lib| bool_key(lib, &["proc-macro", "proc_macro"]))
         .unwrap_or(false);
@@ -878,6 +904,7 @@ fn parse_bins(
             .and_then(Item::as_str)
             .ok_or_else(|| parse_error(path, "a [[bin]] entry has no name"))?
             .to_string();
+        check_name(path, "bin", &bin_name)?;
         let bin_path = match table.get("path").and_then(Item::as_str) {
             Some(text) => PathBuf::from(text),
             None => {
@@ -938,7 +965,7 @@ fn parse_bins(
     if exists_dir(host, &bin_dir)
         && let Ok(entries) = host.fs.read_dir(&bin_dir)
     {
-        for entry in entries {
+        for entry in entries.into_iter().filter(discoverable) {
             if entry.is_dir {
                 let main = PathBuf::from(format!("src/bin/{}/main.rs", entry.name));
                 if exists_file(host, &dir.join(&main)) {
@@ -984,6 +1011,7 @@ fn parse_tests(
             .and_then(Item::as_str)
             .ok_or_else(|| parse_error(path, "a [[test]] entry has no name"))?
             .to_string();
+        check_name(path, "test", &test_name)?;
         let test_path = match table.get("path").and_then(Item::as_str) {
             Some(text) => PathBuf::from(text),
             None => {
@@ -1033,7 +1061,7 @@ fn parse_tests(
     if exists_dir(host, &test_dir)
         && let Ok(entries) = host.fs.read_dir(&test_dir)
     {
-        for entry in entries {
+        for entry in entries.into_iter().filter(discoverable) {
             if entry.is_dir {
                 let main = PathBuf::from(format!("tests/{}/main.rs", entry.name));
                 if exists_file(host, &dir.join(&main)) {
@@ -1088,6 +1116,7 @@ fn parse_tested_examples(
             .and_then(Item::as_str)
             .ok_or_else(|| parse_error(path, "an [[example]] entry has no name"))?
             .to_string();
+        check_name(path, "example", &name)?;
         let source = match table.get("path").and_then(Item::as_str) {
             Some(text) => PathBuf::from(text),
             // A published crate may leave the source out: that fails only

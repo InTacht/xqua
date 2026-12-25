@@ -20,6 +20,7 @@ use xqua_build::{
     resolve_tool_in_env, tree_from_inputs, tree_from_paths,
 };
 use xqua_cas::Cas;
+use xqua_engine::NativeCeiling;
 use xqua_git::Git;
 use xqua_home::{Config, Home};
 use xqua_os::{Error, Host, PathGrants, ReadPatchMode, Result, SandboxMode, SandboxPolicy};
@@ -29,11 +30,12 @@ use xqua_record::{
 use xqua_session::{
     GateEvidenceBody, SessionId, SessionKind, SessionRecord, Sessions, repo_subject,
 };
-use xqua_workspace::{GateKind, GateSpec, Workspace, Workspaces};
+use xqua_workspace::{GateKind, GateSpec, RepoMay, Workspace, Workspaces};
 
 use crate::{
     fmt::TempDirGuard,
     grants::{self, Ask},
+    native::{self, Lane, NativeRequest, NativeVerb},
     task::SignalBridge,
 };
 
@@ -98,6 +100,8 @@ pub struct RunResult {
     pub remote: Option<xqua_engine::RemoteRunStats>,
     /// The path grants of a gate that has some, for output.
     pub path_grants: Option<Value>,
+    /// The remote cache that was not used, because it is not approved.
+    pub remote_unapproved: Option<crate::remote::UnapprovedRemote>,
 }
 
 impl RunResult {
@@ -128,6 +132,17 @@ pub(crate) struct Context {
 }
 
 impl Context {
+    /// The context of a command in `cwd` that belongs to no session.
+    pub(crate) fn outside_session(cwd: &Path) -> Self {
+        Self {
+            session: None,
+            repo_id: String::new(),
+            worktree: cwd.to_path_buf(),
+            checkout: String::new(),
+            gate_workspace: None,
+        }
+    }
+
     /// The registered workspace of the session, if there is one.
     pub(crate) fn session_workspace(
         &self,
@@ -432,7 +447,15 @@ pub fn run_in_with_daemon(
         .as_ref()
         .is_some_and(|gate| gate.spec.kind() != GateKind::Other);
     // A plain action resolves its tool before anything is recorded.
-    let plain_spec = match (&bridge, &engine, is_prove_gate) {
+    let native_gate = match gate_info
+        .as_ref()
+        .map(|gate| native::classify_gate(&gate.spec))
+    {
+        Some(Lane::Native { verb, ceiling }) => Some((verb, ceiling)),
+        Some(Lane::Sandboxed { .. }) | None => None,
+    };
+    let runs_here = is_prove_gate || native_gate.is_some();
+    let plain_spec = match (&bridge, &engine, runs_here) {
         (Some(_), _, _) | (_, Some(_), _) | (_, _, true) => None,
         (None, None, false) => {
             let mut declared = BTreeMap::new();
@@ -487,7 +510,7 @@ pub fn run_in_with_daemon(
         && engine.mode() == xqua_engine::Mode::Test
     {
         let config = home.config(host)?;
-        let test_cfg = gate.ws_test.resolve(&config.test);
+        let test_cfg = gate.ws_test.resolve(&config.test, None, RepoMay::Override);
         if test_cfg.env_isolation == xqua_home::TestEnvIsolation::Inherit {
             return Err(Error::operational(
                 "gate.env_inherit_forbidden",
@@ -503,7 +526,7 @@ pub fn run_in_with_daemon(
     }
 
     if let Some(gate) = &gate_info
-        && (exec_gate.is_some() || !gate.spec.ro_paths.is_empty())
+        && (exec_gate.is_some() || native_gate.is_some() || !gate.spec.ro_paths.is_empty())
     {
         let read_patch = match gate.spec.read_patch.or(gate.ws_read_patch) {
             Some(mode) => mode,
@@ -514,6 +537,8 @@ pub fn run_in_with_daemon(
                 "readpatch.unsupported",
                 if exec_gate.is_some() {
                     "read_patch = \"require\" cannot cover an xqua exec gate: the run of the binary is not traced"
+                } else if native_gate.is_some() {
+                    "read_patch = \"require\" cannot cover an xqua fmt or xqua sim gate: its run is not traced"
                 } else {
                     "read_patch = \"require\" cannot cover a gate with ro_paths: its run is not traced"
                 },
@@ -583,6 +608,24 @@ pub fn run_in_with_daemon(
             &events,
             command,
             args.no_cache,
+        );
+    }
+    if let (Some(gate), Some((verb, ceiling))) = (&gate_info, native_gate) {
+        return run_native_gate(
+            home,
+            host,
+            &context,
+            gate,
+            verb,
+            ceiling,
+            &actor,
+            &subject,
+            &events,
+            args.json,
+            crate::remote::RemoteFlags {
+                no_remote: args.no_remote,
+                remote_require: args.remote_require,
+            },
         );
     }
     if let (Some(gate), Some(spec)) = (&gate_info, &plain_spec)
@@ -760,6 +803,7 @@ pub fn run_in_with_daemon(
         remote_origin,
         remote: remote_adapter.as_deref().map(|a| a.stats_snapshot()),
         path_grants: None,
+        remote_unapproved: remote_resolved.unapproved,
     })
 }
 
@@ -855,8 +899,8 @@ enum GateExtra<'a> {
     None,
     Engine(&'a crate::build::EngineDone),
     Exec(&'a crate::build::EngineDone, &'a ExecGateRun),
-    /// A plain command with path grants.
-    Granted(&'a UncachedRun),
+    /// A command that ran past the action cache.
+    Uncached(&'a UncachedRun),
     Prove(&'a crate::prove::ProveGateDone),
 }
 
@@ -918,7 +962,7 @@ fn gate_proof_summary(
                 witnesses.entry(k).or_insert(v);
             }
         }
-        GateExtra::Granted(run) => {
+        GateExtra::Uncached(run) => {
             push_unique_items(&mut assumptions, run.proof.assumptions.clone());
             push_unique_items(&mut unverified, run.proof.unverified.clone());
         }
@@ -1156,7 +1200,7 @@ fn seal_gate(
         };
         let mut body_val = body.to_value();
         match extra {
-            GateExtra::None | GateExtra::Exec(..) | GateExtra::Granted(_) => {}
+            GateExtra::None | GateExtra::Exec(..) | GateExtra::Uncached(_) => {}
             GateExtra::Engine(done) => {
                 if let Some(roots) = done.run.test_cache_roots()
                     && (!roots.records.is_empty() || !roots.blobs.is_empty())
@@ -1222,6 +1266,7 @@ struct UncachedRun {
     record: xqua_build::ResultRecord,
     proof: VerificationSummary,
     path_grants: Option<Value>,
+    remote_unapproved: Option<crate::remote::UnapprovedRemote>,
 }
 
 impl UncachedRun {
@@ -1290,6 +1335,7 @@ impl UncachedRun {
             spec,
             record,
             proof,
+            remote_unapproved: None,
         })
     }
 }
@@ -1479,7 +1525,7 @@ fn run_granted_gate(
         actor,
         subject,
         true,
-        GateExtra::Granted(&run),
+        GateExtra::Uncached(&run),
         None,
     )
 }
@@ -1554,6 +1600,153 @@ fn execute_granted(
     )
 }
 
+/// Run an `xqua fmt` or `xqua sim` gate natively, and seal it. It is never cached or
+/// replayed. The assumption `native:<verb>` tells its evidence apart from that of a
+/// gate that ran inside its sandbox.
+#[allow(clippy::too_many_arguments)]
+fn run_native_gate(
+    home: &Home,
+    host: &Host<'_>,
+    context: &Context,
+    gate: &PreparedGate,
+    verb: NativeVerb,
+    ceiling: NativeCeiling,
+    actor: &Actor,
+    subject: &Subject,
+    events: &EventLog<'_>,
+    json: bool,
+    flags: crate::remote::RemoteFlags,
+) -> Result<RunResult> {
+    let run = execute_native(home, host, context, gate, verb, ceiling, json, flags).inspect_err(
+        |error| {
+            let _ = events.append(
+                "run.failed",
+                actor.clone(),
+                subject.clone(),
+                json!({"code": error.code}),
+            );
+        },
+    )?;
+    let command = GateCommand {
+        tool: "xqua".to_string(),
+        argv: run.spec.argv.clone(),
+        cwd: ".".to_string(),
+        started_at: run.record.started_at,
+        ended_at: run.record.ended_at,
+        outcome: run.record.outcome,
+    };
+    finish_uncached_gate(
+        home,
+        host,
+        context,
+        gate,
+        &run,
+        &command,
+        actor,
+        subject,
+        true,
+        GateExtra::Uncached(&run),
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_native(
+    home: &Home,
+    host: &Host<'_>,
+    context: &Context,
+    gate: &PreparedGate,
+    verb: NativeVerb,
+    ceiling: NativeCeiling,
+    json: bool,
+    flags: crate::remote::RemoteFlags,
+) -> Result<UncachedRun> {
+    let config = home.config(host)?;
+    let remote = crate::remote::resolve_remote(
+        home,
+        host,
+        Some(context),
+        &context.worktree,
+        &config,
+        flags,
+    )?;
+    let command = native::check(
+        home,
+        host,
+        verb,
+        ceiling,
+        &NativeRequest {
+            rendered: &gate.spec.argv,
+            ws_root: &context.worktree,
+            cwd: &context.worktree,
+            // Checked with the settings of the workspace and the user before.
+            read_patch: None,
+            remote: &remote,
+            flags,
+            allow_daemon: false,
+        },
+    )?;
+    if flags.remote_require {
+        native::note_no_remote(&gate.title(), verb);
+    }
+    xqua_os::install_termination_flag();
+    let cancel = CancelToken::new();
+    let _signals = SignalBridge::new(cancel.clone());
+    native::warn_unenforced(&gate.title(), &command);
+    let started_at = host.clock.wall_ms();
+    let ran = native::run(
+        home,
+        host,
+        Budget::from_config(&config),
+        &command,
+        cancel,
+        if json {
+            Box::new(crate::build::EnvelopeSink)
+        } else {
+            Box::new(CliSink)
+        },
+    )?;
+    let ended_at = host.clock.wall_ms();
+    let platform = format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS);
+    let spec = ActionSpec {
+        tool: ToolId {
+            invoked: "xqua".to_string(),
+            tool_path: std::env::current_exe().unwrap_or_default(),
+            file_hash: String::new(),
+            version_hash: String::new(),
+        },
+        argv: gate.spec.argv.clone(),
+        cwd: RelPath::parse(".")?,
+        inputs: gate.inputs.clone(),
+        env: BTreeMap::new(),
+        host: platform.clone(),
+        target: platform,
+        outputs: Vec::new(),
+    };
+    let key = format!("native-{}", &gate.digest[..16]);
+    let mut run = UncachedRun::new(
+        home,
+        host,
+        context,
+        gate,
+        spec,
+        [key, String::new(), String::new()],
+        [started_at, ended_at],
+        &ran,
+        None,
+    )?;
+    run.remote_unapproved = remote.unapproved;
+    let proof = &mut run.proof;
+    proof.assumptions.push(format!("native:{}", verb.as_str()));
+    if !verb.runs_project_code() {
+        proof
+            .assumptions
+            .push("sandbox:no_project_code".to_string());
+        proof.unverified.retain(|item| item != "sandbox:unenforced");
+    }
+    Ok(run)
+}
+
 /// Seal the action evidence of `run` and then the gate.
 #[allow(clippy::too_many_arguments)]
 fn finish_uncached_gate(
@@ -1615,6 +1808,7 @@ fn finish_uncached_gate(
         remote_origin: None,
         remote,
         path_grants: run.path_grants.clone(),
+        remote_unapproved: run.remote_unapproved.clone(),
     })
 }
 
@@ -1807,6 +2001,7 @@ fn run_engine_gate(
         remote_origin: None,
         remote: done.run.remote,
         path_grants: None,
+        remote_unapproved: done.remote_unapproved,
     })
 }
 
@@ -1829,7 +2024,7 @@ fn finish_exec_gate(
     json: bool,
     no_cache: bool,
 ) -> Result<RunResult> {
-    let ran = run_gate_binary(
+    let mut ran = run_gate_binary(
         home,
         host,
         context,
@@ -1848,6 +2043,7 @@ fn finish_exec_gate(
             json!({"code": error.code}),
         );
     })?;
+    ran.run.remote_unapproved = done.remote_unapproved.clone();
     let command = GateCommand {
         tool: "xqua".to_string(),
         argv: argv.to_vec(),
@@ -1996,6 +2192,7 @@ fn run_prove_gate(
         remote_origin: None,
         remote: None,
         path_grants: None,
+        remote_unapproved: done.remote_unapproved,
     })
 }
 
@@ -2091,6 +2288,7 @@ fn execute(
         read_patch,
         read_patch_allowed_ro: Vec::new(),
         read_patch_root: None,
+        crate_reads: None,
         staged_snapshots: None,
         sink: if json {
             Box::new(crate::build::EnvelopeSink)
@@ -2408,13 +2606,7 @@ pub(crate) fn resolve_context(
             return Ok(context);
         }
     }
-    Ok(Context {
-        session: None,
-        repo_id: String::new(),
-        worktree: cwd.to_path_buf(),
-        checkout: String::new(),
-        gate_workspace: None,
-    })
+    Ok(Context::outside_session(cwd))
 }
 
 fn context_from_record(
@@ -2585,6 +2777,7 @@ pub fn result_value(result: &RunResult) -> Value {
     if let Some(path_grants) = &result.path_grants {
         value["path_grants"] = path_grants.clone();
     }
+    crate::remote::insert_unapproved(&mut value, result.remote_unapproved.as_ref());
     value
 }
 
@@ -2691,6 +2884,7 @@ pub(crate) fn action_sandbox(
         ro_override_paths: Vec::new(),
         rw_files: vec![xqua_os::dev_null()],
         network,
+        held_dirs: Vec::new(),
     })
 }
 
@@ -2788,9 +2982,8 @@ mod tests {
             Some(ReadPatchMode::Require)
         );
         assert_eq!(
-            crate::remote::resolve_workspace_remote(&home, &host, Some(&context), &ws)
-                .expect("remote"),
-            Some(prepared.remote.clone())
+            crate::remote::remote_workspace(&home, &host, &context, &ws).expect("remote"),
+            Some(prepared.clone())
         );
         let elsewhere = dir.join("worktree");
         std::fs::create_dir_all(&elsewhere).expect("worktree");
@@ -2889,7 +3082,7 @@ mod tests {
             ended_at: 0,
             outcome: ran.outcome,
         };
-        let proof = gate_proof_summary(&gate, "", &command, GateExtra::Granted(&run));
+        let proof = gate_proof_summary(&gate, "", &command, GateExtra::Uncached(&run));
         assert!(proof.unverified.contains(&"sandbox:unenforced".to_string()));
         assert_eq!(proof.assumptions[0], "sandbox:auto", "the declared mode");
         assert!(
@@ -2912,6 +3105,7 @@ mod tests {
             doctests_failed: 0,
             no_run: false,
             sandbox: String::new(),
+            sandbox_note: None,
             suites_executed: 0,
             suites_replayed,
             suites_replayed_confined,

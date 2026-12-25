@@ -603,6 +603,11 @@ mod imp {
             && !path.starts_with("/dev/shm")
     }
 
+    /// Where a lookup and a read are told apart for test suites too.
+    fn is_sysfs(path: &[u8]) -> bool {
+        path.starts_with(b"/sys/")
+    }
+
     /// `/proc/<tid>/...` for a path whose last part is a link the kernel
     /// resolves per process, not by its text.
     fn proc_magic_link(tid: libc::pid_t, path: &[u8]) -> Option<Vec<u8>> {
@@ -817,7 +822,9 @@ mod imp {
                     (RawTraceKind::Path, RawTraceKind::Path)
                 }
                 // A link of this run says nothing about the state before it.
-                (RawTraceKind::Content, _) if now.ephemeral => (RawTraceKind::Path, kind),
+                (RawTraceKind::Content, _) if now.ephemeral && !is_sysfs(&abs_path) => {
+                    (RawTraceKind::Path, kind)
+                }
                 _ => (kind, kind),
             };
             self.emit(direct, abs_path);
@@ -1038,8 +1045,8 @@ mod imp {
         fn emit_final_state(&mut self) {
             for path in std::mem::take(&mut self.absent) {
                 let kind = match std::fs::metadata(OsStr::from_bytes(&path)) {
-                    Ok(_) => RawTraceKind::Path,
-                    Err(_) => RawTraceKind::Content,
+                    Err(_) if !is_sysfs(&path) => RawTraceKind::Content,
+                    _ => RawTraceKind::Path,
                 };
                 self.emit(kind, path);
             }
@@ -2156,6 +2163,9 @@ mod imp {
                 if sense_impurities {
                     if flags.is_some_and(is_write_mutation_open) {
                         stream.observe(tid, RawTraceKind::WriteMutation, abs);
+                    } else if is_sysfs(&abs) && flags.is_none_or(takes_content) {
+                        // Some of these may be looked up, but not read.
+                        stream.observe(tid, RawTraceKind::Content, abs);
                     } else {
                         stream.observe(tid, RawTraceKind::Path, abs);
                     }

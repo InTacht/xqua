@@ -30,6 +30,7 @@ mod lock;
 mod loops;
 mod mcp;
 mod metadata;
+mod native;
 mod output;
 mod prove;
 mod releases;
@@ -183,15 +184,22 @@ fn main() -> anyhow::Result<()> {
     {
         std::process::exit(xqua_daemon::serve());
     }
-    let raw: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let mut raw: Vec<std::ffi::OsString> = std::env::args_os().collect();
     if let Some(arg0) = raw.first()
         && shim::is_cargo_invocation(arg0)
     {
         shim::dispatch_cargo_shim(&raw);
     }
+    // Hidden mode: a task or gate started this `xqua` command natively.
+    if let Err(error) = native::take_prefix(&mut raw) {
+        eprintln!("xqua: {}: {}", error.code, error.message);
+        std::process::exit(error.exit);
+    }
+    let ceiling = native::child().map(|child| child.ceiling);
     // The bridge subcommands pass their argv to cargo unchanged, including a
     // literal `--`, so they are split before clap sees them.
-    if let Some(bridge) = build::split_argv(&raw) {
+    if let Some(mut bridge) = build::split_argv(&raw) {
+        bridge.ceiling = ceiling;
         run_bridge_cli(&bridge);
     }
     if let Some(bridge) = build::split_python_run(&raw) {
@@ -199,7 +207,7 @@ fn main() -> anyhow::Result<()> {
     }
     // Clap treats every parse failure as exit 2; xqua reserves 2 for operational
     // failures, so usage errors exit 1 while help and version exit 0.
-    let cli = match Cli::try_parse() {
+    let cli = match Cli::try_parse_from(&raw) {
         Ok(cli) => cli,
         Err(error) => {
             let code = if error.use_stderr() { 1 } else { 0 };
@@ -491,7 +499,8 @@ fn main() -> anyhow::Result<()> {
             drop(args);
             std::process::exit(exit);
         }
-        Cmd::Fmt(args) => {
+        Cmd::Fmt(mut args) => {
+            args.ceiling = ceiling;
             let json = args.json;
             let exit = {
                 let host = Host::real();
@@ -513,7 +522,8 @@ fn main() -> anyhow::Result<()> {
             drop(args);
             std::process::exit(exit);
         }
-        Cmd::Exec(args) => {
+        Cmd::Exec(mut args) => {
+            args.ceiling = ceiling;
             let json = args.json;
             let exit = {
                 let host = Host::real();

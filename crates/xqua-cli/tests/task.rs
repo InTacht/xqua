@@ -5,6 +5,10 @@
 use std::{fs, path::Path};
 
 mod common;
+/// Tasks that run `xqua` itself.
+#[cfg(target_os = "linux")]
+#[path = "native/task.rs"]
+mod native;
 
 use common::{allow, command, fresh_home, json_out, ok_json, printed_entry, write, xqua};
 

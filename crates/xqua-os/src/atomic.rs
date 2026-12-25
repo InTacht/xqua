@@ -112,6 +112,11 @@ pub fn atomic_write_mode(
     Ok(())
 }
 
+/// The permission bits of the existing file `dst`, else `default`.
+pub fn mode_or(fs: &dyn Fs, dst: &Path, default: u32) -> u32 {
+    fs.file_mode(dst).ok().flatten().unwrap_or(default)
+}
+
 /// Replace `dst` by temp plus rename with no file or directory fsync: old or
 /// new after a crash, or a torn (possibly empty) file if the rename became
 /// durable before the data. Only for files whose readers tolerate that: a

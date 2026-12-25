@@ -430,6 +430,7 @@ pub(crate) fn run_in_with_daemon(
     let mut tx = WorkspaceFixTransaction::new();
     let mut phases: Vec<(FixEco, FixReport)> = Vec::new();
     let mut selected_check_targets = Vec::new();
+    let mut remote_unapproved = None;
     let mut run_res = Ok(());
     for &eco in &ecos {
         let phase = match (eco, &rust_phase, &detected) {
@@ -451,8 +452,10 @@ pub(crate) fn run_in_with_daemon(
                             args.json,
                             sandbox_mode,
                             cwd,
+                            crate::remote::RemoteFlags::default(),
                         )?;
                         selected_check_targets = built.done.selected_check_targets;
+                        remote_unapproved = built.done.remote_unapproved;
                         Ok(built.done.run.into())
                     },
                 )
@@ -607,6 +610,7 @@ pub(crate) fn run_in_with_daemon(
             );
         }
     }
+    crate::remote::insert_unapproved(&mut data, remote_unapproved.as_ref());
     Ok((data, exit))
 }
 

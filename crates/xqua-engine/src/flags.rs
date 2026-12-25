@@ -723,6 +723,405 @@ pub(crate) fn extract_user_linker_inputs(
     out
 }
 
+/// The files and programs that extra rustc arguments name.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct NamedInputs {
+    /// Paths as written. A relative one starts at the compiler's directory.
+    pub(crate) paths: Vec<String>,
+    /// Directories, written in the same way, that hold only data for a link.
+    pub(crate) dirs: Vec<String>,
+    /// Programs that are looked up by name.
+    pub(crate) programs: Vec<String>,
+    /// An argument whose meaning is not known here.
+    pub(crate) unclear: bool,
+}
+
+/// Codegen options whose value names no file, and `linker`, which the caller
+/// looks at itself.
+const PLAIN_CODEGEN: [&str; 40] = [
+    "ar",
+    "code-model",
+    "codegen-units",
+    "collapse-macro-debuginfo",
+    "control-flow-guard",
+    "debug-assertions",
+    "debuginfo",
+    "default-linker-libraries",
+    "dwarf-version",
+    "force-frame-pointers",
+    "force-unwind-tables",
+    "inline-threshold",
+    "instrument-coverage",
+    "jump-tables",
+    "link-dead-code",
+    "link-self-contained",
+    "linker",
+    "linker-features",
+    "linker-flavor",
+    "no-prepopulate-passes",
+    "no-redzone",
+    "no-stack-check",
+    "no-vectorize-loops",
+    "no-vectorize-slp",
+    "opt-level",
+    "overflow-checks",
+    "panic",
+    "passes",
+    "prefer-dynamic",
+    "relocation-model",
+    "relro-level",
+    "remark",
+    "rpath",
+    "soft-float",
+    "split-debuginfo",
+    "strip",
+    "symbol-mangling-version",
+    "target-cpu",
+    "target-feature",
+    "unsafe-allow-abi-mismatch",
+];
+
+/// rustc flags whose value, the next argument or the rest, names no file that
+/// rustc reads.
+const PLAIN_FLAGS: [&str; 18] = [
+    "--allow",
+    "--cap-lints",
+    "--cfg",
+    "--check-cfg",
+    "--color",
+    "--deny",
+    "--diagnostic-width",
+    "--edition",
+    "--forbid",
+    "--force-warn",
+    "--remap-path-prefix",
+    "--warn",
+    "-A",
+    "-D",
+    "-F",
+    "-L",
+    "-W",
+    "-l",
+];
+
+/// Linker options whose value, the next word, is no file.
+const PLAIN_LINK_VALUES: [&str; 14] = [
+    "-arch",
+    "-compatibility_version",
+    "-current_version",
+    "-e",
+    "-framework",
+    "-h",
+    "-install_name",
+    "-m",
+    "-soname",
+    "-target",
+    "-u",
+    "-undefined",
+    "-weak_framework",
+    "-z",
+];
+
+/// Linker options without a value.
+const PLAIN_LINK_WORDS: [&str; 55] = [
+    "--allow-multiple-definition",
+    "--allow-undefined",
+    "--as-needed",
+    "--build-id",
+    "--eh-frame-hdr",
+    "--emit-relocs",
+    "--end-group",
+    "--export-dynamic",
+    "--export-table",
+    "--gc-sections",
+    "--import-memory",
+    "--no-allow-shlib-undefined",
+    "--no-as-needed",
+    "--no-eh-frame-hdr",
+    "--no-entry",
+    "--no-export-dynamic",
+    "--no-gc-sections",
+    "--no-pie",
+    "--no-rosegment",
+    "--no-undefined",
+    "--no-whole-archive",
+    "--relax",
+    "--shared-memory",
+    "--stack-first",
+    "--start-group",
+    "--strip-all",
+    "--strip-debug",
+    "--threads",
+    "--undefined-version",
+    "--whole-archive",
+    "-Bdynamic",
+    "-Bstatic",
+    "-Bsymbolic",
+    "-Bsymbolic-functions",
+    "-ObjC",
+    "-dead_strip",
+    "-export_dynamic",
+    "-g",
+    "-headerpad_max_install_names",
+    "-ld_classic",
+    "-no-pie",
+    "-nodefaultlibs",
+    "-nolibc",
+    "-nostartfiles",
+    "-nostdlib",
+    "-pie",
+    "-pthread",
+    "-rdynamic",
+    "-s",
+    "-search_paths_first",
+    "-shared",
+    "-static",
+    "-static-libgcc",
+    "-static-libstdc++",
+    "-static-pie",
+];
+
+/// Starts of linker options that hold their value and name no file.
+const PLAIN_LINK_PREFIXES: [&str; 22] = [
+    "--build-id=",
+    "--compress-debug-sections=",
+    "--defsym=",
+    "--export-if-defined=",
+    "--export=",
+    "--hash-style=",
+    "--icf=",
+    "--initial-memory=",
+    "--max-memory=",
+    "--pack-dyn-relocs=",
+    "--target=",
+    "--thread-count=",
+    "--threads=",
+    "--undefined=",
+    "--warn-",
+    "-O",
+    "-flto",
+    "-fsanitize=",
+    "-l",
+    "-m",
+    "-soname=",
+    "-z",
+];
+
+/// Linker options that name a file or directory: the rest of the word, or the
+/// next one.
+const PATH_LINK_FLAGS: [&str; 11] = [
+    "--dynamic-linker",
+    "--dynamic-list",
+    "--sysroot",
+    "--version-script",
+    "-B",
+    "-T",
+    "-dynamic-linker",
+    "-fplugin",
+    "-isysroot",
+    "-plugin",
+    "-specs",
+];
+
+/// Linker options that name directories in which only libraries are looked for.
+const DIR_LINK_FLAGS: [&str; 6] = [
+    "--rpath",
+    "--rpath-link",
+    "-F",
+    "-L",
+    "-rpath",
+    "-rpath-link",
+];
+
+/// Options of the MSVC linker, without the `/`, that name no file.
+const PLAIN_MSVC_LINK: [&str; 20] = [
+    "BREPRO",
+    "CETCOMPAT",
+    "DEBUG",
+    "DYNAMICBASE",
+    "ENTRY",
+    "EXPORT",
+    "FORCE",
+    "GUARD",
+    "HIGHENTROPYVA",
+    "IGNORE",
+    "INCLUDE",
+    "INCREMENTAL",
+    "LARGEADDRESSAWARE",
+    "LTCG",
+    "MACHINE",
+    "NODEFAULTLIB",
+    "NOLOGO",
+    "NXCOMPAT",
+    "OPT",
+    "STACK",
+];
+
+/// Unstable options that name no file. `validate_rustflags` refuses all of
+/// them today; the list keeps them from costing reuse if it ever accepts some.
+const PLAIN_UNSTABLE: [&str; 20] = [
+    "branch-protection",
+    "cf-protection",
+    "dylib-lto",
+    "embed-metadata",
+    "fmt-debug",
+    "function-sections",
+    "hint-mostly-unused",
+    "inline-mir",
+    "location-detail",
+    "macro-backtrace",
+    "mir-opt-level",
+    "next-solver",
+    "plt",
+    "polonius",
+    "sanitizer",
+    "share-generics",
+    "stack-protector",
+    "threads",
+    "tune-cpu",
+    "unstable-options",
+];
+
+/// What `args`, rustflags or further rustc arguments, name for a unit that
+/// links or, without `links`, for one that starts no linker. What a program
+/// named here reads is not known, so whatever this does not know is `unclear`.
+/// A `-L` of rustc itself is left out: [`digest_user_linker_inputs`] puts the
+/// content of its directory in the key of every unit.
+pub(crate) fn named_inputs<'a>(args: impl Iterator<Item = &'a String>, links: bool) -> NamedInputs {
+    let mut out = NamedInputs::default();
+    let mut link: Vec<&str> = Vec::new();
+    let mut args = args.map(String::as_str);
+    while let Some(arg) = args.next() {
+        let codegen = match arg {
+            "-C" | "--codegen" => args.next(),
+            _ => arg.strip_prefix("--codegen=").or(arg.strip_prefix("-C")),
+        };
+        if let Some(option) = codegen {
+            let (key, value) = option.split_once('=').unwrap_or((option, ""));
+            match key.replace('_', "-").as_str() {
+                "link-arg" => link.push(value),
+                "link-args" => link.extend(value.split_ascii_whitespace()),
+                // LLVM loads a plugin with one of these.
+                "llvm-args" => out.unclear |= value.contains(['/', '\\']) || value.contains("load"),
+                // Without a path to the plugin of a linker.
+                "linker-plugin-lto" => {
+                    out.unclear |= !["", "yes", "no", "on", "off", "y", "n"].contains(&value);
+                }
+                key => out.unclear |= !PLAIN_CODEGEN.contains(&key),
+            }
+        } else if let Some(option) = arg.strip_prefix("-Z") {
+            let option = if option.is_empty() {
+                args.next()
+            } else {
+                Some(option)
+            };
+            let key = option.unwrap_or_default().split('=').next();
+            let key = key.unwrap_or_default().replace('_', "-");
+            out.unclear |= !PLAIN_UNSTABLE.contains(&key.as_str());
+        } else if PLAIN_FLAGS.contains(&arg) {
+            args.next();
+        } else {
+            let plain = PLAIN_FLAGS.iter().any(|flag| {
+                let rest = arg.strip_prefix(flag);
+                rest.is_some_and(|rest| !flag.starts_with("--") || rest.starts_with('='))
+            });
+            out.unclear |= !plain && arg != "-g" && arg != "-O";
+        }
+    }
+    if links {
+        named_by_link_args(&link, &mut out);
+    }
+    out
+}
+
+/// What the arguments of a linker or of the C compiler driver name.
+pub(crate) fn named_by_link_args(args: &[&str], out: &mut NamedInputs) {
+    let mut words = args.iter().flat_map(|arg| match arg.strip_prefix("-Wl,") {
+        Some(words) => words.split(',').collect(),
+        None => vec![*arg],
+    });
+    while let Some(word) = words.next() {
+        let program = ["-fuse-ld=", "--ld-path="];
+        if let Some(name) = program.iter().find_map(|flag| word.strip_prefix(flag)) {
+            if name.contains(['/', '\\']) {
+                out.paths.push(name.to_string());
+            } else {
+                out.programs
+                    .extend([name.to_string(), format!("ld.{name}")]);
+            }
+            continue;
+        }
+        if let Some(file) = word.strip_prefix('@') {
+            // The words of the file are not looked at.
+            if !is_apple_dyld_token(word) {
+                out.paths.push(file.to_string());
+            }
+            continue;
+        }
+        if word.is_empty()
+            || word == "-Xlinker"
+            || word.starts_with("$ORIGIN")
+            || PLAIN_LINK_WORDS.contains(&word)
+        {
+            continue;
+        }
+        if PLAIN_LINK_VALUES.contains(&word) {
+            // The value can follow in an argument for the linker of its own.
+            words.by_ref().find(|word| *word != "-Xlinker");
+            continue;
+        }
+        let dirs = DIR_LINK_FLAGS.iter().find_map(|flag| {
+            let rest = word.strip_prefix(flag)?;
+            match flag.len() {
+                2 => Some(rest),
+                _ if rest.is_empty() => Some(rest),
+                _ => rest.strip_prefix('='),
+            }
+        });
+        if let Some(dirs) = dirs {
+            let dirs = match dirs {
+                "" => words.by_ref().find(|word| *word != "-Xlinker"),
+                dirs => Some(dirs),
+            };
+            // A place that the finished program is relative to is no directory now.
+            let dirs = dirs.unwrap_or_default().split(':');
+            let dirs = dirs.filter(|dir| !dir.starts_with('$') && !is_apple_dyld_token(dir));
+            out.dirs.extend(dirs.map(str::to_string));
+            continue;
+        }
+        if let Some(option) = word.strip_prefix('/') {
+            let name = option.split(':').next().unwrap_or_default();
+            if PLAIN_MSVC_LINK.contains(&name.to_ascii_uppercase().as_str()) {
+                continue;
+            }
+        }
+        if !word.starts_with('-') {
+            out.paths.push(word.to_string());
+            continue;
+        }
+        // A path in the next word is taken there.
+        if PATH_LINK_FLAGS.contains(&word) {
+            continue;
+        }
+        let path = PATH_LINK_FLAGS.iter().find_map(|flag| {
+            let rest = word.strip_prefix(flag)?;
+            // `-B` and `-T` are directly followed by it.
+            match flag.len() {
+                2 => Some(rest),
+                _ => rest.strip_prefix('='),
+            }
+        });
+        if let Some(path) = path {
+            out.paths.push(path.to_string());
+        } else {
+            let plain = PLAIN_LINK_PREFIXES
+                .iter()
+                .any(|flag| word.starts_with(flag));
+            out.unclear |= !plain || word == "-lto_library";
+        }
+    }
+}
+
 /// Digest user `-L` directory trees and `-C link-arg=@file` response files via
 /// `StatCache` so any mutation invalidates the build cache cleanly. Returns
 /// `None` when neither `-L` dirs nor `@file` response files are present.
@@ -1313,6 +1712,100 @@ mod tests {
 
     fn vec_s(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn test_named_inputs() {
+        let named = |args: &[&str]| named_inputs(vec_s(args).iter(), true);
+        // Nothing that the project can have changed.
+        for args in [
+            &["-Copt-level=3", "-C", "target-cpu=native", "-g", "-O"][..],
+            &["--codegen=strip=symbols", "--cfg", "a=\"/x\"", "--cfg=b"],
+            &[
+                "-Awarnings",
+                "-D",
+                "unused",
+                "--cap-lints=warn",
+                "-lz",
+                "-l",
+                "z",
+            ],
+            &["--remap-path-prefix", "/a=/b", "--remap-path-prefix=/a=/b"],
+            &[
+                "-Clink-arg=-Wl,--as-needed,-z,now,-O1",
+                "-Clink-arg=-pthread",
+            ],
+            &["-Clink-arg=-undefined", "-Clink-arg=dynamic_lookup"],
+            &["-Clink-args=-Xlinker -z -Xlinker relro -zstack-size=1"],
+            &["-Clink-arg=-Wl,-rpath,$ORIGIN/../lib", "-Clinker=/x/cc"],
+            &["-Clink-arg=-rpath", "-Clink-arg=@loader_path/lib"],
+            &["-L/p/x", "-L", "native=/p/x"],
+            &["-Zthreads=8", "-Z", "share-generics=y", "-Zmir_opt_level=1"],
+            &["-Clinker-plugin-lto", "-Cllvm-args=-inline-threshold=5"],
+            &["-Clink-arg=/STACK:8000000", "-Clink-arg=/debug:none"],
+            &["-Clink-args=--max-memory=1 -static-libgcc"],
+        ] {
+            assert_eq!(named(args), NamedInputs::default(), "{args:?}");
+        }
+        for args in [
+            &["-Clink-arg=/p/x"][..],
+            &["-C", "link-arg=-B/p/x"],
+            &["--codegen", "link_arg=-B/p/x"],
+            &["--codegen=link-args=-B /p/x"],
+            &["-Clink-arg=-B", "-Clink-arg=/p/x"],
+            &["-Clink-args=-s -B/p/x"],
+            &["-Clink-arg=-fuse-ld=/p/x"],
+            &["-Clink-arg=--ld-path=/p/x"],
+            &["-Clink-arg=-Wl,--ld-path=/p/x"],
+            &["-Clink-arg=@/p/x"],
+            &["-Clink-arg=-Wl,@/p/x"],
+            &["-Clink-arg=-Wl,-z,now,-T,/p/x"],
+            &["-Clink-arg=-Wl,--version-script=/p/x"],
+            &["-Clink-arg=-Xlinker", "-Clink-arg=/p/x"],
+            &["-Clink-arg=-specs=/p/x"],
+        ] {
+            let want = NamedInputs {
+                paths: vec_s(&["/p/x"]),
+                ..NamedInputs::default()
+            };
+            assert_eq!(named(args), want, "{args:?}");
+        }
+        for args in [
+            &["-Clink-arg=-L/p/x"][..],
+            &["-Clink-arg=-L", "-Clink-arg=/p/x"],
+            &["-Clink-arg=-Wl,-rpath,/p/x"],
+            &["-Clink-args=-Wl,-rpath=$ORIGIN:/p/x"],
+            &["-Clink-args=-Xlinker -rpath -Xlinker /p/x"],
+        ] {
+            let want = NamedInputs {
+                dirs: vec_s(&["/p/x"]),
+                ..NamedInputs::default()
+            };
+            assert_eq!(named(args), want, "{args:?}");
+            assert_eq!(
+                named_inputs(vec_s(args).iter(), false),
+                NamedInputs::default(),
+                "{args:?}"
+            );
+        }
+        let plugin = vec_s(&["-Zcodegen-backend=/p/x", "-Clink-arg=-B/p/x"]);
+        let plugin = named_inputs(plugin.iter(), false);
+        assert!(plugin.unclear && plugin.paths.is_empty());
+        let mold = named(&["-Clink-arg=-fuse-ld=mold"]);
+        assert_eq!(mold.programs, ["mold", "ld.mold"]);
+        assert!(!mold.unclear && mold.paths.is_empty());
+        for args in [
+            &["-Zcodegen-backend=/p/x"][..],
+            &["-Cllvm-args=-load=/p/x"],
+            &["-Clinker-plugin-lto=/p/x"],
+            &["-Clink-arg=-lto_library"],
+            &["-Clink-arg=-fpass-plugin=/p/x"],
+            &["-Clink-arg=-wrapper"],
+            &["--unknown"],
+            &["-Cunknown=1"],
+        ] {
+            assert!(named(args).unclear, "{args:?}");
+        }
     }
 
     fn empty_cfg(scan_order: usize, from_cargo_home: bool) -> ConfigFile {

@@ -275,6 +275,37 @@ pub trait Fs: Send + Sync {
     fn set_file_mode(&self, _p: &Path, _bits: u32) -> io::Result<()> {
         Ok(())
     }
+    /// Replace the file `dst` with one of `bytes` and the Unix mode `mode`, and create
+    /// missing directories. No component of `dst` below `root` may be a link, or none
+    /// at all without a `root`: the real seam checks that while it opens each
+    /// directory, so the file never lands elsewhere when the tree changes meanwhile.
+    fn write_below(
+        &self,
+        _root: Option<&Path>,
+        dst: &Path,
+        bytes: &[u8],
+        mode: u32,
+    ) -> io::Result<()> {
+        let parent = dst.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        self.create_dir_all(parent)?;
+        let temp = parent.join(format!(".{}.xqua-part", crate::random_16_hex()?));
+        let written = self
+            .write_new(&temp, bytes, FileMode::Private)
+            .and_then(|()| self.sync_file(&temp))
+            .and_then(|()| self.set_file_mode(&temp, mode))
+            .and_then(|()| self.rename(&temp, dst));
+        if let Err(error) = written {
+            let _ = self.remove_file(&temp);
+            return Err(error);
+        }
+        self.sync_dir(parent)
+    }
+    /// Remove the file or link `path`. No component between `root` and its name may be
+    /// a link.
+    fn remove_below(&self, _root: &Path, path: &Path) -> io::Result<()> {
+        let _ = self.set_readonly(path, false);
+        self.remove_file(path)
+    }
     /// Probe host ReadPatch syscall tracing support.
     fn read_patch_probe(&self) -> crate::readpatch::ReadPatchProbe {
         crate::readpatch::ReadPatchProbe {

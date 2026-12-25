@@ -806,6 +806,7 @@ impl CliMcpHandler {
                 allow_daemon_auto_start: false,
                 no_failure_context: opt_bool(args, "failure_context") == Some(false),
                 context_budget_bytes: opt_usize(args, "context_budget_bytes"),
+                ceiling: None,
             };
             let (raw_data, exit) = build::run_bridge(&home, host, &cli)?;
             let home = home.renew_lock_deadline(host.clock.mono_ns());
@@ -838,6 +839,7 @@ impl CliMcpHandler {
                 eco: opt_str(args, "eco"),
                 json: true,
                 rustfmt_args: Vec::new(),
+                ceiling: None,
             };
             let (data, exit) = fmt::run_in(&home, host, &fmt_args, &call_cwd)?;
             if exit == 0 {
@@ -1570,6 +1572,7 @@ fn project_build_data(
                 "changed_files",
                 "why_rerun",
                 "remote",
+                "remote_unapproved",
             ] {
                 if let Some(v) = raw.get(key) {
                     out.insert(key.to_string(), v.clone());
@@ -1680,6 +1683,7 @@ fn project_prove_data(raw: Value, detail: DetailLevel) -> Value {
         "failure_code",
         "failure_message",
         "affected",
+        "remote_unapproved",
     ] {
         if let Some(val) = raw.get(key) {
             out.insert(key.to_string(), val.clone());

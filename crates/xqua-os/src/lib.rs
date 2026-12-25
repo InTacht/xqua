@@ -15,6 +15,7 @@ mod error;
 mod exposure;
 mod fskind;
 mod grants;
+mod held_dir;
 mod iostat;
 mod ipc;
 mod jobserver;
@@ -26,6 +27,7 @@ mod readpatch;
 mod real;
 mod sandbox;
 mod seam;
+mod self_exe;
 mod sharing;
 mod short;
 mod sys;
@@ -34,7 +36,7 @@ mod vsock;
 mod wal;
 mod watch;
 
-pub use atomic::{atomic_write, atomic_write_mode, replace_unsynced};
+pub use atomic::{atomic_write, atomic_write_mode, mode_or, replace_unsynced};
 pub use error::{EXIT_HOME, EXIT_INVARIANT, EXIT_OK, EXIT_OPERATIONAL, EXIT_USAGE, Error, Result};
 pub use exposure::{
     BRIDGE_STATE, DAEMON_SECRET, bridge_cache_path, create_private_file, erase_private_file,
@@ -45,6 +47,7 @@ pub use grants::{
     ConsentedPaths, GrantAccess, GrantContext, GrantSpec, MAX_GRANTS, PathGrant, PathGrants,
     UserHomes, path_lies_inside, user_homes,
 };
+pub use held_dir::HeldDir;
 pub use iostat::{IoStats, io_stats, read_dir_counted, sync_dir_path, sync_handle};
 pub use ipc::{IpcEndpoint, LocalIpcListener, LocalIpcStream, MAX_UNIX_SOCKET_PATH};
 pub use jobserver::Jobserver;
@@ -79,6 +82,7 @@ pub use sandbox::{
 pub use seam::{
     Clock, DirEntry, Failpoints, Fault, FileMode, Fs, FsKind, Host, LockHandle, LockMode, Meta,
 };
+pub use self_exe::{SelfExe, self_command, self_exe};
 pub use sharing::{
     DirLink, FsCaps, Sharing, copy_file_exclusive, is_single_link, nlink, probe, reflink_new,
     share_file, share_file_with_mode,
@@ -87,8 +91,8 @@ pub use short::short_path;
 pub use sys::{
     FileStat, PreparedSandbox, WINDOWS_FALLBACK_LABEL, file_nlink, file_stat, inherit_in_child,
     install_termination_flag, kill_group, open_read_nonblocking, predict_status, prepare_sandbox,
-    probe_landlock_abi, require_satisfiable, run_supervisor_if_requested, self_command,
-    set_inheritable, terminate_pid, termination_flag_installed, termination_requested,
+    probe_landlock_abi, require_satisfiable, run_supervisor_if_requested, set_inheritable,
+    take_env, terminate_pid, termination_flag_installed, termination_requested,
 };
 pub use trash::trash;
 pub use vsock::{

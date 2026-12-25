@@ -16,10 +16,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
-    sync::{
-        OnceLock,
-        atomic::{AtomicBool, AtomicI32, Ordering},
-    },
+    sync::atomic::{AtomicBool, AtomicI32, Ordering},
 };
 
 use crate::seam::FsKind;
@@ -596,65 +593,13 @@ fn supervision_pipe() -> io::Result<(File, File)> {
     Ok(unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) })
 }
 
-/// Set once this process is known to be `xqua` or `xquad`, whose supervisor is
-/// always the program already running.
-static RUNNING_EXE: OnceLock<RunningExe> = OnceLock::new();
-
-/// The executable this process started from.
-struct RunningExe {
-    #[cfg(not(target_os = "linux"))]
-    file: Option<(PathBuf, u64, u64)>,
-}
-
-impl RunningExe {
-    fn capture() -> Self {
-        Self {
-            #[cfg(not(target_os = "linux"))]
-            file: std::env::current_exe().ok().and_then(|path| {
-                let meta = std::fs::metadata(&path).ok()?;
-                Some((path, meta.dev(), meta.ino()))
-            }),
-        }
-    }
-
-    /// A path that executes the running program, never a file that has taken
-    /// its place on disk.
-    #[cfg(target_os = "linux")]
-    fn program(&self) -> io::Result<PathBuf> {
-        Ok(PathBuf::from("/proc/self/exe"))
-    }
-
-    /// `ceiling: without /proc/self/exe the file is checked, then executed by
-    /// path, so a swap between the two is not seen, revisit: when macOS can
-    /// execute an open descriptor`.
-    #[cfg(not(target_os = "linux"))]
-    fn program(&self) -> io::Result<PathBuf> {
-        if let Some((path, dev, ino)) = &self.file
-            && std::fs::metadata(path).is_ok_and(|now| (now.dev(), now.ino()) == (*dev, *ino))
-        {
-            return Ok(path.clone());
-        }
-        Err(io::Error::other(
-            "supervisor.replaced: the running xqua binary was replaced or removed; run the command again (and `xqua daemon stop` if a daemon is running)",
-        ))
-    }
-}
-
 /// The program to start as supervisor when the caller configured `configured`.
 /// Only a process that is not `xqua` itself (a library test) uses the path.
 fn supervisorprogram(configured: &Path) -> io::Result<PathBuf> {
-    match RUNNING_EXE.get() {
+    match crate::self_exe::captured() {
         Some(running) => running.program(),
         None => Ok(configured.to_path_buf()),
     }
-}
-
-/// A command that starts this same program again.
-pub fn self_command() -> io::Result<Command> {
-    let path = std::env::current_exe()?;
-    let mut command = Command::new(RUNNING_EXE.get_or_init(RunningExe::capture).program()?);
-    command.arg0(path);
-    Ok(command)
 }
 
 /// The tool environment as the supervisor reads it: a byte length, then one
@@ -745,7 +690,7 @@ extern "C" fn fg_signal_handler(_signal: libc::c_int) {
 /// mirrors its exit status. In foreground mode (`InheritForeground`), it tracks
 /// the direct child PID in `FG_STATE` so cancellation kills only that child.
 pub fn run_supervisor_if_requested() {
-    RUNNING_EXE.get_or_init(RunningExe::capture);
+    crate::self_exe::self_exe();
     let mut args = std::env::args_os();
     let _program = args.next();
     // Started through /proc/self/exe the kernel would list this process as `exe`.
@@ -1376,24 +1321,26 @@ pub fn termination_requested() -> bool {
     TERMINATION.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+pub(crate) fn stat_of(meta: &std::fs::Metadata) -> super::FileStat {
+    use std::os::unix::fs::MetadataExt;
+    let ft = meta.file_type();
+    super::FileStat {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        size: meta.size(),
+        mtime_ns: i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec()),
+        ctime_ns: i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()),
+        is_dir: ft.is_dir(),
+        is_symlink: ft.is_symlink(),
+        mode: meta.mode() & 0o7777,
+    }
+}
+
 /// Symlink-safe metadata with nanosecond timestamps. Returns `Ok(None)` when
 /// the path does not exist or traverses a non-directory component.
 pub fn file_stat(path: &Path) -> io::Result<Option<super::FileStat>> {
-    use std::os::unix::fs::MetadataExt;
     match std::fs::symlink_metadata(path) {
-        Ok(meta) => {
-            let ft = meta.file_type();
-            Ok(Some(super::FileStat {
-                dev: meta.dev(),
-                ino: meta.ino(),
-                size: meta.size(),
-                mtime_ns: i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec()),
-                ctime_ns: i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()),
-                is_dir: ft.is_dir(),
-                is_symlink: ft.is_symlink(),
-                mode: meta.mode() & 0o7777,
-            }))
-        }
+        Ok(meta) => Ok(Some(stat_of(&meta))),
         Err(error)
             if matches!(
                 error.kind(),
@@ -1421,6 +1368,152 @@ pub(crate) fn open_component(dir: Option<&File>, name: &OsStr) -> io::Result<Fil
     }
     // SAFETY: the call succeeded, so `fd` is open and owned by nobody else.
     Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+fn c_name(name: &OsStr) -> io::Result<CString> {
+    CString::new(name.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "nul in path"))
+}
+
+/// `openat` that never follows a link at `name`. A new file gets `mode` less the
+/// umask.
+pub(crate) fn open_at(
+    dir: &File,
+    name: &OsStr,
+    flags: libc::c_int,
+    mode: libc::c_uint,
+) -> io::Result<File> {
+    let name = c_name(name)?;
+    let flags = flags | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: `name` is a valid C string and `dir` is open during the call.
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags, mode) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the call succeeded, so `fd` is open and owned by nobody else.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+fn check(rc: libc::c_int) -> io::Result<()> {
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Rename an entry of `dir` over another one.
+pub(crate) fn rename_at(dir: &File, from: &OsStr, to: &OsStr) -> io::Result<()> {
+    let (from, to, dir) = (c_name(from)?, c_name(to)?, dir.as_raw_fd());
+    // SAFETY: both names are valid C strings and `dir` is open during the call.
+    check(unsafe { libc::renameat(dir, from.as_ptr(), dir, to.as_ptr()) })
+}
+
+/// Remove an entry of `dir` that is not a directory.
+pub(crate) fn unlink_at(dir: &File, name: &OsStr) -> io::Result<()> {
+    let name = c_name(name)?;
+    // SAFETY: `name` is a valid C string and `dir` is open during the call.
+    check(unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) })
+}
+
+/// Open the directory `name` in `dir`, which must not be a link. Create it if it is
+/// missing.
+fn child_dir(dir: &File, name: &OsStr) -> io::Result<File> {
+    match open_at(dir, name, HELD, 0) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        found => return found,
+    }
+    let c_name = c_name(name)?;
+    // SAFETY: `c_name` is a valid C string and `dir` is open during the call.
+    match check(unsafe { libc::mkdirat(dir.as_raw_fd(), c_name.as_ptr(), 0o777) }) {
+        Err(error) if error.kind() != io::ErrorKind::AlreadyExists => Err(error),
+        _ => open_at(dir, name, HELD, 0),
+    }
+}
+
+/// How a directory is held. `O_PATH` needs no read access to it.
+#[cfg(target_os = "linux")]
+const HELD: libc::c_int = libc::O_PATH | libc::O_DIRECTORY;
+#[cfg(not(target_os = "linux"))]
+const HELD: libc::c_int = libc::O_RDONLY | libc::O_DIRECTORY;
+
+/// Open the directory at the absolute `path` and create what is missing. No
+/// component may be a link.
+#[cfg(target_os = "linux")]
+pub(crate) fn hold_dir(path: &Path) -> io::Result<File> {
+    let root = Path::new("/");
+    let rest = path
+        .strip_prefix(root)
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    hold_dir_below(root, rest)
+}
+
+/// Open the directory at the absolute `path` and create what is missing. No
+/// component may be a link. The kernel checks the whole path in one call, so the
+/// parents need not be readable.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn hold_dir(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let opened = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(HELD | libc::O_NOFOLLOW_ANY)
+        .open(path);
+    match (opened, path.parent(), path.file_name()) {
+        (Err(error), Some(parent), Some(name)) if error.kind() == io::ErrorKind::NotFound => {
+            child_dir(&hold_dir(parent)?, name)
+        }
+        (opened, ..) => opened,
+    }
+}
+
+/// Open the directory at the absolute `path`, which must exist. No component may be
+/// a link.
+pub(crate) fn hold_existing_dir(path: &Path) -> io::Result<File> {
+    #[cfg(target_os = "linux")]
+    {
+        let rest = path
+            .strip_prefix("/")
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        hold_existing_dir_below(Path::new("/"), rest)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(HELD | libc::O_NOFOLLOW_ANY)
+            .open(path)
+    }
+}
+
+/// Open the directory `rest` in `root` and create what is missing. No component of
+/// `rest` may be a link.
+pub(crate) fn hold_dir_below(root: &Path, rest: &Path) -> io::Result<File> {
+    walk_dir(root, rest, child_dir)
+}
+
+/// Like [`hold_dir_below`] for a directory that must exist.
+pub(crate) fn hold_existing_dir_below(root: &Path, rest: &Path) -> io::Result<File> {
+    walk_dir(root, rest, |dir, name| open_at(dir, name, HELD, 0))
+}
+
+fn walk_dir(
+    root: &Path,
+    rest: &Path,
+    next: impl Fn(&File, &OsStr) -> io::Result<File>,
+) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(HELD)
+        .open(root)?;
+    for part in rest.components() {
+        match part {
+            std::path::Component::Normal(name) => dir = next(&dir, name)?,
+            _ => return Err(io::ErrorKind::InvalidInput.into()),
+        }
+    }
+    Ok(dir)
 }
 
 /// Whether `path` itself belongs to this user.
@@ -1736,6 +1829,11 @@ impl io::Write for UnixIpcStream {
 pub type LocalIpcListener = UnixIpcListener;
 pub type LocalIpcStream = UnixIpcStream;
 
+/// For tests that change or check which descriptors of the whole process an `exec`
+/// closes: tests are threads of one process.
+#[cfg(test)]
+pub(crate) static DESCRIPTOR_FLAGS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1743,6 +1841,9 @@ mod tests {
     /// The macOS supervisor uses this; the call itself works on any Unix.
     #[test]
     fn only_kept_descriptors_survive_an_exec() {
+        let _alone = DESCRIPTOR_FLAGS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = xqua_test_support::scratch("fd-keep");
         let open = |name: &str| {
             let file = File::create(dir.join(name)).expect("file");

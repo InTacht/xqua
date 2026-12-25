@@ -25,6 +25,8 @@ use xqua_os::{Host, LockMode};
 use xqua_record::Receipts;
 use xqua_test_support::registry::{RegistryEntry, RegistryServer};
 
+mod common;
+
 const BIN: &str = env!("CARGO_BIN_EXE_xqua");
 const TOOLCHAIN: &str = "1.97.1-x86_64-unknown-linux-gnu";
 const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
@@ -434,14 +436,7 @@ fn test_wal_no_effect_before_requested_durable() {
         let fx = fixture_with_opts("jw-wal-vendor", false);
         settle();
         ok(&xqua(&fx.home, &fx.ws, &["build", "--json"]), "warm");
-        let vendor_dirs = fx.home.join("build/vendor/dirs");
-        let vendor_id = std::fs::read_dir(&vendor_dirs)
-            .expect("vendor dirs")
-            .flatten()
-            .next()
-            .expect("one vendor")
-            .path();
-        let pkg = vendor_id.join("regdep-0.1.0");
+        let pkg = common::crate_dir(&fx.home, "regdep-0.1.0");
         let lib = pkg.join("src/lib.rs");
         std::fs::set_permissions(&pkg, std::fs::Permissions::from_mode(0o755)).expect("chmod");
         std::fs::set_permissions(pkg.join("src"), std::fs::Permissions::from_mode(0o755))

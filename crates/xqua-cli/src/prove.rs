@@ -24,8 +24,8 @@ use xqua_record::{
     Actor, CommandSpec, EventLog, EvidenceBody, EvidenceLog, Subject, VerificationSummary,
 };
 use xqua_workspace::{
-    ProveFuzzSpec, ProveSimKind, ProveSimSpec, ProveSpec, ProveTargetKind, RustFormalBackend,
-    ScopePolicy, Workspace, glob_match, parse_toml,
+    ProveFuzzSpec, ProveSimKind, ProveSimSpec, ProveSpec, ProveTargetKind, REPO_MAY,
+    RustFormalBackend, ScopePolicy, Workspace, glob_match, merge_sandbox, parse_toml,
 };
 
 use crate::{build, run};
@@ -215,6 +215,8 @@ pub(crate) struct ProveGateDone {
     pub proof: ProveProofSummary,
     /// CAS witness roots embedded in `EvidenceBody.body.prove_roots`.
     pub roots: ProveRoots,
+    /// The remote cache that no build used, because it is not approved.
+    pub remote_unapproved: Option<crate::remote::UnapprovedRemote>,
 }
 
 impl ProveArgs {
@@ -1217,6 +1219,8 @@ struct CompiledTargets {
     rustc_version: Option<String>,
     /// Set when a proof may read only its own binary in the target directory.
     withheld: Option<xqua_bridge::WithheldTargetDir>,
+    /// The remote cache that no build used, because it is not approved.
+    remote_unapproved: Option<crate::remote::UnapprovedRemote>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1319,6 +1323,7 @@ fn compile_phase_1(
         }
         let bin = resolve_compiled_binary(host, &done.run, t)?;
         compiled.withheld = done.withheld_target_dir;
+        compiled.remote_unapproved = done.remote_unapproved;
         built_cache.insert(dedup_key, bin.clone());
         compiled.binaries.insert(t.key.clone(), bin);
     }
@@ -1890,10 +1895,24 @@ fn execute_resolved(
         let sandbox = if let Some(gs) = gate_sandbox {
             gs
         } else {
-            request
-                .sandbox
-                .or(resolved.prove_spec.sandbox)
-                .unwrap_or(home_cfg.prove.sandbox)
+            let repo = resolved.prove_spec.sandbox;
+            let configured = if run::is_gate_command() {
+                // The command of a gate keeps the rule its evidence was made with.
+                repo.unwrap_or(home_cfg.prove.sandbox)
+            } else {
+                merge_sandbox(home_cfg.prove.sandbox, repo, REPO_MAY)
+            };
+            if let (None, Some(asked)) = (request.sandbox, repo)
+                && asked != configured
+            {
+                eprintln!(
+                    "note: xqua.toml asks for [prove] sandbox = \"{}\"; a repository can only \
+                     tighten this setting. Using {}.",
+                    asked.as_str(),
+                    configured.as_str()
+                );
+            }
+            request.sandbox.unwrap_or(configured)
         };
         // Stored compile results do not record their sandbox, so a `[prove]`
         // setting that differs from `[build] sandbox` counts as an explicit
@@ -1922,6 +1941,7 @@ fn execute_resolved(
             }),
         );
 
+        let mut remote_unapproved = None;
         let report = if force_skip_all {
             let mut proof = ProveProofSummary {
                 toolchain: rust_toolchain.clone(),
@@ -1973,6 +1993,7 @@ fn execute_resolved(
             if compiled.rustc_version.is_some() {
                 rust_toolchain = compiled.rustc_version;
             }
+            remote_unapproved = compiled.remote_unapproved;
 
             let env = ProveEnv {
                 ws_root: resolved.ws_root.clone(),
@@ -2061,12 +2082,14 @@ fn execute_resolved(
                 map.insert("affected".to_string(), meta);
             }
         }
+        crate::remote::insert_unapproved(&mut data, remote_unapproved.as_ref());
         let human = format_prove_human(&report, &evidence_id);
         let gate_done = ProveGateDone {
             exit: report.exit_code,
             action_evidence_id: evidence_id,
             proof: report.proof,
             roots: report.roots,
+            remote_unapproved,
         };
         Ok((
             ProveOutput {

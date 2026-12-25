@@ -1138,3 +1138,45 @@ fn test_fix_exec_affected_and_evidence_honesty_with_manifest_path() {
         "proof unverified missing inputs:external_path_deps_outside_worktree: {proof}"
     );
 }
+
+/// A test or bin whose file name cannot be a target name matters only to commands that
+/// build it, as with cargo.
+#[test]
+fn test_file_names_of_targets_matter_only_when_built() {
+    let dir = unique("ext-file-names");
+    let (home, ws) = (dir.join("home"), dir.join("ws"));
+    write_home_config(&home, "");
+    write_file(
+        &ws.join("Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [dependencies]\ndep = { path = \"../dep\" }\n",
+    );
+    write_file(
+        &ws.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n\
+         dependencies = [\n \"dep\",\n]\n\n[[package]]\nname = \"dep\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(&ws.join("src/lib.rs"), "pub fn app() { dep::dep() }\n");
+    write_file(&ws.join("tests/a\\b.rs"), "#[test]\nfn t() {}\n");
+    write_file(
+        &dir.join("dep/Cargo.toml"),
+        "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(&dir.join("dep/src/lib.rs"), "pub fn dep() {}\n");
+    write_file(&dir.join("dep/src/bin/a\\b.rs"), "fn main() {}\n");
+    write_file(&dir.join("dep/tests/a\\b.rs"), "");
+    install_root_toolchain(&home, &ws);
+
+    ok(&xqua(&home, &ws, &["build"]), "a test that is not built");
+    ok(&xqua(&home, &ws, &["test", "--lib"]), "only the lib tests");
+    let refused = |args: &[&str], name: &str| {
+        let out = xqua(&home, &ws, args);
+        assert_eq!(error_code(&out), "manifest.parse", "{args:?}");
+        let error = json_stdout(&out)["error"].to_string();
+        assert!(error.contains(name), "{error}");
+    };
+    refused(&["test", "--json"], "test name");
+    write_file(&ws.join("src/bin/a\\b.rs"), "fn main() {}\n");
+    ok(&xqua(&home, &ws, &["build", "--lib"]), "a bin not selected");
+    refused(&["build", "--json"], "bin name");
+}

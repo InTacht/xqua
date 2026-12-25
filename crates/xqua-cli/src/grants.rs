@@ -2,9 +2,9 @@
 //! the user allowed what a repository asks for.
 //!
 //! A path in the `xqua.toml` of a repository is a request, and so are
-//! `sandbox = "off"` and `network = true` of a task or gate. They count only when the
-//! user listed them for that workspace under `[[grants]]` in the `config.toml` of the
-//! active xqua home. What the user typed on the command line needs no entry.
+//! `sandbox = "off"` and `network = true` of a task or gate, and the remote cache that
+//! `[remote]` names. They count only when the user listed them for that workspace under
+//! `[[grants]]` in the `config.toml` of the active xqua home. What the user typed on the command line needs no entry.
 
 use std::{
     ffi::{OsStr, OsString},
@@ -13,13 +13,14 @@ use std::{
 
 use serde_json::{Value, json};
 use xqua_git::Git;
-use xqua_home::{Consent, Home, home_locations};
+use xqua_home::{Consent, Home, RemoteMode, home_locations};
 use xqua_os::{
     ConsentedPaths, EXIT_OPERATIONAL, EXIT_USAGE, Error, GrantAccess, GrantContext, GrantSpec,
     Host, PathGrants, Result, SandboxMode, UserHomes, path_lies_inside, user_homes,
 };
 use xqua_record::VerificationSummary;
-use xqua_workspace::{CheckoutStore, GateSpec, Registry, TaskSpec, Workspaces};
+use xqua_remote::{RemoteUrl, parse_url};
+use xqua_workspace::{CheckoutStore, GateSpec, Registry, TaskSpec, Workspace, Workspaces};
 
 use crate::{
     build::canon_simplified,
@@ -313,6 +314,23 @@ fn read_consent(
     Ok((resolved, consent))
 }
 
+/// Like [`read_consent`], for a command that works in `dirs`.
+fn consent_around(
+    home: &Home,
+    host: &Host<'_>,
+    context: &Context,
+    dirs: &[PathBuf],
+    asked_by: &Path,
+) -> Result<(PathBuf, Consent)> {
+    let mut workspaces = workspace_dirs(home, host, context, dirs)?;
+    for dir in workspaces.clone() {
+        if host.fs.metadata(&dir).is_ok() {
+            workspaces.extend(enclosing_repository(host, &dir)?);
+        }
+    }
+    read_consent(home, host, &workspaces, asked_by)
+}
+
 /// The text of a `[[grants]]` entry for `workspace`.
 fn entry(workspace: &Path, lists: &[(String, Vec<&str>)]) -> String {
     let mut text = format!(
@@ -399,7 +417,7 @@ fn with_need<'a>(asks: &[&'a Ask], need: Need) -> Vec<&'a Ask> {
 }
 
 /// The entry that allows all of `asks`.
-pub(crate) fn entry_for(workspace: &Path, asks: &[&Ask]) -> String {
+fn entry_for(workspace: &Path, asks: &[&Ask]) -> String {
     let mut lists = Vec::new();
     for (key, need) in [
         ("sandbox_off", Need::SandboxOff),
@@ -415,11 +433,10 @@ pub(crate) fn entry_for(workspace: &Path, asks: &[&Ask]) -> String {
 }
 
 /// What everyone has to know who allows `sandbox = "off"`.
-pub(crate) const NO_SANDBOX_WARNING: &str =
-    "Without a sandbox a command can read and change all your files.";
+const NO_SANDBOX_WARNING: &str = "Without a sandbox a command can read and change all your files.";
 
 /// What everyone has to know who allows a task or gate by name.
-pub(crate) const LATER_VERSIONS_WARNING: &str =
+const LATER_VERSIONS_WARNING: &str =
     "This also allows whatever these names run in later versions of this repository.";
 
 /// Check that the user allowed the `xqua.toml` in `asked_by` each of `asks`. `dirs`
@@ -435,13 +452,7 @@ pub(crate) fn require_consent(
     if asks.is_empty() {
         return Ok(());
     }
-    let mut workspaces = workspace_dirs(home, host, context, dirs)?;
-    for dir in workspaces.clone() {
-        if host.fs.metadata(&dir).is_ok() {
-            workspaces.extend(enclosing_repository(host, &dir)?);
-        }
-    }
-    let (asked_by, consent) = read_consent(home, host, &workspaces, asked_by)?;
+    let (asked_by, consent) = consent_around(home, host, context, dirs, asked_by)?;
     let missing: Vec<&Ask> = asks
         .iter()
         .filter(|ask| !ask.allowed_by(&consent))
@@ -475,6 +486,103 @@ pub(crate) fn require_consent(
             entry_for(&asked_by, &missing),
         ),
     ))
+}
+
+/// Whether the user allowed the remote cache that a workspace asks for.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RemoteDecision {
+    /// `write`: also to upload results.
+    Allowed { write: bool },
+    /// The reason, and the entry that would allow it. Without one, the reason also
+    /// says what helps.
+    NotAllowed { why: String, entry: Option<String> },
+}
+
+/// Look up `url`, which `[remote]` of the workspace `asked` names, for a command in
+/// `cwd`. Only a wrong entry is an error: what cannot be checked is not allowed.
+pub(crate) fn remote_consent(
+    home: &Home,
+    host: &Host<'_>,
+    context: &Context,
+    cwd: &Path,
+    asked: &Workspace,
+    url: &RemoteUrl,
+) -> Result<RemoteDecision> {
+    let dirs = [cwd.to_path_buf(), asked.root.clone()];
+    let token_env = asked.remote.token_env.as_deref();
+    let error = match consent_around(home, host, context, &dirs, &asked.root) {
+        Ok((_, consent)) => {
+            if let Some(write) = allowed_mode(&asked.root, &consent, url, token_env)? {
+                return Ok(RemoteDecision::Allowed { write });
+            }
+            let mode = asked.remote.mode.unwrap_or(RemoteMode::ReadOnly);
+            return Ok(RemoteDecision::NotAllowed {
+                why: "no entry for this workspace has this url and token_env".to_string(),
+                entry: Some(remote_entry(&asked.root, url, token_env, mode)),
+            });
+        }
+        Err(error) if error.code == "grant.consent_invalid" => return Err(error),
+        Err(error) => error,
+    };
+    let help = match error.code.as_str() {
+        "grant.consent_untrusted" => {
+            ". Use an xqua home outside every workspace whose config.toml is a regular file with a single link"
+        }
+        "grant.unverifiable" => {
+            ". Make sure that you can read the workspace, the directories above it, and the config.toml of the xqua home, and run the command again"
+        }
+        // The message for a path that is not UTF-8 says it already.
+        _ => "",
+    };
+    Ok(RemoteDecision::NotAllowed {
+        why: format!("{} ({}){help}", error.message, error.code),
+        entry: None,
+    })
+}
+
+/// Whether `consent` allows uploads to `url` too, or `None` if it does not name it.
+fn allowed_mode(
+    workspace: &Path,
+    consent: &Consent,
+    url: &RemoteUrl,
+    token_env: Option<&str>,
+) -> Result<Option<bool>> {
+    let mut found = None;
+    for remote in &consent.remotes {
+        // Only compared. The settings of the user decide whether http is allowed.
+        let listed = parse_url(&remote.url, true).map_err(|_| {
+            // The text can hold a password, so the message does not repeat it.
+            Error::operational(
+                "grant.consent_invalid",
+                format!(
+                    "[[grants]] entry {} in the config.toml of the xqua home, for {workspace:?}: remote.url must be a file, http, https, s3, or ssh URL without a password, query, or fragment",
+                    remote.entry
+                ),
+            )
+        })?;
+        if listed == *url && remote.token_env.as_deref() == token_env {
+            found = Some(remote.write || found == Some(true));
+        }
+    }
+    Ok(found)
+}
+
+/// The entry that allows `url` with `mode`.
+fn remote_entry(
+    workspace: &Path,
+    url: &RemoteUrl,
+    token_env: Option<&str>,
+    mode: RemoteMode,
+) -> String {
+    let token = token_env
+        .map(|name| format!("token_env = {}, ", toml_string(name)))
+        .unwrap_or_default();
+    format!(
+        "{}\nremote = {{ url = {}, {token}mode = \"{}\" }}",
+        entry(workspace, &[]),
+        toml_string(&url.sanitized()),
+        mode.as_str()
+    )
 }
 
 /// Refuse to read consent from a file that a repository could have written.
@@ -750,6 +858,58 @@ mod tests {
                     .collect()
             })
             .map_err(|error| error.code)
+    }
+
+    /// The printed entry shows hidden characters. An entry allows one URL with one token
+    /// variable.
+    #[test]
+    fn remote_entry_shows_hidden_characters_and_allows_the_url() {
+        let url = parse_url("file:///srv/ca\u{202e}che \"x\"", false).expect("url");
+        let root = Path::new("/w/a\u{200b}b");
+        let text = remote_entry(root, &url, Some("T"), RemoteMode::ReadWrite);
+        assert_eq!(
+            text,
+            "[[grants]]\nworkspace = \"/w/a\\U0000200Bb\"\nremote = { \
+             url = \"file:///srv/ca\\U0000202Eche \\\"x\\\"\", token_env = \"T\", mode = \"read-write\" }"
+        );
+        let listed = |url: &str, token: Option<&str>, write| Consent {
+            remotes: vec![xqua_home::RemoteConsent {
+                entry: 7,
+                url: url.to_string(),
+                token_env: token.map(str::to_string),
+                write,
+            }],
+            ..Consent::default()
+        };
+        let same = "file:///srv/ca\u{202e}che \"x\"";
+        let mut consent = listed(same, Some("T"), true);
+        assert_eq!(
+            allowed_mode(root, &consent, &url, Some("T")).unwrap(),
+            Some(true)
+        );
+        assert_eq!(allowed_mode(root, &consent, &url, None).unwrap(), None);
+        // A later entry with less does not take the upload away.
+        consent
+            .remotes
+            .extend(listed(same, Some("T"), false).remotes);
+        assert_eq!(
+            allowed_mode(root, &consent, &url, Some("T")).unwrap(),
+            Some(true)
+        );
+        // http compares here also where only the user may turn it on.
+        let http = parse_url("http://cache.example.test/a", true).expect("url");
+        let consent = listed("HTTP://Cache.Example.Test/a/", None, false);
+        assert_eq!(
+            allowed_mode(root, &consent, &http, None).unwrap(),
+            Some(false)
+        );
+        // The error says which entry it is, but not what stands there.
+        let bad = listed("https://user:made-up@cache.example.test", None, false);
+        let error = allowed_mode(root, &bad, &http, None).unwrap_err();
+        assert_eq!(error.code, "grant.consent_invalid");
+        assert!(error.message.contains("entry 7"), "{}", error.message);
+        assert!(error.message.contains("/w/a"), "{}", error.message);
+        assert!(!error.message.contains("made-up"), "{}", error.message);
     }
 
     #[test]

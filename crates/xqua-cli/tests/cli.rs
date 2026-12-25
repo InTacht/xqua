@@ -273,6 +273,44 @@ fn test_cli_doctor_reports_gc_budget_source() {
 }
 
 #[test]
+fn test_cli_doctor_reports_the_test_sandbox() {
+    let home = home("doctor-test-sandbox");
+    std::fs::create_dir_all(&home).expect("create home");
+    let generated = "sandbox = \"trace\"\nnetwork = false\ncache = \"off\"\n\
+         env_isolation = \"strict\"\nenv_allowlist = []\nstrict_ro_workspace = false\n\
+         filter_prune = true\nflake_detect = \"off\"\nquarantine_threshold = 3\n\
+         quarantine_ttl_secs = 1\nquarantine_mode = \"strict\"\n";
+    let off = "tests run without a sandbox; turn it on with xqua test --sandbox auto";
+    for (table, want, more) in [
+        ("", "trace (default), ", off),
+        (generated, "trace (default), ", off),
+        ("network = false\n", "trace (default), ", off),
+        ("sandbox = \"trace\"\n", "trace (config.toml), ", off),
+        (
+            "sandbox = \"auto\"\n",
+            "auto (config.toml), network open (default)",
+            "tests cannot open terminals",
+        ),
+        (
+            "sandbox = \"auto\"\nnetwork = false\n",
+            "auto (config.toml), network denied (config.toml)",
+            "tests cannot open terminals",
+        ),
+    ] {
+        std::fs::write(home.join("config.toml"), format!("[test]\n{table}")).expect("config");
+        let value = json(&run(&home, &["doctor", "--json"]));
+        let checks = value["data"]["checks"].as_array().expect("checks");
+        let check = checks
+            .iter()
+            .find(|check| check["name"] == "test_sandbox")
+            .expect("test_sandbox check");
+        let detail = check["detail"].as_str().expect("detail");
+        assert!(detail.starts_with(want), "{table}: {detail}");
+        assert!(detail.contains(more), "{table}: {detail}");
+    }
+}
+
+#[test]
 fn test_cli_doctor_honesty() {
     let home = home("doctor");
     let output = run(&home, &["doctor", "--json"]);

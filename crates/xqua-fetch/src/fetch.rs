@@ -785,7 +785,8 @@ fn registry_packages(lock: &CargoLock) -> Vec<&LockPackage> {
     packages
 }
 
-fn source_wire(package: &LockPackage) -> String {
+/// The source of a lock package as the lock writes it; empty without one.
+pub fn source_wire(package: &LockPackage) -> String {
     match &package.source {
         Some(LockSource::Registry { wire, .. })
         | Some(LockSource::Sparse { wire, .. })
@@ -834,6 +835,8 @@ pub struct LockedTree {
     pub name: String,
     /// Exact version.
     pub version: String,
+    /// The registry source as the lock writes it.
+    pub source: String,
     /// The lock checksum (SHA-256 of the `.crate` file).
     pub checksum: String,
     /// The extracted tree.
@@ -904,6 +907,7 @@ fn locked_trees(
         out.push(LockedTree {
             name: package.name.clone(),
             version: package.version.to_string(),
+            source: source_wire(package),
             checksum,
             tree: TreeHash::parse(tree)?,
         });

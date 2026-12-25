@@ -991,11 +991,13 @@ fn oracle_case(case: &Case<'_>) -> Verdict {
         assert_eq!(hits, 0, "{label}: the store was not empty");
     }
     let engine_dir = PathBuf::from(receipt["engine_dir"].as_str().expect("engine dir"));
-    let vendor_raw = case
-        .home
-        .join("build/vendor/dirs")
-        .join(receipt["vendor_id"].as_str().expect("vendor id"));
-    let vendor = std::fs::canonicalize(&vendor_raw).expect("vendor dir");
+    let vendor = common::cargo_source(case.home, &case.scratch.join("cargo-source"));
+    let home = std::fs::canonicalize(case.home).expect("home");
+    let crates: Vec<PathBuf> = [case.home, &home]
+        .into_iter()
+        .flat_map(common::crate_dirs)
+        .map(|(top, _)| top)
+        .collect();
     let engine_raw = engine_dir.clone();
     let engine_dir = std::fs::canonicalize(&engine_raw).expect("engine dir");
     let plain_target = case
@@ -1034,19 +1036,19 @@ fn oracle_case(case: &Case<'_>) -> Verdict {
         .to_path_buf();
     let ews = std::fs::canonicalize(case.engine_ws).expect("ws");
     let pws = std::fs::canonicalize(case.plain_ws).expect("ws");
-    let norm = Norm::new(&[
+    let mut pairs: Vec<(&Path, &str)> = vec![
         (&ews, "<WS>"),
         (&pws, "<WS>"),
         (&vendor, "<VENDOR>"),
-        (&vendor_raw, "<VENDOR>"),
         (&engine_dir, "<TARGET>"),
         (&engine_raw, "<TARGET>"),
         (&plain_target, "<TARGET>"),
         (case.engine_tc, "<TOOLCHAIN>"),
         (case.plain_tc, "<TOOLCHAIN>"),
         (&sysroot, "<SYSROOT>"),
-    ])
-    .with_store(case.home);
+    ];
+    pairs.extend(crates.iter().map(|top| (top.as_path(), "<VENDOR>")));
+    let norm = Norm::new(&pairs).with_store(case.home);
 
     // Cargo side: the `-vv` commands, rustc cwd from the recorder by argv.
     let commands = parse_vv(&stderr(&plain));
@@ -1643,10 +1645,7 @@ fn test_engine_noop_skips_probe_and_rehash() {
     use std::os::unix::fs::PermissionsExt;
     let fx = fixture("e2d-noop-stat");
     let first = engine_ok(&fx, &["build"]);
-    let vendor_dir = fx
-        .home
-        .join("build/vendor/dirs")
-        .join(first["receipt"]["vendor_id"].as_str().expect("vendor id"));
+    assert!(first["receipt"]["vendor_id"].is_string());
     settle();
     // Materialization recorded the vendor stat tuples on `first`, so the
     // second run already hits the stat cache without rehashing.
@@ -1656,12 +1655,7 @@ fn test_engine_noop_skips_probe_and_rehash() {
     assert_eq!(second["receipt"]["toolchain_probe"], "cached", "{second}");
 
     // An edited vendor file: full rehash, repair, and the same build.
-    let file = std::fs::read_dir(&vendor_dir)
-        .expect("vendor dir")
-        .flatten()
-        .map(|entry| entry.path().join("Cargo.toml"))
-        .find(|path| path.is_file())
-        .expect("a vendored Cargo.toml");
+    let file = common::crate_dirs(&fx.home)[0].1.join("Cargo.toml");
     let package = file.parent().expect("package dir").to_path_buf();
     let mode = |path: &Path, bits: u32| {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(bits)).expect("chmod")
@@ -3382,19 +3376,14 @@ fn test_shared_gate_rule() {
 #[test]
 fn test_gate_script_rustc_bootstrap() {
     let g = gate_fixture("e2d-gate-bootstrap");
-    // A good build first, for the vendor dir plain cargo replaces with.
+    // A good build first, for the sources plain cargo replaces with.
     let first = xqua(
         &g.fx.home,
         &g.worktree,
         &["build", "--in", &g.session, "--json"],
     );
     ok(&first, "first build");
-    let vendor_id = json(&first)["data"]["receipt"]["vendor_id"]
-        .as_str()
-        .expect("vendor id")
-        .to_string();
-    let vendor =
-        std::fs::canonicalize(g.fx.home.join("build/vendor/dirs").join(vendor_id)).expect("vendor");
+    let vendor = common::cargo_source(&g.fx.home, &g.fx.dir.join("cargo-source"));
     write(
         &g.worktree.join("util/src/lib.rs"),
         &format!("{FEATURE_LIB}{UTIL_LIB}\npub fn never() -> Option<!> {{\n    None\n}}\n"),

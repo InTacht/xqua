@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use xqua_cas::hash::{hash, hex_trunc};
 use xqua_eco_rust::{
-    build_manifest::{BuildDepKind, BuildManifest, BuildScript, Profiles, TestTarget},
+    build_manifest::{BuildDepKind, BuildManifest, BuildScript, Profiles, TestTarget, check_name},
     cfg::Cfg,
 };
 use xqua_os::{Error, Result};
@@ -28,10 +28,30 @@ use crate::{
 /// A registry package's read-only directory and verified tree.
 #[derive(Clone, Debug)]
 pub(crate) struct RegistryPkg {
-    /// `<vendor dir>/<name>-<version>`.
+    /// `<crates root>/<crate id>/<name>-<version>`.
     pub(crate) dir: std::path::PathBuf,
-    /// The package's CAS tree hash (the bridge verifies the vendor dir every run).
+    /// The package's CAS tree hash (the bridge verifies the crate every run).
     pub(crate) tree: String,
+    /// The identity of source, name, version, checksum, and content.
+    pub(crate) crate_id: xqua_bridge::CrateId,
+}
+
+impl RegistryPkg {
+    pub(crate) fn new(krate: &xqua_bridge::CrateDir) -> Self {
+        RegistryPkg {
+            dir: krate.pkg_dir.clone(),
+            tree: krate.tree.as_str().to_string(),
+            crate_id: krate.id.clone(),
+        }
+    }
+
+    /// `<name>-<version>`.
+    pub(crate) fn dir_name(&self) -> String {
+        self.dir
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
 }
 
 /// Target platform filtering for feature and dependency graph resolution.
@@ -512,6 +532,19 @@ impl UnitGraph {
     /// `staticlib`, or `proc-macro`).
     pub(crate) fn is_pure_rlib(&self, unit: usize) -> bool {
         self.has_rlib(unit) && !self.has_cdylib(unit) && !self.has_staticlib(unit)
+    }
+
+    /// The runs of other packages that give `DEP_*` values to a run.
+    pub(crate) fn links_providers(&self, run: usize) -> Vec<usize> {
+        let pkg = self.units[run].key.pkg;
+        self.units[run]
+            .deps
+            .iter()
+            .map(|dep| dep.unit)
+            .filter(|&dep| {
+                self.units[dep].key.pkg != pkg && self.units[dep].key.target == Target::Run
+            })
+            .collect()
     }
 
     /// The `CompileScript` unit a `RunScript` executes.
@@ -2021,6 +2054,7 @@ fn share(
         selected: inputs.selected.to_vec(),
         pruned_suite_ids,
     };
+    check_target_names(&graph)?;
     sort_deps(&mut graph);
     validate_extern_deps(&graph)?;
     graph.order = topo(&graph);
@@ -2031,6 +2065,20 @@ fn share(
     lto(&mut graph, &roots)?;
     metadata(&mut graph, inputs.toolchain_id, inputs.target)?;
     Ok(graph)
+}
+
+/// The names of targets to build become parts of paths, also those from file names.
+fn check_target_names(graph: &UnitGraph) -> Result<()> {
+    for unit in &graph.units {
+        let manifest = &graph.packages[unit.key.pkg].manifest;
+        let (what, name) = match unit.key.target {
+            Target::Bin(index) | Target::BinTest(index) => ("bin", &manifest.bins[index].name),
+            Target::Test(index) => ("test", &manifest.tests[index].name),
+            _ => continue,
+        };
+        check_name(&manifest.dir.join("Cargo.toml"), what, name)?;
+    }
+    Ok(())
 }
 
 fn validate_extern_deps(graph: &UnitGraph) -> Result<()> {
@@ -3099,10 +3147,7 @@ mod tests {
         let load_with_reg = || {
             let mut pkgs = kit.load();
             let reg = testkit::find(&pkgs, "reg_dep");
-            pkgs[reg].registry = Some(RegistryPkg {
-                dir: kit.root.join("reg_dep"),
-                tree: "0".repeat(64),
-            });
+            pkgs[reg].registry = Some(testkit::registry_pkg("reg_dep", &kit.root));
             pkgs
         };
         let parse = |text: &str| {

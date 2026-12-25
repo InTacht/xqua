@@ -39,8 +39,8 @@ use xqua_os::{
 use crate::{
     action::{ActionKey, ActionSpec, Budget, ProcessOutcome, RelPath, build_key},
     readpatch::{
-        CaptureClock, DirDigestResult, NormalizeConfig, READ_PATCH_TRACKED_VERSION, ReadPatch,
-        ReadPatchVerification, ReplayPolicy, StagedSnapshot, UnitSandbox,
+        CaptureClock, CrateReads, DirDigestResult, NormalizeConfig, READ_PATCH_TRACKED_VERSION,
+        ReadPatch, ReadPatchVerification, ReplayPolicy, StagedSnapshot, UnitSandbox,
         collect_output_parent_stats, hash_dir_listing, hash_regular_file_blob,
         is_immutable_system_tree, materialize_read_patch_tracked,
         materialize_read_patch_with_parents, record_replay_policy, verify_read_patch,
@@ -138,8 +138,10 @@ pub struct RunRequest {
     /// never the key or the record (the native engine forwards the caller's
     /// environment to rustc as cargo does).
     pub base_env: BTreeMap<String, String>,
-    /// A fixed `TMPDIR` replacing the key-derived scratch (a shared engine
-    /// unit's `<store>/scratch/<pre>`). Outside the key, like the default.
+    /// A `TMPDIR` replacing the key-derived scratch (a shared engine unit's
+    /// `<store>/scratch/<name>`). Outside the key, like the default. It is
+    /// emptied before the run, so the caller makes sure that no other run
+    /// uses it.
     pub scratch: Option<PathBuf>,
     /// Extra lock descriptors the supervisor group inherits beside the action
     /// lock (a shared-store claim), so the OS holds them until every member
@@ -159,6 +161,9 @@ pub struct RunRequest {
     /// `workdir`; `xqua-engine` sets `workspace_root` for path units and
     /// `vendor_pkg_dir` for registry units).
     pub read_patch_root: Option<PathBuf>,
+    /// The crate directories a registry unit may read. With it, the rest of
+    /// the home is not exempt.
+    pub crate_reads: Option<CrateReads>,
     /// Optional pre-spawn snapshots for staged task inputs keyed by
     /// slash-separated relative path under `read_patch_root` (or `workdir`).
     pub staged_snapshots: Option<BTreeMap<String, StagedSnapshot>>,
@@ -587,6 +592,7 @@ impl<'a> Scheduler<'a> {
             read_patch,
             read_patch_allowed_ro,
             read_patch_root,
+            crate_reads,
             staged_snapshots,
         } = request;
         let rp_root = read_patch_root.as_deref().unwrap_or(&workdir);
@@ -719,17 +725,19 @@ impl<'a> Scheduler<'a> {
         };
 
         // TMPDIR is key-derived, or fixed by the caller, and never enters the
-        // key. When the scheduler owns the directory, reclaim it after the run.
-        // ceiling: a caller's directory keeps its files, because compiles of
-        // one shared `<pre>` can use it at the same time, revisit: when each of
-        // them gets its own.
+        // key. Reads in there are not recorded, so what another run left must be
+        // gone. The action lock, or the caller's for its own directory, passes to
+        // the process group, so no process of such a run is alive. When the
+        // scheduler owns the directory, reclaim it after the run.
         let made = match scratch {
-            Some(path) => self.host.fs.create_dir_all(&path).map(|()| (None, path)),
-            None => self.own_scratch(&key.key).and_then(|dir| {
+            Some(path) => renew_dir(self.host.fs, &path).map(|()| (None, path)),
+            None => {
+                let dir = self.home.path("build/scratch").join(&key.key);
                 let tmp = dir.join("tmp");
-                self.host.fs.create_dir_all(&tmp)?;
-                Ok((Some(dir), tmp))
-            }),
+                renew_dir(self.host.fs, &dir)
+                    .and_then(|()| self.host.fs.create_dir_all(&tmp))
+                    .map(|()| (Some(dir), tmp))
+            }
         };
         let (owned_scratch, scratch) = match made {
             Ok(made) => made,
@@ -860,11 +868,13 @@ impl<'a> Scheduler<'a> {
                     record_output_reads: external.outputs,
                     allowed_external_ro: &external.exempt,
                     allowed_rw_dirs: &[],
-                    exempt_home_root: true,
+                    exempt_home_root: crate_reads.is_none(),
                     sense_impurities: false,
+                    sysfs: crate::readpatch::SysfsReads::Dropped,
                     pre_output_parent_stats: &pre_output_parent_stats,
                     t0,
                     staged_snapshots: staged_snapshots.as_ref(),
+                    crate_reads: crate_reads.as_ref(),
                 };
                 let captured = if external.parents {
                     let label = run.sandbox.label();
@@ -983,20 +993,6 @@ impl<'a> Scheduler<'a> {
         drop(lock_file);
         self.push_remote_record(&record)?;
         Ok((Outcome::Executed(record), None))
-    }
-
-    /// An empty directory below `build/scratch` for the action `key`, whose lock is
-    /// held. Reads in there are not recorded, so what another run left must not be
-    /// seen. The lock passes to the process group, so no process of such a run is
-    /// alive.
-    fn own_scratch(&self, key: &str) -> std::io::Result<PathBuf> {
-        let root = self.home.path("build/scratch");
-        let dir = root.join(key);
-        if empty_dir(self.host.fs, &dir).is_ok() {
-            return Ok(dir);
-        }
-        // What cannot be removed must not stop the action for good.
-        Ok(root.join(xqua_os::random_16_hex()?))
     }
 
     /// Run a non-cached, lock-free child process (e.g. a compiled test binary,
@@ -1699,8 +1695,9 @@ fn empty_dir(fs: &dyn Fs, path: &Path) -> std::io::Result<()> {
     fs.create_dir_all(path)
 }
 
-/// Make `path`, which has to stay the same between runs, an empty directory. What
-/// cannot be removed is moved aside, to `<path>.<random>`.
+/// Make `path`, which has to stay the same between runs because a result can
+/// contain it, an empty directory. What cannot be removed is moved aside, to
+/// `<path>.<random>`.
 /// ceiling: a directory that cannot be moved either (an immutable flag on
 /// `path` itself, a file still open on Windows) is an error, revisit: when it
 /// is seen outside of tests.
@@ -1791,7 +1788,7 @@ fn non_exited_read_patch_fields(
 fn map_spawn(error: std::io::Error) -> Error {
     let message = error.to_string();
     if let Some((code, rest)) = message.split_once(": ")
-        && code.starts_with("grant.")
+        && (code.starts_with("grant.") || code.starts_with("native."))
     {
         Error::operational(code, rest)
     } else if let Some(rest) = message.strip_prefix("readpatch.unsupported:") {
@@ -2657,6 +2654,7 @@ mod tests {
                 read_patch: ReadPatchMode::Require,
                 read_patch_allowed_ro: Vec::new(),
                 read_patch_root: None,
+                crate_reads: None,
                 staged_snapshots: None,
             })
             .expect_err("require without supervisor must fail");
@@ -2682,6 +2680,7 @@ mod tests {
                 read_patch: ReadPatchMode::Auto,
                 read_patch_allowed_ro: Vec::new(),
                 read_patch_root: None,
+                crate_reads: None,
                 staged_snapshots: None,
             })
             .expect("auto without supervisor runs");
@@ -2938,6 +2937,7 @@ mod tests {
             read_patch: ReadPatchMode::Auto,
             read_patch_allowed_ro: Vec::new(),
             read_patch_root: None,
+            crate_reads: None,
             staged_snapshots: None,
         }
     }
@@ -2961,10 +2961,11 @@ mod tests {
         };
         set_mode(&kept.join("f"), 0o444);
         let owned = home.path("build/scratch").join(&key);
-        let run = || {
-            let outcome = sched
-                .execute(run_req(spec.clone(), &dir, true))
-                .expect("run");
+        let fixed = home.path("build/shared/scratch/fixed");
+        let run = |scratch: Option<&PathBuf>| {
+            let mut request = run_req(spec.clone(), &dir, true);
+            request.scratch = scratch.cloned();
+            let outcome = sched.execute(request).expect("run");
             let out = BlobKey::parse(outcome.record().stdout_blob.clone()).expect("key");
             let out = Cas::new(&home, &host).get_blob(&out).expect("stdout");
             assert_eq!(String::from_utf8_lossy(&out), "");
@@ -2972,23 +2973,29 @@ mod tests {
             let meta = std::fs::metadata(kept.join("f")).expect("the link was followed");
             assert_eq!(meta.permissions().mode() & 0o777, 0o444);
         };
-        for mode in [0o755, 0o555, 0o300, 0o000] {
-            let old = owned.join("tmp/old");
-            std::fs::create_dir_all(&old).expect("old");
-            std::fs::write(old.join("f"), "").expect("file");
-            std::fs::hard_link(kept.join("f"), old.join("hard")).expect("hard link");
-            std::os::unix::fs::symlink(&kept, old.join("link")).expect("link");
-            set_mode(&old, mode);
-            run();
+        for (scratch, tmp) in [(None, owned.join("tmp")), (Some(&fixed), fixed.clone())] {
+            for mode in [0o755, 0o555, 0o300, 0o000] {
+                let old = tmp.join("old");
+                std::fs::create_dir_all(&old).expect("old");
+                std::fs::write(old.join("f"), "").expect("file");
+                std::fs::hard_link(kept.join("f"), old.join("hard")).expect("hard link");
+                std::os::unix::fs::symlink(&kept, old.join("link")).expect("link");
+                set_mode(&old, mode);
+                run(scratch);
+            }
         }
         // Something that is no directory is replaced as well.
         std::fs::create_dir_all(&owned).expect("dir");
         std::os::unix::fs::symlink(&kept, owned.join("tmp")).expect("link");
-        run();
+        run(None);
+        std::fs::remove_dir_all(&fixed).expect("remove");
+        std::os::unix::fs::symlink(&kept, &fixed).expect("link");
+        run(Some(&fixed));
+        assert!(!std::fs::symlink_metadata(&fixed).expect("dir").is_symlink());
     }
 
     /// What a run leaves never blocks the next one, which does not see it. If it
-    /// cannot be removed, the run gets another directory, removed afterwards.
+    /// cannot be removed, it is moved aside, so the path stays the same.
     #[cfg(unix)]
     #[test]
     fn test_scratch_that_cannot_be_removed_does_not_block() {
@@ -2998,7 +3005,7 @@ mod tests {
         };
         for (mode, kept) in [("755", 0), ("555", 1)] {
             let cmd = format!(
-                "ls \"$TMPDIR\"; if [ ! -e keep ]; then {}; fi",
+                "ls \"$TMPDIR\"; echo \"$TMPDIR\" >> seen; if [ ! -e keep ]; then {}; fi",
                 xqua_test_support::deep_tree(mode)
             );
             let (dir, home, spec) = test_home_and_spec("sched-deep", &cmd);
@@ -3021,6 +3028,9 @@ mod tests {
                 let more = if run == 3 { 0 } else { kept };
                 assert_eq!(left(&home), before + more, "{mode} {run}");
             }
+            let seen = std::fs::read_to_string(dir.join("seen")).expect("seen");
+            let paths: std::collections::BTreeSet<&str> = seen.lines().collect();
+            assert_eq!(paths.len(), 1, "{mode}: {seen}");
             xqua_test_support::unlock(&home.path("build/scratch"));
         }
     }

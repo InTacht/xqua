@@ -901,7 +901,7 @@ fn spawn_daemon(home: &Home) -> Result<DetachedChild> {
             "could not resolve xquad or xqua executable path",
         )
     })?;
-    let itself = std::env::current_exe().is_ok_and(|current| current == binary);
+    let itself = xqua_os::self_exe().startup_path() == Some(binary.as_path());
     let mut command = if itself {
         xqua_os::self_command().map_err(|e| Error::from_io("daemon.spawn", e))?
     } else {
@@ -923,8 +923,8 @@ fn daemon_command_spec() -> Option<(PathBuf, &'static [&'static str])> {
             return Some((path, &[]));
         }
     }
-    let current = std::env::current_exe().ok()?;
-    // Linux names a removed binary `xqua (deleted)`; it is still this program.
+    let current = xqua_os::self_exe().startup_path()?.to_path_buf();
+    // Linux names a binary that is already gone at the start `xqua (deleted)`.
     let is_xqua_cli = current
         .file_stem()
         .and_then(|s| s.to_str())

@@ -322,8 +322,17 @@ fn test_shim_anti_recursion_post_upgrade_copy_and_transparent_fallback() {
     old_copy_bytes.push(b'\n');
     write_exec(&old_copy_dir.join("cargo"), &old_copy_bytes);
 
-    std::os::unix::fs::symlink(BIN, link_dir.join("cargo")).expect("symlink");
-    let _ = fs::hard_link(BIN, hard_dir.join("cargo"));
+    // Adding or removing a hard link changes the ctime of `BIN`. On macOS, native tasks
+    // of a suite that runs meanwhile would then refuse it as a changed program.
+    let program = if cfg!(target_os = "macos") {
+        let own = dir.join("own-xqua");
+        fs::copy(BIN, &own).expect("copy xqua");
+        own
+    } else {
+        PathBuf::from(BIN)
+    };
+    std::os::unix::fs::symlink(&program, link_dir.join("cargo")).expect("symlink");
+    let _ = fs::hard_link(&program, hard_dir.join("cargo"));
 
     write_exec(
         &real_dir.join("cargo"),
@@ -455,7 +464,7 @@ fn test_shim_anti_recursion_post_upgrade_copy_and_transparent_fallback() {
     assert!(!String::from_utf8_lossy(&bad_out.stdout).contains("REAL_STDOUT"));
 
     // 7. Invoking BIN directly with `arg0("cargo")` via `--copy` shim also dispatches natively.
-    let mut direct_arg0 = Command::new(BIN);
+    let mut direct_arg0 = Command::new(&program);
     direct_arg0
         .arg0("cargo")
         .current_dir(&ws)

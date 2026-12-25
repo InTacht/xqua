@@ -33,7 +33,7 @@ use xqua_engine::{
 };
 use xqua_git::Git;
 use xqua_home::{Config, Home, RemoteMode};
-use xqua_os::{Error, FileMode, Host, Result, atomic_write, atomic_write_mode};
+use xqua_os::{Error, FileMode, Host, Result, atomic_write, mode_or};
 use xqua_record::KeyStore;
 use xqua_remote::{
     ClientConfig, DEFAULT_EXEC_TIMEOUT_SECS, ExecReadPatchMode, ExecRequest, ExecSandboxMode,
@@ -45,9 +45,13 @@ use xqua_remote::{
     validate_record_key, validate_record_payload, verify_record_attestation,
     verify_shared_attestation, verify_shared_envelope,
 };
-use xqua_workspace::{RemoteWorkspaceConfig, Workspaces};
+use xqua_workspace::{Workspace, Workspaces};
 
-use crate::{output::Output, run::Context};
+use crate::{
+    grants::{self, RemoteDecision},
+    output::Output,
+    run::Context,
+};
 
 /// `xqua remote` arguments.
 #[derive(Args, Debug)]
@@ -275,6 +279,127 @@ pub struct RemoteFlags {
     pub remote_require: bool,
 }
 
+/// [`ResolvedRemote`] as a task passes it to a native run of the same program.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeRemote {
+    url: Option<String>,
+    mode: String,
+    require: bool,
+    source: String,
+    missing_token_env: Option<String>,
+    connect_timeout_secs: u64,
+    read_timeout_secs: u64,
+    request_timeout_secs: u64,
+    retries: u32,
+    max_blob_bytes: u64,
+    max_concurrency: u32,
+    require_attestation: bool,
+    /// Key id and public key in hex.
+    trusted_keys: Vec<(String, String)>,
+    allow_insecure_http: bool,
+    s3_path_style: bool,
+    token: Option<String>,
+    s3_endpoint: Option<String>,
+    aws_region: Option<String>,
+    aws_access_key_id: Option<String>,
+    aws_secret_access_key: Option<String>,
+    aws_session_token: Option<String>,
+    ssh_bin: Option<PathBuf>,
+    unapproved: Option<UnapprovedRemote>,
+    unused_token_env: Option<UnusedTokenEnv>,
+}
+
+/// The `token_env` of an `xqua.toml` that is not used, because the remote is one that
+/// the user configured, and that has no other token.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UnusedTokenEnv {
+    workspace: String,
+    name: String,
+    /// The config of the user.
+    config: String,
+}
+
+impl UnusedTokenEnv {
+    fn note(&self) {
+        note_once(
+            &self.workspace,
+            &self.name,
+            &format!(
+                "xqua sends no token to the remote cache. token_env = {:?} in the xqua.toml in {:?} is not used, because you configured this cache yourself. If it needs a token, set XQUA_REMOTE_TOKEN, or token_env under [remote] in {}",
+                self.name, self.workspace, self.config
+            ),
+        );
+    }
+}
+
+/// The remote cache that the `xqua.toml` of a workspace names and the user did not
+/// allow. It is not used.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnapprovedRemote {
+    /// The directory of the `xqua.toml`.
+    pub workspace: String,
+    pub url: String,
+    pub why: String,
+    /// The `[[grants]]` entry that would allow it, unless something else has to be
+    /// solved first, which `why` names.
+    pub entry: Option<String>,
+    /// The file for the entry.
+    pub config: String,
+}
+
+/// What everyone has to know who allows a remote cache.
+const REMOTE_WARNING: &str = "Results of this cache are used without running the command, also in your other workspaces. It receives XQUA_REMOTE_TOKEN if that is set, else the token that the entry names; s3 uses your AWS variables, and ssh your ssh identity. With mode \"read-write\" it also receives your results.";
+
+impl UnapprovedRemote {
+    fn request(&self) -> String {
+        format!(
+            "the xqua.toml in {:?} asks for the remote cache {:?}, which is not approved: {}",
+            self.workspace, self.url, self.why
+        )
+    }
+
+    fn how_to_allow(&self) -> String {
+        match &self.entry {
+            Some(entry) => format!(
+                "If you trust this cache, add the entry below to {}. {REMOTE_WARNING}\n\n{entry}",
+                self.config
+            ),
+            None => "Until then no entry can allow it.".to_string(),
+        }
+    }
+
+    /// The refusal of a command that asks for the remote.
+    fn refusal(&self) -> Error {
+        Error::operational(
+            "grant.not_allowed",
+            format!("{}. {}", self.request(), self.how_to_allow()),
+        )
+    }
+
+    fn note(&self) {
+        note_once(
+            &self.workspace,
+            &self.url,
+            &format!(
+                "{}. The command goes on without it. {}",
+                self.request(),
+                self.how_to_allow()
+            ),
+        );
+    }
+}
+
+/// Print `text` unless this process did so before for the same workspace and
+/// `subject`. `xqua mcp` serves many calls.
+fn note_once(workspace: &str, subject: &str, text: &str) {
+    static PRINTED: Mutex<BTreeSet<(String, String)>> = Mutex::new(BTreeSet::new());
+    let key = (workspace.to_string(), subject.to_string());
+    if PRINTED.lock().is_ok_and(|mut printed| printed.insert(key)) {
+        eprintln!("note: {text}");
+    }
+}
+
 /// Resolved effective remote CAS configuration.
 #[derive(Clone, Debug)]
 pub struct ResolvedRemote {
@@ -292,12 +417,155 @@ pub struct ResolvedRemote {
     pub require_attestation: bool,
     pub trusted_keys: Vec<(String, [u8; 32])>,
     pub client_config: ClientConfig,
+    /// Set when the workspace names a remote that is therefore not used.
+    pub unapproved: Option<UnapprovedRemote>,
+    /// Said only to who asks for the remote, or when it refuses a request.
+    pub unused_token_env: Option<UnusedTokenEnv>,
 }
 
 impl ResolvedRemote {
     /// True when a remote URL is configured and mode is not `Off`.
     pub fn is_active(&self) -> bool {
         self.parsed_url.is_some() && self.mode != RemoteMode::Off
+    }
+
+    /// The settings as JSON for a native run. Without an active remote they hold no
+    /// credentials.
+    pub(crate) fn to_native(&self) -> Result<String> {
+        let active = self.is_active();
+        let client = &self.client_config;
+        let secret = |value: &Option<RedactedSecret>| {
+            value
+                .as_ref()
+                .filter(|_| active)
+                .map(|secret| secret.expose().to_string())
+        };
+        let native = NativeRemote {
+            url: self
+                .parsed_url
+                .as_ref()
+                .filter(|_| active)
+                .map(ToString::to_string),
+            mode: self.mode.as_str().to_string(),
+            require: self.require,
+            source: self.source.to_string(),
+            missing_token_env: self.missing_token_env.clone(),
+            connect_timeout_secs: self.connect_timeout_secs,
+            read_timeout_secs: self.read_timeout_secs,
+            request_timeout_secs: self.request_timeout_secs,
+            retries: self.retries,
+            max_blob_bytes: self.max_blob_bytes,
+            max_concurrency: self.max_concurrency,
+            require_attestation: self.require_attestation,
+            trusted_keys: self
+                .trusted_keys
+                .iter()
+                .map(|(id, key)| (id.clone(), hex_encode(key)))
+                .collect(),
+            allow_insecure_http: client.allow_insecure_http,
+            s3_path_style: client.s3_path_style,
+            token: secret(&client.token),
+            s3_endpoint: client.s3_endpoint.clone(),
+            aws_region: client.aws_region.clone(),
+            aws_access_key_id: client.aws_access_key_id.clone().filter(|_| active),
+            aws_secret_access_key: secret(&client.aws_secret_access_key),
+            aws_session_token: secret(&client.aws_session_token),
+            ssh_bin: client.ssh_bin.clone(),
+            unapproved: self.unapproved.clone(),
+            unused_token_env: self.unused_token_env.clone(),
+        };
+        serde_json::to_string(&native).map_err(|error| {
+            Error::operational(
+                "native.remote",
+                format!("encoding remote settings: {error}"),
+            )
+        })
+    }
+
+    /// Read what [`ResolvedRemote::to_native`] wrote.
+    pub(crate) fn from_native(text: &str) -> Result<Self> {
+        // The text can hold a token, so no message repeats it.
+        let malformed = || Error::usage("native.bad_prefix", "the remote settings are malformed");
+        let native: NativeRemote = serde_json::from_str(text).map_err(|_| malformed())?;
+        let trusted_keys = native
+            .trusted_keys
+            .into_iter()
+            .map(|(id, key)| Ok((id, hex_decode_32(&key).map_err(|_| malformed())?)))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self {
+            parsed_url: native
+                .url
+                .map(|url| parse_url(&url, native.allow_insecure_http))
+                .transpose()?,
+            mode: RemoteMode::parse(&native.mode).ok_or_else(malformed)?,
+            require: native.require,
+            source: match native.source.as_str() {
+                "env" => "env",
+                "workspace" => "workspace",
+                "config" => "config",
+                _ => "none",
+            },
+            missing_token_env: native.missing_token_env,
+            connect_timeout_secs: native.connect_timeout_secs,
+            read_timeout_secs: native.read_timeout_secs,
+            request_timeout_secs: native.request_timeout_secs,
+            retries: native.retries,
+            max_blob_bytes: native.max_blob_bytes,
+            max_concurrency: native.max_concurrency,
+            require_attestation: native.require_attestation,
+            trusted_keys,
+            client_config: ClientConfig {
+                allow_insecure_http: native.allow_insecure_http,
+                connect_timeout: Duration::from_secs(native.connect_timeout_secs),
+                read_timeout: Duration::from_secs(native.read_timeout_secs),
+                request_timeout: Duration::from_secs(native.request_timeout_secs),
+                retries: native.retries,
+                max_blob_bytes: native.max_blob_bytes,
+                max_concurrency: native.max_concurrency as usize,
+                s3_path_style: native.s3_path_style,
+                token: native.token.and_then(RedactedSecret::new),
+                s3_endpoint: native.s3_endpoint,
+                aws_region: native.aws_region,
+                aws_access_key_id: native.aws_access_key_id,
+                aws_secret_access_key: native.aws_secret_access_key.and_then(RedactedSecret::new),
+                aws_session_token: native.aws_session_token.and_then(RedactedSecret::new),
+                ssh_bin: native.ssh_bin,
+            },
+            unapproved: native.unapproved,
+            unused_token_env: native.unused_token_env,
+        })
+    }
+
+    /// The settings after `--no-remote` or `--remote-require`.
+    fn with_flags(mut self, flags: RemoteFlags) -> Result<Self> {
+        if flags.no_remote {
+            self.parsed_url = None;
+            self.mode = RemoteMode::Off;
+            self.require = false;
+            self.unapproved = None;
+        }
+        self.require |= flags.remote_require;
+        if self.require {
+            self.refuse_unapproved()?;
+            if !self.is_active() {
+                return Err(not_configured());
+            }
+        }
+        Ok(self)
+    }
+
+    /// For a command that needs the remote: another one must not take its place.
+    fn refuse_unapproved(&self) -> Result<()> {
+        match &self.unapproved {
+            Some(unapproved) => Err(unapproved.refusal()),
+            None => Ok(()),
+        }
+    }
+
+    fn note_unused_token(&self) {
+        if let Some(unused) = &self.unused_token_env {
+            unused.note();
+        }
     }
 
     fn token_configured(&self) -> bool {
@@ -334,30 +602,49 @@ fn transport_label(url: &RemoteUrl) -> &'static str {
     }
 }
 
-/// Resolve workspace `[remote]` from the active session workspace or nearest `xqua.toml`.
-pub(crate) fn resolve_workspace_remote(
+/// The workspace whose `[remote]` counts: that of the active session, else the nearest
+/// `xqua.toml`.
+pub(crate) fn remote_workspace(
     home: &Home,
     host: &Host<'_>,
-    context: Option<&Context>,
+    context: &Context,
     cwd: &Path,
-) -> Result<Option<RemoteWorkspaceConfig>> {
-    let session_workspace = match context {
-        Some(ctx) => ctx.session_workspace(home, host)?,
-        None => match crate::run::resolve_context(home, host, None, cwd) {
-            Ok(ctx) => ctx.session_workspace(home, host)?,
-            Err(_) => None,
-        },
-    };
-    let workspace = match session_workspace {
-        Some(workspace) => Some(workspace),
-        None => Workspaces::new(home, host).find_nearest(cwd)?,
-    };
-    Ok(workspace.map(|ws| ws.remote))
+) -> Result<Option<Workspace>> {
+    match context.session_workspace(home, host)? {
+        Some(workspace) => Ok(Some(workspace)),
+        None => Workspaces::new(home, host).find_nearest(cwd),
+    }
 }
 
 /// Resolve effective remote configuration following precedence:
 /// `--no-remote`/`--remote-require` -> env -> workspace `xqua.toml` -> home `config.toml`.
+///
+/// A URL in `xqua.toml` counts only if the user allowed it. Otherwise this prints a
+/// note and goes on as if there were none, or fails if the remote is required.
 pub fn resolve_remote(
+    home: &Home,
+    host: &Host<'_>,
+    context: Option<&Context>,
+    cwd: &Path,
+    config: &Config,
+    flags: RemoteFlags,
+) -> Result<ResolvedRemote> {
+    let resolved = inspect_remote(home, host, context, cwd, config, flags)?;
+    if resolved.require {
+        resolved.refuse_unapproved()?;
+        resolved.note_unused_token();
+    }
+    if let Some(unapproved) = &resolved.unapproved
+        && crate::native::child().is_none()
+    {
+        unapproved.note();
+    }
+    Ok(resolved)
+}
+
+/// Like [`resolve_remote`], but leave it to the caller what to do about a remote that
+/// is not approved.
+fn inspect_remote(
     home: &Home,
     host: &Host<'_>,
     context: Option<&Context>,
@@ -370,6 +657,16 @@ pub fn resolve_remote(
             "remote.conflicting_flags",
             "--no-remote cannot be combined with --remote-require",
         ));
+    }
+    if let Some(child) = crate::native::child() {
+        // A task that ran before may have changed the `[remote]` table since.
+        let resolved = child.remote.clone().ok_or_else(|| {
+            Error::invariant(
+                "native.no_remote",
+                "this native command was started without remote settings",
+            )
+        })?;
+        return resolved.with_flags(flags);
     }
 
     let env_mode = match std::env::var("XQUA_REMOTE_MODE") {
@@ -406,51 +703,94 @@ pub fn resolve_remote(
         .unwrap_or(config.remote_allow_insecure_http);
     let s3_path_style = parse_env_bool("XQUA_S3_PATH_STYLE").unwrap_or(config.remote_s3_path_style);
 
-    let ws_remote = resolve_workspace_remote(home, host, context, cwd)?;
+    let owned;
+    let context = match context {
+        Some(context) => context,
+        None => {
+            owned = crate::run::resolve_context(home, host, None, cwd)
+                .unwrap_or_else(|_| Context::outside_session(cwd));
+            &owned
+        }
+    };
+    let workspace = remote_workspace(home, host, context, cwd)?;
+    let ws_remote = workspace.as_ref().map(|workspace| &workspace.remote);
+    let ws_mode = ws_remote.and_then(|w| w.mode);
+    let off = flags.no_remote || env_mode.or(ws_mode) == Some(RemoteMode::Off);
 
-    let (raw_url, source, url_from_env_or_ws) = if let Some(opt) = env_url {
-        let is_some = opt.is_some();
-        (opt, if is_some { "env" } else { "none" }, is_some)
-    } else if let Some(url) = ws_remote.as_ref().and_then(|w| w.url.as_ref()) {
-        (Some(url.clone()), "workspace", true)
-    } else if let Some(url) = config.remote_url.as_ref() {
-        (Some(url.clone()), "config", false)
+    let parse = |url: &str| {
+        (!flags.no_remote)
+            .then(|| parse_url(url, allow_insecure_http))
+            .transpose()
+    };
+    // The URL of the workspace if it counts, with the highest mode it may have. When
+    // the remote is off anyway, nothing needs the consent of the user.
+    let mut unapproved = None;
+    let mut from_workspace = None;
+    if env_url.is_none()
+        && let Some(workspace) = &workspace
+        && let Some(raw) = &workspace.remote.url
+    {
+        let url = parse(raw)?;
+        match &url {
+            Some(asked) if !off => {
+                match grants::remote_consent(home, host, context, cwd, workspace, asked)? {
+                    RemoteDecision::Allowed { write: true } => {
+                        from_workspace = Some((url, ws_mode.unwrap_or(RemoteMode::ReadOnly)));
+                    }
+                    RemoteDecision::Allowed { write: false } => {
+                        from_workspace = Some((url, RemoteMode::ReadOnly));
+                    }
+                    RemoteDecision::NotAllowed { why, entry } => {
+                        unapproved = Some(UnapprovedRemote {
+                            workspace: workspace.root.to_string_lossy().into_owned(),
+                            url: asked.sanitized(),
+                            why,
+                            entry,
+                            config: home.path("config.toml").display().to_string(),
+                        });
+                    }
+                }
+            }
+            _ => from_workspace = Some((url, RemoteMode::Off)),
+        }
+    }
+
+    let (parsed_url, source, highest) = if let Some(opt) = env_url {
+        let source = if opt.is_some() { "env" } else { "none" };
+        let highest = match config.remote_mode {
+            RemoteMode::Off => RemoteMode::ReadOnly,
+            mode => mode,
+        };
+        let url = opt.as_deref().map(parse).transpose()?.flatten();
+        (url, source, highest)
+    } else if let Some((url, highest)) = from_workspace {
+        (url, "workspace", highest)
+    } else if let Some(url) = config.remote_url.as_deref() {
+        (parse(url)?, "config", config.remote_mode)
     } else {
-        (None, "none", false)
+        (None, "none", RemoteMode::Off)
     };
 
-    let mode = if flags.no_remote || raw_url.is_none() {
+    // The workspace can lower the mode, but not raise it.
+    let mode = if parsed_url.is_none() {
         RemoteMode::Off
-    } else if let Some(m) = env_mode {
-        m
-    } else if let Some(m) = ws_remote.as_ref().and_then(|w| w.mode) {
-        m
-    } else if config.remote_mode != RemoteMode::Off {
-        config.remote_mode
-    } else if url_from_env_or_ws {
-        RemoteMode::ReadOnly
     } else {
-        RemoteMode::Off
+        env_mode.unwrap_or_else(|| ws_mode.map_or(highest, |mode| mode.min(highest)))
     };
 
     let require = !flags.no_remote && (flags.remote_require || env_require.unwrap_or(false));
 
-    let parsed_url = match raw_url.as_deref() {
-        Some(url) if !flags.no_remote => Some(parse_url(url, allow_insecure_http)?),
-        _ => None,
-    };
-
-    if require && (parsed_url.is_none() || mode == RemoteMode::Off) {
-        return Err(Error::operational(
-            "remote.not_configured",
-            "remote CAS is required (--remote-require) but remote URL or mode is not configured",
-        ));
+    if require && unapproved.is_none() && (parsed_url.is_none() || mode == RemoteMode::Off) {
+        return Err(not_configured());
     }
 
-    let token_env = ws_remote
-        .as_ref()
-        .and_then(|w| w.token_env.clone())
-        .or_else(|| config.remote_token_env.clone());
+    // The variable that the workspace names is for its own remote, once approved.
+    let ws_token_env = ws_remote.and_then(|w| w.token_env.clone());
+    let token_env = if source == "workspace" {
+        ws_token_env.clone().filter(|_| !off)
+    } else {
+        config.remote_token_env.clone()
+    };
 
     let (token, missing_token_env) = if let Some(raw) = env_nonempty("XQUA_REMOTE_TOKEN") {
         (RedactedSecret::new(raw), None)
@@ -462,6 +802,21 @@ pub fn resolve_remote(
     } else {
         (None, None)
     };
+
+    let unused_token_env = ws_token_env
+        .filter(|_| {
+            matches!(parsed_url, Some(RemoteUrl::Http { .. }))
+                && source != "workspace"
+                && mode != RemoteMode::Off
+                && token.is_none()
+                && missing_token_env.is_none()
+        })
+        .zip(workspace.as_ref())
+        .map(|(name, workspace)| UnusedTokenEnv {
+            workspace: workspace.root.to_string_lossy().into_owned(),
+            name,
+            config: home.path("config.toml").display().to_string(),
+        });
 
     let max_concurrency = config.remote_max_concurrency.clamp(1, 32);
     let client_config = ClientConfig {
@@ -483,7 +838,6 @@ pub fn resolve_remote(
     };
 
     let trusted_keys = ws_remote
-        .as_ref()
         .map(|w| {
             w.trusted_keys
                 .iter()
@@ -500,8 +854,8 @@ pub fn resolve_remote(
         })
         .transpose()?
         .unwrap_or_default();
-    let require_attestation = env_require_att
-        .unwrap_or_else(|| ws_remote.as_ref().is_some_and(|w| w.require_attestation));
+    let require_attestation =
+        env_require_att.unwrap_or_else(|| ws_remote.is_some_and(|w| w.require_attestation));
     if require_attestation && trusted_keys.is_empty() && !flags.no_remote {
         return Err(Error::operational(
             "remote.attestation_no_trusted_keys",
@@ -524,7 +878,16 @@ pub fn resolve_remote(
         require_attestation,
         trusted_keys,
         client_config,
+        unapproved,
+        unused_token_env,
     })
+}
+
+fn not_configured() -> Error {
+    Error::operational(
+        "remote.not_configured",
+        "remote CAS is required (--remote-require) but remote URL or mode is not configured",
+    )
 }
 
 /// Bridge adapter between `xqua_remote::RemoteCas` and `xqua-build` / `xqua-engine`.
@@ -535,6 +898,7 @@ pub struct CliRemoteAdapter {
     require_attestation: bool,
     trusted_keys: Vec<(String, [u8; 32])>,
     missing_token_env: Option<String>,
+    unused_token_env: Option<UnusedTokenEnv>,
     hits: AtomicUsize,
     pushes: AtomicUsize,
     errors: AtomicUsize,
@@ -559,6 +923,7 @@ impl CliRemoteAdapter {
             require_attestation: resolved.require_attestation,
             trusted_keys: resolved.trusted_keys.clone(),
             missing_token_env: resolved.missing_token_env.clone(),
+            unused_token_env: resolved.unused_token_env.clone(),
             hits: AtomicUsize::new(0),
             pushes: AtomicUsize::new(0),
             errors: AtomicUsize::new(0),
@@ -576,6 +941,20 @@ impl CliRemoteAdapter {
             ));
         }
         Ok(())
+    }
+
+    /// Pass on the answer of the remote. If it asks for a token, say why it got none.
+    fn answer<T>(&self, answer: Result<T>) -> Result<T> {
+        if let Err(error) = &answer
+            && matches!(
+                error.code.as_str(),
+                "remote.unauthorized" | "remote.forbidden"
+            )
+            && let Some(unused) = &self.unused_token_env
+        {
+            unused.note();
+        }
+        answer
     }
 
     /// Take recorded `(code, message)` warnings emitted during a run.
@@ -660,7 +1039,7 @@ impl RemoteActionStore for CliRemoteAdapter {
                 key: r.key.clone(),
             })
             .collect();
-        let missing = self.client.find_missing(&mapped)?;
+        let missing = self.answer(self.client.find_missing(&mapped))?;
         Ok(missing
             .into_iter()
             .map(|r| RemoteObjRef {
@@ -672,27 +1051,27 @@ impl RemoteActionStore for CliRemoteAdapter {
 
     fn get_blob(&self, key: &BlobKey) -> Result<Option<Vec<u8>>> {
         self.check_token_env()?;
-        self.client.get_blob(key)
+        self.answer(self.client.get_blob(key))
     }
 
     fn put_blob(&self, key: &BlobKey, bytes: &[u8]) -> Result<()> {
         self.check_token_env()?;
-        self.client.put_blob(key, bytes)
+        self.answer(self.client.put_blob(key, bytes))
     }
 
     fn get_tree(&self, key: &TreeHash) -> Result<Option<Vec<u8>>> {
         self.check_token_env()?;
-        self.client.get_tree(key)
+        self.answer(self.client.get_tree(key))
     }
 
     fn put_tree(&self, key: &TreeHash, bytes: &[u8]) -> Result<()> {
         self.check_token_env()?;
-        self.client.put_tree(key, bytes)
+        self.answer(self.client.put_tree(key, bytes))
     }
 
     fn get_record(&self, key: &str) -> Result<Option<Vec<u8>>> {
         self.check_token_env()?;
-        let Some(payload) = self.client.get_record(key)? else {
+        let Some(payload) = self.answer(self.client.get_record(key))? else {
             return Ok(None);
         };
         let normalized = if self.require_attestation {
@@ -705,7 +1084,7 @@ impl RemoteActionStore for CliRemoteAdapter {
 
     fn put_record(&self, key: &str, payload: &[u8]) -> Result<()> {
         self.check_token_env()?;
-        self.client.put_record(key, payload)
+        self.answer(self.client.put_record(key, payload))
     }
 
     fn replace_record(&self, key: &str, payload: &[u8]) -> Result<bool> {
@@ -713,12 +1092,12 @@ impl RemoteActionStore for CliRemoteAdapter {
         // ceiling: a signed record is kept, because this push is unsigned and
         // clients that require attestation would fail on it instead of missing,
         // revisit: when the automatic push can sign.
-        if let Some(existing) = self.client.get_record(key)?
+        if let Some(existing) = self.answer(self.client.get_record(key))?
             && existing != strip_record_attestation(&existing)?
         {
             return Ok(false);
         }
-        self.client.put_record(key, payload)?;
+        self.answer(self.client.put_record(key, payload))?;
         Ok(true)
     }
 
@@ -767,7 +1146,7 @@ impl RemoteSharedStore for CliRemoteAdapter {
                 key: k.as_str().to_string(),
             })
             .collect();
-        let missing = self.client.find_missing(&refs)?;
+        let missing = self.answer(self.client.find_missing(&refs))?;
         missing
             .into_iter()
             .filter(|r| r.kind == ObjectKind::Blob)
@@ -784,7 +1163,7 @@ impl RemoteSharedStore for CliRemoteAdapter {
                 key: k.as_str().to_string(),
             })
             .collect();
-        let missing = self.client.find_missing(&refs)?;
+        let missing = self.answer(self.client.find_missing(&refs))?;
         missing
             .into_iter()
             .filter(|r| r.kind == ObjectKind::Tree)
@@ -794,27 +1173,27 @@ impl RemoteSharedStore for CliRemoteAdapter {
 
     fn get_blob(&self, key: &BlobKey) -> Result<Option<Vec<u8>>> {
         self.check_token_env()?;
-        self.client.get_blob(key)
+        self.answer(self.client.get_blob(key))
     }
 
     fn put_blob(&self, key: &BlobKey, bytes: &[u8]) -> Result<()> {
         self.check_token_env()?;
-        self.client.put_blob(key, bytes)
+        self.answer(self.client.put_blob(key, bytes))
     }
 
     fn get_tree(&self, key: &TreeHash) -> Result<Option<Vec<u8>>> {
         self.check_token_env()?;
-        self.client.get_tree(key)
+        self.answer(self.client.get_tree(key))
     }
 
     fn put_tree(&self, key: &TreeHash, bytes: &[u8]) -> Result<()> {
         self.check_token_env()?;
-        self.client.put_tree(key, bytes)
+        self.answer(self.client.put_tree(key, bytes))
     }
 
     fn list_shared(&self, kind: RemoteSharedKind, pre: &str) -> Result<Vec<String>> {
         self.check_token_env()?;
-        self.client.list_shared(to_shared_kind(kind), pre)
+        self.answer(self.client.list_shared(to_shared_kind(kind), pre))
     }
 
     fn get_shared(
@@ -824,7 +1203,7 @@ impl RemoteSharedStore for CliRemoteAdapter {
         key: &str,
     ) -> Result<Option<RemoteSharedEnvelope>> {
         self.check_token_env()?;
-        let Some(env) = self.client.get_shared(to_shared_kind(kind), pre, key)? else {
+        let Some(env) = self.answer(self.client.get_shared(to_shared_kind(kind), pre, key))? else {
             return Ok(None);
         };
         if self.require_attestation {
@@ -855,7 +1234,7 @@ impl RemoteSharedStore for CliRemoteAdapter {
             digest: envelope.digest.clone(),
             attestation: None,
         };
-        self.client.put_shared(&wire)
+        self.answer(self.client.put_shared(&wire))
     }
 }
 
@@ -869,11 +1248,20 @@ pub(crate) fn doctor_check(
     let cwd_buf = cwd
         .map(Path::to_path_buf)
         .unwrap_or_else(|| home.root().to_path_buf());
-    let mut resolved =
-        match resolve_remote(home, host, None, &cwd_buf, config, RemoteFlags::default()) {
-            Ok(resolved) => resolved,
-            Err(err) => return (false, format!("{}: {}", err.code, err.message)),
-        };
+    let resolved = match inspect_remote(home, host, None, &cwd_buf, config, RemoteFlags::default())
+    {
+        Ok(resolved) => resolved,
+        Err(err) => return (false, format!("{}: {}", err.code, err.message)),
+    };
+    let unapproved = resolved.unapproved.clone();
+    let (ok, detail) = check_health(resolved);
+    match unapproved {
+        Some(unapproved) => (ok, format!("{detail}; {}", unapproved.request())),
+        None => (ok, detail),
+    }
+}
+
+fn check_health(mut resolved: ResolvedRemote) -> (bool, String) {
     if !resolved.is_active() {
         if let Some(url) = resolved.parsed_url.as_ref() {
             return (true, format!("off ({})", url.sanitized()));
@@ -931,11 +1319,17 @@ pub(crate) fn doctor_check(
 pub fn run(home: &Home, host: &Host<'_>, args: &RemoteArgs) -> Result<RemoteResult> {
     let cwd = std::env::current_dir().map_err(|e| Error::from_io("run.cwd", e))?;
     let config = home.config(host)?;
-    let resolved = resolve_remote(home, host, None, &cwd, &config, RemoteFlags::default())?;
+    let inspect = || inspect_remote(home, host, None, &cwd, &config, RemoteFlags::default());
+    let resolve = || -> Result<ResolvedRemote> {
+        let resolved = inspect()?;
+        resolved.refuse_unapproved()?;
+        resolved.note_unused_token();
+        Ok(resolved)
+    };
 
     match &args.cmd {
-        RemoteCmd::Status { .. } => run_status(&resolved).map(RemoteResult::Output),
-        RemoteCmd::Test { .. } => run_test(host, &resolved).map(RemoteResult::Output),
+        RemoteCmd::Status { .. } => run_status(&inspect()?).map(RemoteResult::Output),
+        RemoteCmd::Test { .. } => run_test(host, &resolve()?).map(RemoteResult::Output),
         RemoteCmd::Push {
             key,
             blob,
@@ -946,7 +1340,7 @@ pub fn run(home: &Home, host: &Host<'_>, args: &RemoteArgs) -> Result<RemoteResu
         } => run_push(
             home,
             host,
-            &resolved,
+            &resolve()?,
             key.as_deref(),
             blob.as_deref(),
             *shared,
@@ -959,7 +1353,7 @@ pub fn run(home: &Home, host: &Host<'_>, args: &RemoteArgs) -> Result<RemoteResu
         } => run_pull(
             home,
             host,
-            &resolved,
+            &resolve()?,
             key.as_deref(),
             blob.as_deref(),
             shared.as_deref(),
@@ -974,7 +1368,17 @@ pub fn run(home: &Home, host: &Host<'_>, args: &RemoteArgs) -> Result<RemoteResu
             json,
             cmd,
         } => run_exec(
-            home, host, &cwd, &resolved, out, *timeout, sandbox, read_patch, env, *json, cmd,
+            home,
+            host,
+            &cwd,
+            &resolve()?,
+            out,
+            *timeout,
+            sandbox,
+            read_patch,
+            env,
+            *json,
+            cmd,
         ),
         RemoteCmd::Bridge(args) => run_bridge(home, host, &cwd, BridgeRequest::from_bridge(args)),
         RemoteCmd::Wsl(args) => run_bridge(
@@ -992,10 +1396,17 @@ pub fn run(home: &Home, host: &Host<'_>, args: &RemoteArgs) -> Result<RemoteResu
     }
 }
 
+/// Tell a reader of JSON or an MCP client, who sees no note, what is not approved.
+pub(crate) fn insert_unapproved(data: &mut Value, unapproved: Option<&UnapprovedRemote>) {
+    if let (Some(map), Some(unapproved)) = (data.as_object_mut(), unapproved) {
+        map.insert("remote_unapproved".to_string(), json!(unapproved));
+    }
+}
+
 fn run_status(resolved: &ResolvedRemote) -> Result<Output> {
     let url = resolved.parsed_url.as_ref().map(|u| u.sanitized());
     let transport = resolved.parsed_url.as_ref().map(transport_label);
-    let data = json!({
+    let mut data = json!({
         "configured": resolved.is_active(),
         "url": url,
         "transport": transport,
@@ -1011,7 +1422,8 @@ fn run_status(resolved: &ResolvedRemote) -> Result<Output> {
         "max_blob_bytes": resolved.max_blob_bytes,
         "max_concurrency": resolved.max_concurrency,
     });
-    let human = match url {
+    resolved.note_unused_token();
+    let mut human = match url {
         Some(url) => format!(
             "configured={} url={} transport={} mode={} require={} source={}",
             resolved.is_active(),
@@ -1028,6 +1440,14 @@ fn run_status(resolved: &ResolvedRemote) -> Result<Output> {
             resolved.source
         ),
     };
+    insert_unapproved(&mut data, resolved.unapproved.as_ref());
+    if let Some(unapproved) = &resolved.unapproved {
+        human.push_str(&format!(
+            "\n{}. {}",
+            unapproved.request(),
+            unapproved.how_to_allow()
+        ));
+    }
     Ok(Output::new(data, human))
 }
 
@@ -2192,9 +2612,9 @@ fn run_exec(
 
     let outputs_written = pending_outputs.len();
     for out in pending_outputs {
-        let parent = out.dst.parent().unwrap_or(cwd);
-        let mode = if out.exec { 0o755 } else { 0o644 };
-        atomic_write_mode(host.fs, parent, &out.dst, &out.bytes, mode)
+        let mode = mode_or(host.fs, &out.dst, if out.exec { 0o755 } else { 0o644 });
+        host.fs
+            .write_below(Some(cwd), &out.dst, &out.bytes, mode)
             .map_err(|e| Error::from_io("remote.exec_write_output", e))?;
     }
 
@@ -2926,8 +3346,7 @@ fn run_bridge(
             Ok(())
         },
     )?;
-    let outputs_written =
-        pull_bridge_outputs(home, host, cwd, &mut opened.client, &result.outputs)?;
+    let outputs_written = pull_bridge_outputs(host, cwd, &mut opened.client, &result.outputs)?;
     let data = json!({
         "target": dest.label(),
         "distro": dest.distro(),
@@ -4089,7 +4508,6 @@ fn refuse_symlink(host: &Host<'_>, path: &Path) -> Result<()> {
 }
 
 fn pull_bridge_outputs(
-    home: &Home,
     host: &Host<'_>,
     cwd: &Path,
     client: &mut LiveBridge,
@@ -4127,7 +4545,9 @@ fn pull_bridge_outputs(
         if let Some(parent) = dst.parent() {
             refuse_symlink(host, parent)?;
         }
-        atomic_write_mode(host.fs, &home.cas_tmp(), &dst, &bytes, 0o644)
+        let mode = mode_or(host.fs, &dst, 0o644);
+        host.fs
+            .write_below(Some(cwd), &dst, &bytes, mode)
             .map_err(|err| Error::from_io("bridge.output_write", err))?;
         written += 1;
     }

@@ -487,6 +487,11 @@ fn test_remote_status_precedence_promotion_and_secret_refusal() {
             "[workspace]\nschema = 1\nname = \"ws\"\nmembers = []\n\n[remote]\nurl = \"{mirror_url}\"\n"
         ),
     );
+    common::allow(
+        &home,
+        &ws,
+        &format!("remote = {{ url = \"{mirror_url}\" }}"),
+    );
     let st1 = ok_json(
         &xqua_env(&home, &ws, &["remote", "status", "--json"], &[]),
         "status 1",
@@ -1382,6 +1387,21 @@ fn test_remote_shared_engine_cross_home_eviction_and_noop_2fsync() {
         .find(|u| u["kind"] == "run")
         .and_then(|u| u["pre"].as_str())
         .expect("run pre");
+    // Units upload in parallel, so the small run entry can arrive before the blob that
+    // fills the server, and entries are evicted before blobs. Upload again: everything
+    // fits now that the dummy is gone.
+    ok_json(
+        &xqua_env(
+            &home_a,
+            &ws_a,
+            &["remote", "push", "--shared", "--json"],
+            &[
+                ("XQUA_REMOTE_URL", &url),
+                ("XQUA_REMOTE_MODE", "read-write"),
+            ],
+        ),
+        "push shared again",
+    );
     let home_pull = dir.join("home-pull");
     std::fs::create_dir_all(&home_pull).unwrap();
     write(&home_pull.join("config.toml"), cfg);
@@ -1846,4 +1866,572 @@ fn remove_named(dir: &Path, hex: &str) {
         }
     }
     assert!(removed, "no object {hex}");
+}
+
+/// What `[remote]` in the `xqua.toml` of a repository may do before and after the
+/// user approved it.
+#[cfg(unix)]
+mod consent {
+    use std::{path::PathBuf, process::Output};
+
+    use serde_json::Value;
+    use xqua_test_support::registry::{RegistryServer, RequestLog};
+
+    use super::{
+        command,
+        common::{allow, canonical, fresh_home, json_out, ok_json, printed_entry, write},
+        err_code,
+    };
+
+    const VAR: &str = "TEAM_CACHE_TOKEN";
+    const TOKEN: &str = "made-up-token-of-the-user";
+    const HEAD: &str = "[workspace]\nschema = 1\nname = \"ws\"\nmembers = []\n";
+
+    fn text(out: &Output) -> String {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    }
+
+    struct Fx {
+        dir: PathBuf,
+        home: PathBuf,
+        ws: PathBuf,
+        /// The remote that the repository names. It answers `404` to everything.
+        asked: RegistryServer,
+    }
+
+    impl Fx {
+        fn new(tag: &str) -> Self {
+            let dir = xqua_test_support::scratch(tag);
+            let home = fresh_home(&dir);
+            let ws = dir.join("ws");
+            std::fs::create_dir_all(&ws).expect("workspace");
+            let asked = RegistryServer::start(Vec::new()).expect("server");
+            Self {
+                dir,
+                home,
+                ws,
+                asked,
+            }
+        }
+
+        /// Write `xqua.toml` with the URL of `asked` and `keys` under `[remote]`.
+        fn ask(&self, keys: &str, rest: &str) {
+            write(
+                &self.ws.join("xqua.toml"),
+                &format!(
+                    "{HEAD}\n[remote]\nurl = \"{}\"\n{keys}\n{rest}",
+                    url(&self.asked)
+                ),
+            );
+        }
+
+        /// Replace the config of the home.
+        fn config(&self, text: &str) {
+            write(
+                &self.home.join("config.toml"),
+                &format!("{text}\n[daemon]\nenabled = false\n"),
+            );
+        }
+
+        /// Allow the workspace the URL of `asked` with `keys`.
+        fn approve(&self, keys: &str) {
+            let entry = format!("remote = {{ url = \"{}\"{keys} }}", url(&self.asked));
+            allow(&self.home, &self.ws, &entry);
+        }
+
+        fn run_env(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
+            let mut command = command(&self.home, &self.ws);
+            command.args(args).env(VAR, TOKEN);
+            command.envs(env.iter().copied());
+            let out = command.output().expect("run xqua");
+            assert!(!text(&out).contains(TOKEN), "{args:?}: {}", text(&out));
+            out
+        }
+
+        fn run(&self, args: &[&str]) -> Output {
+            self.run_env(args, &[])
+        }
+
+        fn status(&self, env: &[(&str, &str)]) -> Value {
+            let out = self.run_env(&["remote", "status", "--json"], env);
+            ok_json(&out, "remote status")["data"].clone()
+        }
+    }
+
+    /// The URL as xqua prints it.
+    fn url(server: &RegistryServer) -> String {
+        server.url().trim_end_matches('/').to_string()
+    }
+
+    /// The requests that arrived since the last call.
+    fn requests(server: &RegistryServer) -> Vec<RequestLog> {
+        let found = server.requests();
+        server.clear();
+        found
+    }
+
+    /// Every command contacts the remote of the repository only with an entry.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn unapproved_remote_is_never_contacted() {
+        let fx = Fx::new("rc-commands");
+        write(
+            &fx.ws.join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write(
+            &fx.ws.join("Cargo.lock"),
+            "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n",
+        );
+        write(
+            &fx.ws.join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"1.97.1-x86_64-unknown-linux-gnu\"\n",
+        );
+        let commands: [&[&str]; 10] = [
+            &["fix", "--dry-run", "--json"],
+            &["build", "--json"],
+            &["check", "--json"],
+            &["lint", "--json"],
+            &["test", "--json"],
+            &["exec", "--json"],
+            &["run", "--json", "--", "echo"],
+            &["task", "run", "t", "--json"],
+            &["prove", "fuzz", "--json"],
+            &["doctor", "--json"],
+        ];
+        let mut step = 0;
+        for args in commands {
+            for approved in [true, false] {
+                // Nothing that an earlier step stored fits this one.
+                step += 1;
+                write(
+                    &fx.ws.join("src/main.rs"),
+                    &format!("fn main() {{\n    println!(\"{step}\");\n}}\n"),
+                );
+                fx.ask(
+                    &format!("token_env = \"{VAR}\"\nmode = \"read-write\""),
+                    &format!(
+                        "[[tasks]]\nname = \"t\"\nargv = [\"echo\", \"task-{step}\"]\n\n\
+                         [[prove.fuzz]]\nname = \"f\"\npackage = \"app\"\ntarget_kind = \"bin\"\n\
+                         target = \"app\"\nengine = \"native\"\nmax_runs = 1\n"
+                    ),
+                );
+                fx.config("");
+                if approved {
+                    fx.approve(&format!(", token_env = \"{VAR}\", mode = \"read-write\""));
+                }
+                let number = step.to_string();
+                let mut args = args.to_vec();
+                if args.contains(&"echo") {
+                    args.push(&number);
+                }
+                let out = fx.run(&args);
+                let seen = requests(&fx.asked);
+                if approved {
+                    assert!(!seen.is_empty(), "{args:?}: {}", text(&out));
+                    assert!(!text(&out).contains("remote_unapproved"), "{args:?}");
+                    continue;
+                }
+                assert!(seen.is_empty(), "{args:?}: {seen:?}");
+                if args[0] == "doctor" {
+                    let doctor = json_out(&out);
+                    let checks = doctor["data"]["checks"].as_array().expect("checks");
+                    let remote = checks
+                        .iter()
+                        .find(|c| c["name"] == "remote")
+                        .expect("remote");
+                    assert_eq!(remote["ok"], true, "{remote}");
+                    assert!(remote["detail"].as_str().unwrap().contains("not approved"));
+                    continue;
+                }
+                // The program does not speak the protocol of the fuzz lane.
+                if args[0] != "prove" {
+                    assert!(out.status.success(), "{args:?}: {}", text(&out));
+                }
+                let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+                assert_eq!(
+                    stderr.matches("[[grants]]").count(),
+                    1,
+                    "{args:?}: {stderr}"
+                );
+                assert!(
+                    text(&out).contains("remote_unapproved"),
+                    "{args:?}: {}",
+                    text(&out)
+                );
+            }
+        }
+        // `--no-remote`, and settings that turn the remote off, need no decision.
+        fx.ask("", "");
+        for (args, env) in [
+            (vec!["run", "--no-remote", "--", "true"], vec![]),
+            (vec!["run", "--", "true"], vec![("XQUA_REMOTE_MODE", "off")]),
+        ] {
+            let out = fx.run_env(&args, &env);
+            assert!(out.status.success(), "{}", text(&out));
+            assert!(!text(&out).contains("[[grants]]"), "{}", text(&out));
+        }
+        fx.ask("mode = \"off\"", "");
+        let out = fx.run(&["run", "--", "true"]);
+        assert!(!text(&out).contains("[[grants]]"), "{}", text(&out));
+        let required = fx.run(&["run", "--remote-require", "--json", "--", "true"]);
+        assert_eq!(err_code(&required), "remote.not_configured");
+        assert!(requests(&fx.asked).is_empty());
+    }
+
+    #[test]
+    fn status_shows_an_unapproved_remote_and_the_printed_entry_allows_it() {
+        let fx = Fx::new("rc-status");
+        fx.ask(&format!("token_env = \"{VAR}\""), "");
+        let human = fx.run(&["remote", "status"]);
+        assert!(human.status.success());
+        assert!(text(&human).contains("not approved"), "{}", text(&human));
+        let status = fx.status(&[("XQUA_REMOTE_REQUIRE", "1")]);
+        assert_eq!(status["configured"], false, "{status}");
+        assert_eq!(status["token_configured"], false, "{status}");
+        assert_eq!(status["remote_unapproved"]["url"], url(&fx.asked));
+        let workspace = canonical(&fx.ws).to_str().expect("UTF-8").to_string();
+        assert_eq!(status["remote_unapproved"]["workspace"], workspace);
+
+        let refused = fx.run(&["remote", "test", "--json"]);
+        let entry = printed_entry(&json_out(&refused));
+        assert_eq!(status["remote_unapproved"]["entry"], entry);
+        fx.config("");
+        super::common::append_config(&fx.home, &entry);
+        let status = fx.status(&[]);
+        assert_eq!(status["source"], "workspace", "{status}");
+        assert_eq!(status["mode"], "read", "{status}");
+        assert_eq!(status["token_configured"], true, "{status}");
+        assert!(status.get("remote_unapproved").is_none(), "{status}");
+    }
+
+    /// An entry counts for one workspace, one URL, and one token variable.
+    #[test]
+    fn entry_must_match_exactly() {
+        let fx = Fx::new("rc-match");
+        fx.ask(&format!("token_env = \"{VAR}\""), "");
+        let url = url(&fx.asked);
+        let right = format!("remote = {{ url = \"{url}/\", token_env = \"{VAR}\" }}");
+        let other = fx.dir.join("other");
+        std::fs::create_dir_all(&other).expect("directory");
+        for (workspace, entry) in [
+            (
+                &fx.ws,
+                format!("remote = {{ url = \"{url}/x\", token_env = \"{VAR}\" }}"),
+            ),
+            (
+                &fx.ws,
+                format!("remote = {{ url = \"{url}\", token_env = \"OTHER\" }}"),
+            ),
+            (&fx.ws, format!("remote = {{ url = \"{url}\" }}")),
+            (&other, right.clone()),
+            (&fx.dir, right.clone()),
+        ] {
+            fx.config("");
+            allow(&fx.home, workspace, &entry);
+            let status = fx.status(&[]);
+            assert_eq!(status["source"], "none", "{entry}: {status}");
+            let test = fx.run(&["remote", "test", "--json"]);
+            assert_eq!(err_code(&test), "grant.not_allowed", "{entry}");
+        }
+        assert!(requests(&fx.asked).is_empty());
+        fx.config("");
+        allow(&fx.home, &fx.ws, &right);
+        assert_eq!(fx.status(&[])["source"], "workspace");
+        fx.run(&["remote", "test"]);
+        assert!(!requests(&fx.asked).is_empty());
+        // The variable that the entry names is read, and it alone.
+        let missing = command(&fx.home, &fx.ws)
+            .args(["remote", "test", "--json"])
+            .output()
+            .expect("run xqua");
+        assert_eq!(err_code(&missing), "remote.auth_missing");
+
+        for bad in [
+            "remote = { mode = \"read\" }".to_string(),
+            "remote = { url = \"nonsense\" }".to_string(),
+            format!("remote = {{ url = \"{url}\", token = \"x\" }}"),
+            format!("remote = {{ url = \"{url}\", mode = \"off\" }}"),
+        ] {
+            fx.config("");
+            allow(&fx.home, &fx.ws, &bad);
+            for args in [
+                &["remote", "test", "--json"][..],
+                &["run", "--json", "--", "true"],
+            ] {
+                let out = fx.run(args);
+                assert_eq!(err_code(&out), "grant.consent_invalid", "{bad}: {args:?}");
+                assert_eq!(out.status.code(), Some(2));
+            }
+            let doctor = json_out(&fx.run(&["doctor", "--json"]));
+            assert!(
+                doctor.to_string().contains("grant.consent_invalid"),
+                "{doctor}"
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_mode_only_lowers() {
+        let fx = Fx::new("rc-mode");
+        let url = url(&fx.asked);
+        let mode = |env: &[(&str, &str)]| fx.status(env)["mode"].clone();
+        let write_mode = "mode = \"read-write\"";
+
+        // With an entry: the lower of both, and `read` where one is silent.
+        for (asks, allows, expected) in [
+            (write_mode, "", "read"),
+            (write_mode, ", mode = \"read\"", "read"),
+            (write_mode, ", mode = \"read-write\"", "read-write"),
+            ("mode = \"read\"", ", mode = \"read-write\"", "read"),
+            ("", ", mode = \"read-write\"", "read"),
+            ("mode = \"off\"", ", mode = \"read-write\"", "off"),
+        ] {
+            fx.config("[remote]\nmode = \"read-write\"\n");
+            fx.ask(asks, "");
+            fx.approve(allows);
+            assert_eq!(mode(&[]), expected, "{asks} {allows}");
+        }
+        // Entries add up, and the variable of the user still decides.
+        fx.config("");
+        fx.ask(write_mode, "");
+        fx.approve("");
+        assert_eq!(mode(&[("XQUA_REMOTE_MODE", "read-write")]), "read-write");
+        fx.approve(", mode = \"read-write\"");
+        assert_eq!(mode(&[]), "read-write");
+
+        // The remote of the user: never raised, but lowered.
+        let own = "https://cache.example.test";
+        let write_toml = |keys: &str| {
+            write(
+                &fx.ws.join("xqua.toml"),
+                &format!("{HEAD}\n[remote]\n{keys}\n"),
+            );
+        };
+        for (home, asks, expected) in [
+            ("off", "read-write", "off"),
+            ("read", "read-write", "read"),
+            ("read-write", "read", "read"),
+            ("read-write", "off", "off"),
+        ] {
+            fx.config(&format!("[remote]\nurl = \"{own}\"\nmode = \"{home}\"\n"));
+            write_toml(&format!("mode = \"{asks}\""));
+            assert_eq!(mode(&[]), expected, "home {home}, workspace {asks}");
+            // The same when the workspace also names a URL that is not approved.
+            write_toml(&format!("mode = \"{asks}\"\nurl = \"{url}\""));
+            assert_eq!(
+                mode(&[]),
+                expected,
+                "home {home}, workspace {asks} with url"
+            );
+        }
+        fx.config("");
+        for (asks, expected) in [("read-write", "read"), ("read", "read"), ("off", "off")] {
+            write_toml(&format!("mode = \"{asks}\""));
+            assert_eq!(mode(&[("XQUA_REMOTE_URL", own)]), expected, "env, {asks}");
+        }
+    }
+
+    /// A repository cannot choose which variable goes to the remote of the user.
+    #[test]
+    fn workspace_token_env_is_not_sent_to_the_remote_of_the_user() {
+        let fx = Fx::new("rc-token");
+        let own = RegistryServer::start(Vec::new()).expect("server");
+        write(
+            &fx.ws.join("xqua.toml"),
+            &format!("{HEAD}\n[remote]\ntoken_env = \"{VAR}\"\n"),
+        );
+        let run = |args: &[&str], env: &[(&str, &str)]| {
+            let out = fx.run_env(args, env);
+            let seen = requests(&own);
+            assert!(!seen.is_empty(), "{}", text(&out));
+            let sent = seen.iter().find_map(|r| r.header("authorization"));
+            (sent.map(str::to_string), out)
+        };
+        let url = url(&own);
+        let from_env = [("XQUA_REMOTE_URL", url.as_str())];
+        let (sent, out) = run(&["run", "--", "echo", "1"], &from_env);
+        assert_eq!(sent, None, "env URL");
+        let noted = |out: &Output| text(out).matches("xqua sends no token").count();
+        assert_eq!(noted(&out), 0, "{}", text(&out));
+        // The user learns why there is no token when it matters, or when they ask.
+        for args in [
+            &["remote", "status"][..],
+            &["remote", "test"],
+            &["run", "--remote-require", "--", "echo", "1b"],
+        ] {
+            let out = fx.run_env(args, &from_env);
+            assert_eq!(noted(&out), 1, "{args:?}: {}", text(&out));
+            assert!(text(&out).contains(VAR), "{args:?}: {}", text(&out));
+        }
+        let closed = super::ServerChild::start(
+            &fx.dir.join("closed"),
+            &["--read-token-env", "READ", "--write-token-env", "WRITE"],
+            &[("READ", "made-up-read"), ("WRITE", "made-up-write")],
+        );
+        let refused = [("XQUA_REMOTE_URL", &*closed.url())];
+        let out = fx.run_env(&["run", "--", "echo", "1c"], &refused);
+        assert!(out.status.success(), "{}", text(&out));
+        assert!(text(&out).contains("remote.unauthorized"), "{}", text(&out));
+        assert_eq!(noted(&out), 1, "{}", text(&out));
+        requests(&own);
+
+        fx.config(&format!("[remote]\nurl = \"{url}\"\nmode = \"read\"\n"));
+        assert_eq!(run(&["run", "--", "echo", "2"], &[]).0, None, "home URL");
+        // Also when the repository names its own remote.
+        fx.ask(&format!("token_env = \"{VAR}\""), "");
+        assert_eq!(run(&["run", "--", "echo", "3"], &[]).0, None, "both URLs");
+        assert!(requests(&fx.asked).is_empty());
+
+        // Control: the variable that the user named.
+        fx.config(&format!(
+            "[remote]\nurl = \"{url}\"\nmode = \"read\"\ntoken_env = \"MINE\"\n"
+        ));
+        let (sent, _) = run(&["run", "--", "echo", "4"], &[("MINE", "made-up")]);
+        assert_eq!(sent.as_deref(), Some("Bearer made-up"));
+        // An approved remote does not get that variable either.
+        fx.ask("", "");
+        fx.approve("");
+        let status = fx.status(&[("MINE", "made-up")]);
+        assert_eq!(status["source"], "workspace", "{status}");
+        assert_eq!(status["token_configured"], false, "{status}");
+    }
+
+    #[test]
+    fn explicit_requests_refuse_and_use_no_other_remote() {
+        let fx = Fx::new("rc-explicit");
+        let own = RegistryServer::start(Vec::new()).expect("server");
+        fx.ask(
+            "mode = \"read-write\"",
+            "[[tasks]]\nname = \"t\"\nargv = [\"true\"]\n",
+        );
+        let key = "a".repeat(64);
+        for home_remote in [false, true] {
+            fx.config("");
+            if home_remote {
+                fx.config(&format!(
+                    "[remote]\nurl = \"{}\"\nmode = \"read-write\"\n",
+                    url(&own)
+                ));
+            }
+            for args in [
+                &["remote", "test", "--json"][..],
+                &["remote", "push", "--all", "--json"],
+                &["remote", "pull", "--key", &key, "--json"],
+                &["remote", "exec", "--json", "--", "true"],
+                &["run", "--remote-require", "--json", "--", "true"],
+                &["task", "run", "t", "--remote-require", "--json"],
+            ] {
+                let out = fx.run(args);
+                assert_eq!(out.status.code(), Some(2), "{args:?}: {}", text(&out));
+                assert_eq!(err_code(&out), "grant.not_allowed", "{args:?}");
+                let entry = printed_entry(&json_out(&out));
+                assert!(entry.contains(&url(&fx.asked)), "{entry}");
+                assert!(entry.ends_with("mode = \"read-write\" }"), "{entry}");
+            }
+            let env = [("XQUA_REMOTE_REQUIRE", "1")];
+            let out = fx.run_env(&["run", "--json", "--", "true"], &env);
+            assert_eq!(err_code(&out), "grant.not_allowed");
+        }
+        assert!(requests(&fx.asked).is_empty());
+        assert!(requests(&own).is_empty());
+        // Doctor still looks at the remote of the user, and only at that.
+        fx.run_env(&["doctor"], &[("XQUA_REMOTE_REQUIRE", "1")]);
+        assert!(!requests(&own).is_empty());
+        assert!(requests(&fx.asked).is_empty());
+    }
+
+    /// The settings of the user work as for a repository without `[remote]`.
+    #[test]
+    fn settings_of_the_user_need_no_entry() {
+        let fx = Fx::new("rc-own");
+        let url = url(&fx.asked);
+        write(&fx.ws.join("xqua.toml"), HEAD);
+        // A broken entry does not matter to who does not need one.
+        let broken = "[[grants]]\nworkspace = 1\n";
+        fx.config(broken);
+        let env = [
+            ("XQUA_REMOTE_URL", url.as_str()),
+            ("XQUA_REMOTE_TOKEN", "made-up"),
+        ];
+        let status = fx.status(&env);
+        assert_eq!(status["source"], "env", "{status}");
+        assert_eq!(status["mode"], "read", "{status}");
+        fx.config(&format!(
+            "{broken}[remote]\nurl = \"{url}\"\nmode = \"read-write\"\ntoken_env = \"{VAR}\"\n"
+        ));
+        let status = fx.status(&[]);
+        assert_eq!(status["source"], "config", "{status}");
+        assert_eq!(status["mode"], "read-write", "{status}");
+        assert_eq!(status["token_configured"], true, "{status}");
+        // An empty variable still means no remote, also with a workspace URL.
+        fx.ask("", "");
+        let out = fx.run_env(&["run", "--", "true"], &[("XQUA_REMOTE_URL", "")]);
+        assert!(out.status.success(), "{}", text(&out));
+        assert!(requests(&fx.asked).is_empty());
+    }
+
+    #[test]
+    fn home_inside_the_workspace_cannot_approve() {
+        let mut fx = Fx::new("rc-inside");
+        fx.home = fx.ws.join(".home");
+        fx.config("");
+        fx.ask("", "");
+        fx.approve("");
+        let status = fx.status(&[]);
+        assert_eq!(status["configured"], false, "{status}");
+        let why = status["remote_unapproved"]["why"].as_str().expect("why");
+        assert!(why.contains("grant.consent_untrusted"), "{why}");
+        assert!(why.contains("outside every workspace"), "{why}");
+        assert!(status["remote_unapproved"]["entry"].is_null(), "{status}");
+        let out = fx.run(&["run", "--", "true"]);
+        assert!(!text(&out).contains("entry below"), "{}", text(&out));
+        assert!(out.status.success(), "{}", text(&out));
+        assert!(
+            text(&out).contains("grant.consent_untrusted"),
+            "{}",
+            text(&out)
+        );
+        assert!(requests(&fx.asked).is_empty());
+    }
+
+    /// The printed entry works for a path that TOML has to escape.
+    #[test]
+    fn printed_entry_survives_special_characters_in_the_path() {
+        let mut fx = Fx::new("rc-special");
+        fx.ws = fx.dir.join("a \"b\" c\\d");
+        fx.ask("", "");
+        let entry = printed_entry(&json_out(&fx.run(&["remote", "test", "--json"])));
+        super::common::append_config(&fx.home, &entry);
+        assert_eq!(fx.status(&[])["source"], "workspace", "{entry}");
+    }
+
+    /// Consent is read only where it decides something.
+    #[test]
+    fn broken_entry_matters_only_where_consent_is_read() {
+        let fx = Fx::new("rc-order");
+        fx.config("[[grants]]\nworkspace = 1\n");
+        fx.ask("", "");
+        let required = ("XQUA_REMOTE_REQUIRE", "1");
+        let code = |args: &[&str], env: &[(&str, &str)]| err_code(&fx.run_env(args, env));
+        let run = ["run", "--json", "--", "true"];
+        assert_eq!(code(&run, &[required]), "grant.consent_invalid", "control");
+        let off = [required, ("XQUA_REMOTE_MODE", "off")];
+        assert_eq!(code(&run, &off), "remote.not_configured");
+        // Without a command these stop at their own arguments.
+        for verb in ["bridge", "wsl", "win"] {
+            let bridge = ["remote", verb, "--json"];
+            assert_eq!(code(&bridge, &[required]), "bridge.bad_args", "{verb}");
+        }
+        write(
+            &fx.ws.join("xqua.toml"),
+            &format!("{HEAD}\n[remote]\nurl = \"nonsense\"\n"),
+        );
+        assert_eq!(code(&run, &[]), "remote.bad_url");
+        assert!(requests(&fx.asked).is_empty());
+    }
 }

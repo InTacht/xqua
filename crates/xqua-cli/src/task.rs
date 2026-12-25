@@ -15,12 +15,13 @@ use std::{
 use clap::{Args, Subcommand};
 use serde_json::{Map, Value, json};
 use xqua_build::{
-    ActionSpec, Budget, CancelToken, EphemeralRequest, EphemeralStdio, Mount, Outcome,
-    ProcessOutcome, RelPath, RunRequest, Scheduler, Sink, SlotWait, StagedSnapshot, Stream,
-    default_env, hash_regular_file_blob, last_read_patch_racy, load_result, outputs_tree,
+    ActionSpec, Budget, CancelToken, EphemeralOutcome, EphemeralRequest, EphemeralStdio, Mount,
+    Outcome, ProcessOutcome, RelPath, RunRequest, Scheduler, Sink, SlotWait, StagedSnapshot,
+    Stream, default_env, hash_regular_file_blob, last_read_patch_racy, load_result, outputs_tree,
     tree_from_paths,
 };
 use xqua_cas::{BlobKey, Cas, TreeHash, validate_tree_entry_path};
+use xqua_engine::NativeCeiling;
 use xqua_home::Home;
 use xqua_mcp::truncate_utf8;
 use xqua_os::{
@@ -35,6 +36,7 @@ use crate::{
     build::sandbox_enforced,
     fmt::TempDirGuard,
     grants::{self, Ask, TaskGrants},
+    native::{self, Lane, NativeCommand, NativeRequest, NativeVerb},
     output::Output,
     run::{
         Context, action_sandbox, actor_for, list_files, resolve_action_tool, resolve_context,
@@ -279,6 +281,9 @@ pub fn run_ls_in(
                 "sandbox": t.sandbox.as_str(),
                 "params": t.params,
             });
+            if matches!(native::classify_task(t), Lane::Native { .. }) {
+                entry["native"] = json!(true);
+            }
             for (key, paths) in [("ro_paths", &t.ro_paths), ("rw_paths", &t.rw_paths)] {
                 if !paths.is_empty() {
                     entry[key] = grants::declared_json(paths);
@@ -400,6 +405,23 @@ fn resolve_task_workspace(
         "workspace.no_workspace",
         "no active session workspace or xqua.toml found",
     ))
+}
+
+/// Give each native task that builds a wave of its own, after the others of its
+/// wave. Windows and macOS need this: there `xqua` writes build output or makes
+/// sandbox rules by path, so no other task may change the workspace meanwhile.
+fn isolate_native_builds(waves: Vec<Vec<&TaskSpec>>) -> Vec<Vec<&TaskSpec>> {
+    let builds = |task: &TaskSpec| match native::classify_task(task) {
+        Lane::Native { verb, .. } => verb.builds(),
+        Lane::Sandboxed { .. } => false,
+    };
+    let mut out = Vec::new();
+    for wave in waves {
+        let (alone, others): (Vec<_>, Vec<_>) = wave.into_iter().partition(|task| builds(task));
+        out.extend([others].into_iter().filter(|wave| !wave.is_empty()));
+        out.extend(alone.into_iter().map(|task| vec![task]));
+    }
+    out
 }
 
 /// Partition the reachable dependency closure of `root_name` into topological
@@ -955,7 +977,10 @@ pub fn run_task_in(
         ..req
     };
     let tc = resolve_task_workspace(home, host, req.in_session, cwd)?;
-    let waves = build_waves(&tc.tasks, req.name)?;
+    let mut waves = build_waves(&tc.tasks, req.name)?;
+    if cfg!(any(windows, target_os = "macos")) {
+        waves = isolate_native_builds(waves);
+    }
     let closure: Vec<&TaskSpec> = waves.iter().flat_map(|w| w.iter().copied()).collect();
     let rendered = resolve_closure_params(&closure, &req.params)?;
     check_declared_protected_outputs(&closure, &tc.protected_globs)?;
@@ -993,6 +1018,32 @@ pub fn run_task_in(
         },
     )?;
     let remote_adapter = crate::remote::open_remote_adapter(&remote_resolved)?;
+    // Every native command is checked before the first task starts, and again just
+    // before it starts itself.
+    let mut natives: BTreeMap<&str, NativeVerb> = BTreeMap::new();
+    for &task in &closure {
+        match native::classify_task(task) {
+            Lane::Native { verb, ceiling } => {
+                let rendered = &rendered[&task.name];
+                check_native(
+                    home,
+                    host,
+                    &tc,
+                    task,
+                    rendered,
+                    (verb, ceiling),
+                    &req,
+                    &remote_resolved,
+                )?;
+                natives.insert(&task.name, verb);
+            }
+            Lane::Sandboxed { note } => {
+                if let Some(note) = note {
+                    eprintln!("{note}");
+                }
+            }
+        }
+    }
     let budget = Budget::from_config(&config);
     let jobs = validate_jobs(req.jobs, budget.max_jobs())?;
 
@@ -1005,7 +1056,13 @@ pub fn run_task_in(
                 let cached = t.is_cacheable();
                 let mut entry = json!({
                     "name": t.name,
-                    "mode": if cached { "cached" } else { "ephemeral" },
+                    "mode": if natives.contains_key(t.name.as_str()) {
+                        "native"
+                    } else if cached {
+                        "cached"
+                    } else {
+                        "ephemeral"
+                    },
                     "argv": r.argv,
                     "cwd": r.cwd_str,
                     "depends_on": t.depends_on,
@@ -1027,12 +1084,13 @@ pub fn run_task_in(
                 "tasks": tasks_json,
             }));
         }
-        let data = json!({
+        let mut data = json!({
             "task": req.name,
             "dry_run": true,
             "exit": 0,
             "waves": wave_json,
         });
+        crate::remote::insert_unapproved(&mut data, remote_resolved.unapproved.as_ref());
         let human = format!(
             "task={} dry_run=true waves={} jobs={jobs}",
             req.name,
@@ -1047,6 +1105,11 @@ pub fn run_task_in(
     }
 
     drop(granted);
+    if req.remote_require {
+        for (name, verb) in &natives {
+            native::note_no_remote(name, *verb);
+        }
+    }
     xqua_os::install_termination_flag();
     let cancel = CancelToken::new();
     let _signal_bridge = SignalBridge::new(cancel.clone());
@@ -1082,7 +1145,9 @@ pub fn run_task_in(
     let mut primary_excerpt: Option<(String, usize)> = None;
     let mut fatal_err: Option<Error> = None;
 
-    let has_cacheable = closure.iter().any(|t| t.is_cacheable());
+    let has_cacheable = closure
+        .iter()
+        .any(|t| t.is_cacheable() && !natives.contains_key(t.name.as_str()));
     let use_daemon = if remote_adapter.is_some() {
         false
     } else if has_cacheable {
@@ -1151,6 +1216,7 @@ pub fn run_task_in(
                             &cancel,
                             use_daemon,
                             remote_adapter.clone(),
+                            &remote_resolved,
                         );
                         let trigger_cancel = match &res {
                             Ok(r) => r.exit != 0,
@@ -1301,6 +1367,7 @@ pub fn run_task_in(
     {
         map.insert("remote".to_string(), json!(adapter.stats_snapshot()));
     }
+    crate::remote::insert_unapproved(&mut data, remote_resolved.unapproved.as_ref());
     if req.why_rerun
         && let Some(map) = data.as_object_mut()
     {
@@ -1337,6 +1404,38 @@ fn check_task_grants(
     grants::resolve_requested(home, host, &roots, &tc.config_root, &asks.own)
 }
 
+/// Check a native task as it would run now.
+#[allow(clippy::too_many_arguments)]
+fn check_native(
+    home: &Home,
+    host: &Host<'_>,
+    tc: &TaskContext,
+    task: &TaskSpec,
+    rendered: &RenderedTask,
+    (verb, ceiling): (NativeVerb, NativeCeiling),
+    req: &TaskRunRequest<'_>,
+    remote: &crate::remote::ResolvedRemote,
+) -> Result<NativeCommand> {
+    native::check(
+        home,
+        host,
+        verb,
+        ceiling,
+        &NativeRequest {
+            rendered: &rendered.argv,
+            ws_root: &tc.ws_root,
+            cwd: &tc.ws_root.join(rendered.cwd_rel.as_str()),
+            read_patch: req.read_patch.or(task.read_patch),
+            remote,
+            flags: crate::remote::RemoteFlags {
+                no_remote: req.no_remote,
+                remote_require: req.remote_require,
+            },
+            allow_daemon: req.allow_daemon_auto_start,
+        },
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_worker_guarded(
     home: &Home,
@@ -1358,6 +1457,7 @@ fn run_worker_guarded(
     cancel: &CancelToken,
     use_daemon: bool,
     remote_adapter: Option<Arc<crate::remote::CliRemoteAdapter>>,
+    remote_resolved: &crate::remote::ResolvedRemote,
 ) -> Result<TaskExecutionResult> {
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut guard = WorkerPanicGuard {
@@ -1387,6 +1487,7 @@ fn run_worker_guarded(
                 cancel,
                 use_daemon,
                 remote_adapter.clone(),
+                remote_resolved,
             );
             if let Some(res) = attempt.transpose() {
                 break res;
@@ -1430,10 +1531,41 @@ fn execute_single_task(
     cancel: &CancelToken,
     use_daemon: bool,
     remote_adapter: Option<Arc<crate::remote::CliRemoteAdapter>>,
+    remote_resolved: &crate::remote::ResolvedRemote,
 ) -> Result<Option<TaskExecutionResult>> {
     let use_cache = task.is_cacheable();
     let buffer_output = wave_len > 1 || req.json || !task.secrets.is_empty();
     let cwd_abs = tc.ws_root.join(rendered.cwd_rel.as_str());
+
+    let cap = budget.output_bytes.min(usize::MAX as u64) as usize;
+    let (sink_box, sink_state): (Box<dyn Sink>, Option<Arc<Mutex<RedactingBufferState>>>) =
+        if buffer_output {
+            let (sink, state) = RedactingBufferSink::new(redact_values.to_vec(), cap);
+            (Box::new(sink), Some(state))
+        } else {
+            (Box::new(crate::run::CliSink), None)
+        };
+
+    if let Lane::Native { verb, ceiling } = native::classify_task(task) {
+        let asks = TaskGrants::of(task, &rendered.argv, &rendered.env)?;
+        check_task_grants(home, host, tc, &asks)?;
+        let command = check_native(
+            home,
+            host,
+            tc,
+            task,
+            rendered,
+            (verb, ceiling),
+            req,
+            remote_resolved,
+        )?;
+        native::warn_unenforced(&format!("task {}", task.name), &command);
+        let ran = native::run(home, host, *budget, &command, cancel.clone(), sink_box)?;
+        return finish_uncached_task(
+            home, host, tc, task, rendered, req, "native", &ran, sink_state,
+        )
+        .map(Some);
+    }
 
     let mut env = default_env(&rendered.env);
     let tool = resolve_action_tool(&rendered.argv[0], &cwd_abs, &mut env, &rendered.env)?;
@@ -1446,15 +1578,6 @@ fn execute_single_task(
     if let Some(remote) = remote_adapter {
         scheduler = scheduler.with_remote(remote);
     }
-
-    let cap = budget.output_bytes.min(usize::MAX as u64) as usize;
-    let (sink_box, sink_state): (Box<dyn Sink>, Option<Arc<Mutex<RedactingBufferState>>>) =
-        if buffer_output {
-            let (sink, state) = RedactingBufferSink::new(redact_values.to_vec(), cap);
-            (Box::new(sink), Some(state))
-        } else {
-            (Box::new(crate::run::CliSink), None)
-        };
 
     if use_cache {
         debug_assert!(task.secrets.is_empty());
@@ -1591,6 +1714,7 @@ fn execute_single_task(
                     read_patch: effective_read_patch,
                     read_patch_allowed_ro: Vec::new(),
                     read_patch_root: Some(stage.in_dir.clone()),
+                    crate_reads: None,
                     staged_snapshots: Some(snapshots),
                 };
                 staged_guard = Some(stage);
@@ -1614,6 +1738,7 @@ fn execute_single_task(
                 read_patch: effective_read_patch,
                 read_patch_allowed_ro: Vec::new(),
                 read_patch_root: None,
+                crate_reads: None,
                 staged_snapshots: None,
             })?,
         };
@@ -1659,7 +1784,6 @@ fn execute_single_task(
                 if replayed {
                     drop(held_lock.take());
                     restore_output_tree(
-                        home,
                         host,
                         &cas,
                         &tc.ws_root,
@@ -1669,7 +1793,6 @@ fn execute_single_task(
                     restored_outputs = true;
                 } else {
                     promote_staged_outputs(
-                        home,
                         host,
                         &stage.out_dir,
                         &tc.ws_root,
@@ -1690,7 +1813,6 @@ fn execute_single_task(
         {
             if replayed {
                 restore_output_tree(
-                    home,
                     host,
                     &cas,
                     &tc.ws_root,
@@ -1836,13 +1958,7 @@ fn execute_single_task(
     }
 
     let temp_dir = TempDirGuard::new(home, host)?;
-    let tmp_str = temp_dir.path().to_string_lossy().into_owned();
-    #[cfg(windows)]
-    {
-        xqua_os::env_upsert(&mut env, "TEMP", tmp_str.clone());
-        xqua_os::env_upsert(&mut env, "TMP", tmp_str.clone());
-    }
-    xqua_os::env_upsert(&mut env, "TMPDIR", tmp_str);
+    temp_dir.set_in(&mut env);
     let mut eph_sandbox = sandbox;
     if let Some(ref mut sb) = eph_sandbox {
         sb.rw_paths.push(temp_dir.path().to_path_buf());
@@ -1870,7 +1986,39 @@ fn execute_single_task(
     );
     drop(temp_dir);
     let eph = eph_res?;
+    let mut done = finish_uncached_task(
+        home,
+        host,
+        tc,
+        task,
+        rendered,
+        req,
+        "ephemeral",
+        &eph,
+        sink_state,
+    )?;
+    if let Some(path_grants) = &path_grants {
+        grants::warn_unenforced(&command, &eph.sandbox);
+        done.json_entry["path_grants"] = grants::to_json(path_grants, &eph.sandbox);
+    }
+    Ok(Some(done))
+}
 
+/// Check the declared outputs of a task that ran past the action cache, and report
+/// the run as `mode`.
+#[allow(clippy::too_many_arguments)]
+fn finish_uncached_task(
+    home: &Home,
+    host: &Host<'_>,
+    tc: &TaskContext,
+    task: &TaskSpec,
+    rendered: &RenderedTask,
+    req: &TaskRunRequest<'_>,
+    mode: &str,
+    eph: &EphemeralOutcome,
+    sink_state: Option<Arc<Mutex<RedactingBufferState>>>,
+) -> Result<TaskExecutionResult> {
+    let streamed_live = sink_state.is_none();
     // Read captured output EXCLUSIVELY from RedactingBufferSink, never `eph.stdout`/`eph.stderr`.
     let (redacted_stdout, redacted_stderr) = finish_sink_state(sink_state);
     let exit = eph.outcome.exit_code();
@@ -1910,18 +2058,13 @@ fn execute_single_task(
 
     let mut entry = Map::new();
     entry.insert("name".to_string(), json!(task.name));
-    entry.insert("mode".to_string(), json!("ephemeral"));
+    entry.insert("mode".to_string(), json!(mode));
     entry.insert("exit".to_string(), json!(exit));
     entry.insert("state".to_string(), json!(eph.outcome.as_str()));
     entry.insert("restored_outputs".to_string(), json!(false));
     entry.insert("output_tree".to_string(), json!(output_tree_hex));
     entry.insert("duration_ms".to_string(), json!(eph.duration_ms));
     entry.insert("sandbox".to_string(), json!(eph.sandbox));
-    if let Some(path_grants) = &path_grants {
-        grants::warn_unenforced(&command, &eph.sandbox);
-        let report = grants::to_json(path_grants, &eph.sandbox);
-        entry.insert("path_grants".to_string(), report);
-    }
     if exit != 0 {
         let stdout_lossy = String::from_utf8_lossy(&redacted_stdout);
         let (out_ex, _) = truncate_utf8(&stdout_lossy, req.excerpt_budget);
@@ -1935,7 +2078,7 @@ fn execute_single_task(
         }
     }
 
-    Ok(Some(TaskExecutionResult {
+    Ok(TaskExecutionResult {
         name: task.name.clone(),
         json_entry: Value::Object(entry),
         exit,
@@ -1944,9 +2087,9 @@ fn execute_single_task(
         executed_without_output_tree,
         redacted_stdout,
         redacted_stderr,
-        streamed_live: !buffer_output,
+        streamed_live,
         why_rerun: None,
-    }))
+    })
 }
 
 fn finish_sink_state(state: Option<Arc<Mutex<RedactingBufferState>>>) -> (Vec<u8>, Vec<u8>) {
@@ -2227,11 +2370,11 @@ fn staged_action_sandbox(
         ro_override_paths: Vec::new(),
         rw_files: vec![xqua_os::dev_null()],
         network,
+        held_dirs: Vec::new(),
     })
 }
 
 fn promote_staged_outputs(
-    home: &Home,
     host: &Host<'_>,
     stage_out: &Path,
     ws_root: &Path,
@@ -2323,11 +2466,9 @@ fn promote_staged_outputs(
             .map_err(|e| Error::from_io("task.promote", e))?;
         let dst = ws_root.join(&rel);
         let mode = if exec { 0o755 } else { 0o644 };
-        xqua_os::atomic_write_mode(host.fs, &home.cas_tmp(), &dst, &bytes, mode)
-            .map_err(|e| Error::from_io("task.promote", e))?;
         host.fs
-            .set_file_mode(&dst, mode)
-            .map_err(|e| Error::from_io("task.promote_mode", e))?;
+            .write_below(Some(ws_root), &dst, &bytes, mode)
+            .map_err(|e| Error::from_io("task.promote", e))?;
     }
     Ok(())
 }
@@ -2534,7 +2675,6 @@ fn validate_cas_output_tree(
 }
 
 fn restore_output_tree(
-    home: &Home,
     host: &Host<'_>,
     cas: &Cas<'_>,
     ws_root: &Path,
@@ -2571,11 +2711,9 @@ fn restore_output_tree(
         if already_matches {
             continue;
         }
-        xqua_os::atomic_write_mode(host.fs, &home.cas_tmp(), &dst, &bytes, mode)
-            .map_err(|e| Error::from_io("task.restore", e))?;
         host.fs
-            .set_file_mode(&dst, mode)
-            .map_err(|e| Error::from_io("task.restore_mode", e))?;
+            .write_below(Some(ws_root), &dst, &bytes, mode)
+            .map_err(|e| Error::from_io("task.restore", e))?;
     }
     Ok(())
 }
@@ -2722,7 +2860,7 @@ mod tests {
 
     use super::{
         RedactingBufferSink, StreamRedactor, WorkerPanicGuard, build_waves, finish_sink_state,
-        resolve_cli_params, resolve_closure_params,
+        isolate_native_builds, resolve_cli_params, resolve_closure_params,
     };
 
     fn task(name: &str, deps: &[&str]) -> TaskSpec {
@@ -2809,6 +2947,35 @@ mod tests {
     }
 
     #[test]
+    fn isolate_native_builds_runs_them_alone() {
+        let mut tasks = vec![
+            task("root", &["a", "b", "build", "fmt", "test"]),
+            task("a", &[]),
+            task("b", &[]),
+            task("build", &[]),
+            task("fmt", &[]),
+            task("test", &[]),
+        ];
+        for verb in [3, 4, 5] {
+            tasks[verb].argv = vec!["xqua".to_string(), tasks[verb].name.clone()];
+        }
+        let waves = isolate_native_builds(build_waves(&tasks, "root").unwrap());
+        let names: Vec<Vec<&str>> = waves
+            .iter()
+            .map(|wave| wave.iter().map(|task| task.name.as_str()).collect())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                vec!["a", "b", "fmt"],
+                vec!["build"],
+                vec!["test"],
+                vec!["root"]
+            ]
+        );
+    }
+
+    #[test]
     fn resolve_params_and_post_render_guards() {
         let cli = resolve_cli_params(&["a=1".to_string(), "b=x=y".to_string()]).unwrap();
         assert_eq!(cli.get("a").map(String::as_str), Some("1"));
@@ -2882,5 +3049,125 @@ mod tests {
             g.armed = false;
         }
         assert!(!c2.is_cancelled());
+    }
+
+    /// Outputs written while another task changes the workspace.
+    #[cfg(unix)]
+    mod changed_workspace {
+        use std::{
+            fs, io,
+            path::{Path, PathBuf},
+            sync::atomic::{AtomicBool, Ordering},
+        };
+
+        use xqua_build::RelPath;
+        use xqua_cas::Cas;
+        use xqua_home::Home;
+        use xqua_os::{DirEntry, FileMode, Fs, FsKind, Host, LockHandle, Meta, RealFs};
+
+        use super::super::{promote_staged_outputs, restore_output_tree};
+
+        /// The real files, where `ws/dir` becomes a link to `other` when a file with
+        /// `trigger` in its path is read.
+        struct SwapFs {
+            dir: PathBuf,
+            trigger: &'static str,
+            done: AtomicBool,
+        }
+
+        #[rustfmt::skip]
+        impl Fs for SwapFs {
+            fn read(&self, p: &Path) -> io::Result<Vec<u8>> {
+                if p.to_string_lossy().contains(self.trigger) && !self.done.swap(true, Ordering::SeqCst) {
+                    fs::rename(self.dir.join("ws/dir"), self.dir.join("moved"))?;
+                    std::os::unix::fs::symlink(self.dir.join("other"), self.dir.join("ws/dir"))?;
+                }
+                RealFs.read(p)
+            }
+            fn open_read(&self, p: &Path) -> io::Result<Box<dyn io::Read>> { RealFs.open_read(p) }
+            fn read_dir(&self, p: &Path) -> io::Result<Vec<DirEntry>> { RealFs.read_dir(p) }
+            fn metadata(&self, p: &Path) -> io::Result<Meta> { RealFs.metadata(p) }
+            fn is_symlink(&self, p: &Path) -> io::Result<bool> { RealFs.is_symlink(p) }
+            fn is_regular_file(&self, p: &Path) -> io::Result<bool> { RealFs.is_regular_file(p) }
+            fn create_dir_all(&self, p: &Path) -> io::Result<()> { RealFs.create_dir_all(p) }
+            fn write_new(&self, p: &Path, bytes: &[u8], mode: FileMode) -> io::Result<()> { RealFs.write_new(p, bytes, mode) }
+            fn create_writer(&self, p: &Path, mode: FileMode) -> io::Result<Box<dyn io::Write>> { RealFs.create_writer(p, mode) }
+            fn append(&self, p: &Path, bytes: &[u8]) -> io::Result<()> { RealFs.append(p, bytes) }
+            fn sync_file(&self, p: &Path) -> io::Result<()> { RealFs.sync_file(p) }
+            fn sync_dir(&self, p: &Path) -> io::Result<()> { RealFs.sync_dir(p) }
+            fn rename(&self, from: &Path, to: &Path) -> io::Result<()> { RealFs.rename(from, to) }
+            fn remove_file(&self, p: &Path) -> io::Result<()> { RealFs.remove_file(p) }
+            fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> { RealFs.hard_link(from, to) }
+            fn set_readonly(&self, p: &Path, on: bool) -> io::Result<()> { RealFs.set_readonly(p, on) }
+            fn fs_kind(&self, p: &Path) -> io::Result<FsKind> { RealFs.fs_kind(p) }
+            fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> { RealFs.canonicalize(p) }
+            fn open_lock(&self, p: &Path) -> io::Result<Box<dyn LockHandle>> { RealFs.open_lock(p) }
+            fn file_mode(&self, p: &Path) -> io::Result<Option<u32>> { RealFs.file_mode(p) }
+            fn set_file_mode(&self, p: &Path, bits: u32) -> io::Result<()> { RealFs.set_file_mode(p, bits) }
+            fn write_below(&self, root: Option<&Path>, dst: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
+                RealFs.write_below(root, dst, bytes, mode)
+            }
+        }
+
+        fn swapping(tag: &str, trigger: &'static str) -> SwapFs {
+            let dir = fs::canonicalize(xqua_test_support::scratch(tag)).expect("scratch");
+            for name in ["ws/dir", "other", "staged/dir"] {
+                fs::create_dir_all(dir.join(name)).expect("directory");
+            }
+            fs::write(dir.join("other/file"), "kept").expect("kept");
+            SwapFs {
+                dir,
+                trigger,
+                done: AtomicBool::new(false),
+            }
+        }
+
+        fn assert_kept(swap: &SwapFs, result: xqua_os::Result<()>, code: &str) {
+            assert!(swap.done.load(Ordering::SeqCst), "control: the change ran");
+            let other = swap.dir.join("other");
+            assert_eq!(fs::read(other.join("file")).expect("file"), b"kept");
+            assert_eq!(fs::read_dir(other).expect("list").count(), 1);
+            assert_eq!(result.expect_err("a link in the path").code, code);
+        }
+
+        #[test]
+        fn promotion_stays_in_the_workspace() {
+            let swap = swapping("task-promote-swap", "staged");
+            fs::write(swap.dir.join("staged/dir/file"), "new").expect("output");
+            let host = Host {
+                fs: &swap,
+                ..Host::real()
+            };
+            let result = promote_staged_outputs(
+                &host,
+                &swap.dir.join("staged"),
+                &swap.dir.join("ws"),
+                &[RelPath::parse("dir/file").expect("path")],
+                &[],
+            );
+            assert_kept(&swap, result, "task.promote");
+        }
+
+        #[test]
+        fn restore_stays_in_the_workspace() {
+            let swap = swapping("task-restore-swap", "/blobs/");
+            let host = Host {
+                fs: &swap,
+                ..Host::real()
+            };
+            let env = xqua_home::MapEnv::new()
+                .with_var("XQUA_HOME", swap.dir.join("home").to_str().expect("UTF-8"));
+            let home = Home::resolve(&env, &host).expect("home");
+            let cas = Cas::new(&home, &host);
+            let blob = cas.put_blob(b"new").expect("blob");
+            let entry = serde_json::json!({
+                "path": "dir/file", "kind": "file", "blob": blob.as_str(), "exec": false,
+            });
+            let manifest = serde_json::json!({ "entries": [entry] }).to_string();
+            let tree = cas.put_tree(manifest.as_bytes()).expect("tree");
+            let ws = swap.dir.join("ws");
+            let result = restore_output_tree(&host, &cas, &ws, tree.as_str(), &[]);
+            assert_kept(&swap, result, "task.restore");
+        }
     }
 }

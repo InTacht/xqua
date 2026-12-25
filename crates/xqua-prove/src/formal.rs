@@ -33,8 +33,7 @@ use crate::{
         run_traced_with_timeout,
     },
     promote::{
-        atomic_write_same_parent, check_rel_path_symlinks_and_containment,
-        validate_workspace_rel_path,
+        check_rel_path_symlinks_and_containment, validate_workspace_rel_path, write_promoted,
     },
 };
 
@@ -451,7 +450,7 @@ fn materialize_olean_tree(
         let blob_key = BlobKey::parse(blob_str)?;
         let bytes = cas.get_blob(&blob_key)?;
         let dst = lake_dir_abs.join(&full_rel);
-        atomic_write_same_parent(fs, &dst, &bytes)?;
+        write_promoted(fs, lake_dir_abs, &dst, &bytes)?;
     }
     Ok(())
 }

@@ -2,7 +2,9 @@
 //! every time the engine compares against is the filesystem's own clock on
 //! the same device, never the process clock.
 
-use std::{io, path::Path};
+use std::{ffi::OsStr, io, path::Path};
+
+use xqua_os::HeldDir;
 
 /// One `stat` result with nanosecond times.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,6 +79,15 @@ pub(crate) fn touch(path: &Path) -> io::Result<Sentinel> {
     Ok(Sentinel {
         dev: meta.dev,
         mtime_ns: meta.mtime_ns,
+    })
+}
+
+/// [`touch`] for the sentinel `name` in a directory that other processes may
+/// change, such as the target directory.
+pub(crate) fn touch_in(dir: &HeldDir, name: &str) -> io::Result<Sentinel> {
+    dir.touch(OsStr::new(name)).map(|stat| Sentinel {
+        dev: stat.dev,
+        mtime_ns: stat.mtime_ns,
     })
 }
 

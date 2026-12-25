@@ -268,6 +268,33 @@ impl Fs for RealFs {
         fs::set_permissions(p, fs::Permissions::from_mode(bits))
     }
 
+    fn write_below(
+        &self,
+        root: Option<&Path>,
+        dst: &Path,
+        bytes: &[u8],
+        mode: u32,
+    ) -> io::Result<()> {
+        let (Some(parent), Some(name)) = (dst.parent(), dst.file_name()) else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
+        let dir = match root {
+            Some(root) => crate::HeldDir::create_below(root, parent)?,
+            None => crate::HeldDir::create(parent)?,
+        };
+        dir.write(name, bytes, mode)
+    }
+
+    fn remove_below(&self, root: &Path, path: &Path) -> io::Result<()> {
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
+        let dir = crate::HeldDir::open_below(root, parent)?;
+        #[cfg(windows)]
+        let _ = set_readonly_platform(path, false);
+        dir.remove_file(name)
+    }
+
     fn read_patch_probe(&self) -> crate::readpatch::ReadPatchProbe {
         crate::probe_read_patch()
     }

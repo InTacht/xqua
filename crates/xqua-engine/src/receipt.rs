@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use xqua_bridge::{Note, VendorHold};
+use xqua_bridge::{CrateHold, Note};
 use xqua_home::Home;
 use xqua_os::{Error, FileMode, Host, Result, atomic_write, replace_unsynced};
 
@@ -64,7 +64,7 @@ pub(crate) fn tree_bytes(dir: &Path) -> u64 {
 /// Everything the receipt records.
 pub(crate) struct Facts<'a> {
     pub(crate) plan: &'a EnginePlan,
-    pub(crate) vendor: &'a VendorHold,
+    pub(crate) vendor: &'a CrateHold,
     pub(crate) units: &'a [UnitReport],
     pub(crate) executed: usize,
     pub(crate) fresh: usize,

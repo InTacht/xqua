@@ -395,9 +395,11 @@ impl GoPrepared {
                         allowed_rw_dirs: &[&self.scratch_dir, &self.tmp_dir],
                         exempt_home_root: !self.read_patch.sense_impurities,
                         sense_impurities: self.read_patch.sense_impurities,
+                        sysfs: xqua_build::SysfsReads::Dropped,
                         pre_output_parent_stats: &BTreeMap::new(),
                         t0,
                         staged_snapshots: None,
+                        crate_reads: None,
                     },
                 )?;
                 let canon = captured
@@ -994,6 +996,7 @@ fn prepare_go_with(
         &scratch_dir,
     )?;
     policy.rw_paths.push(tmp_dir.clone());
+    policy.hold_path(&worktree)?;
     let mut allowed_external_ro = allowed_ro(&tool_path, &modcache_dir, home, &selected);
     allowed_external_ro.push(tmp_dir.clone());
     let read_patch = GoReadPatch {
@@ -1862,6 +1865,7 @@ fn build_sandbox_policy(
         ro_override_paths: Vec::new(),
         rw_files: vec![dev_null()],
         network: false,
+        held_dirs: Vec::new(),
     })
 }
 

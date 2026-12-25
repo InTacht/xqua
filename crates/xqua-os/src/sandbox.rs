@@ -3,9 +3,12 @@
 //! Job Object restrictions in `sys::windows_sandbox`. These types stay free of
 //! `serde`; callers that speak JSON encode them.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
-use crate::{Error, Result};
+use crate::{Error, HeldDir, Result};
 
 /// How strictly a spawn applies the OS sandbox.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -140,6 +143,59 @@ pub struct SandboxPolicy {
     pub rw_files: Vec<PathBuf>,
     /// Allow TCP bind and connect when the ABI supports network rules.
     pub network: bool,
+    /// Open directories for entries of `ro_paths` and `rw_paths`, see
+    /// [`SandboxPolicy::hold`].
+    pub held_dirs: Vec<Arc<HeldDir>>,
+}
+
+impl SandboxPolicy {
+    /// Give the access of the entry `dir.path()` of `ro_paths` or `rw_paths` to the
+    /// directory that is open, not to what its path names at the start of the program.
+    /// The start fails when the path names another directory by then. No effect
+    /// without such an entry.
+    ///
+    /// `ceiling: Seatbelt rules are made from paths, so on macOS the directory can
+    /// still change after that check, revisit: when Seatbelt accepts open files`.
+    pub fn hold(&mut self, dir: impl Into<Arc<HeldDir>>) {
+        let dir = dir.into();
+        if self.lists(dir.path()) {
+            self.held_dirs.push(dir);
+        }
+    }
+
+    /// Open the canonical directory `path` and [`SandboxPolicy::hold`] it, when it is
+    /// an entry and the policy applies a sandbox.
+    pub fn hold_path(&mut self, path: &Path) -> Result<()> {
+        if self.mode != SandboxMode::Off && self.lists(path) {
+            let dir = HeldDir::open(path).map_err(|e| Error::from_io("sandbox.setup_failed", e))?;
+            self.hold(dir);
+        }
+        Ok(())
+    }
+
+    /// The same rules for later use: an open directory uses up a file descriptor.
+    pub fn without_held_dirs(&self) -> Self {
+        Self {
+            held_dirs: Vec::new(),
+            ..self.clone()
+        }
+    }
+
+    fn lists(&self, path: &Path) -> bool {
+        self.rw_paths
+            .iter()
+            .chain(&self.ro_paths)
+            .any(|entry| entry == path)
+    }
+
+    /// The open directory for the entry `path`.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn held(&self, path: &Path) -> Option<&HeldDir> {
+        self.held_dirs
+            .iter()
+            .map(Arc::as_ref)
+            .find(|dir| dir.path() == path)
+    }
 }
 
 impl Default for SandboxPolicy {
@@ -153,6 +209,7 @@ impl Default for SandboxPolicy {
             ro_override_paths: Vec::new(),
             rw_files: Vec::new(),
             network: false,
+            held_dirs: Vec::new(),
         }
     }
 }
@@ -224,7 +281,14 @@ pub fn system_optional_ro(network: bool) -> Vec<PathBuf> {
         if let Some(home) = std::env::var_os("HOME")
             && !home.is_empty()
         {
-            paths.push(PathBuf::from(home).join("Library/Preferences/com.apple.dt.Xcode.plist"));
+            let plist = PathBuf::from(home).join("Library/Preferences/com.apple.dt.Xcode.plist");
+            // In the home of somebody else (`sudo -E`) it cannot be reached, and nothing
+            // that runs in the sandbox could read it.
+            let unreachable = std::fs::symlink_metadata(&plist)
+                .is_err_and(|err| err.kind() == std::io::ErrorKind::PermissionDenied);
+            if !unreachable {
+                paths.push(plist);
+            }
         }
         if network {
             for net_path in [
@@ -451,6 +515,23 @@ fn is_home(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rules_kept_for_later_hold_no_directory() {
+        let dir = xqua_test_support::scratch("policy-held");
+        let dir = crate::simplify_windows_verbatim(std::fs::canonicalize(dir).unwrap());
+        let mut policy = SandboxPolicy {
+            rw_paths: vec![dir.clone()],
+            ..SandboxPolicy::default()
+        };
+        let open = Arc::new(HeldDir::open(&dir).unwrap());
+        policy.hold(Arc::clone(&open));
+        let kept = policy.without_held_dirs();
+        assert_eq!((policy.held_dirs.len(), kept.held_dirs.len()), (1, 0));
+        assert_eq!(kept.rw_paths, policy.rw_paths);
+        drop(policy);
+        assert_eq!(Arc::strong_count(&open), 1);
+    }
 
     #[test]
     fn enforced_label_predicate_and_status_labels() {

@@ -3,21 +3,18 @@
 use std::{
     io::ErrorKind,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
 };
 
 use xqua_build::RelPath;
 use xqua_cas::{BlobKey, Cas};
 use xqua_home::Home;
-use xqua_os::{Error, FileMode, Fs, Host, Result};
+use xqua_os::{Error, Fs, Host, Result};
 use xqua_workspace::{ProveSpec, ScopePolicy, classify_paths};
 
 use crate::{
     corpus::{load_all_corpus_indexes, load_corpus_index, mark_crash_promoted},
     model::{CrashArtifact, MAX_INLINE_PROMOTE_BYTES, PromoteReport},
 };
-
-static PROMOTE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Parse and strictly normalize a repo-relative path for workspace writes.
 pub fn validate_workspace_rel_path(raw: &str) -> Result<RelPath> {
@@ -109,42 +106,10 @@ pub fn check_rel_path_symlinks_and_containment(
     Ok(())
 }
 
-/// Atomically write `bytes` to `dst` using a temp file staged in `dst`'s own parent directory
-/// (`0o644` permissions, synced and renamed via `Fs::rename` / `xqua_os::replace_file`).
-pub fn atomic_write_same_parent(fs: &dyn Fs, dst: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = dst.parent().ok_or_else(|| {
-        Error::operational(
-            "prove.promote_write",
-            format!("destination {} has no parent directory", dst.display()),
-        )
-    })?;
-    fs.create_dir_all(parent)
-        .map_err(|e| Error::from_io("prove.promote_mkdir", e))?;
-    let seq = PROMOTE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let temp = parent.join(format!(".xqua-tmp-{}-{seq}", std::process::id()));
-    let cleanup = |fs: &dyn Fs, tmp: &Path| {
-        let _ = fs.set_readonly(tmp, false);
-        let _ = fs.remove_file(tmp);
-    };
-    if let Err(err) = fs.write_new(&temp, bytes, FileMode::Private) {
-        cleanup(fs, &temp);
-        return Err(Error::from_io("prove.promote_write", err));
-    }
-    if let Err(err) = fs.sync_file(&temp) {
-        cleanup(fs, &temp);
-        return Err(Error::from_io("prove.promote_sync", err));
-    }
-    if let Err(err) = fs.set_file_mode(&temp, 0o644) {
-        cleanup(fs, &temp);
-        return Err(Error::from_io("prove.promote_mode", err));
-    }
-    if let Err(err) = fs.rename(&temp, dst) {
-        cleanup(fs, &temp);
-        return Err(Error::from_io("prove.promote_rename", err));
-    }
-    fs.sync_dir(parent)
-        .map_err(|e| Error::from_io("prove.promote_sync_dir", e))?;
-    Ok(())
+/// Replace the file `dst` below `root`, with no link on the way.
+pub(crate) fn write_promoted(fs: &dyn Fs, root: &Path, dst: &Path, bytes: &[u8]) -> Result<()> {
+    fs.write_below(Some(root), dst, bytes, 0o644)
+        .map_err(|e| Error::from_io("prove.promote_write", e))
 }
 
 fn sanitize_ident(raw: &str) -> String {
@@ -372,9 +337,9 @@ pub fn promote_crash(
     );
 
     if let Some(ref fix_abs) = fixture_abs {
-        atomic_write_same_parent(host.fs, fix_abs, &minimized_bytes)?;
+        write_promoted(host.fs, ws_root, fix_abs, &minimized_bytes)?;
     }
-    atomic_write_same_parent(host.fs, &test_abs, test_source.as_bytes())?;
+    write_promoted(host.fs, ws_root, &test_abs, test_source.as_bytes())?;
 
     mark_crash_promoted(
         home,

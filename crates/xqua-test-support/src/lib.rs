@@ -111,6 +111,17 @@ pub fn home(tag: &str) -> PathBuf {
     dir
 }
 
+/// Run `script` with `sh` and `TMPDIR` set to `tmpdir`; it must succeed.
+#[cfg(unix)]
+pub fn sh_with_tmpdir(script: &str, tmpdir: &Path) {
+    let status = std::process::Command::new("sh")
+        .args(["-c", script])
+        .env("TMPDIR", tmpdir)
+        .status()
+        .expect("sh");
+    assert!(status.success(), "{script}");
+}
+
 /// Shell code that nests directories in `$TMPDIR` until their path is too long for
 /// the system, with a file in the last one, which gets `mode`. With `555`, only
 /// [`unlock`] makes the tree removable.

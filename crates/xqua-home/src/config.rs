@@ -12,7 +12,8 @@ const GIB: u64 = 1024 * 1024 * 1024;
 pub const DEFAULT_DAEMON_IDLE_TIMEOUT_SECS: u64 = 900;
 
 /// Remote CAS access mode.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// A later mode allows more.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RemoteMode {
     /// Remote CAS disabled.
     #[default]
@@ -367,10 +368,12 @@ impl TestConfinementMode {
 /// Test execution sandbox posture (`[test].sandbox`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TestSandboxMode {
-    /// Run with live impurity tracing (`seccomp-trace-v1` on Linux) without Landlock network denial.
+    /// Run with live impurity tracing (`seccomp-trace-v1` on Linux) and no sandbox
+    /// (default). Files hold no mode that nobody chose, so another default here
+    /// reaches every home.
     #[default]
     Trace,
-    /// Enforce sandbox when supported (`net_enforced = true` for portable caching).
+    /// Enforce the sandbox where the OS supports it.
     Auto,
     /// Fail closed if enforced sandboxing is unsupported.
     Require,
@@ -399,6 +402,47 @@ impl TestSandboxMode {
             _ => None,
         }
     }
+
+    /// The OS sandbox mode of the same name. `trace` has none.
+    pub fn os_mode(self) -> Option<SandboxMode> {
+        SandboxMode::parse(self.as_str())
+    }
+
+    /// Strictness: `off < trace < auto < require`.
+    pub fn rank(self) -> u8 {
+        match self {
+            Self::Off => 0,
+            Self::Trace => 1,
+            Self::Auto => 2,
+            Self::Require => 3,
+        }
+    }
+}
+
+impl From<SandboxMode> for TestSandboxMode {
+    fn from(mode: SandboxMode) -> Self {
+        match mode {
+            SandboxMode::Off => Self::Off,
+            SandboxMode::Auto => Self::Auto,
+            SandboxMode::Require => Self::Require,
+        }
+    }
+}
+
+/// What the `xqua.toml` of a workspace changed in [`TestConfig::sandbox`] and
+/// [`TestConfig::network`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RepoPosture {
+    /// `sandbox` holds the value of `xqua.toml`.
+    pub sandbox: bool,
+    /// `network` holds the value of `xqua.toml`.
+    pub network: bool,
+    /// The mode it asks for, if that would loosen the user's setting.
+    pub refused_sandbox: Option<TestSandboxMode>,
+    /// It asks for network access that the user's setting denies.
+    pub refused_network: bool,
+    /// It asks for a writable workspace, and the user's `strict_ro_workspace` is true.
+    pub refused_writable_workspace: bool,
 }
 
 /// Test environment isolation mode (`[test].env_isolation`).
@@ -501,16 +545,22 @@ impl QuarantineMode {
 pub struct TestConfig {
     /// Test result caching mode.
     pub cache: TestCacheMode,
-    /// Test execution sandbox posture.
-    pub sandbox: TestSandboxMode,
+    /// Test execution sandbox posture. `None` when unset or generated.
+    pub sandbox: Option<TestSandboxMode>,
     /// Filesystem confinement granularity on Seatbelt hosts (`auto`, `package`, or `workspace`).
     pub confinement: TestConfinementMode,
     /// Environment isolation policy for test suites.
     pub env_isolation: TestEnvIsolation,
     /// Caller environment variable names forwarded in `strict` mode (Dev only).
     pub env_allowlist: Vec<String>,
-    /// Allow network access in sandboxed test runs. Default `false`.
-    pub network: bool,
+    /// Allow network access in sandboxed test runs. `None` when unset or generated.
+    pub network: Option<bool>,
+    /// `config.toml` holds the `sandbox` and `network` lines that releases up
+    /// to 0.10.3 wrote into every new file. They count as unset, but the network
+    /// stays closed in a sandbox that somebody turns on.
+    pub generated_posture: bool,
+    /// What a workspace changed. Empty for the home's own config.
+    pub repo: RepoPosture,
     /// Mount workspace root read-only under enforced sandboxes. Default `false`.
     pub strict_ro_workspace: bool,
     /// Built-in `-- <filter>` binary/doctest pruning in Dev. Default `true`.
@@ -531,11 +581,13 @@ impl Default for TestConfig {
     fn default() -> Self {
         Self {
             cache: TestCacheMode::Auto,
-            sandbox: TestSandboxMode::Trace,
+            sandbox: None,
             confinement: TestConfinementMode::Auto,
             env_isolation: TestEnvIsolation::Fingerprint,
             env_allowlist: Vec::new(),
-            network: false,
+            network: None,
+            generated_posture: false,
+            repo: RepoPosture::default(),
             strict_ro_workspace: false,
             filter_prune: true,
             flake_detect: FlakeDetectMode::Off,
@@ -765,6 +817,22 @@ impl Default for Config {
 /// The `[gc] budget_bytes` value that releases up to 0.10.1 wrote into every
 /// new `config.toml`. It is their default, not a user's choice.
 const GENERATED_GC_BUDGET: u64 = 10 * GIB;
+
+/// The keys that releases up to 0.10.3 wrote into the `[test]` table of every new
+/// `config.toml`, next to `sandbox = "trace"` and `network = false`. 0.10.0 added
+/// `confinement`. This release leaves `filter_prune` out of new files, so that the
+/// list never matches one of them.
+const GENERATED_TEST_KEYS: &[&str] = &[
+    "cache",
+    "env_isolation",
+    "env_allowlist",
+    "strict_ro_workspace",
+    "filter_prune",
+    "flake_detect",
+    "quarantine_threshold",
+    "quarantine_ttl_secs",
+    "quarantine_mode",
+];
 
 /// Where the effective `[gc] budget_bytes` comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1239,6 +1307,20 @@ impl Config {
             "# budget_bytes is unset: 20% of the disk, at least 20 GiB, at most 120 GiB\n"
                 .to_string()
         };
+        let test_sandbox_line = match self.test.sandbox {
+            Some(mode) => format!("sandbox = \"{}\"\n", mode.as_str()),
+            None => "# sandbox is unset: the default of the installed version, see `xqua doctor`\n"
+                .to_string(),
+        };
+        let test_network_line = match self.test.network {
+            Some(allowed) => format!("network = {allowed}\n"),
+            None => String::new(),
+        };
+        let filter_prune_line = if self.test.filter_prune {
+            "# filter_prune is unset: true\n"
+        } else {
+            "filter_prune = false\n"
+        };
         let flake_retries_line = match self.test.flake_retries {
             Some(n) => format!("flake_retries = {n}\n"),
             None => String::new(),
@@ -1281,9 +1363,9 @@ impl Config {
              read_timeout_secs = {}\nrequest_timeout_secs = {}\n\
              retries = {}\nmax_blob_bytes = {}\nmax_concurrency = {}\n\
              s3_path_style = {}\n\n\
-             [test]\ncache = \"{}\"\nsandbox = \"{}\"\nconfinement = \"{}\"\nenv_isolation = \"{}\"\n\
-             env_allowlist = {}\nnetwork = {}\nstrict_ro_workspace = {}\n\
-             filter_prune = {}\nflake_detect = \"{}\"\n{}\
+             [test]\ncache = \"{}\"\n{}confinement = \"{}\"\nenv_isolation = \"{}\"\n\
+             env_allowlist = {}\n{}strict_ro_workspace = {}\n\
+             {}flake_detect = \"{}\"\n{}\
              quarantine_threshold = {}\nquarantine_ttl_secs = {}\n\
              quarantine_mode = \"{}\"\n\n\
              [prove]\nsandbox = \"{}\"\nread_patch = \"{}\"\n\
@@ -1344,13 +1426,13 @@ impl Config {
             self.remote_max_concurrency,
             self.remote_s3_path_style,
             self.test.cache.as_str(),
-            self.test.sandbox.as_str(),
+            test_sandbox_line,
             self.test.confinement.as_str(),
             self.test.env_isolation.as_str(),
             env_allowlist,
-            self.test.network,
+            test_network_line,
             self.test.strict_ro_workspace,
-            self.test.filter_prune,
+            filter_prune_line,
             self.test.flake_detect.as_str(),
             flake_retries_line,
             self.test.quarantine_threshold,
@@ -1719,11 +1801,11 @@ fn parse_test_config(
         TestCacheMode::parse,
         "auto, require, or off",
     )?;
-    let sandbox = enum_field(
+    let mut sandbox = enum_field(
         table,
         "sandbox",
         defaults.sandbox,
-        TestSandboxMode::parse,
+        |text| TestSandboxMode::parse(text).map(Some),
         "trace, auto, require, or off",
     )?;
     let confinement = enum_field(
@@ -1741,7 +1823,18 @@ fn parse_test_config(
         "fingerprint, strict, or inherit",
     )?;
     let env_allowlist = test_env_allowlist_field(table, "env_allowlist")?;
-    let network = bool_field(table, "network", defaults.network, warnings)?;
+    let mut network = match table.contains_key("network") {
+        true => Some(bool_field(table, "network", false, warnings)?),
+        false => defaults.network,
+    };
+    let generated_posture = sandbox == Some(TestSandboxMode::Trace)
+        && network == Some(false)
+        && GENERATED_TEST_KEYS
+            .iter()
+            .all(|key| table.contains_key(key));
+    if generated_posture {
+        (sandbox, network) = (None, None);
+    }
     let strict_ro_workspace = bool_field(
         table,
         "strict_ro_workspace",
@@ -1838,6 +1931,8 @@ fn parse_test_config(
         env_isolation,
         env_allowlist,
         network,
+        generated_posture,
+        repo: RepoPosture::default(),
         strict_ro_workspace,
         filter_prune,
         flake_detect,
@@ -2193,6 +2288,72 @@ mod tests {
         }
     }
 
+    /// `[test]` tables as the release named by the tag wrote them.
+    const WRITTEN_BY_0_5_2: &str = "[test]\ncache = \"auto\"\nsandbox = \"trace\"\n\
+         env_isolation = \"fingerprint\"\nenv_allowlist = []\nnetwork = false\n\
+         strict_ro_workspace = false\nfilter_prune = true\nflake_detect = \"off\"\n\
+         quarantine_threshold = 2\nquarantine_ttl_secs = 604800\nquarantine_mode = \"strict\"\n";
+    const WRITTEN_BY_0_10_3: &str = "[test]\ncache = \"auto\"\nsandbox = \"trace\"\n\
+         confinement = \"auto\"\nenv_isolation = \"fingerprint\"\nenv_allowlist = []\n\
+         network = false\nstrict_ro_workspace = false\nfilter_prune = true\n\
+         flake_detect = \"off\"\nquarantine_threshold = 2\nquarantine_ttl_secs = 604800\n\
+         quarantine_mode = \"strict\"\n";
+
+    /// `(sandbox, network, generated_posture)` of a config file.
+    fn posture(text: &str) -> (Option<TestSandboxMode>, Option<bool>, bool) {
+        let (config, warnings) = Config::parse(text.as_bytes()).expect(text);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let test = config.test;
+        (test.sandbox, test.network, test.generated_posture)
+    }
+
+    #[test]
+    fn generated_posture_counts_as_unset() {
+        // 0.6.0 to 0.9.0 wrote the same table as 0.5.2.
+        for text in [WRITTEN_BY_0_5_2, WRITTEN_BY_0_10_3] {
+            assert_eq!(posture(text), (None, None, true), "{text}");
+        }
+    }
+
+    #[test]
+    fn edited_cache_line_is_still_generated() {
+        let edited = WRITTEN_BY_0_10_3.replace("cache = \"auto\"", "cache = \"off\"");
+        assert_ne!(edited, WRITTEN_BY_0_10_3);
+        assert_eq!(posture(&edited), (None, None, true));
+    }
+
+    #[test]
+    fn trace_without_network_line_is_a_choice() {
+        let trace = Some(TestSandboxMode::Trace);
+        let kept = WRITTEN_BY_0_10_3.replace("network = false\n", "");
+        assert_eq!(posture(&kept), (trace, None, false));
+        let short = "[test]\nsandbox = \"trace\"\nnetwork = false\n";
+        assert_eq!(posture(short), (trace, Some(false), false));
+        let open = WRITTEN_BY_0_10_3.replace("network = false", "network = true");
+        assert_eq!(posture(&open), (trace, Some(true), false));
+        let auto = WRITTEN_BY_0_10_3.replace("\"trace\"", "\"auto\"");
+        let want = (Some(TestSandboxMode::Auto), Some(false), false);
+        assert_eq!(posture(&auto), want);
+    }
+
+    #[test]
+    fn new_config_has_no_posture_lines() {
+        let rendered = Config::default().render();
+        let test = rendered
+            .split("[test]\n")
+            .nth(1)
+            .and_then(|rest| rest.split("\n\n").next())
+            .expect("[test]");
+        for key in ["sandbox", "network", "filter_prune"] {
+            assert!(!test.lines().any(|line| line.starts_with(key)), "{test}");
+        }
+        assert!(test.contains("# sandbox is unset: the default"), "{test}");
+        // Both lines added by hand are a choice, however complete the file is.
+        let edited = rendered.replace("[test]\n", "[test]\nsandbox = \"trace\"\nnetwork = false\n");
+        let want = (Some(TestSandboxMode::Trace), Some(false), false);
+        assert_eq!(posture(&edited), want);
+    }
+
     #[test]
     fn test_effective_budgets_capped_by_gc_budget() {
         // A disk large enough for the maximum: each `[build]` budget applies.
@@ -2539,11 +2700,11 @@ mod tests {
 
         let defaults = Config::default();
         assert_eq!(defaults.test.cache, TestCacheMode::Auto);
-        assert_eq!(defaults.test.sandbox, TestSandboxMode::Trace);
+        assert_eq!(defaults.test.sandbox, None);
         assert_eq!(defaults.test.confinement, TestConfinementMode::Auto);
         assert_eq!(defaults.test.env_isolation, TestEnvIsolation::Fingerprint);
         assert!(defaults.test.env_allowlist.is_empty());
-        assert!(!defaults.test.network);
+        assert_eq!(defaults.test.network, None);
         assert!(!defaults.test.strict_ro_workspace);
         assert!(defaults.test.filter_prune);
         assert_eq!(defaults.test.flake_detect, FlakeDetectMode::Off);
@@ -2604,14 +2765,14 @@ mod tests {
         .expect("configured test");
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(configured.test.cache, TestCacheMode::Require);
-        assert_eq!(configured.test.sandbox, TestSandboxMode::Auto);
+        assert_eq!(configured.test.sandbox, Some(TestSandboxMode::Auto));
         assert_eq!(configured.test.confinement, TestConfinementMode::Package);
         assert_eq!(configured.test.env_isolation, TestEnvIsolation::Strict);
         assert_eq!(
             configured.test.env_allowlist,
             vec!["MY_VAR".to_string(), "TEST_MODE".to_string()]
         );
-        assert!(configured.test.network);
+        assert_eq!(configured.test.network, Some(true));
         assert!(configured.test.strict_ro_workspace);
         assert!(!configured.test.filter_prune);
         assert_eq!(configured.test.flake_detect, FlakeDetectMode::Quarantine);

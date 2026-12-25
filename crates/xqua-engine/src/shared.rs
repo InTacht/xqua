@@ -10,7 +10,7 @@
 //! Divergence or corruption poisons a pre for later lookups (forward-only).
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{self, Read},
     path::{Path, PathBuf},
@@ -168,6 +168,12 @@ pub(crate) struct CompileEntry {
     pub(crate) read_patch_backend: String,
     #[serde(default)]
     pub(crate) read_patch: Option<xqua_build::ReadPatch>,
+    /// Sandbox label of the action that made the outputs. Empty in entries of
+    /// older versions and then counts as no sandbox.
+    #[serde(default)]
+    pub(crate) sandbox: String,
+    #[serde(default)]
+    pub(crate) sandbox_network: bool,
 }
 
 /// `r/<pre2>/<bs_pre>/meta/entry.json`.
@@ -194,6 +200,12 @@ pub(crate) struct RunEntry {
     pub(crate) read_patch_backend: String,
     #[serde(default)]
     pub(crate) read_patch: Option<xqua_build::ReadPatch>,
+    /// Sandbox label of the action that made the outputs. Empty in entries of
+    /// older versions and then counts as no sandbox.
+    #[serde(default)]
+    pub(crate) sandbox: String,
+    #[serde(default)]
+    pub(crate) sandbox_network: bool,
 }
 
 /// A published entry of either kind.
@@ -208,6 +220,14 @@ impl Entry {
         match self {
             Entry::Compile(e) => &e.key,
             Entry::Run(e) => &e.key,
+        }
+    }
+
+    /// Sandbox label of the recorded action and whether it had network access.
+    pub(crate) fn sandbox(&self) -> (&str, bool) {
+        match self {
+            Entry::Compile(e) => (&e.sandbox, e.sandbox_network),
+            Entry::Run(e) => (&e.sandbox, e.sandbox_network),
         }
     }
 
@@ -381,8 +401,9 @@ fn is_exec(_path: &Path) -> bool {
     false
 }
 
-/// Restore u+w on every directory and file below `path`, so it can be
-/// renamed across parents or deleted.
+/// Restore u+w below `path`, so it can be renamed across parents or deleted. On
+/// Unix only directories need it, and a file can have a hard link elsewhere, whose
+/// mode would change too.
 pub(crate) fn make_writable(path: &Path) -> io::Result<()> {
     let meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
@@ -394,9 +415,8 @@ pub(crate) fn make_writable(path: &Path) -> io::Result<()> {
         for entry in xqua_os::read_dir_counted(path)? {
             make_writable(&entry?.path())?;
         }
-    } else if meta.is_file() {
-        let exec = is_exec(path);
-        set_mode(path, if exec { 0o755 } else { 0o644 })?;
+    } else if cfg!(not(unix)) && meta.is_file() {
+        set_mode(path, 0o644)?;
     }
     Ok(())
 }
@@ -564,16 +584,54 @@ impl Store {
         self.pre_dir(Kind::Run, bs_pre).join("root")
     }
 
-    /// The fixed `TMPDIR` of a shared unit.
+    /// The fixed `TMPDIR` of a shared run, which can write the path into its
+    /// `OUT_DIR`. Only the holder of the claim on `pre` uses it.
     pub(crate) fn scratch(&self, pre: &str) -> PathBuf {
         self.root.join("scratch").join(pre)
     }
 
-    /// The scratch of a shared unit about to execute. What it leaves there
+    /// The scratch of a shared run about to execute. What it leaves there
     /// is never ledgered, so the next run does a full pass.
     pub(crate) fn use_scratch(&self, pre: &str) -> PathBuf {
         self.mark_pending();
         self.scratch(pre)
+    }
+
+    /// The `TMPDIR` of a shared compile about to execute, for it alone.
+    /// Compiles of one `pre` can run at the same time, from two package trees or
+    /// after the wait for a claim ended. The first gets the fixed directory with
+    /// the claim on it. The others get a new one each and no claim: what a macro
+    /// makes of that path is not a function of the key.
+    pub(crate) fn compile_scratch(&self, pre: &str) -> Result<(PathBuf, Option<Claim>)> {
+        self.mark_pending();
+        if let Some(claim) = self.try_claim_keyed(&format!("tmp-{pre}"))? {
+            return Ok((self.scratch(pre), Some(claim)));
+        }
+        let name = xqua_os::random_16_hex().map_err(io("build.store_write"))?;
+        Ok((self.root.join("scratch").join(name), None))
+    }
+
+    /// Whether one of `files` contains the path of a scratch directory, which
+    /// is another one in another home.
+    /// `ceiling: a value computed from the path is not found, revisit: when
+    /// another home gets the same path`.
+    fn names_scratch<'a>(&self, files: impl Iterator<Item = &'a PathBuf>) -> Result<bool> {
+        let root = self.root.join("scratch");
+        let mut needles = BTreeSet::from([root.to_string_lossy().into_owned()]);
+        if let Ok(canon) = std::fs::canonicalize(&root) {
+            let canon = xqua_os::simplify_windows_verbatim(canon);
+            needles.insert(canon.to_string_lossy().into_owned());
+        }
+        // As a string literal has it on Windows.
+        let escaped: Vec<String> = needles.iter().map(|n| n.replace('\\', "\\\\")).collect();
+        needles.extend(escaped);
+        for file in files {
+            let bytes = std::fs::read(file).map_err(io("build.store_read"))?;
+            if needles.iter().any(|n| contains(&bytes, n.as_bytes())) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn ledger_path(&self) -> PathBuf {
@@ -1546,6 +1604,9 @@ impl Store {
             blob_keys.push(file_ref.blob.clone());
             blobs.insert(blob_key, path);
         }
+        if self.names_scratch(blobs.values())? {
+            return Ok(None);
+        }
         let entry_val = serde_json::to_value(&entry)
             .map_err(|e| Error::operational("json.encode", e.to_string()))?;
         let envelope = build_remote_shared_envelope(
@@ -1597,6 +1658,9 @@ impl Store {
         };
         let mut blobs = out_blobs;
         blobs.insert(dir_blob_key, directives_path);
+        if self.names_scratch(blobs.values())? {
+            return Ok(None);
+        }
         let blob_keys: Vec<String> = blobs.keys().map(|k| k.as_str().to_string()).collect();
         let entry_val = serde_json::to_value(&entry)
             .map_err(|e| Error::operational("json.encode", e.to_string()))?;
@@ -2102,6 +2166,19 @@ fn is_portable_manifest_key(key: &str) -> bool {
         || key.starts_with("<vendor:")
 }
 
+/// Whether `bytes` contains `needle`, which is not empty.
+fn contains(bytes: &[u8], needle: &[u8]) -> bool {
+    let mut rest = bytes;
+    while let Some(at) = rest.iter().position(|b| *b == needle[0]) {
+        rest = &rest[at..];
+        if rest.starts_with(needle) {
+            return true;
+        }
+        rest = &rest[1..];
+    }
+    false
+}
+
 pub(crate) fn is_portable_run_entry(
     entry: &RunEntry,
     directives_bytes: &[u8],
@@ -2263,6 +2340,8 @@ mod tests {
             read_patch_status: String::new(),
             read_patch_backend: String::new(),
             read_patch: None,
+            sandbox: String::new(),
+            sandbox_network: false,
         };
         (entry, srcs)
     }
@@ -2315,6 +2394,8 @@ mod tests {
             read_patch_status: String::new(),
             read_patch_backend: String::new(),
             read_patch: None,
+            sandbox: String::new(),
+            sandbox_network: false,
         };
         (entry, directives, out)
     }
@@ -3044,6 +3125,59 @@ mod tests {
             assert!(!path.exists(), "{marker} trashed");
             assert!(!store.pending_path().exists());
         }
+    }
+
+    #[test]
+    fn test_shared_compiles_never_share_a_scratch() {
+        let (_dir, store) = store("scratch");
+        let scratch = || store.compile_scratch(&pre(7)).unwrap();
+        let (one, first) = scratch();
+        assert_eq!(one, store.scratch(&pre(7)));
+        let ((two, second), (three, _)) = (scratch(), scratch());
+        assert!(first.is_some() && second.is_none());
+        assert_eq!(BTreeSet::from([&one, &two, &three]).len(), 3);
+        // The next cleanup of the store finds all of them.
+        assert_eq!(one.parent(), two.parent());
+        assert!(store.pending_path().exists());
+        // The path is the same again once the first has ended.
+        drop(first);
+        let (again, claim) = scratch();
+        assert_eq!(again, one);
+        assert!(claim.is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_trash_keeps_the_mode_of_hard_linked_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, store) = store("trash-hard-link");
+        let kept = dir.join("kept");
+        std::fs::write(&kept, "x").unwrap();
+        set_mode(&kept, 0o444).unwrap();
+        let scratch = store.scratch("a").join("locked");
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::hard_link(&kept, scratch.join("link")).unwrap();
+        set_mode(&scratch, 0o555).unwrap();
+        let host = Host::real();
+        store.trash(&host, &store.scratch("a"), "test").unwrap();
+        store.empty_trash(&host).unwrap();
+        let left = std::fs::read_dir(store.root().join("trash")).unwrap();
+        assert_eq!(left.count(), 0);
+        let mode = std::fs::metadata(&kept).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o444);
+    }
+
+    #[test]
+    fn test_names_scratch() {
+        let (dir, store) = store("names-scratch");
+        let file = dir.join("out");
+        let named = |text: &str| {
+            std::fs::write(&file, text).unwrap();
+            store.names_scratch(std::iter::once(&file)).unwrap()
+        };
+        assert!(named(&format!("//x{}y", store.scratch("a").display())));
+        assert!(!named(&store.root().display().to_string()));
+        assert!(!named(""));
     }
 
     #[test]

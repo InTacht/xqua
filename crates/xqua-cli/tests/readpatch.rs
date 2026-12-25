@@ -231,6 +231,28 @@ mod linux_live {
         std::thread::sleep(Duration::from_millis(1200));
     }
 
+    /// Writes `path` with an mtime a few seconds ahead, so the next run sees it inside the
+    /// racy window however slowly that run starts. Returns the mtime for [`settle_after`].
+    fn write_racy(path: &Path, body: &str) -> std::time::SystemTime {
+        write_file(path, body);
+        let mtime = std::time::SystemTime::now() + Duration::from_secs(6);
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .and_then(|f| f.set_modified(mtime))
+            .expect("set mtime");
+        mtime
+    }
+
+    /// Waits until `mtime` is outside the racy window.
+    fn settle_after(mtime: std::time::SystemTime) {
+        let ahead = mtime
+            .duration_since(std::time::SystemTime::now())
+            .unwrap_or_default();
+        std::thread::sleep(ahead);
+        settle();
+    }
+
     fn rustup_has_rustc(toolchain: &str) -> bool {
         let Ok(out) = Command::new("rustup")
             .env_remove("RUSTUP_TOOLCHAIN")
@@ -1692,8 +1714,7 @@ print(os.read(struct.unpack_from("Qi", cq, cqes)[1], 99))
         require_live_seccomp();
         let fx = session_fixture("rp-racy", "", "");
         let racy_file = fx.worktree.join("fresh_racy.txt");
-        // Write inside the 1s racy window right before spawning.
-        write_file(&racy_file, "r1\n");
+        let racy_mtime = write_racy(&racy_file, "r1\n");
 
         let cmd = [
             "run",
@@ -1707,7 +1728,7 @@ print(os.read(struct.unpack_from("Qi", cq, cqes)[1], 99))
         ];
         let r1 = json_stdout(&xqua(&fx.home, &fx.worktree, &cmd));
         assert_eq!(r1["data"]["replayed"], false);
-        settle();
+        settle_after(racy_mtime);
         // Because Run 1 observed `fresh_racy.txt` inside the racy window, Run 2 must
         // refuse blind replay (`racy = true`), then capture cleanly on Run 2 so Run 3 replays.
         let r2 = json_stdout(&xqua(&fx.home, &fx.worktree, &cmd));
@@ -1718,11 +1739,11 @@ print(os.read(struct.unpack_from("Qi", cq, cqes)[1], 99))
         // Phase-1 hash matches alone never exempt racy timestamps (no A -> B -> A bypass):
         // a freshly written `tracked.txt` marks `racy = true` on `t1`, causes `t2` to
         // miss, and only replays on `t3` once settled outside the 1s window.
-        write_file(&fx.worktree.join("tracked.txt"), "phase1-fresh\n");
+        let tracked_mtime = write_racy(&fx.worktree.join("tracked.txt"), "phase1-fresh\n");
         let tr_cmd = ["run", "--json", "--", "sh", "-c", "cat tracked.txt"];
         let t1 = json_stdout(&xqua(&fx.home, &fx.worktree, &tr_cmd));
         assert_eq!(t1["data"]["replayed"], false);
-        settle();
+        settle_after(tracked_mtime);
         let t2 = json_stdout(&xqua(&fx.home, &fx.worktree, &tr_cmd));
         assert_eq!(t2["data"]["replayed"], false);
         let t3 = json_stdout(&xqua(&fx.home, &fx.worktree, &tr_cmd));

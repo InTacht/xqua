@@ -18,9 +18,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use xqua_bridge::{Note, Purpose};
 use xqua_build::{
-    CancelToken, CaptureClock, CapturedReadPatch, DiagnosticLevel, DiagnosticSpan,
+    CancelToken, CaptureClock, CapturedReadPatch, CrateReads, DiagnosticLevel, DiagnosticSpan,
     DiagnosticSummary, EphemeralOutcome, NormalizeConfig, ProcessOutcome, RemoteActionStore,
-    Scheduler, Sink, Stream, TracedEphemeralRequest, capture_confined_manifest,
+    Scheduler, Sink, Stream, SysfsReads, TracedEphemeralRequest, capture_confined_manifest,
     materialize_read_patch_tracked, parse_libtest_failure_diffs, tool_at,
 };
 use xqua_cas::{
@@ -29,10 +29,11 @@ use xqua_cas::{
 };
 use xqua_eco_rust::HOST_TRIPLE;
 use xqua_home::{
-    FlakeDetectMode, Home, QuarantineMode, TestCacheMode, TestConfinementMode, TestSandboxMode,
+    FlakeDetectMode, Home, QuarantineMode, TestCacheMode, TestConfig, TestConfinementMode,
+    TestSandboxMode,
 };
 use xqua_os::{
-    Error, Host, ReadPatchBackend, ReadPatchMode, ReadPatchStatus, Result, SandboxBackend,
+    Error, HeldDir, Host, ReadPatchBackend, ReadPatchMode, ReadPatchStatus, Result, SandboxBackend,
     SandboxMode, SandboxPolicy, SandboxStatus, TraceOutcome, TraceRequest,
 };
 
@@ -47,10 +48,12 @@ use crate::{
     rustc_args::{self, BuildMap, Layout, ResolvedTestEnv},
     script::Directives,
     statcache::StatCache,
+    test_access,
     test_cache::{
         self, BinTestKeyInputs, CacheLookup, DoctestKeyInputs, MAX_EVIDENCE_TEST_KEYS,
         TEST_RESULT_SCHEMA, TestResultRecord, TestSuiteKey,
     },
+    test_posture::{DEFAULT_TEST_NETWORK, FailedSuite, TestPosture},
 };
 
 /// Per-suite or per-doctest execution/replay/prune report.
@@ -103,6 +106,10 @@ pub struct TestSummary {
     /// the build. Empty when none ran.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub sandbox: String,
+    /// What the sandbox may have to do with a failure, and settings of `xqua.toml`
+    /// that were not applied. One note per line, as on stderr.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_note: Option<String>,
     #[serde(default)]
     pub suites_executed: usize,
     #[serde(default)]
@@ -402,6 +409,8 @@ struct ExecutedCapture {
     temp: RunTempDir,
     outcome: EphemeralOutcome,
     sandbox_status: SandboxStatus,
+    /// The policy the suite ran with, without its open directories.
+    sandbox_policy: Option<SandboxPolicy>,
     trace: TraceOutcome,
     t0: CaptureClock,
     stale_reason: Option<(String, Option<String>)>,
@@ -981,8 +990,7 @@ fn ensure_tmp_and_barrier(
     if !*guard {
         host.barrier()?;
         if needs_tmp {
-            std::fs::create_dir_all(tmp)
-                .map_err(|e| Error::invariant("engine.test_io", e.to_string()))?;
+            HeldDir::create(tmp).map_err(|e| Error::invariant("engine.test_io", e.to_string()))?;
             xqua_bridge::validate_target_dir_chain(
                 plan.containment_root(),
                 plan.target_dir(),
@@ -995,23 +1003,44 @@ fn ensure_tmp_and_barrier(
     Ok(())
 }
 
-/// The temp directory of one execution of a test suite,
-/// `<home>/build/scratch/<random>/tmp`, removed on drop. Reads in there are not
-/// recorded, so it has to be empty and out of reach of every other run. What a
-/// killed run leaves goes with `xqua clean --all`.
+/// The directories of one execution of a test suite in `<home>/build/scratch/<random>`,
+/// removed on drop: `tmp` for temp files and, for a suite with a home of its own,
+/// `home`. Reads in there are not recorded, so they have to be empty and out of reach
+/// of every other run. What a killed run leaves goes with `xqua clean --all`.
+///
+/// Removal goes by path: a sandboxed suite can write only in the two, not in the
+/// directories above them, so it cannot make the path name something else, and
+/// `remove_tree` follows no links. A suite without a sandbox could, but it has all
+/// rights of the user anyway.
 struct RunTempDir(PathBuf);
 
 impl RunTempDir {
-    fn new(home: &Home) -> Result<Self> {
+    /// Also returns the open directory, for the sandbox rule.
+    fn new(home: &Home) -> Result<(Self, HeldDir)> {
         let io = |e: std::io::Error| Error::invariant("engine.test_io", e.to_string());
-        let run = home
-            .path("build/scratch")
-            .join(xqua_os::random_16_hex().map_err(io)?);
+        let scratch = home.path("build/scratch");
+        let run = scratch.join(xqua_os::random_16_hex().map_err(io)?);
         let temp = Self(run.join("tmp"));
-        std::fs::create_dir_all(&temp.0).map_err(io)?;
-        Ok(temp)
+        let dir = HeldDir::create_below(&scratch, &temp.0).map_err(io)?;
+        Ok((temp, dir))
+    }
+
+    /// Make the home directory, open for the sandbox rule.
+    fn create_home(&self) -> Result<HeldDir> {
+        HeldDir::create_below(self.run(), &self.home())
+            .map_err(|e| Error::invariant("engine.test_io", e.to_string()))
+    }
+
+    fn home(&self) -> PathBuf {
+        self.run().join(HOME_DIR)
+    }
+
+    fn run(&self) -> &Path {
+        self.0.parent().unwrap_or(&self.0)
     }
 }
+
+const HOME_DIR: &str = "home";
 
 impl Drop for RunTempDir {
     fn drop(&mut self) {
@@ -1103,7 +1132,7 @@ fn build_allowed_external_ro(
     }
     allowed.push(layout.target_deps.clone());
     allowed.push(layout.host_deps.clone());
-    allowed.push(plan.inputs.vendor_dir.clone());
+    allowed.push(plan.inputs.crates.root().to_path_buf());
     allowed.extend(layout.shared_runs(outs));
     if let Some(out) = own_out_dir {
         allowed.push(out.to_path_buf());
@@ -1145,6 +1174,7 @@ pub(crate) fn build_test_sandbox_policy(
     test_network: bool,
     strict_ro_workspace: bool,
     allowed_external_ro: &[PathBuf],
+    machine_ro: &[PathBuf],
     tmp: &Path,
 ) -> Option<SandboxPolicy> {
     let mode = match test_sandbox_mode {
@@ -1173,15 +1203,66 @@ pub(crate) fn build_test_sandbox_policy(
     } else {
         rw_paths.push(workspace_root.to_path_buf());
     }
+    let mut optional_ro_paths = optional_ro;
+    optional_ro_paths.extend_from_slice(machine_ro);
     Some(SandboxPolicy {
         mode,
         ro_paths,
         rw_paths,
-        optional_ro_paths: optional_ro,
+        optional_ro_paths,
         deny_ro_paths: Vec::new(),
         ro_override_paths: Vec::new(),
         rw_files: vec![xqua_os::dev_null()],
         network: test_network,
+        held_dirs: Vec::new(),
+    })
+}
+
+/// Keep a sandboxed suite away from what it may not read in the user's home: with a home
+/// of its own, unless the user or the project chose one for the tests.
+fn confine_home(
+    host: &Host<'_>,
+    plan: &EnginePlan,
+    env: &mut ResolvedTestEnv,
+    own_directive_envs: &[(String, String)],
+    placeholder_scratch: &Path,
+) {
+    let allowed = &plan.test_policy.config.env_allowlist;
+    // An `[env]` entry that yields to the caller holds the caller's own value.
+    let caller = match plan.ctx.purpose {
+        Purpose::Gate => &plan.default_env,
+        Purpose::Dev => &plan.caller_env,
+    };
+    let configured = |name: &str| {
+        let value = xqua_os::env_get(&plan.config_env, name);
+        value.is_some() && value != xqua_os::env_get(caller, name)
+    };
+    let chosen = |name: &str| {
+        env.isolation_mode == xqua_home::TestEnvIsolation::Inherit
+            || configured(name)
+            || own_directive_envs.iter().any(|(key, _)| key == name)
+            || (env.isolation_mode == xqua_home::TestEnvIsolation::Strict
+                && allowed.iter().any(|key| key == name))
+    };
+    env.own_home = test_access::OwnHome::replace(
+        host,
+        &mut env.exec,
+        &plan.user_env,
+        &chosen,
+        &placeholder_scratch.join(HOME_DIR),
+    );
+    if env.own_home.is_none() {
+        test_access::hide_git_config(host, &mut env.exec, &plan.inputs.workspace_root);
+    }
+}
+
+/// Give the rules for directories of the checkout to the open ones.
+fn hold_roots(policy: Option<SandboxPolicy>, roots: &[Arc<HeldDir>]) -> Option<SandboxPolicy> {
+    policy.map(|mut policy| {
+        for dir in roots {
+            policy.hold(Arc::clone(dir));
+        }
+        policy
     })
 }
 
@@ -1531,6 +1612,7 @@ fn build_confined_sandbox_policy(
         ro_override_paths,
         rw_files: vec![xqua_os::dev_null()],
         network: false,
+        held_dirs: Vec::new(),
     };
     if estimate_sbpl_bytes(&policy) > MAX_SBPL_BYTES {
         return Err(Error::operational(
@@ -1570,7 +1652,7 @@ fn evaluate_executed_capture(
     quarantined: bool,
     flaky: bool,
     no_cache_reason: Option<(&'static str, String)>,
-    test_sandbox_mode: TestSandboxMode,
+    posture: &TestPosture,
     test_cache_mode: TestCacheMode,
     effective_rp_mode: ReadPatchMode,
     parsed: &ParsedOutput,
@@ -1601,18 +1683,33 @@ fn evaluate_executed_capture(
         }
     } else {
         let empty_parent_stats = BTreeMap::new();
-        let exclude = [tmp.to_path_buf()];
         let scratch_dir = capture.temp.0.as_path();
-        let allowed_rw = [scratch_dir, tmp];
+        // Only a suite in a sandbox has one.
+        let own_home = posture.confines().then(|| capture.temp.home());
+        let mut exclude = vec![tmp.to_path_buf()];
+        exclude.extend(own_home.clone());
+        let mut allowed_rw = vec![scratch_dir, tmp];
+        allowed_rw.extend(own_home.as_deref());
         let tracked = external_pkg_dirs(plan);
-        // ceiling: toolchain, vendor, and build output directories stay exempt
+        // ceiling: toolchain, crate, and build output directories stay exempt
         // because the suite key covers the binaries and the toolchain, revisit:
         // if a test reads other mutable files there.
         let exempt: Vec<PathBuf> = allowed_external_ro
             .iter()
             .filter(|dir| !tracked.iter().any(|root| dir.starts_with(root)))
             .cloned()
+            .chain(own_home.clone())
             .collect();
+        let crate_reads = CrateReads {
+            root: plan.inputs.crates.root().to_path_buf(),
+            ids: plan
+                .inputs
+                .crates
+                .iter()
+                .map(|krate| krate.id.as_str().to_string())
+                .collect(),
+            unit: None,
+        };
         let norm_cfg = NormalizeConfig {
             root: &plan.inputs.workspace_root,
             scratch_dir,
@@ -1623,9 +1720,17 @@ fn evaluate_executed_capture(
             allowed_rw_dirs: &allowed_rw,
             exempt_home_root: false,
             sense_impurities: effective_rp_mode != ReadPatchMode::Off,
+            sysfs: if !posture.confines() {
+                SysfsReads::Dropped
+            } else if suite_kind == "doctest" {
+                SysfsReads::ImpureExceptRustdoc
+            } else {
+                SysfsReads::Impure
+            },
             pre_output_parent_stats: &empty_parent_stats,
             t0: capture.t0,
             staged_snapshots: None,
+            crate_reads: Some(&crate_reads),
         };
         materialize_read_patch_tracked(
             capture.trace.clone(),
@@ -1649,12 +1754,12 @@ fn evaluate_executed_capture(
         }
     );
 
-    if matches!(
-        test_sandbox_mode,
-        TestSandboxMode::Auto | TestSandboxMode::Require
-    ) && test_cache_mode == TestCacheMode::Require
+    // Gate records are portable, and those need an enforced network denial. Where
+    // others may use the network, the trace shows whether a suite did.
+    let net_unenforced = posture.confines()
         && !net_enforced
-    {
+        && (plan.ctx.purpose == Purpose::Gate || !posture.network);
+    if net_unenforced && test_cache_mode == TestCacheMode::Require {
         return Err(Error::operational(
             "sandbox.unsupported",
             "test cache = \"require\" with sandbox requires enforced network isolation",
@@ -1696,11 +1801,7 @@ fn evaluate_executed_capture(
             }
             _ => "readpatch_untraced".to_string(),
         });
-    } else if matches!(
-        test_sandbox_mode,
-        TestSandboxMode::Auto | TestSandboxMode::Require
-    ) && !net_enforced
-    {
+    } else if net_unenforced {
         why_code = "test_sandbox_net_unenforced";
         withheld_reason = Some("sandbox_net_unenforced".to_string());
     } else if let Some(patch) = &captured.patch {
@@ -1909,21 +2010,34 @@ fn execute_suite_traced(
     sink: Box<dyn Sink>,
 ) -> Result<ExecutedCapture> {
     ensure_tmp_and_barrier(host, plan, tmp, needs_tmp, tmp_ready)?;
-    let temp = RunTempDir::new(home)?;
+    let (temp, temp_dir) = RunTempDir::new(home)?;
     let mut child_env = env.exec.clone();
     if env.isolation_mode != xqua_home::TestEnvIsolation::Inherit {
         rustc_args::set_temp_dir(&mut child_env, &temp.0);
     }
     if let Some(policy) = sandbox_policy.as_mut() {
         policy.rw_paths.push(temp.0.clone());
+        policy.hold(temp_dir);
+    }
+    if let Some(own) = &env.own_home {
+        let dir = temp.create_home()?;
+        own.enter(&mut child_env, &temp.home());
+        if let Some(policy) = sandbox_policy.as_mut() {
+            policy.rw_paths.push(temp.home());
+            policy.hold(dir);
+        }
     }
     if needs_tmp
         && plan.withheld_target_dir().is_none()
-        && tmp.exists()
         && let Some(policy) = sandbox_policy.as_mut()
-        && !policy.rw_paths.iter().any(|p| p == tmp)
     {
-        policy.rw_paths.push(tmp.to_path_buf());
+        if !policy.rw_paths.iter().any(|p| p == tmp) {
+            policy.rw_paths.push(tmp.to_path_buf());
+        }
+        // Opened for each suite, because an earlier one may have made it anew.
+        let dir =
+            HeldDir::create(tmp).map_err(|e| Error::invariant("engine.test_io", e.to_string()))?;
+        policy.hold(dir);
     }
     let t0 = capture_clock(&temp.0, host.clock);
     let trace = if confined_mode || effective_rp_mode == ReadPatchMode::Off {
@@ -1934,6 +2048,20 @@ fn execute_suite_traced(
             sense_impurities: true,
         })
     };
+    // Added after every key, so an xqua that the test starts can tell that this
+    // one holds the crates of its home until the test ends.
+    if plan.inputs.crates.iter().next().is_some() {
+        xqua_os::env_upsert(
+            &mut child_env,
+            xqua_bridge::CRATES_HELD_ENV,
+            xqua_bridge::crates_held_value(host, plan.inputs.crates.root()),
+        );
+    }
+    // The open directories go with the request and close when the suite has ended. A
+    // capture is kept until all suites are done, so it must not hold any.
+    let rules = sandbox_policy
+        .as_ref()
+        .map(SandboxPolicy::without_held_dirs);
     let traced = sched.run_ephemeral_traced(TracedEphemeralRequest {
         program: program.to_path_buf(),
         argv: argv.to_vec(),
@@ -1949,6 +2077,7 @@ fn execute_suite_traced(
         temp,
         outcome: traced.outcome,
         sandbox_status: traced.sandbox_status,
+        sandbox_policy: rules,
         trace: traced.trace,
         t0,
         stale_reason: None,
@@ -1962,44 +2091,6 @@ pub(crate) fn os_sandbox_rank(mode: SandboxMode) -> u8 {
         SandboxMode::Auto => 1,
         SandboxMode::Require => 2,
     }
-}
-
-fn map_test_sandbox(mode: SandboxMode) -> TestSandboxMode {
-    match mode {
-        SandboxMode::Off => TestSandboxMode::Off,
-        SandboxMode::Auto => TestSandboxMode::Auto,
-        SandboxMode::Require => TestSandboxMode::Require,
-    }
-}
-
-/// Resolve the sandbox that actually runs test binaries.
-///
-/// Non-gate `xqua test` honors an explicit CLI `--sandbox` override and
-/// otherwise keeps `[test].sandbox`. A gate keeps the sandbox passed in with
-/// the gate spec. A CLI override that is weaker than that spec is
-/// `gate.override_forbidden`. A stronger CLI override is ignored.
-pub(crate) fn resolve_test_execution_sandbox(
-    is_gate: bool,
-    sandbox_mode: SandboxMode,
-    sandbox_network: bool,
-    test_cfg: &xqua_home::TestConfig,
-    cli_override: Option<SandboxMode>,
-) -> Result<(TestSandboxMode, bool)> {
-    if is_gate {
-        if let Some(cli) = cli_override
-            && os_sandbox_rank(cli) < os_sandbox_rank(sandbox_mode)
-        {
-            return Err(Error::usage(
-                "gate.override_forbidden",
-                "a gate run never accepts a --sandbox weaker than the gate sandbox",
-            ));
-        }
-        return Ok((map_test_sandbox(sandbox_mode), sandbox_network));
-    }
-    if let Some(cli) = cli_override {
-        return Ok((map_test_sandbox(cli), test_cfg.network));
-    }
-    Ok((test_cfg.sandbox, test_cfg.network))
 }
 
 /// Run compiled test binaries (parallel by default) and doctests sequentially
@@ -2021,6 +2112,7 @@ pub(crate) fn run(
     sched: &Scheduler<'_>,
     remote: Option<&dyn RemoteActionStore>,
     mut remote_stats: Option<RemoteRunStats>,
+    held_roots: &[Arc<HeldDir>],
     sandbox_mode: SandboxMode,
     sandbox_network: bool,
     read_patch_mode: ReadPatchMode,
@@ -2040,13 +2132,16 @@ pub(crate) fn run(
 
     let is_gate = plan.ctx.purpose == Purpose::Gate;
     let test_cfg = &plan.test_policy.config;
-    let (test_sandbox_mode, test_network) = resolve_test_execution_sandbox(
-        is_gate,
-        sandbox_mode,
-        sandbox_network,
-        test_cfg,
-        plan.args.sandbox_override(),
-    )?;
+    let flag = plan.args.test_sandbox_override();
+    let mut posture = if is_gate {
+        TestPosture::of_gate(sandbox_mode, sandbox_network, flag)?
+    } else {
+        TestPosture::resolve(test_cfg, flag, DEFAULT_TEST_NETWORK)
+    };
+    if let Some(ceiling) = plan.args.ceiling() {
+        posture = posture.within(ceiling);
+    }
+    let (test_sandbox_mode, test_network) = (posture.mode, posture.network);
     let effective_rp_mode = if test_sandbox_mode == TestSandboxMode::Off {
         ReadPatchMode::Off
     } else if test_cfg.cache == TestCacheMode::Require
@@ -2059,10 +2154,7 @@ pub(crate) fn run(
     };
     let replay_scope = if is_gate
         || (test_cfg.env_isolation == xqua_home::TestEnvIsolation::Strict
-            && matches!(
-                test_sandbox_mode,
-                TestSandboxMode::Auto | TestSandboxMode::Require
-            )
+            && posture.confines()
             && !test_network)
     {
         "portable"
@@ -2072,17 +2164,10 @@ pub(crate) fn run(
     let allow_confined = if is_gate {
         plan.test_policy.gate_test_cache == GateTestCacheMode::VerifiedOrConfined
     } else {
-        cfg!(target_os = "macos")
-            && matches!(
-                test_sandbox_mode,
-                TestSandboxMode::Auto | TestSandboxMode::Require
-            )
+        cfg!(target_os = "macos") && posture.confines()
     };
     let confined_candidate = cfg!(target_os = "macos")
-        && matches!(
-            test_sandbox_mode,
-            TestSandboxMode::Auto | TestSandboxMode::Require
-        )
+        && posture.confines()
         && !test_network
         && effective_rp_mode != ReadPatchMode::Off;
     let external_path_deps = confined_candidate && has_external_path_deps(host, plan);
@@ -2155,12 +2240,22 @@ pub(crate) fn run(
     }
 
     summary.sandbox = xqua_os::predict_status(&SandboxPolicy {
-        mode: SandboxMode::parse(test_sandbox_mode.as_str()).unwrap_or_default(),
+        mode: test_sandbox_mode.os_mode().unwrap_or(SandboxMode::Off),
         network: test_network,
         ..SandboxPolicy::default()
     })
     .map(|status| status.label())
     .unwrap_or_default();
+
+    let open_network_label = (!is_gate && test_network).then(|| summary.sandbox.clone());
+    let open_network_label = open_network_label.as_deref();
+    let mut sandbox_notes = if is_gate {
+        Vec::new()
+    } else {
+        let mut notes = posture.refusals(&test_cfg.repo);
+        notes.extend(posture.open_network_note(&home.path("config.toml")));
+        notes
+    };
 
     let now_ms = host.clock.wall_ms();
     let ws_key = quarantine::workspace_key(host, &plan.inputs.workspace_root);
@@ -2209,6 +2304,12 @@ pub(crate) fn run(
     };
 
     let external_pkgs = external_pkg_dirs(plan);
+    let machine_ro = test_access::Machine {
+        env: &plan.user_env,
+        workspace_root: &plan.inputs.workspace_root,
+        xqua_home: home.root(),
+    }
+    .readable(host, test_network);
     let mut suites = Vec::with_capacity(test_units.len());
     for unit in test_units {
         let Some(exe) = rustc_args::artifacts(graph, layout, unit).link else {
@@ -2254,7 +2355,7 @@ pub(crate) fn run(
                 .collect();
         // Stands for the temp directory, which every execution makes anew.
         let placeholder_scratch = home.path("build/scratch");
-        let base_env = rustc_args::resolve_test_env(
+        let mut base_env = rustc_args::resolve_test_env(
             plan,
             layout,
             u.key.pkg,
@@ -2267,6 +2368,15 @@ pub(crate) fn run(
             is_it,
             Some(&placeholder_scratch),
         );
+        if posture.confines() {
+            confine_home(
+                host,
+                plan,
+                &mut base_env,
+                own_directive_envs,
+                &placeholder_scratch,
+            );
+        }
         let target_label = target_label_for_unit(graph, unit);
         let eff_confinement =
             confined_enabled.then(|| resolve_effective_confinement(test_cfg.confinement, is_it));
@@ -2362,11 +2472,13 @@ pub(crate) fn run(
                     test_network,
                     test_cfg.strict_ro_workspace,
                     &allowed_external_ro,
+                    &machine_ro,
                     &tmp,
                 ),
                 None,
             )
         };
+        let sandbox_policy = hold_roots(sandbox_policy, held_roots);
         let header = format_suite_header(plan, unit, &exe);
         let mut argv = vec![exe.to_string_lossy().into_owned()];
         if let Some(name) = &plan.args.test_name {
@@ -2448,7 +2560,7 @@ pub(crate) fn run(
                 .collect();
         // Stands for the temp directory, which every execution makes anew.
         let placeholder_scratch = home.path("build/scratch");
-        let (inv, base_env, rustdoc_flags) = rustc_args::rustdoc_invocation_with_env(
+        let (inv, mut base_env, rustdoc_flags) = rustc_args::rustdoc_invocation_with_env(
             plan,
             layout,
             dt,
@@ -2456,6 +2568,15 @@ pub(crate) fn run(
             outs,
             Some(&placeholder_scratch),
         );
+        if posture.confines() {
+            confine_home(
+                host,
+                plan,
+                &mut base_env,
+                own_directive_envs,
+                &placeholder_scratch,
+            );
+        }
         let mut extern_digests = BTreeMap::new();
         if let Some(key) = unit_keys.get(dt.lib_unit) {
             extern_digests.insert(dt.crate_name.clone(), key.clone());
@@ -2492,7 +2613,7 @@ pub(crate) fn run(
                 test_name: plan.args.test_name.as_deref(),
                 test_args: &plan.args.test_args,
                 workers: 1,
-                env_exec: &inv.env,
+                env_exec: &base_env.exec,
                 tokens,
                 pkg_dir: &pkg_manifest.dir,
                 scratch_dir: &placeholder_scratch,
@@ -2555,11 +2676,13 @@ pub(crate) fn run(
                     test_network,
                     test_cfg.strict_ro_workspace,
                     &allowed_external_ro,
+                    &machine_ro,
                     &tmp,
                 ),
                 None,
             )
         };
+        let sandbox_policy = hold_roots(sandbox_policy, held_roots);
         let no_cache_reason = global_no_cache_reason.clone().or_else(|| {
             if quarantined {
                 Some(("test_quarantined", "quarantined".to_string()))
@@ -2640,6 +2763,7 @@ pub(crate) fn run(
                         is_gate,
                         test_sandbox_mode,
                         allow_confined,
+                        open_network_label,
                     )?
                 } else {
                     CacheLookup::Miss {
@@ -2753,6 +2877,7 @@ pub(crate) fn run(
                 is_gate,
                 test_sandbox_mode,
                 allow_confined,
+                open_network_label,
                 effective_rp_mode,
                 test_cfg.quarantine_mode,
                 &tmp,
@@ -2977,6 +3102,18 @@ pub(crate) fn run(
                         ledger_dirty = true;
                     }
 
+                    if initial_failed_meta.is_some() && !flaky && !is_gate {
+                        let real_home = spec.env.own_home.as_ref().map(|own| own.real.as_path());
+                        add_sandbox_notes(
+                            &mut sandbox_notes,
+                            host,
+                            home,
+                            &posture,
+                            test_cfg,
+                            real_home,
+                            &cap,
+                        );
+                    }
                     let evaluated = evaluate_executed_capture(
                         host,
                         plan,
@@ -2991,7 +3128,7 @@ pub(crate) fn run(
                         spec.quarantined,
                         flaky,
                         spec.no_cache_reason.clone(),
-                        test_sandbox_mode,
+                        &posture,
                         test_cfg.cache,
                         effective_rp_mode,
                         &parsed,
@@ -3151,6 +3288,7 @@ pub(crate) fn run(
                     is_gate,
                     test_sandbox_mode,
                     allow_confined,
+                    open_network_label,
                 )?
             } else {
                 CacheLookup::Miss {
@@ -3381,6 +3519,18 @@ pub(crate) fn run(
                         ledger_dirty = true;
                     }
 
+                    if initial_failed_meta.is_some() && !flaky && !is_gate {
+                        let real_home = spec.env.own_home.as_ref().map(|own| own.real.as_path());
+                        add_sandbox_notes(
+                            &mut sandbox_notes,
+                            host,
+                            home,
+                            &posture,
+                            test_cfg,
+                            real_home,
+                            &cap,
+                        );
+                    }
                     let evaluated = evaluate_executed_capture(
                         host,
                         plan,
@@ -3395,7 +3545,7 @@ pub(crate) fn run(
                         spec.quarantined,
                         flaky,
                         spec.no_cache_reason.clone(),
-                        test_sandbox_mode,
+                        &posture,
                         test_cfg.cache,
                         effective_rp_mode,
                         &parsed,
@@ -3578,6 +3728,11 @@ pub(crate) fn run(
         build_bounded_cache_roots(root_records, root_blobs);
     summary.test_cache_roots = test_cache_roots;
     summary.test_witness_cap_exceeded = witness_cap_exceeded;
+    if !sandbox_notes.is_empty() {
+        let text = sandbox_notes.join("\n");
+        eprintln!("{text}");
+        summary.sandbox_note = Some(text);
+    }
     let (exit, state) = failure.unwrap_or((0, "exited"));
     if exit != 0
         && needs_tmp
@@ -3599,6 +3754,34 @@ pub(crate) fn run(
         witness_cap_exceeded: false,
         remote_stats,
     })
+}
+
+/// Add what the sandbox may have to do with the failure in `capture`, once per text.
+/// Gates get no such notes: the advice in them does not apply there.
+fn add_sandbox_notes(
+    notes: &mut Vec<String>,
+    host: &Host<'_>,
+    home: &Home,
+    posture: &TestPosture,
+    config: &TestConfig,
+    real_home: Option<&Path>,
+    capture: &ExecutedCapture,
+) {
+    let Some(policy) = &capture.sandbox_policy else {
+        return;
+    };
+    let suite = FailedSuite {
+        policy,
+        status: &capture.sandbox_status,
+        trace: &capture.trace,
+        real_home,
+    };
+    let config_toml = home.path("config.toml");
+    for note in suite.notes(host, posture, config.generated_posture, &config_toml) {
+        if !notes.contains(&note) {
+            notes.push(note);
+        }
+    }
 }
 
 enum LedgerOp {
@@ -3629,6 +3812,7 @@ fn run_parallel_suites(
     is_gate: bool,
     test_sandbox_mode: TestSandboxMode,
     allow_confined: bool,
+    open_network_label: Option<&str>,
     effective_rp_mode: ReadPatchMode,
     quarantine_mode: QuarantineMode,
     tmp: &Path,
@@ -3699,6 +3883,7 @@ fn run_parallel_suites(
                                 is_gate,
                                 test_sandbox_mode,
                                 allow_confined,
+                                open_network_label,
                             )
                         } else {
                             Ok(CacheLookup::Miss {
@@ -3922,65 +4107,6 @@ mod tests {
                 assert_eq!(captured.patch.expect("patch").outside_root, outside);
             }
         }
-    }
-
-    #[test]
-    fn non_gate_cli_sandbox_off_is_honored_and_gate_refuses_weakening() {
-        let cfg = xqua_home::TestConfig {
-            sandbox: TestSandboxMode::Require,
-            network: false,
-            ..xqua_home::TestConfig::default()
-        };
-        let (mode, network) = resolve_test_execution_sandbox(
-            false,
-            SandboxMode::Auto,
-            true,
-            &cfg,
-            Some(SandboxMode::Off),
-        )
-        .expect("dev off");
-        assert_eq!(mode, TestSandboxMode::Off);
-        assert!(!network);
-
-        let (mode, _) = resolve_test_execution_sandbox(
-            false,
-            SandboxMode::Auto,
-            true,
-            &cfg,
-            Some(SandboxMode::Require),
-        )
-        .expect("dev require");
-        assert_eq!(mode, TestSandboxMode::Require);
-
-        let (mode, _) = resolve_test_execution_sandbox(false, SandboxMode::Auto, true, &cfg, None)
-            .expect("dev config");
-        assert_eq!(mode, TestSandboxMode::Require);
-
-        let err = resolve_test_execution_sandbox(
-            true,
-            SandboxMode::Require,
-            false,
-            &cfg,
-            Some(SandboxMode::Off),
-        )
-        .expect_err("gate weaken");
-        assert_eq!(err.code, "gate.override_forbidden");
-
-        let (mode, network) =
-            resolve_test_execution_sandbox(true, SandboxMode::Require, false, &cfg, None)
-                .expect("gate spec");
-        assert_eq!(mode, TestSandboxMode::Require);
-        assert!(!network);
-
-        let (mode, _) = resolve_test_execution_sandbox(
-            true,
-            SandboxMode::Auto,
-            true,
-            &cfg,
-            Some(SandboxMode::Require),
-        )
-        .expect("gate ignores stronger override");
-        assert_eq!(mode, TestSandboxMode::Auto);
     }
 
     #[test]
@@ -4340,6 +4466,7 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
             doctests_failed: 0,
             no_run: false,
             sandbox: String::new(),
+            sandbox_note: None,
             suites_executed: 2,
             suites_replayed: 1,
             suites_replayed_confined: 0,
@@ -4431,9 +4558,16 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
         ];
         allowed.extend(xqua_os::system_optional_ro(false));
 
-        let pol =
-            build_test_sandbox_policy(&ws, TestSandboxMode::Auto, false, false, &allowed, &tmp)
-                .expect("Auto returns Some");
+        let pol = build_test_sandbox_policy(
+            &ws,
+            TestSandboxMode::Auto,
+            false,
+            false,
+            &allowed,
+            &[],
+            &tmp,
+        )
+        .expect("Auto returns Some");
         assert!(pol.ro_paths.contains(&existing_ro));
         assert!(!pol.ro_paths.contains(&missing_ro));
         assert!(!pol.ro_paths.contains(&PathBuf::from("/rustc")));
@@ -4456,6 +4590,7 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
             doctests_failed: 0,
             no_run: false,
             sandbox: String::new(),
+            sandbox_note: None,
             suites_executed: 1,
             suites_replayed: 0,
             suites_replayed_confined: 2,

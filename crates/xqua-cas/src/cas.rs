@@ -141,6 +141,29 @@ impl RootsGuard<'_> {
     pub fn list_with_prefix(&self, prefix: &str) -> Result<Vec<RootId>> {
         self.cas.list_roots_with_prefix(prefix)
     }
+
+    /// The keys a retained root protects, read under the held lock.
+    pub fn keys(&self, root: &RootId) -> Result<Vec<String>> {
+        let bytes = self
+            .cas
+            .host
+            .fs
+            .read(&self.cas.root_path(root))
+            .map_err(|e| Error::from_io("cas.root_read", e))?;
+        serde_json::from_slice::<Value>(&bytes)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("keys")?
+                    .as_array()?
+                    .iter()
+                    .map(|key| key.as_str().map(str::to_string))
+                    .collect()
+            })
+            .ok_or_else(|| {
+                Error::operational("cas.root_read", format!("root {root} is not readable"))
+            })
+    }
 }
 
 /// One pending store notice: its path and its body, or why it is unreadable.
