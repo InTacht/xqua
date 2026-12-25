@@ -41,6 +41,13 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
   - **Mitigation / Migration**: if a repository set `[prove] sandbox = "off"`, `[test] sandbox = "off"`, or `[test] network = true` against your own setting, change it in your own `config.toml`, or pass `--sandbox off`.
   - **Rollback**: run `xqua daemon stop && xqua upgrade --version 0.10.3`. The same home works, and `xqua.toml` replaces your settings again.
 
+- `xqua-engine`, `xqua-home`, and `xqua-cli`: Rust tests that run with `sandbox = "auto"` or `"require"` have an open network and an empty `HOME`. See [Sandbox of Rust tests](docs/build-engine.md#sandbox-of-rust-tests).
+  - **Impact**: apart from gates, this concerns only runs with `--sandbox auto` or `require`, or with one of them as `[test] sandbox` in the `config.toml` of the xqua home or in `xqua.toml`. Without one, tests run without a sandbox as before.
+    - The network is open unless `[test]` has `network = false`. Before, it was closed unless `network = true`. A note says so when your `config.toml` or `--sandbox` asks for the sandbox and `network` is set nowhere. Gates keep their own `network`. Versions 0.5.2 to 0.10.3 wrote `network = false` into every new `config.toml`, and there it stays closed. Elsewhere, a home with `sandbox = "auto"` and `env_isolation = "strict"` shares test results over a remote cache only with `network = false`.
+    - `HOME` is a new, empty directory for each suite. `CARGO_HOME` and `RUSTUP_HOME` still name the real ones, and `XDG_*_HOME` are removed. So `git` has no user name and email, and tests that expect files in the home do not find them. See [`HOME` in tests](docs/build-engine.md#sandbox-of-rust-tests) for when the real one stays. This also applies in gates, whose `sandbox` is `"auto"` unless they set another.
+  - **Mitigation / Migration**: to keep the network closed, set `network = false` under `[test]` in `config.toml` or `xqua.toml` before you upgrade. A test that needs a file in the home creates it in `HOME`, and one that commits with `git` sets a user name and email.
+  - **Rollback**: run `xqua daemon stop && xqua upgrade --version 0.10.3`. The same home works. The network is closed again without `network = true`, and tests get your real `HOME`, whose files the sandbox closes.
+
 ### Added
 
 - `xqua-cli`: `xqua test --sandbox trace` runs Rust tests without a sandbox for one run, where a setting turned it on, and still records what they read. `xqua` 0.10.3 and earlier refuse it.
@@ -56,14 +63,12 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 ### Changed
 
 - `xqua-engine`, `xqua-home`, and `xqua-cli`: more Rust tests work in the sandbox of `xqua test`. It is still off by default: without a setting, tests run as in 0.10.3, also with a `config.toml` from an earlier version. Turn it on with `--sandbox auto` or `require`, or with `[test] sandbox` in the `config.toml` of the xqua home or in `xqua.toml`. See [Sandbox of Rust tests](docs/build-engine.md#sandbox-of-rust-tests).
-  - **Impact**, only where it is on, and except for the network also in gates with `sandbox = "auto"` or `"require"`:
-    - The network is open unless `[test]` has `network = false`. Before, it was closed unless `network = true`. Versions 0.5.2 to 0.10.3 wrote `network = false` into every new `config.toml`, and there it stays closed. Elsewhere, a home with `sandbox = "auto"` and `env_isolation = "strict"` shares test results over a remote cache only with `network = false`.
+  - **Impact**, only where it is on, and in gates with `sandbox = "auto"` or `"require"` (for the network and `HOME` see Breaking Changes):
     - Tests can read and run `bin` and `registry` of the cargo home, the toolchains of rustup, and programs in `/opt`, `/nix/store`, `/snap`, and Homebrew, and read `/sys`, but not `credentials.toml`, `config.toml`, or `git` of the cargo home. A suite that reads them runs every time, also one that asks for its memory limit in `/sys/fs/cgroup`; only the number of CPUs and the CPU quota do not count.
-    - `HOME` is a new, empty directory for each suite. `CARGO_HOME` and `RUSTUP_HOME` still name the real ones, and `XDG_*_HOME` are removed. So `git` has no user name and email, and tests that expect files in the home do not find them. See [`HOME` in tests](docs/build-engine.md#sandbox-of-rust-tests) for when the real one stays.
     - When the cargo config of a repository chooses a target directory outside the workspace, tests cannot write its `target/tmp`.
     - Known limits: tests fail that open a terminal (`/dev/ptmx`), that list the directories above their temp directory, or that run `cargo`, also through `trybuild`, when it has to download a crate or the cargo home has a `config.toml`.
     - `tests.sandbox` in `--json` and the evidence line `tests:sandbox=` now say `off` under `trace`, so also by default. Before, they named a sandbox that was not in use.
-  - **Mitigation / Migration**: to keep the network closed, set `network = false` under `[test]`. A test that needs a file in the home creates it in `HOME`, and one that commits with `git` sets a user name and email. Run `cargo fetch` before tests that run `cargo`. Run tests that need a terminal with `--sandbox trace`.
+  - **Mitigation / Migration**: run `cargo fetch` before tests that run `cargo`. Run tests that need a terminal with `--sandbox trace`.
 
 ### Fixed
 

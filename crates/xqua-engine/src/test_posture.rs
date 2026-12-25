@@ -100,6 +100,21 @@ impl TestPosture {
         matches!(self.mode, TestSandboxMode::Auto | TestSandboxMode::Require)
     }
 
+    /// Where the user asked for a sandbox and nobody said anything about the network,
+    /// which versions up to 0.10.3 then closed.
+    pub(crate) fn open_network_note(&self, config_toml: &Path) -> Option<String> {
+        let asked = matches!(self.mode_from, PostureSource::Home | PostureSource::Flag);
+        let unset = self.network && self.network_from == PostureSource::Default;
+        (asked && unset && self.confines()).then(|| {
+            format!(
+                "note: tests can use the network. Up to 0.10.3, sandbox = \"{}\" closed it. Set \
+                 network = false or true under [test] in {}.",
+                self.mode.as_str(),
+                config_toml.display()
+            )
+        })
+    }
+
     /// What `xqua.toml` asked for and did not get.
     pub(crate) fn refusals(&self, repo: &RepoPosture) -> Vec<String> {
         let mut notes = Vec::new();
@@ -443,6 +458,36 @@ mod tests {
             assert!(posture.network);
             assert_eq!(posture.network_from, PostureSource::Home);
         }
+    }
+
+    #[test]
+    fn open_network_is_noted_only_where_the_user_asked_for_a_sandbox() {
+        let note = |config: &TestConfig, flag| {
+            TestPosture::resolve(config, flag, true).open_network_note(Path::new("/h/config.toml"))
+        };
+        for (mode, flag) in [
+            (AUTO, None),
+            (REQUIRE, None),
+            (None, AUTO),
+            (TRACE, REQUIRE),
+        ] {
+            let text = note(&config(mode, None), flag).expect("note");
+            assert!(text.contains("under [test] in /h/config.toml"), "{text}");
+            for network in [true, false] {
+                assert_eq!(note(&config(mode, Some(network)), flag), None);
+            }
+        }
+        for (mode, flag) in [(None, None), (TRACE, None), (AUTO, TRACE), (None, TRACE)] {
+            assert_eq!(note(&config(mode, None), flag), None);
+        }
+        let mut repo = config(AUTO, None);
+        repo.repo.sandbox = true;
+        assert_eq!(note(&repo, None), None);
+        let generated = TestConfig {
+            generated_posture: true,
+            ..config(None, None)
+        };
+        assert_eq!(note(&generated, AUTO), None);
     }
 
     #[test]

@@ -2348,11 +2348,34 @@ fn generated_config_keeps_its_behavior() {
 #[test]
 fn no_note_when_suite_passes() {
     let body = r#"let _ = std::fs::write("{outside}/x", "x");"#;
-    let suites = Suites::new("tc-no-note", "", &[("tolerant", body)]);
+    let suites = Suites::new("tc-no-note", "network = true\n", &[("tolerant", body)]);
     let (code, tests, stderr) = suites.test(&[]);
     assert_eq!(code, Some(0), "{tests}\n{stderr}");
     assert!(tests["sandbox_note"].is_null(), "{tests}");
     assert!(!stderr.contains("ran in a sandbox"), "{stderr}");
+}
+
+/// Up to 0.10.3, an explicit `auto` closed the network.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn open_network_is_noted_once_where_nobody_set_it() {
+    let tests = [("one", ""), ("two", "")];
+    let suites = Suites::new("tc-net-note", "", &tests);
+    let count = |args: &[&str]| {
+        let (code, tests, stderr) = suites.test(args);
+        assert_eq!(code, Some(0), "{tests}\n{stderr}");
+        let said = stderr.matches("tests can use the network").count();
+        let field = tests["sandbox_note"].as_str().unwrap_or_default();
+        assert_eq!(field.contains("tests can use the network"), said == 1);
+        said
+    };
+    assert_eq!(count(&[]), 1);
+    assert_eq!(count(&["--sandbox", "trace"]), 0);
+    write_home_config(&suites.home, "");
+    assert_eq!(count(&[]), 0);
+    assert_eq!(count(&["--sandbox", "auto"]), 1);
+    suites.repo_table("network = true");
+    assert_eq!(count(&["--sandbox", "auto"]), 0);
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

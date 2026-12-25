@@ -1308,10 +1308,8 @@ impl Config {
         };
         let test_sandbox_line = match self.test.sandbox {
             Some(mode) => format!("sandbox = \"{}\"\n", mode.as_str()),
-            None => {
-                "# sandbox is unset: trace, tests run without a sandbox; \"auto\" turns it on\n"
-                    .to_string()
-            }
+            None => "# sandbox is unset: the default of the installed version, see `xqua doctor`\n"
+                .to_string(),
         };
         let test_network_line = match self.test.network {
             Some(allowed) => format!("network = {allowed}\n"),
@@ -2348,7 +2346,7 @@ mod tests {
         for key in ["sandbox", "network", "filter_prune"] {
             assert!(!test.lines().any(|line| line.starts_with(key)), "{test}");
         }
-        assert!(test.contains("# sandbox is unset: trace"), "{test}");
+        assert!(test.contains("# sandbox is unset: the default"), "{test}");
         // Both lines added by hand are a choice, however complete the file is.
         let edited = rendered.replace("[test]\n", "[test]\nsandbox = \"trace\"\nnetwork = false\n");
         let want = (Some(TestSandboxMode::Trace), Some(false), false);

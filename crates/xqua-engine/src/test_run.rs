@@ -2200,7 +2200,9 @@ pub(crate) fn run(
     let mut sandbox_notes = if is_gate {
         Vec::new()
     } else {
-        posture.refusals(&test_cfg.repo)
+        let mut notes = posture.refusals(&test_cfg.repo);
+        notes.extend(posture.open_network_note(&home.path("config.toml")));
+        notes
     };
 
     let now_ms = host.clock.wall_ms();

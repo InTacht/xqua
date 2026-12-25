@@ -1451,9 +1451,6 @@ CORPUS_TEST="$B/corpus-test/ws"
 mkdir -p "$CORPUS_TEST"
 git -C "$ROOT" archive HEAD | tar -x -C "$CORPUS_TEST"
 printf '[toolchain]\nchannel = "%s"\n' "$RUSTUP_TOOLCHAIN" >"$CORPUS_TEST/rust-toolchain.toml"
-# Our own test fixtures live in ~/.cache, outside the default test sandbox.
-grep -q '^\[test\]' "$HOME_ROOT/config.toml" \
-  || printf '\n[test]\nsandbox = "trace"\n' >>"$HOME_ROOT/config.toml"
 "$XQUA" fetch --manifest-path "$CORPUS_TEST/Cargo.toml" >"$B/corpus-fetch.log" 2>&1 \
   || { cat "$B/corpus-fetch.log" >&2; fail "test corpus fetch"; }
 settle
