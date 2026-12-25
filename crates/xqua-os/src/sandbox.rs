@@ -224,7 +224,14 @@ pub fn system_optional_ro(network: bool) -> Vec<PathBuf> {
         if let Some(home) = std::env::var_os("HOME")
             && !home.is_empty()
         {
-            paths.push(PathBuf::from(home).join("Library/Preferences/com.apple.dt.Xcode.plist"));
+            let plist = PathBuf::from(home).join("Library/Preferences/com.apple.dt.Xcode.plist");
+            // In the home of somebody else (`sudo -E`) it cannot be reached, and nothing
+            // that runs in the sandbox could read it.
+            let unreachable = std::fs::symlink_metadata(&plist)
+                .is_err_and(|err| err.kind() == std::io::ErrorKind::PermissionDenied);
+            if !unreachable {
+                paths.push(plist);
+            }
         }
         if network {
             for net_path in [
