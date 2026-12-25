@@ -1004,10 +1004,10 @@ fn ensure_tmp_and_barrier(
     Ok(())
 }
 
-/// The temp directory of one execution of a test suite,
-/// `<home>/build/scratch/<random>/tmp`, removed on drop. Reads in there are not
-/// recorded, so it has to be empty and out of reach of every other run. What a
-/// killed run leaves goes with `xqua clean --all`.
+/// The directories of one execution of a test suite in `<home>/build/scratch/<random>`,
+/// removed on drop: `tmp` for temp files and, for a suite with a home of its own,
+/// `home`. Reads in there are not recorded, so they have to be empty and out of reach
+/// of every other run. What a killed run leaves goes with `xqua clean --all`.
 struct RunTempDir(PathBuf);
 
 impl RunTempDir {
@@ -1020,7 +1020,22 @@ impl RunTempDir {
         std::fs::create_dir_all(&temp.0).map_err(io)?;
         Ok(temp)
     }
+
+    fn create_home(&self) -> Result<()> {
+        std::fs::create_dir_all(self.home())
+            .map_err(|e| Error::invariant("engine.test_io", e.to_string()))
+    }
+
+    fn home(&self) -> PathBuf {
+        self.run().join(HOME_DIR)
+    }
+
+    fn run(&self) -> &Path {
+        self.0.parent().unwrap_or(&self.0)
+    }
 }
+
+const HOME_DIR: &str = "home";
 
 impl Drop for RunTempDir {
     fn drop(&mut self) {
@@ -1195,6 +1210,34 @@ pub(crate) fn build_test_sandbox_policy(
         rw_files: vec![xqua_os::dev_null()],
         network: test_network,
     })
+}
+
+/// Keep a sandboxed suite away from what it may not read in the user's home: with a home
+/// of its own, unless the user or the project chose one for the tests.
+fn confine_home(
+    host: &Host<'_>,
+    plan: &EnginePlan,
+    env: &mut ResolvedTestEnv,
+    own_directive_envs: &[(String, String)],
+    placeholder_scratch: &Path,
+) {
+    let allowed = &plan.test_policy.config.env_allowlist;
+    let chosen = |name: &str| {
+        env.isolation_mode == xqua_home::TestEnvIsolation::Inherit
+            || plan.config_env.iter().any(|(key, _)| key == name)
+            || own_directive_envs.iter().any(|(key, _)| key == name)
+            || (env.isolation_mode == xqua_home::TestEnvIsolation::Strict
+                && allowed.iter().any(|key| key == name))
+    };
+    env.own_home = test_access::OwnHome::replace(
+        host,
+        &mut env.exec,
+        &chosen,
+        &placeholder_scratch.join(HOME_DIR),
+    );
+    if env.own_home.is_none() {
+        test_access::hide_git_config(host, &mut env.exec, &plan.inputs.workspace_root);
+    }
 }
 
 fn validate_test_input_pattern(pattern: &str) -> Result<()> {
@@ -1614,7 +1657,7 @@ fn evaluate_executed_capture(
     } else {
         let empty_parent_stats = BTreeMap::new();
         let exclude = [tmp.to_path_buf()];
-        let scratch_dir = capture.temp.0.as_path();
+        let scratch_dir = capture.temp.run();
         let allowed_rw = [scratch_dir, tmp];
         let tracked = external_pkg_dirs(plan);
         // ceiling: toolchain, vendor, and build output directories stay exempt
@@ -1924,6 +1967,13 @@ fn execute_suite_traced(
     }
     if let Some(policy) = sandbox_policy.as_mut() {
         policy.rw_paths.push(temp.0.clone());
+    }
+    if let Some(own) = &env.own_home {
+        temp.create_home()?;
+        own.enter(&mut child_env, &temp.home());
+        if let Some(policy) = sandbox_policy.as_mut() {
+            policy.rw_paths.push(temp.home());
+        }
     }
     if needs_tmp
         && plan.withheld_target_dir().is_none()
@@ -2247,7 +2297,13 @@ pub(crate) fn run(
             Some(&placeholder_scratch),
         );
         if posture.confines() {
-            test_access::hide_git_config(host, &mut base_env.exec, &plan.inputs.workspace_root);
+            confine_home(
+                host,
+                plan,
+                &mut base_env,
+                own_directive_envs,
+                &placeholder_scratch,
+            );
         }
         let target_label = target_label_for_unit(graph, unit);
         let eff_confinement =
@@ -2440,7 +2496,13 @@ pub(crate) fn run(
             Some(&placeholder_scratch),
         );
         if posture.confines() {
-            test_access::hide_git_config(host, &mut base_env.exec, &plan.inputs.workspace_root);
+            confine_home(
+                host,
+                plan,
+                &mut base_env,
+                own_directive_envs,
+                &placeholder_scratch,
+            );
         }
         let mut extern_digests = BTreeMap::new();
         if let Some(key) = unit_keys.get(dt.lib_unit) {
@@ -2967,7 +3029,16 @@ pub(crate) fn run(
                     }
 
                     if initial_failed_meta.is_some() && !flaky && !is_gate {
-                        add_sandbox_notes(&mut sandbox_notes, host, home, &posture, test_cfg, &cap);
+                        let real_home = spec.env.own_home.as_ref().map(|own| own.real.as_path());
+                        add_sandbox_notes(
+                            &mut sandbox_notes,
+                            host,
+                            home,
+                            &posture,
+                            test_cfg,
+                            real_home,
+                            &cap,
+                        );
                     }
                     let evaluated = evaluate_executed_capture(
                         host,
@@ -3375,7 +3446,16 @@ pub(crate) fn run(
                     }
 
                     if initial_failed_meta.is_some() && !flaky && !is_gate {
-                        add_sandbox_notes(&mut sandbox_notes, host, home, &posture, test_cfg, &cap);
+                        let real_home = spec.env.own_home.as_ref().map(|own| own.real.as_path());
+                        add_sandbox_notes(
+                            &mut sandbox_notes,
+                            host,
+                            home,
+                            &posture,
+                            test_cfg,
+                            real_home,
+                            &cap,
+                        );
                     }
                     let evaluated = evaluate_executed_capture(
                         host,
@@ -3610,6 +3690,7 @@ fn add_sandbox_notes(
     home: &Home,
     posture: &TestPosture,
     config: &TestConfig,
+    real_home: Option<&Path>,
     capture: &ExecutedCapture,
 ) {
     let Some(policy) = &capture.sandbox_policy else {
@@ -3619,6 +3700,7 @@ fn add_sandbox_notes(
         policy,
         status: &capture.sandbox_status,
         trace: &capture.trace,
+        real_home,
     };
     let config_toml = home.path("config.toml");
     for note in suite.notes(host, posture, config.generated_posture, &config_toml) {

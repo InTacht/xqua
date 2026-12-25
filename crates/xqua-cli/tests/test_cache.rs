@@ -2351,52 +2351,106 @@ fn note_names_lookups_and_reads_without_calling_them_denied() {
     }
 }
 
-/// `git` stops when it may not read a global config that exists.
+/// `xqua test --json ARGS` of a user whose home is `outside`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn test_with_home(suites: &Suites, args: &[&str], vars: &[(&str, &str)]) -> (Option<i32>, Value) {
+    let mut cmd = command(&suites.home, &suites.ws);
+    cmd.args(["test", "--json"]).args(args);
+    cmd.env_remove("GIT_CONFIG_GLOBAL").env_remove("CARGO_HOME");
+    cmd.env("HOME", &suites.outside);
+    cmd.env("XDG_CONFIG_HOME", suites.outside.join(".config"));
+    cmd.envs(vars.iter().copied());
+    trust_toolchain(&mut cmd);
+    let out = cmd.output().expect("run");
+    let mut tests = json_stdout(&out)["data"]["tests"].clone();
+    tests["stderr"] = stderr_str(&out).into();
+    (out.status.code(), tests)
+}
+
+/// It is empty in every run, and what a suite does there does not keep it from being
+/// reused.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn suites_have_an_empty_home_of_their_own() {
+    let body = r#"let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+    assert!(!home.starts_with("{outside}"), "{home:?}");
+    assert_eq!(std::fs::read_dir(&home).unwrap().count(), 0);
+    assert!(!home.join(".gitconfig").exists());
+    std::fs::create_dir(home.join(".cache")).unwrap();
+    std::fs::write(home.join(".cache/x"), "x").unwrap();
+    assert_eq!(std::fs::read(home.join(".cache/x")).unwrap(), b"x");
+    assert_eq!(std::env::var_os("XDG_CONFIG_HOME"), None);
+    assert_eq!(std::env::var("CARGO_HOME").unwrap(), "{outside}/.cargo");"#;
+    let suites = Suites::new("tc-own-home", "", &[("home", body)]);
+    fs::create_dir_all(suites.outside.join(".cargo")).expect("cargo home");
+    let run = |args: &[&str]| {
+        let (code, tests) = test_with_home(&suites, args, &[]);
+        assert_eq!(code, Some(0), "{args:?}: {tests}");
+        tests
+    };
+    run(&["--no-test-cache"]);
+    let first = run(&[]);
+    if NAMES_PATHS {
+        assert_eq!(first["cache_withheld"], 0, "{first}");
+        // A machine with a git config has the same key.
+        write_file(&suites.outside.join(".gitconfig"), "[user]\nname = x\n");
+        assert_eq!(run(&[])["suites_executed"], 0);
+    }
+    let scratch = suites.home.join("build/scratch");
+    let left: Vec<_> = fs::read_dir(scratch).expect("scratch").collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// The empty home is not the user's, so `git` finds no config that it may not read.
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 #[test]
 fn git_in_tests_does_not_see_the_users_config() {
-    let git = |env: &str| {
-        format!(
-            r#"let out = std::process::Command::new("git")
-        .args(["init", "-q"]).arg(std::env::temp_dir().join("repo")){env}
-        .output().unwrap();
-    assert!(out.status.success(), "{{:?}}", out);"#
-        )
+    let body = r#"let git = |args: &[&str]| {
+        let out = std::process::Command::new("git").args(args).output().unwrap();
+        assert!(out.status.success(), "{:?}", out);
     };
-    let suites = Suites::new("tc-git", "", &[("git", &git(""))]);
-    write_file(&suites.outside.join(".gitconfig"), "[user]\nname = x\n");
-    let run = |vars: &[(&str, &str)]| {
-        let mut cmd = command(&suites.home, &suites.ws);
-        cmd.args(["test", "--json"]);
-        cmd.env_remove("GIT_CONFIG_GLOBAL")
-            .env("HOME", &suites.outside);
-        cmd.envs(vars.iter().copied());
-        trust_toolchain(&mut cmd);
-        let out = cmd.output().expect("run");
-        let tests = json_stdout(&out)["data"]["tests"].clone();
-        (out.status.code(), tests, stderr_str(&out))
-    };
-    let (code, tests, stderr) = run(&[]);
-    assert_eq!(code, Some(0), "{tests}\n{stderr}");
+    let repo = std::env::temp_dir().join("repo");
+    git(&["init", "-q", repo.to_str().unwrap()]);
+    if std::env::var_os("GIT_CONFIG_GLOBAL").is_none() {
+        git(&["config", "--global", "user.name", "y"]);
+    }"#;
+    let suites = Suites::new("tc-git", "", &[("git", body)]);
+    let config = suites.outside.join(".gitconfig");
+    write_file(&config, "[user]\nname = x\n");
+    let (code, tests) = test_with_home(&suites, &[], &[]);
+    assert_eq!(code, Some(0), "{tests}");
 
     // What the user sets stays.
-    let config = suites.outside.join(".gitconfig");
-    let (code, tests, stderr) = run(&[("GIT_CONFIG_GLOBAL", config.to_str().expect("utf8"))]);
-    assert_eq!(code, Some(101), "{tests}\n{stderr}");
-
-    // A program that ignores the variable, as libgit2 does.
-    let removed = git(r#".env_remove("GIT_CONFIG_GLOBAL")"#);
-    suites.file(
-        "tests/git.rs",
-        &format!("#[test]\nfn t() {{ {removed} }}\n"),
-    );
-    let (code, tests, _) = run(&[]);
+    let vars = [("GIT_CONFIG_GLOBAL", config.to_str().expect("utf8"))];
+    let (code, tests) = test_with_home(&suites, &[], &vars);
     assert_eq!(code, Some(101), "{tests}");
     let note = tests["sandbox_note"].as_str().expect("note");
     assert!(note.contains("set GIT_CONFIG_GLOBAL=/dev/null"), "{note}");
+
+    // Where the tests keep the real home, `git` gets an empty config.
+    let table = "[test]\nenv_isolation = \"strict\"\nenv_allowlist = [\"HOME\"]\n";
+    write_home_config(&suites.home, table);
+    let (code, tests) = test_with_home(&suites, &[], &[]);
+    assert_eq!(code, Some(0), "{tests}");
+}
+
+/// A test that knows the real home finds it closed, and the note says why.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn note_for_the_real_home_names_the_empty_one() {
+    let body = r#"std::fs::read("{outside}/.netrc").unwrap();"#;
+    let suites = Suites::new("tc-real-home", "", &[("reads", body)]);
+    write_file(&suites.outside.join(".netrc"), "x");
+    let (code, tests) = test_with_home(&suites, &[], &[]);
+    assert_eq!(code, Some(101), "{tests}");
+    let note = tests["sandbox_note"].as_str().expect("note");
+    assert!(note.contains("HOME is a new, empty directory"), "{note}");
 }
 
 /// Outside Windows, a backslash is a character of the name like any other.

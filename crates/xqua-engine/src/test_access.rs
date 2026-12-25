@@ -93,7 +93,73 @@ impl Machine<'_> {
     }
 }
 
-/// Point `git` at an empty global config where the user has one, because `git` stops at
+/// The home of the user, when tests get an empty one in its place.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OwnHome {
+    pub(crate) real: PathBuf,
+    /// `CARGO_HOME` and `RUSTUP_HOME` where only `HOME` told them.
+    tools: Vec<(&'static str, PathBuf)>,
+}
+
+impl OwnHome {
+    /// Give the tests that run with `env` a home of their own, unless `chosen` says that
+    /// somebody set `HOME` for them. `placeholder` stands in `env`, and so in the suite
+    /// key, for the directory that every run makes anew.
+    pub(crate) fn replace(
+        host: &Host<'_>,
+        env: &mut BTreeMap<String, String>,
+        chosen: &dyn Fn(&str) -> bool,
+        placeholder: &Path,
+    ) -> Option<Self> {
+        // Windows does not limit reading.
+        if cfg!(windows) || chosen("HOME") {
+            return None;
+        }
+        let home = absolute(env, "HOME")?;
+        let homes = [home.clone(), real(host, &home)];
+        let in_home = |path: &str| homes.iter().any(|home| Path::new(path).starts_with(home));
+        env.retain(|name, value| {
+            if !name.starts_with("XDG_") || name == "XDG_RUNTIME_DIR" || chosen(name) {
+                return true;
+            }
+            // Their defaults follow `HOME`.
+            if name.ends_with("_HOME") {
+                return false;
+            }
+            if name.ends_with("_DIRS") {
+                let rest: Vec<&str> = value.split(':').filter(|path| !in_home(path)).collect();
+                *value = rest.join(":");
+                return !value.is_empty();
+            }
+            !in_home(value)
+        });
+        let tools: Vec<(&'static str, PathBuf)> =
+            [("CARGO_HOME", ".cargo"), ("RUSTUP_HOME", ".rustup")]
+                .into_iter()
+                .filter(|(name, _)| xqua_os::env_get(env, name).is_none())
+                .map(|(name, usual)| (name, home.join(usual)))
+                .filter(|(_, dir)| dir.is_dir())
+                .collect();
+        let own = Self { real: home, tools };
+        own.enter(env, placeholder);
+        // The key says that they are set, not where the user's home is.
+        for (name, _) in &own.tools {
+            let stand_in = placeholder.join(name).to_string_lossy().into_owned();
+            xqua_os::env_upsert(env, name, stand_in);
+        }
+        Some(own)
+    }
+
+    /// Make `dir` the home of a program that runs with `env`.
+    pub(crate) fn enter(&self, env: &mut BTreeMap<String, String>, dir: &Path) {
+        xqua_os::env_upsert(env, "HOME", dir.to_string_lossy().into_owned());
+        for (name, dir) in &self.tools {
+            xqua_os::env_upsert(env, name, dir.to_string_lossy().into_owned());
+        }
+    }
+}
+
+/// For tests that keep the user's `HOME`: point `git` at an empty global config where the user has one, because `git` stops at
 /// one that exists and cannot be read. Where there is none, a test that makes its own
 /// `HOME` with a `.gitconfig` keeps working. `env` is part of the suite key.
 pub(crate) fn hide_git_config(
@@ -101,7 +167,6 @@ pub(crate) fn hide_git_config(
     env: &mut BTreeMap<String, String>,
     workspace_root: &Path,
 ) {
-    // Windows does not limit reading.
     if cfg!(windows) || xqua_os::env_get(env, GIT_CONFIG_GLOBAL).is_some() {
         return;
     }
@@ -294,6 +359,59 @@ mod tests {
             paths.contains(&PathBuf::from("/opt/cargo/bin")),
             "{paths:?}"
         );
+    }
+
+    fn own_home(fx: &Fixture, chosen: &[&str]) -> (Option<OwnHome>, BTreeMap<String, String>) {
+        let mut env = fx.env.clone();
+        let chosen = |name: &str| chosen.contains(&name);
+        let own =
+            fx.with(|host, _| OwnHome::replace(host, &mut env, &chosen, Path::new("/s/home")));
+        (own, env)
+    }
+
+    #[test]
+    fn own_home_keeps_the_tools_and_drops_ways_back() {
+        let mut fx = Fixture::new("access-own-home");
+        let none = own_home(&fx, &[]);
+        assert_eq!(none.1.get("CARGO_HOME"), None, "it does not exist");
+        fs::create_dir_all(fx.path("user/.cargo")).expect("dir");
+        fx.set("RUSTUP_HOME", "r");
+        fx.set("XDG_CONFIG_HOME", "user/.config");
+        fx.set("XDG_CACHE_HOME", "elsewhere");
+        fx.set("XDG_RUNTIME_DIR", "user/run");
+        fx.set("XDG_DOWNLOAD_DIR", "user/Downloads");
+        let dirs = format!("{}:/usr/share", fx.path("user/.local/share").display());
+        fx.env.insert("XDG_DATA_DIRS".into(), dirs);
+        fx.env.insert("XDG_SESSION_ID".into(), "1".into());
+        let (own, mut env) = own_home(&fx, &["XDG_CACHE_HOME"]);
+        let own = own.expect("own home");
+        assert_eq!(own.real, fx.path("user"));
+        // Nothing in the suite key names the user's home, except what was set.
+        assert_eq!(env["HOME"], "/s/home");
+        assert_eq!(env["CARGO_HOME"], "/s/home/CARGO_HOME");
+        own.enter(&mut env, Path::new("/run/home"));
+        let path = |name: &str| fx.path(name).display().to_string();
+        let want = [
+            ("CARGO_HOME", path("user/.cargo")),
+            ("HOME", "/run/home".to_string()),
+            ("RUSTUP_HOME", path("r")),
+            ("XDG_CACHE_HOME", path("elsewhere")),
+            ("XDG_DATA_DIRS", "/usr/share".to_string()),
+            ("XDG_RUNTIME_DIR", path("user/run")),
+            ("XDG_SESSION_ID", "1".to_string()),
+        ];
+        assert_eq!(env, want.map(|(k, v)| (k.to_string(), v)).into());
+    }
+
+    #[test]
+    fn chosen_home_stays() {
+        let mut fx = Fixture::new("access-chosen-home");
+        fx.set("XDG_CONFIG_HOME", "user/.config");
+        let (own, env) = own_home(&fx, &["HOME"]);
+        assert_eq!((own, &env), (None, &fx.env));
+        fx.env.remove("HOME");
+        let (own, env) = own_home(&fx, &[]);
+        assert_eq!((own, &env), (None, &fx.env));
     }
 
     #[test]

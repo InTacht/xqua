@@ -130,6 +130,8 @@ pub(crate) struct FailedSuite<'a> {
     pub(crate) policy: &'a SandboxPolicy,
     pub(crate) status: &'a SandboxStatus,
     pub(crate) trace: &'a TraceOutcome,
+    /// The user's home, when the suite had an empty one in its place.
+    pub(crate) real_home: Option<&'a Path>,
 }
 
 impl FailedSuite<'_> {
@@ -173,6 +175,9 @@ impl FailedSuite<'_> {
                 (None, Some(Config::Cargo)) => {
                     "cargo stops at a config that it may not read. In the tests, set CARGO_HOME \
                      for it to a directory without one"
+                }
+                _ if self.is_in_real_home(host, &outside) => {
+                    "HOME is a new, empty directory in the tests. Use that or the temp directory"
                 }
                 _ => "Use the temp directory",
             };
@@ -229,6 +234,18 @@ impl FailedSuite<'_> {
             ));
         }
         notes
+    }
+}
+
+impl FailedSuite<'_> {
+    fn is_in_real_home(&self, host: &Host<'_>, outside: &Outside) -> bool {
+        let Some(home) = self.real_home.map(|home| resolve(host, home).0) else {
+            return false;
+        };
+        match &outside.write {
+            Some(path) => path.starts_with(&home),
+            None => outside.reads.iter().any(|path| path.starts_with(&home)),
+        }
     }
 }
 
@@ -537,6 +554,17 @@ mod tests {
         posture: &TestPosture,
         generated: bool,
     ) -> Vec<String> {
+        notes_with(policy, status, events, posture, generated, None)
+    }
+
+    fn notes_with(
+        policy: &SandboxPolicy,
+        status: SandboxStatus,
+        events: Option<Vec<RawTraceEvent>>,
+        posture: &TestPosture,
+        generated: bool,
+        real_home: Option<&Path>,
+    ) -> Vec<String> {
         let trace = match events {
             Some(events) => TraceOutcome::Captured {
                 backend: ReadPatchBackend::SeccompTraceV1,
@@ -554,6 +582,7 @@ mod tests {
             policy,
             status: &status,
             trace: &trace,
+            real_home,
         }
         .notes(&host, posture, generated, Path::new("/h/config.toml"))
     }
@@ -664,6 +693,24 @@ mod tests {
         std::fs::write(xdg.join("ignore"), "").expect("file");
         let plain = reads(&policy, &[other.join("there"), xdg.join("ignore")]);
         assert!(plain.contains("Use the temp directory"), "{plain}");
+    }
+
+    #[test]
+    fn paths_in_the_real_home_get_their_own_advice() {
+        let (dir, policy) = dirs("note-home");
+        let home = dir.0.join("other");
+        for (kind, real_home, own) in [
+            (RawTraceKind::Path, Some(home.as_path()), true),
+            (RawTraceKind::WriteMutation, Some(home.as_path()), true),
+            (RawTraceKind::Path, None, false),
+            (RawTraceKind::Path, Some(Path::new("/elsewhere")), false),
+        ] {
+            let events = Some(vec![event(kind, home.join("there"))]);
+            let status = enforced(false);
+            let named = notes_with(&policy, status, events, &by_default(), false, real_home);
+            let has = named[0].contains("HOME is a new, empty directory in the tests.");
+            assert_eq!(has, own, "{kind:?} {real_home:?}: {named:?}");
+        }
     }
 
     #[test]
