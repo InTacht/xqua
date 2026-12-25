@@ -11,11 +11,13 @@ use xqua_os::Host;
 
 const GIT_CONFIG_GLOBAL: &str = "GIT_CONFIG_GLOBAL";
 
-/// System locations of installed software. A sandboxed test may read what the user may.
-const SOFTWARE: &[&str] = if cfg!(target_os = "macos") {
+/// Installed software and facts about the machine. A sandboxed test may read there what
+/// the user may.
+const SYSTEM: &[&str] = if cfg!(target_os = "macos") {
     &["/nix/store", "/opt"]
 } else {
     &[
+        "/sys",
         "/nix/store",
         "/opt",
         "/snap",
@@ -37,7 +39,7 @@ impl Machine<'_> {
     /// Paths that tests may read, besides `system_optional_ro`. Missing ones are fine.
     pub(crate) fn readable(&self, host: &Host<'_>, network: bool) -> Vec<PathBuf> {
         let mut paths = self.etc_link_targets(host, Path::new("/etc"), network);
-        paths.extend(SOFTWARE.iter().map(PathBuf::from));
+        paths.extend(SYSTEM.iter().map(PathBuf::from));
         if let Some(cargo) = self.tool_home("CARGO_HOME", ".cargo") {
             // Never the directory itself: it has `credentials.toml` and `config.toml`,
             // and `git` can have URLs with tokens.

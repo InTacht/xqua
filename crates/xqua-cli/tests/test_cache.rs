@@ -2399,6 +2399,15 @@ fn git_in_tests_does_not_see_the_users_config() {
     assert!(note.contains("set GIT_CONFIG_GLOBAL=/dev/null"), "{note}");
 }
 
+/// `/sys` has facts about the machine and nothing of the user.
+#[cfg(target_os = "linux")]
+#[test]
+fn tests_can_read_sys() {
+    let body = r#"assert!(std::fs::read_dir("/sys").unwrap().count() > 0);
+    std::fs::read_dir("/sys/fs").unwrap();"#;
+    Suites::new("tc-sys", "", &[("sys", body)]).passes(&[]);
+}
+
 /// The proxies of rustup are in the cargo home, next to the user's tokens.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]

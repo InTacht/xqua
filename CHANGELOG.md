@@ -41,7 +41,7 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
     - This also applies to homes whose `config.toml` contains the `sandbox = "trace"` that versions 0.5.2 to 0.10.3 wrote. The file is not changed.
     - `strict_ro_workspace = true` had no effect under the old default. Now it makes the workspace read-only for tests.
     - When the cargo config of a repository chooses a target directory outside the workspace, tests cannot write its `target/tmp`.
-    - Tests can read and run `bin` and `registry` of the cargo home, the toolchains of rustup, and programs in `/opt`, `/nix/store`, `/snap`, and Homebrew, but not `credentials.toml`, `config.toml`, or `git` of the cargo home.
+    - Tests can read and run `bin` and `registry` of the cargo home, the toolchains of rustup, and programs in `/opt`, `/nix/store`, `/snap`, and Homebrew, and read `/sys`, but not `credentials.toml`, `config.toml`, or `git` of the cargo home.
     - When `~/.gitconfig` or `~/.config/git/config` exists, tests get `GIT_CONFIG_GLOBAL=/dev/null` unless it is set, so `git` has no user name there and does not read a `.gitconfig` in a `HOME` that the test makes. Tests that use the `git2` crate still fail then, because it ignores the variable.
     - Tests that run `cargo`, also through `trybuild`, fail when it has to download a crate, or when the cargo home has a `config.toml`.
     - Tests that open a terminal (`/dev/ptmx`) fail.
