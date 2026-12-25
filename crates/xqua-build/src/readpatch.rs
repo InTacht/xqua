@@ -1698,7 +1698,13 @@ where
             let top = path.ancestors().last().unwrap_or(&path).to_path_buf();
             (path, top)
         } else {
-            let rel = RelPath::parse(entry.path()).map_err(|e| {
+            let rel = entry.path();
+            // Outside Windows, a backslash is a character of a name, not a separator.
+            let checked = match cfg!(windows) {
+                true => RelPath::parse(rel),
+                false => RelPath::parse(rel.replace('\\', "_")),
+            };
+            checked.map_err(|e| {
                 Error::invariant(
                     "readpatch.corrupt",
                     format!(
@@ -1708,10 +1714,10 @@ where
                     ),
                 )
             })?;
-            let candidate = if rel.as_str() == "." {
+            let candidate = if rel == "." {
                 root.to_path_buf()
             } else {
-                root.join(rel.as_str())
+                root.join(rel)
             };
             (candidate, canonical_root.clone())
         };

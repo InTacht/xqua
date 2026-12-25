@@ -2399,6 +2399,27 @@ fn git_in_tests_does_not_see_the_users_config() {
     assert!(note.contains("set GIT_CONFIG_GLOBAL=/dev/null"), "{note}");
 }
 
+/// Outside Windows, a backslash is a character of the name like any other.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn read_of_a_name_with_backslashes_replays() {
+    let body = r#"let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    std::fs::read(dir.join(r"data/\home\x")).unwrap();
+    assert!(!dir.join(r"data/no\file").exists());"#;
+    let suites = Suites::new("tc-backslash", "", &[("reads", body)]);
+    suites.file(r"data/\home\x", "1");
+    settle();
+    suites.passes(&[]);
+    let again = suites.passes(&[]);
+    assert_eq!(again["suites_executed"], 0, "{again}");
+    suites.file(r"data/\home\x", "2");
+    let changed = suites.passes(&[]);
+    assert_eq!(changed["suites_executed"], 1, "{changed}");
+}
+
 /// `/sys` has facts about the machine and nothing of the user.
 #[cfg(target_os = "linux")]
 #[test]
