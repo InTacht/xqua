@@ -13,6 +13,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+mod cleanup;
 pub mod registry;
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -70,31 +71,31 @@ fn scratch_root() -> PathBuf {
 
 /// A fresh scratch directory unique to this process and call.
 ///
-/// The previous contents, if any, are removed before use.
+/// The previous contents, if any, are removed before use. A later test process
+/// removes the directory; that of a failed test stays for a day.
 pub fn scratch(tag: &str) -> PathBuf {
-    let dir = scratch_root().join(format!(
+    fresh(&scratch_root(), tag)
+}
+
+fn fresh(base: &Path, tag: &str) -> PathBuf {
+    let dir = base.join(format!(
         "{tag}-{}-{}",
         std::process::id(),
         COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
+    cleanup::register(&dir);
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("create isolated test scratch dir");
     dir
 }
 
-/// A fresh canonical directory below `~/.cache`, which a path grant may name. The
-/// caller removes it.
+/// A fresh canonical directory below `~/.cache`, which a path grant may name. It is
+/// removed like one from [`scratch`].
 pub fn grantable(tag: &str) -> PathBuf {
     let user = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
         .map(PathBuf::from)
         .expect("a user home");
-    let dir = user.join(".cache").join("xt").join(format!(
-        "{tag}-{}-{}",
-        std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("create a directory to grant");
+    let dir = fresh(&user.join(".cache").join("xt"), tag);
     let dir = fs::canonicalize(&dir).expect("canonical directory");
     // Windows canonical paths start with `\\?\`, which a grant cannot name.
     match dir.to_str().and_then(|text| text.strip_prefix(r"\\?\")) {
