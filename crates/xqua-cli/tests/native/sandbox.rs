@@ -544,6 +544,8 @@ mod enforced {
         assert_gone(&pid);
     }
 
+    /// Linux only: elsewhere a native task that builds waits for the others of its wave.
+    #[cfg(target_os = "linux")]
     #[test]
     fn native_task_stops_when_a_sibling_fails() {
         let fx = sleeper("native-sibling");

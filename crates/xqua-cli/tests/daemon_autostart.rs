@@ -307,8 +307,10 @@ fn single_binary_isolated_copy_self_execs_internal_daemon() {
     let exe_name = if cfg!(windows) { "xqua.exe" } else { "xqua" };
     let isolated_bin = bin_dir.join(exe_name);
     // Prefer hard_link (never opens a writable fd that concurrent test forks can inherit
-    // briefly and trigger ETXTBSY), falling back to copy across mount boundaries.
-    if fs::hard_link(BIN, &isolated_bin).is_err() {
+    // briefly and trigger ETXTBSY), falling back to copy across mount boundaries. Not on
+    // macOS: a link changes the ctime of `BIN`, and native tasks of a suite that runs
+    // meanwhile would refuse it as a changed program.
+    if cfg!(target_os = "macos") || fs::hard_link(BIN, &isolated_bin).is_err() {
         fs::copy(BIN, &isolated_bin).expect("copy xqua binary");
     }
     assert!(!bin_dir.join("xquad").exists());
