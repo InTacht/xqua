@@ -649,7 +649,7 @@ fn reads_proc_uptime() {
     adopt_toolchain(&home, &ws);
     settle();
 
-    // First run executes all 4 impure suites under the default sandbox and withholds caching.
+    // First run executes all 4 impure suites without a sandbox and withholds caching.
     let r1 = ok_json(
         &home,
         &ws,
@@ -735,21 +735,21 @@ fn test_linux_remote_cas_portable_push_and_pull_across_homes() {
         &home_a,
         &format!(
             "[remote]\nurl = {remote_url:?}\nmode = \"read-write\"\n\n\
-             [test]\nsandbox = \"auto\"\nenv_isolation = \"strict\"\n"
+             [test]\nsandbox = \"auto\"\nnetwork = false\nenv_isolation = \"strict\"\n"
         ),
     );
     write_home_config(
         &home_b,
         &format!(
             "[remote]\nurl = {remote_url:?}\nmode = \"read\"\n\n\
-             [test]\nsandbox = \"auto\"\nenv_isolation = \"strict\"\n"
+             [test]\nsandbox = \"auto\"\nnetwork = false\nenv_isolation = \"strict\"\n"
         ),
     );
     write_home_config(
         &home_c,
         &format!(
             "[remote]\nurl = {remote_url:?}\nmode = \"read\"\n\n\
-             [test]\nsandbox = \"auto\"\nenv_isolation = \"strict\"\n"
+             [test]\nsandbox = \"auto\"\nnetwork = false\nenv_isolation = \"strict\"\n"
         ),
     );
 
@@ -1355,7 +1355,7 @@ fn test_gate_replay_policy_and_forbidden_configs() {
         &|repo_id| {
             format!(
                 "[workspace]\nschema = 1\nname = \"g-pol-ws\"\nmembers = [{{ repo = \"{repo_id}\", pin = \"main\" }}]\n\n\
-                 [test]\nsandbox = \"auto\"\nenv_isolation = \"strict\"\n\n\
+                 [test]\nsandbox = \"auto\"\nnetwork = false\nenv_isolation = \"strict\"\n\n\
                  [gates]\nrequired = [\"t_off\"]\ntest_cache = \"off\"\n\
                  [[gates.checks]]\nname = \"t_off\"\nargv = [\"xqua\", \"test\", \"--workspace\"]\n\
                  [[gates.checks]]\nname = \"t_ver\"\nargv = [\"xqua\", \"test\", \"--workspace\"]\ntest_cache = \"verified_only\"\n"
@@ -1670,7 +1670,7 @@ fn test_filter_pruning_binary_doctest_and_conservative_macros() {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 fn strict_test_config() -> &'static str {
-    "[test]\nsandbox = \"auto\"\nenv_isolation = \"strict\"\n"
+    "[test]\nsandbox = \"auto\"\nnetwork = false\nenv_isolation = \"strict\"\n"
 }
 
 #[cfg(all(
@@ -2108,8 +2108,11 @@ fn remote_test_auto_push_with_read_token_counts_error_not_silent() {
     assert_eq!(error_code(&pull), "remote.not_found");
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const SANDBOXED: &str = "[test]\nsandbox = \"auto\"\n";
+
 /// Package `p` with one integration test per `(name, body)`; `{outside}` in a body is
-/// a directory next to the workspace.
+/// a directory next to the workspace. The home turns the sandbox on.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 struct Suites {
     home: PathBuf,
@@ -2119,6 +2122,7 @@ struct Suites {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Suites {
+    /// `test_table` holds more lines of `[test]` in the home.
     fn new(tag: &str, test_table: &str, tests: &[(&str, &str)]) -> Self {
         let root = fs::canonicalize(unique(tag)).expect("canonical");
         let suites = Self {
@@ -2126,7 +2130,7 @@ impl Suites {
             ws: root.join("ws"),
             outside: root.join("outside"),
         };
-        write_home_config(&suites.home, test_table);
+        write_home_config(&suites.home, &format!("{SANDBOXED}{test_table}"));
         fs::create_dir_all(&suites.outside).expect("outside");
         suites.file(
             "Cargo.toml",
@@ -2202,8 +2206,8 @@ const LISTENS: &str = r#"std::net::TcpListener::bind("127.0.0.1:0").unwrap();"#;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn default_denies_write_outside_workspace() {
-    let suites = Suites::new("tc-default-write", "", &[("outside", WRITES_OUTSIDE)]);
+fn auto_denies_write_outside_workspace() {
+    let suites = Suites::new("tc-auto-write", "", &[("outside", WRITES_OUTSIDE)]);
     let written = suites.outside.join("x");
     let note = suites.failing_note(&[]);
     assert!(!written.exists());
@@ -2228,48 +2232,52 @@ fn default_denies_write_outside_workspace() {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn default_allows_loopback_and_tempdir() {
+fn auto_allows_loopback_and_tempdir() {
     let body = r#"let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     std::net::TcpStream::connect(server.local_addr().unwrap()).unwrap();
     let file = std::env::temp_dir().join("x");
     std::fs::write(&file, "x").unwrap();
     assert_eq!(std::fs::read(&file).unwrap(), b"x");"#;
-    let suites = Suites::new("tc-default-open", "", &[("local", body)]);
+    let suites = Suites::new("tc-auto-open", "", &[("local", body)]);
     let tests = suites.passes(&[]);
     assert_ne!(tests["sandbox"], "off", "{tests}");
 }
 
+/// Nobody turned the sandbox on, so tests run as in 0.10.3. Each setting turns it on.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn explicit_auto_keeps_network_denied() {
-    let suites = Suites::new("tc-explicit-auto", "", &[("listens", LISTENS)]);
-    let tests = suites.passes(&[]);
-    let label = tests["sandbox"].as_str().unwrap_or_default();
-    let abi = label.strip_prefix("landlock-v").map(str::parse::<u32>);
-    if cfg!(target_os = "linux") && !matches!(abi, Some(Ok(4..))) {
-        eprintln!("SKIP explicit_auto_keeps_network_denied: {label} cannot deny TCP");
-        return;
-    }
-    let denied = |args: &[&str]| {
-        let note = suites.failing_note(args);
-        if NAMES_PATHS {
-            assert!(note.contains("used the network (socket:af_inet)"), "{note}");
-        }
+fn default_is_trace_and_each_setting_turns_the_sandbox_on() {
+    let suites = Suites::new("tc-default", "", &[("outside", WRITES_OUTSIDE)]);
+    let written = suites.outside.join("x");
+    let open = |args: &[&str]| {
+        let tests = suites.passes(args);
+        assert_eq!(tests["sandbox"], "off", "{args:?}: {tests}");
+        fs::remove_file(&written).expect("written");
     };
-    denied(&["--sandbox", "auto"]);
-    denied(&["--sandbox", "require"]);
-    suites.repo_table("sandbox = \"auto\"");
-    denied(&[]);
-    suites.repo_table("network = false");
-    denied(&[]);
-    // Nobody else chose, so the repository may open what is open by default.
-    suites.repo_table("sandbox = \"auto\"\nnetwork = true");
-    suites.passes(&[]);
-
-    write_home_config(&suites.home, "[test]\nsandbox = \"auto\"\n");
-    denied(&[]);
+    let closed = |args: &[&str]| {
+        suites.failing_note(args);
+        assert!(!written.exists(), "{args:?}");
+    };
+    write_home_config(&suites.home, "");
+    open(&[]);
+    closed(&["--sandbox", "auto"]);
+    closed(&["--sandbox", "require"]);
+    for mode in ["auto", "require"] {
+        suites.repo_table(&format!("sandbox = \"{mode}\""));
+        closed(&[]);
+        open(&["--sandbox", "trace"]);
+    }
+    // A repository cannot take the record of the reads away either.
+    suites.repo_table("sandbox = \"off\"");
+    let (code, tests, stderr) = suites.test(&[]);
+    assert_eq!(code, Some(0), "{tests}\n{stderr}");
+    assert!(stderr.contains("Using trace."), "{stderr}");
     fs::remove_file(suites.ws.join("xqua.toml")).expect("xqua.toml");
-    denied(&[]);
+    fs::remove_file(&written).expect("written");
+    for mode in ["auto", "require"] {
+        write_home_config(&suites.home, &format!("[test]\nsandbox = \"{mode}\"\n"));
+        closed(&[]);
+    }
 }
 
 /// `[test]` as 0.5.2 to 0.9.0 wrote it into every new home. 0.10.3 also wrote `confinement`.
@@ -2281,25 +2289,58 @@ const TEST_TABLE_0_5_2: &str = "[test]\ncache = \"auto\"\nsandbox = \"trace\"\n\
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn generated_config_gets_new_default() {
+fn sandbox_leaves_the_network_open_unless_a_file_closes_it() {
+    let suites = Suites::new("tc-auto-network", "", &[("listens", LISTENS)]);
+    let tests = suites.passes(&[]);
+    let label = tests["sandbox"].as_str().unwrap_or_default();
+    let abi = label.strip_prefix("landlock-v").map(str::parse::<u32>);
+    if cfg!(target_os = "linux") && !matches!(abi, Some(Ok(4..))) {
+        eprintln!("SKIP sandbox_leaves_the_network_open_unless_a_file_closes_it: {label}");
+        return;
+    }
+    let denied = |args: &[&str]| {
+        let note = suites.failing_note(args);
+        if NAMES_PATHS {
+            assert!(note.contains("used the network (socket:af_inet)"), "{note}");
+        }
+    };
+    suites.repo_table("network = false");
+    denied(&[]);
+    write_home_config(&suites.home, "");
+    suites.passes(&["--sandbox", "trace"]);
+    denied(&["--sandbox", "auto"]);
+    suites.repo_table("sandbox = \"auto\"");
+    suites.passes(&[]);
+
+    // The user closed it, and the repository cannot open it.
+    suites.repo_table("network = true");
+    write_home_config(&suites.home, &format!("{SANDBOXED}network = false\n"));
+    denied(&[]);
+    // So did the line that older versions wrote.
+    write_home_config(&suites.home, TEST_TABLE_0_5_2);
+    suites.passes(&[]);
+    denied(&["--sandbox", "auto"]);
+    let edited = TEST_TABLE_0_5_2.replace("\"trace\"", "\"auto\"");
+    write_home_config(&suites.home, &edited);
+    denied(&[]);
+    write_home_config(&suites.home, &edited.replace("network = false\n", ""));
+    suites.passes(&[]);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn generated_config_keeps_its_behavior() {
     let suites = Suites::new("tc-generated", "", &[("outside", WRITES_OUTSIDE)]);
     let config = suites.home.join("config.toml");
     let since_0_10 = format!("{TEST_TABLE_0_5_2}confinement = \"auto\"\n");
     for table in [TEST_TABLE_0_5_2, &since_0_10] {
         write_home_config(&suites.home, table);
         let before = fs::read(&config).expect("config");
-        let note = suites.failing_note(&[]);
+        let tests = suites.passes(&[]);
+        assert_eq!(tests["sandbox"], "off", "{tests}");
         assert_eq!(fs::read(&config).expect("config"), before);
-        if NAMES_PATHS {
-            assert!(
-                note.contains("also delete the line network = false"),
-                "{note}"
-            );
-        }
-        // What the note says keeps the old behavior.
-        write_home_config(&suites.home, &table.replace("network = false\n", ""));
-        suites.passes(&[]);
         fs::remove_file(suites.outside.join("x")).expect("written");
+        suites.failing_note(&["--sandbox", "auto"]);
     }
 }
 
@@ -2316,11 +2357,15 @@ fn no_note_when_suite_passes() {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn strict_ro_workspace_applies_under_the_default() {
+fn strict_ro_workspace_applies_in_the_sandbox() {
     let body = r#"std::fs::write(concat!(env!("CARGO_MANIFEST_DIR"), "/made"), "x").unwrap();"#;
     let suites = Suites::new("tc-strict-ro", "", &[("writes", body)]);
     suites.passes(&[]);
+    // Without a sandbox it has no effect, as in 0.10.
     write_home_config(&suites.home, "[test]\nstrict_ro_workspace = true\n");
+    suites.passes(&["--no-test-cache"]);
+    let table = format!("{SANDBOXED}strict_ro_workspace = true\n");
+    write_home_config(&suites.home, &table);
     suites.failing_note(&["--no-test-cache"]);
     suites.passes(&["--no-test-cache", "--sandbox", "trace"]);
 
@@ -2432,8 +2477,8 @@ fn git_in_tests_does_not_see_the_users_config() {
     assert!(note.contains("set GIT_CONFIG_GLOBAL=/dev/null"), "{note}");
 
     // Where the tests keep the real home, `git` gets an empty config.
-    let table = "[test]\nenv_isolation = \"strict\"\nenv_allowlist = [\"HOME\"]\n";
-    write_home_config(&suites.home, table);
+    let table = format!("{SANDBOXED}env_isolation = \"strict\"\nenv_allowlist = [\"HOME\"]\n");
+    write_home_config(&suites.home, &table);
     let (code, tests) = test_with_home(&suites, &[], &[]);
     assert_eq!(code, Some(0), "{tests}");
 }
@@ -2793,17 +2838,13 @@ fn tests_run_cargo_home_programs_but_cannot_read_its_secrets() {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 #[test]
-fn pure_suite_replays_under_default() {
-    let suites = Suites::new(
-        "tc-default-replay",
-        "",
-        &[("pure", "assert_eq!(1 + 1, 2);")],
-    );
+fn pure_suite_replays_in_the_sandbox() {
+    let suites = Suites::new("tc-auto-replay", "", &[("pure", "assert_eq!(1 + 1, 2);")]);
     let first = suites.passes(&[]);
     assert_eq!(first["cache_withheld"], 0, "{first}");
     let second = suites.passes(&[]);
     assert_eq!(second["suites_executed"], 0, "{second}");
-    // Without the default sandbox it is another run.
+    // Without the sandbox it is another run.
     let traced = suites.passes(&["--sandbox", "trace"]);
     assert_eq!(traced["suites_replayed"], 0, "{traced}");
 }
@@ -2813,9 +2854,9 @@ fn pure_suite_replays_under_default() {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 #[test]
-fn cache_require_works_with_default() {
-    let table = "[test]\ncache = \"require\"\n";
-    let suites = Suites::new("tc-default-require", table, &[("pure", "")]);
+fn cache_require_works_in_the_sandbox() {
+    let table = "cache = \"require\"\n";
+    let suites = Suites::new("tc-auto-require", table, &[("pure", "")]);
     suites.passes(&[]);
 }
 
@@ -2825,7 +2866,7 @@ fn cache_require_works_with_default() {
 ))]
 #[test]
 fn socket_suite_never_stores() {
-    let suites = Suites::new("tc-default-socket", "", &[("listens", LISTENS)]);
+    let suites = Suites::new("tc-auto-socket", "", &[("listens", LISTENS)]);
     for _ in 0..2 {
         let tests = suites.passes(&[]);
         assert_eq!(tests["cache_withheld"], 1, "{tests}");

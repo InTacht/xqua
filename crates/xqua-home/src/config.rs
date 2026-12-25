@@ -367,10 +367,12 @@ impl TestConfinementMode {
 /// Test execution sandbox posture (`[test].sandbox`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TestSandboxMode {
-    /// Run with live impurity tracing (`seccomp-trace-v1` on Linux) and no sandbox.
-    Trace,
-    /// Enforce the sandbox where the OS supports it (default).
+    /// Run with live impurity tracing (`seccomp-trace-v1` on Linux) and no sandbox
+    /// (default). Files hold no mode that nobody chose, so another default here
+    /// reaches every home.
     #[default]
+    Trace,
+    /// Enforce the sandbox where the OS supports it.
     Auto,
     /// Fail closed if enforced sandboxing is unsupported.
     Require,
@@ -553,7 +555,8 @@ pub struct TestConfig {
     /// Allow network access in sandboxed test runs. `None` when unset or generated.
     pub network: Option<bool>,
     /// `config.toml` holds the `sandbox` and `network` lines that releases up
-    /// to 0.10.3 wrote into every new file. They count as unset.
+    /// to 0.10.3 wrote into every new file. They count as unset, but the network
+    /// stays closed in a sandbox that somebody turns on.
     pub generated_posture: bool,
     /// What a workspace changed. Empty for the home's own config.
     pub repo: RepoPosture,
@@ -1305,8 +1308,10 @@ impl Config {
         };
         let test_sandbox_line = match self.test.sandbox {
             Some(mode) => format!("sandbox = \"{}\"\n", mode.as_str()),
-            None => "# sandbox is unset: auto, tests can write only the workspace and their temp directory\n"
-                .to_string(),
+            None => {
+                "# sandbox is unset: trace, tests run without a sandbox; \"auto\" turns it on\n"
+                    .to_string()
+            }
         };
         let test_network_line = match self.test.network {
             Some(allowed) => format!("network = {allowed}\n"),
@@ -2343,7 +2348,7 @@ mod tests {
         for key in ["sandbox", "network", "filter_prune"] {
             assert!(!test.lines().any(|line| line.starts_with(key)), "{test}");
         }
-        assert!(test.contains("# sandbox is unset: auto"), "{test}");
+        assert!(test.contains("# sandbox is unset: trace"), "{test}");
         // Both lines added by hand are a choice, however complete the file is.
         let edited = rendered.replace("[test]\n", "[test]\nsandbox = \"trace\"\nnetwork = false\n");
         let want = (Some(TestSandboxMode::Trace), Some(false), false);
@@ -2619,7 +2624,7 @@ mod tests {
         assert_eq!(TestCacheMode::parse("off"), Some(TestCacheMode::Off));
         assert_eq!(TestCacheMode::parse("strict"), None);
 
-        assert_eq!(TestSandboxMode::default(), TestSandboxMode::Auto);
+        assert_eq!(TestSandboxMode::default(), TestSandboxMode::Trace);
         assert_eq!(TestSandboxMode::Trace.as_str(), "trace");
         assert_eq!(TestSandboxMode::Auto.as_str(), "auto");
         assert_eq!(TestSandboxMode::Require.as_str(), "require");

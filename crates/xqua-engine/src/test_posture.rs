@@ -12,7 +12,7 @@ use xqua_os::{
     TraceOutcome,
 };
 
-/// Whether tests may use the network when nobody set the sandbox or the network.
+/// Whether tests may use the network when nobody set it.
 pub const DEFAULT_TEST_NETWORK: bool = true;
 
 /// Who decided a part of a [`TestPosture`].
@@ -40,9 +40,9 @@ pub struct TestPosture {
 }
 
 impl TestPosture {
-    /// The posture outside a gate. `open_by_default` is [`DEFAULT_TEST_NETWORK`]; it
-    /// counts only if the mode is the default too, so that an explicit mode denies
-    /// the network unless `network` says otherwise.
+    /// The posture outside a gate. `open_by_default` is [`DEFAULT_TEST_NETWORK`].
+    /// The `network = false` that older versions wrote closes the network only in a
+    /// sandbox that somebody turned on, as it did there.
     pub fn resolve(
         config: &TestConfig,
         flag: Option<TestSandboxMode>,
@@ -60,7 +60,8 @@ impl TestPosture {
         let (network, network_from) = match config.network {
             Some(allowed) => (allowed, set_by(config.repo.network)),
             None => (
-                open_by_default && mode_from == PostureSource::Default,
+                open_by_default
+                    && !(config.generated_posture && mode_from != PostureSource::Default),
                 PostureSource::Default,
             ),
         };
@@ -185,8 +186,11 @@ impl FailedSuite<'_> {
                 "note: tests ran in a sandbox and {what} {instead}, or run once with \
                  --sandbox trace."
             );
-            // The user's file cannot loosen what the repository asks for.
-            if posture.mode_from != PostureSource::Repo {
+            // Without a flag, and where the repository does not ask for it.
+            if matches!(
+                posture.mode_from,
+                PostureSource::Home | PostureSource::Default
+            ) {
                 note.push_str(&format!(
                     " To keep it off, set [test] sandbox = \"trace\" in {config}."
                 ));
@@ -213,16 +217,9 @@ impl FailedSuite<'_> {
                      xqua.toml denies."
                 )
             } else {
-                let old_default = if generated {
-                    " Your config.toml has the old default; also replace sandbox = \"trace\" \
-                     with \"auto\" there."
-                } else {
-                    ""
-                };
                 format!(
-                    "note: tests used the network ({socket}), which [test] network = false or an \
-                     explicit sandbox setting denies. Set [test] network = true in {config}.\
-                     {old_default}"
+                    "note: tests used the network ({socket}), which [test] network = false in \
+                     your config.toml denies. Set [test] network = true in {config}."
                 )
             });
         }
@@ -423,10 +420,11 @@ mod tests {
     }
 
     #[test]
-    fn unset_is_auto_with_the_default_network() {
+    fn unset_is_trace_with_the_default_network() {
         for open in [true, false] {
             let posture = TestPosture::resolve(&config(None, None), None, open);
-            assert_eq!(posture.mode, TestSandboxMode::Auto);
+            assert_eq!(posture.mode, TestSandboxMode::Trace);
+            assert!(!posture.confines());
             assert_eq!(posture.network, open);
             assert_eq!(posture.mode_from, PostureSource::Default);
             assert_eq!(posture.network_from, PostureSource::Default);
@@ -434,20 +432,31 @@ mod tests {
     }
 
     #[test]
-    fn explicit_auto_keeps_network_denied() {
-        for (config, flag) in [
-            (config(AUTO, None), None),
-            (config(REQUIRE, None), None),
-            (config(None, None), AUTO),
-            (config(None, None), REQUIRE),
-            (config(None, Some(false)), None),
-        ] {
-            assert!(!TestPosture::resolve(&config, flag, true).network);
+    fn sandbox_leaves_the_network_open_unless_a_file_closes_it() {
+        for (mode, flag) in [(AUTO, None), (REQUIRE, None), (None, AUTO), (None, REQUIRE)] {
+            let posture = |network| TestPosture::resolve(&config(mode, network), flag, true);
+            assert!(posture(None).confines() && posture(None).network);
+            assert!(!posture(Some(false)).network, "{mode:?} {flag:?}");
         }
         for open in [true, false] {
             let posture = TestPosture::resolve(&config(AUTO, Some(true)), None, open);
             assert!(posture.network);
             assert_eq!(posture.network_from, PostureSource::Home);
+        }
+    }
+
+    #[test]
+    fn generated_posture_keeps_what_it_did() {
+        let generated = |sandbox| TestConfig {
+            generated_posture: true,
+            ..config(sandbox, None)
+        };
+        let posture = TestPosture::resolve(&generated(None), None, true);
+        assert_eq!(posture.mode, TestSandboxMode::Trace);
+        // From the flag, or from the repository.
+        for (sandbox, flag) in [(None, AUTO), (None, REQUIRE), (AUTO, None)] {
+            let posture = TestPosture::resolve(&generated(sandbox), flag, true);
+            assert!(posture.confines() && !posture.network);
         }
     }
 
@@ -493,7 +502,7 @@ mod tests {
             refused_writable_workspace: true,
             ..RepoPosture::default()
         };
-        let auto = TestPosture::resolve(&config(AUTO, None), None, true);
+        let auto = TestPosture::resolve(&config(AUTO, Some(false)), None, true);
         let notes = auto.refusals(&repo);
         assert_eq!(notes.len(), 3, "{notes:?}");
         assert!(notes[0].contains("asks for [test] sandbox = \"trace\""));
@@ -587,8 +596,8 @@ mod tests {
         .notes(&host, posture, generated, Path::new("/h/config.toml"))
     }
 
-    fn by_default() -> TestPosture {
-        TestPosture::resolve(&config(None, None), None, true)
+    fn sandboxed() -> TestPosture {
+        TestPosture::resolve(&config(AUTO, None), None, true)
     }
 
     #[test]
@@ -603,7 +612,7 @@ mod tests {
             &policy,
             enforced(false),
             Some(events.clone()),
-            &by_default(),
+            &sandboxed(),
             false,
         );
         assert!(
@@ -613,7 +622,7 @@ mod tests {
 
         let denied = dir.0.join("other").join("new").join("x");
         events.push(event(WriteMutation, &denied));
-        let named = notes(&policy, enforced(false), Some(events), &by_default(), false);
+        let named = notes(&policy, enforced(false), Some(events), &sandboxed(), false);
         assert_eq!(named.len(), 1, "{named:?}");
         let want = format!("tried to write {},", denied.display());
         assert!(named[0].contains(&want), "{named:?}");
@@ -624,7 +633,7 @@ mod tests {
     fn reads(policy: &SandboxPolicy, paths: &[PathBuf]) -> String {
         let events = paths.iter().map(|path| event(RawTraceKind::Path, path));
         let events = Some(events.collect());
-        let mut notes = notes(policy, enforced(false), events, &by_default(), false);
+        let mut notes = notes(policy, enforced(false), events, &sandboxed(), false);
         assert_eq!(notes.len(), 1, "{notes:?}");
         notes.remove(0)
     }
@@ -707,7 +716,7 @@ mod tests {
         ] {
             let events = Some(vec![event(kind, home.join("there"))]);
             let status = enforced(false);
-            let named = notes_with(&policy, status, events, &by_default(), false, real_home);
+            let named = notes_with(&policy, status, events, &sandboxed(), false, real_home);
             let has = named[0].contains("HOME is a new, empty directory in the tests.");
             assert_eq!(has, own, "{kind:?} {real_home:?}: {named:?}");
         }
@@ -729,7 +738,7 @@ mod tests {
             (vec![read(&config), write("x")], "Use the temp directory"),
         ] {
             let events = [vec![lock.clone()], events].concat();
-            let named = notes(&policy, enforced(false), Some(events), &by_default(), false);
+            let named = notes(&policy, enforced(false), Some(events), &sandboxed(), false);
             assert!(named[0].contains(want), "{want}: {named:?}");
         }
     }
@@ -739,7 +748,7 @@ mod tests {
     fn terminal_gets_its_own_advice() {
         let (_dir, policy) = dirs("note-terminal");
         let events = vec![event(RawTraceKind::WriteMutation, "/dev/ptmx")];
-        let named = notes(&policy, enforced(false), Some(events), &by_default(), false);
+        let named = notes(&policy, enforced(false), Some(events), &sandboxed(), false);
         assert!(named[0].contains("no terminal. Skip those that need one, or run once"));
         assert!(!named[0].contains("temp directory"), "{named:?}");
     }
@@ -750,7 +759,7 @@ mod tests {
         let (dir, policy) = dirs("note-link");
         std::os::unix::fs::symlink(dir.0.join("other"), dir.0.join("ws/link")).expect("link");
         let events = vec![event(RawTraceKind::WriteMutation, dir.0.join("ws/link/x"))];
-        let named = notes(&policy, enforced(false), Some(events), &by_default(), false);
+        let named = notes(&policy, enforced(false), Some(events), &sandboxed(), false);
         let want = format!("tried to write {},", dir.0.join("other/x").display());
         assert!(named[0].contains(&want), "{named:?}");
     }
@@ -759,7 +768,7 @@ mod tests {
     fn network_note_needs_an_enforced_denial() {
         let socket = || Some(vec![event(RawTraceKind::NetAttempt, "socket:af_inet")]);
         let policy = SandboxPolicy::default();
-        let closed = TestPosture::resolve(&config(AUTO, None), None, true);
+        let closed = TestPosture::resolve(&config(AUTO, Some(false)), None, true);
         let named = notes(&policy, enforced(true), socket(), &closed, false);
         assert_eq!(named.len(), 1, "{named:?}");
         assert!(named[0].contains("used the network (socket:af_inet)"));
@@ -782,13 +791,16 @@ mod tests {
                 dir.0.join("other/x"),
             )])
         };
-        let named = notes(&policy, enforced(false), events(), &by_default(), true);
+        let named = notes(&policy, enforced(false), events(), &sandboxed(), true);
         assert!(named[0].contains("also delete the line network = false"));
         let mut repo = config(AUTO, None);
         repo.repo.sandbox = true;
         let repo = TestPosture::resolve(&repo, None, true);
-        let named = notes(&policy, enforced(false), events(), &repo, true);
-        assert!(!named[0].contains("config.toml"), "{named:?}");
+        let flag = TestPosture::resolve(&config(None, None), AUTO, true);
+        for posture in [repo, flag] {
+            let named = notes(&policy, enforced(false), events(), &posture, true);
+            assert!(!named[0].contains("config.toml"), "{named:?}");
+        }
     }
 
     #[test]
@@ -797,10 +809,10 @@ mod tests {
         let fallback = SandboxStatus::Fallback {
             kind: "windows-restricted-v2",
         };
-        let named = notes(&policy, fallback, None, &by_default(), false);
+        let named = notes(&policy, fallback, None, &sandboxed(), false);
         assert!(named[0].contains("(windows-restricted-v2)"), "{named:?}");
         for status in [SandboxStatus::Unsupported, SandboxStatus::Off] {
-            assert!(notes(&policy, status, None, &by_default(), false).is_empty());
+            assert!(notes(&policy, status, None, &sandboxed(), false).is_empty());
         }
     }
 }
