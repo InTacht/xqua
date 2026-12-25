@@ -79,7 +79,7 @@ xqua sim --suite all --json
 ### Native Rust build, fetch, and test
 
 ```sh
-xqua lock --check                         # verify canonical Cargo.lock v3/v4 formatting
+xqua lock --check                         # verify Cargo.lock: canonical v3/v4 form, every member locked
 xqua fetch                                # fetch locked crates.io sources into CAS
 xqua toolchain resolve --channel stable   # adopt an installed toolchain and pin it in xqua.lock
 xqua fmt --toolchain nightly --all --check # check formatting under toolchain and Landlock isolation
@@ -137,7 +137,7 @@ xqua session new --workspace demo --slug feat-x       # prints <session_id>
 xqua session open <session_id>
 cd "$(xqua home path)/sessions/<session_id>/<repo_dir>"   # the session worktree
 # edit, then: git add -A && git commit -m "..."
-xqua run --gate check --read-patch auto -- xqua check --workspace --all-targets
+xqua run --gate check                                 # runs the declared argv
 xqua evidence ls --session <session_id> --kind gate   # prints <gate_evidence_id>
 xqua session new --kind review --workspace demo --slug rev-x --base commit:<head_sha>
 xqua key keygen --label review-key                    # optional Ed25519 signing key

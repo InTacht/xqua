@@ -664,7 +664,14 @@ fn fix_ecosystems(
                 format!("workspace has no {} project to fix", eco.as_str()),
             ));
         }
-        None => present,
+        None => present
+            .into_iter()
+            .filter(|eco| match eco {
+                FixEco::Python => detected.auto_py,
+                FixEco::Go => detected.auto_go,
+                FixEco::Rust | FixEco::Js => true,
+            })
+            .collect(),
     };
     if ecos.is_empty() {
         return Err(Error::operational(

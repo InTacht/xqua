@@ -965,6 +965,7 @@ fn compute_prove_impact(
                     changed_symbols: Vec::new(),
                     affected_packages: Vec::new(),
                     affected_targets: Vec::new(),
+                    disabled_targets: Vec::new(),
                     affected_check_packages: Vec::new(),
                     affected_check_targets: Vec::new(),
                 });
@@ -980,6 +981,7 @@ fn compute_prove_impact(
                 changed_symbols: Vec::new(),
                 affected_packages: Vec::new(),
                 affected_targets: Vec::new(),
+                disabled_targets: Vec::new(),
                 affected_check_packages: Vec::new(),
                 affected_check_targets: Vec::new(),
             })

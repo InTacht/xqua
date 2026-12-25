@@ -1364,7 +1364,16 @@ fn member_from_inline(table: &InlineTable) -> Result<Member> {
 
 /// A member repository id must be a real 32-hex id, never a path fragment.
 fn valid_repo(repo: String) -> Result<String> {
-    RepoId::parse(repo.clone())?;
+    RepoId::parse(repo.as_str()).map_err(|error| {
+        Error::usage(
+            error.code,
+            format!(
+                "[workspace].members has repo = {repo:?}, but {}; remove that member, then run \
+                 `xqua workspace add <path or URL>` here, which writes the id",
+                error.message
+            ),
+        )
+    })?;
     Ok(repo)
 }
 

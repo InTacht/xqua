@@ -864,7 +864,10 @@ pub(crate) fn compile(
                         Target::Bin(i) | Target::BinTest(i) if &m.bins[i].name == name
                     )
                 }
-                LinkArgTarget::Tests => matches!(u.key.target, Target::Test(_)),
+                LinkArgTarget::Tests => graph.is_integration_test(unit),
+                LinkArgTarget::Examples => {
+                    matches!(u.key.target, Target::Test(_)) && !graph.is_integration_test(unit)
+                }
                 LinkArgTarget::Cdylib => {
                     u.root && u.key.target == Target::Lib && graph.has_cdylib(unit)
                 }
@@ -931,7 +934,7 @@ pub(crate) fn compile(
     if let Target::Bin(index) | Target::BinTest(index) = u.key.target {
         xqua_os::env_upsert(&mut env, "CARGO_BIN_NAME", m.bins[index].name.clone());
     }
-    if matches!(u.key.target, Target::Test(_)) {
+    if graph.is_integration_test(unit) {
         insert_bin_exes(plan, m, &u.key.features, &mut env);
         xqua_os::env_upsert(
             &mut env,
@@ -1248,6 +1251,17 @@ fn strip_volatile_env(env: &mut BTreeMap<String, String>) {
     }
 }
 
+/// Make `dir` the temp directory of a program that runs with `env`.
+pub(crate) fn set_temp_dir(env: &mut BTreeMap<String, String>, dir: &Path) {
+    let dir = dir.to_string_lossy().into_owned();
+    if cfg!(windows) {
+        xqua_os::env_upsert(env, "TEMP", dir.clone());
+        xqua_os::env_upsert(env, "TMP", dir);
+    } else {
+        xqua_os::env_upsert(env, "TMPDIR", dir);
+    }
+}
+
 fn is_reserved_allowlist_key(key: &str) -> bool {
     RESERVED_ALLOWLIST_ENV_VARS
         .iter()
@@ -1343,13 +1357,7 @@ pub(crate) fn resolve_test_env(
     if let Some(scratch) = scratch_dir
         && isolation_mode != TestEnvIsolation::Inherit
     {
-        let scratch_str = scratch.to_string_lossy().into_owned();
-        if cfg!(windows) {
-            xqua_os::env_upsert(&mut env, "TEMP", scratch_str.clone());
-            xqua_os::env_upsert(&mut env, "TMP", scratch_str);
-        } else {
-            xqua_os::env_upsert(&mut env, "TMPDIR", scratch_str);
-        }
+        set_temp_dir(&mut env, scratch);
     }
     let dylib_var = dylib_path_envvar();
     let mut search = plugin_search_paths(plan, layout, plugins, runs, false);

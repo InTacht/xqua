@@ -189,7 +189,7 @@ Canonical JSON (`canonical_json`) encodes UTF-8 with lexicographically sorted ke
 | `xqua/loop-pack/v1` | 64 | Canonical loop pack content digest (SHA-256) |
 | `xqua/shared-envelope/v1` | 64 | Canonical shared-unit remote envelope digest (`SharedUnitEnvelope`) |
 | `xqua/token-cmp/v1` | 64 | Fixed-width bearer token comparison digest (`ring::constant_time`) |
-| `xqua/test-result/v1` | 64 | Content-addressed test suite/doctest `TestSuiteKey` (`TestResultRecord`) |
+| `xqua/test-result/v2` | 64 | Content-addressed test suite/doctest `TestSuiteKey` (`TestResultRecord`) |
 | `xqua/test-env/v1` | 64 | Normalized test environment digest (`env_digest`) |
 | `xqua/test-quarantine/v1` | 64 | Per-workspace flake ledger identifier (`state/test-quarantine/<ws_key>.json`) |
 | `xqua/lean-lib/v1` | 64 | Pinned Lean toolchain `<toolchain>/lib/lean` digest |

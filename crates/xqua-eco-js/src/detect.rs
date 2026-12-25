@@ -114,6 +114,14 @@ pub struct DetectedWorkspace {
     pub go_work_sum: Option<PathBuf>,
     pub unsupported_go_locks: Vec<PathBuf>,
     pub go_modules: Vec<PathBuf>,
+    /// Python is part of the workspace, not only recorded. A nested
+    /// `pyproject.toml` can be test data, so it counts only from inside its
+    /// directory, with a `[python]` table in the root `xqua.toml`, or with a
+    /// `[[toolchain.python]]` pin in `xqua.lock`, without which no Python
+    /// command runs.
+    pub auto_py: bool,
+    /// The same for Go: `go.mod`, `[go]`, and `[[toolchain.go]]`.
+    pub auto_go: bool,
 }
 
 impl DetectedWorkspace {
@@ -162,7 +170,7 @@ pub fn check_js_lock_supported(detected: &DetectedWorkspace) -> Result<()> {
 /// Fail closed with `pypi.lockfile_unsupported` when an unsupported Python lockfile
 /// is present without `uv.lock` or `pylock.toml`.
 pub fn check_py_lock_supported(detected: &DetectedWorkspace) -> Result<()> {
-    if detected.py_lock.is_none() && !detected.unsupported_py_locks.is_empty() {
+    if detected.auto_py && detected.py_lock.is_none() && !detected.unsupported_py_locks.is_empty() {
         let names: Vec<String> = detected
             .unsupported_py_locks
             .iter()
@@ -418,6 +426,7 @@ pub fn discover_workspace(
         canon_ceiling.as_deref(),
         true,
         js_root.as_deref(),
+        (py_root.is_some(), go_root.is_some()),
     )
 }
 
@@ -487,11 +496,22 @@ fn discover_from_explicit(
             go_work_sum: None,
             unsupported_go_locks: Vec::new(),
             go_modules: Vec::new(),
+            auto_py: false,
+            auto_go: false,
         });
     }
 
     if file_name == "package.json" {
-        return build_detected(host, EcosystemKind::Js, parent, None, ceiling, false, None);
+        return build_detected(
+            host,
+            EcosystemKind::Js,
+            parent,
+            None,
+            ceiling,
+            false,
+            None,
+            (false, false),
+        );
     }
 
     if file_name == "pyproject.toml" || file_name == "pylock.toml" || file_name == "uv.lock" {
@@ -503,11 +523,21 @@ fn discover_from_explicit(
             ceiling,
             false,
             None,
+            (true, false),
         );
     }
 
     if file_name == "go.mod" || file_name == "go.work" || file_name == "go.sum" {
-        return build_detected(host, EcosystemKind::Go, parent, None, ceiling, false, None);
+        return build_detected(
+            host,
+            EcosystemKind::Go,
+            parent,
+            None,
+            ceiling,
+            false,
+            None,
+            (false, true),
+        );
     }
 
     if file_name == "tsconfig.json"
@@ -537,6 +567,8 @@ fn discover_from_explicit(
             go_work_sum: None,
             unsupported_go_locks: Vec::new(),
             go_modules: Vec::new(),
+            auto_py: false,
+            auto_go: false,
         });
     }
 
@@ -549,6 +581,9 @@ fn discover_from_explicit(
     ))
 }
 
+/// `here` tells whether a Python and a Go project start at or above the
+/// directory of the command.
+#[allow(clippy::too_many_arguments)]
 fn build_detected(
     host: &Host<'_>,
     mut kind: EcosystemKind,
@@ -557,6 +592,7 @@ fn build_detected(
     ceiling: Option<&Path>,
     upgrade_py: bool,
     preferred_js: Option<&Path>,
+    here: (bool, bool),
 ) -> Result<DetectedWorkspace> {
     let cargo_lock = if cargo_manifest.is_some() {
         let lock = root.join("Cargo.lock");
@@ -613,23 +649,17 @@ fn build_detected(
     } else {
         GoFound::default()
     };
+    let xqua_toml = root.join("xqua.toml");
+    let auto_py = here.0
+        || (py.present()
+            && (xqua_toml_has_python(host, &xqua_toml) || toolchain_pinned(host, &root, "python")));
+    let auto_go = here.1
+        || (go.present()
+            && (xqua_toml_has_go(host, &xqua_toml) || toolchain_pinned(host, &root, "go")));
     if upgrade_py
-        && matches!(
-            kind,
-            EcosystemKind::Rust | EcosystemKind::Js | EcosystemKind::Go
-        )
-        && py.present()
+        && ((auto_py && py.present() && kind != EcosystemKind::Python)
+            || (auto_go && go.present() && kind != EcosystemKind::Go))
     {
-        kind = EcosystemKind::Polyglot;
-    }
-    if upgrade_py
-        && !matches!(kind, EcosystemKind::Go)
-        && go.present()
-        && !matches!(kind, EcosystemKind::Polyglot)
-    {
-        kind = EcosystemKind::Polyglot;
-    }
-    if upgrade_py && matches!(kind, EcosystemKind::Go) && py.present() {
         kind = EcosystemKind::Polyglot;
     }
 
@@ -652,6 +682,8 @@ fn build_detected(
         go_work_sum: go.work_sum,
         unsupported_go_locks: go.unsupported,
         go_modules: go.modules,
+        auto_py,
+        auto_go,
     })
 }
 
@@ -1101,6 +1133,20 @@ fn xqua_toml_py_projects(host: &Host<'_>, path: &Path) -> Vec<String> {
         .collect()
 }
 
+/// Whether `xqua.lock` in `root` pins a tool of the ecosystem `eco`.
+fn toolchain_pinned(host: &Host<'_>, root: &Path, eco: &str) -> bool {
+    host.fs
+        .read(&root.join("xqua.lock"))
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .and_then(|text| text.parse::<DocumentMut>().ok())
+        .is_some_and(|doc| {
+            doc.get("toolchain")
+                .and_then(Item::as_table)
+                .is_some_and(|tools| tools.contains_key(eco))
+        })
+}
+
 fn pyproject_has_uv_workspace(host: &Host<'_>, path: &Path) -> bool {
     let Ok(bytes) = host.fs.read(path) else {
         return false;
@@ -1512,6 +1558,69 @@ mod tests {
             check_go_lock_supported(&found).expect_err("dep").code,
             "go.lockfile_unsupported"
         );
+    }
+
+    #[test]
+    fn test_nested_go_and_python_count_only_when_set_up() {
+        let dir = xqua_test_support::scratch("eco-js-detect-nested-data");
+        let repo = dir.join("repo");
+        let write = |rel: &str, text: &str| {
+            let path = repo.join(rel);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+            std::fs::write(path, text).expect("write");
+        };
+        write("Cargo.toml", "[workspace]\n");
+        write("Cargo.lock", "version = 4\n");
+        write("tests/go/go.mod", "module example.com/data\n");
+        write("tests/go/go.sum", "not a sum file\n");
+        write("tests/py/pyproject.toml", "[project]\nname = \"data\"\n");
+        write("tests/py/poetry.lock", "# poetry\n");
+        write("tests/js/package.json", "{}\n");
+        let host = Host::real();
+        let find = |start: &Path| {
+            let found = discover_workspace(&host, start, Some(&repo), None).expect("detect");
+            (found.kind, found.auto_py, found.auto_go)
+        };
+        let found = discover_workspace(&host, &repo, Some(&repo), None).expect("detect");
+        assert_eq!(found.kind, EcosystemKind::Rust);
+        assert_eq!(found.root, repo);
+        // Still recorded for `--eco go` and `--eco python`.
+        assert_eq!(found.go_mod, Some(repo.join("tests/go/go.mod")));
+        assert_eq!(
+            found.py_manifest,
+            Some(repo.join("tests/py/pyproject.toml"))
+        );
+        assert!(check_py_lock_supported(&found).is_ok());
+        assert!(check_go_lock_supported(&found).is_ok());
+        assert_eq!(
+            find(&repo.join("tests/go")),
+            (EcosystemKind::Polyglot, false, true)
+        );
+        for (file, text, want) in [
+            ("xqua.toml", "[go]\n", (false, true)),
+            ("xqua.toml", "[python]\n", (true, false)),
+            (
+                "xqua.lock",
+                "[[toolchain.go]]\ntool = \"go\"\n",
+                (false, true),
+            ),
+            (
+                "xqua.lock",
+                "[[toolchain.python]]\ntool = \"python\"\n",
+                (true, false),
+            ),
+            ("go.mod", "module example.com/root\n", (false, true)),
+        ] {
+            write(file, text);
+            assert_eq!(
+                find(&repo),
+                (EcosystemKind::Polyglot, want.0, want.1),
+                "{text}"
+            );
+            std::fs::remove_file(repo.join(file)).expect("remove");
+        }
+        write("xqua.lock", "[[toolchain.rust]]\nchannel = \"stable\"\n");
+        assert_eq!(find(&repo), (EcosystemKind::Rust, false, false));
     }
 
     #[test]

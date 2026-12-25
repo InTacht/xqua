@@ -157,7 +157,7 @@ pub struct GoOwnerRecord {
     pub root: String,
 }
 
-/// Cached `cli-replay.json` body under `build/go/dirs/<buildkey>/`.
+/// Cached [`crate::REPLAY_STAMP_FILE`] body under `build/go/dirs/<buildkey>/`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GoReplayStamp {
     pub exit: i32,
@@ -228,7 +228,10 @@ pub struct GoPrepared {
     modcache_key: String,
     buildkey: String,
     modcache_dir: PathBuf,
+    /// Tool caches, kept between runs.
     scratch_dir: PathBuf,
+    /// `TMPDIR`, emptied before each run.
+    tmp_dir: PathBuf,
     tool_path: PathBuf,
     argv: Vec<String>,
     env: BTreeMap<String, String>,
@@ -334,6 +337,11 @@ impl GoPrepared {
                 String::new(),
             );
         }
+        // Reads in there are not recorded. The build lock keeps other runs out
+        // of it. The path stays the same, because `go test` reuses its own
+        // results only with an unchanged `TMPDIR`.
+        xqua_build::renew_dir(host.fs, &self.tmp_dir)
+            .map_err(|err| Error::from_io("go.materialize", err))?;
         let budget = Budget::from_config(&self.home.config(host)?);
         let mut scheduler = Scheduler::new(&self.home, host, budget);
         if let Some(supervisor) = &self.supervisor {
@@ -381,10 +389,10 @@ impl GoPrepared {
                         root: &self.worktree,
                         scratch_dir: &self.scratch_dir,
                         home_root: &self.home_root,
-                        exclude_under_root: &[],
+                        exclude_under_root: std::slice::from_ref(&self.tmp_dir),
                         record_output_reads: false,
                         allowed_external_ro: &self.read_patch.allowed_external_ro,
-                        allowed_rw_dirs: &[&self.scratch_dir],
+                        allowed_rw_dirs: &[&self.scratch_dir, &self.tmp_dir],
                         exempt_home_root: !self.read_patch.sense_impurities,
                         sense_impurities: self.read_patch.sense_impurities,
                         pre_output_parent_stats: &BTreeMap::new(),
@@ -943,6 +951,7 @@ fn prepare_go_with(
     )?;
     let build_dir = home.path("build/go/dirs").join(&buildkey);
     let scratch_dir = build_dir.join("tmp");
+    let tmp_dir = build_dir.join("t");
     for sub in ["gocache", "gopath", "bin"] {
         host.fs
             .create_dir_all(&scratch_dir.join(sub))
@@ -968,13 +977,14 @@ fn prepare_go_with(
     }
     let env_vars = hermetic_env(
         &scratch_dir,
+        &tmp_dir,
         &modcache_dir,
         &tool_path,
         cgo_enabled,
         &probe.goos,
         &probe.goarch,
     );
-    let policy = build_sandbox_policy(
+    let mut policy = build_sandbox_policy(
         options,
         &worktree,
         &tool_path,
@@ -983,8 +993,11 @@ fn prepare_go_with(
         &selected,
         &scratch_dir,
     )?;
+    policy.rw_paths.push(tmp_dir.clone());
+    let mut allowed_external_ro = allowed_ro(&tool_path, &modcache_dir, home, &selected);
+    allowed_external_ro.push(tmp_dir.clone());
     let read_patch = GoReadPatch {
-        allowed_external_ro: allowed_ro(&tool_path, &modcache_dir, home, &selected),
+        allowed_external_ro,
         sense_impurities: options.mode.sense_impurities(),
     };
     let action = ActionSpec {
@@ -1047,6 +1060,7 @@ fn prepare_go_with(
         buildkey,
         modcache_dir,
         scratch_dir,
+        tmp_dir,
         tool_path,
         argv,
         env: env_vars,
@@ -1165,11 +1179,15 @@ fn run_mode(
 
 /// Fetch locked modules into `store/go`. Rank 15/24 stay inside [`xqua_fetch::fetch_go`].
 ///
+/// Without a `go.mod`, `go.work`, or `[go].projects` at the root, `nested` is
+/// the module, as for a build.
+///
 /// Callers must not hold rank 21. Fetch locks are rank 15 and would abort with `lock.order`.
 pub fn fetch_go(
     host: &Host<'_>,
     home: &Home,
     workspace_root: &Path,
+    nested: Option<&Path>,
     offline: bool,
 ) -> Result<xqua_fetch::GoFetchReport> {
     let worktree = host
@@ -1177,7 +1195,14 @@ pub fn fetch_go(
         .canonicalize(workspace_root)
         .unwrap_or_else(|_| workspace_root.to_path_buf());
     let flags = load_go_flags(host, &worktree)?;
-    let options = GoRunOptions::new(GoMode::Check, &worktree);
+    let mut options = GoRunOptions::new(GoMode::Check, &worktree);
+    if flags.projects.is_empty()
+        && ["go.mod", "go.work"]
+            .iter()
+            .all(|name| host.fs.metadata(&worktree.join(name)).is_err())
+    {
+        options.manifest_path = nested.map(Path::to_path_buf);
+    }
     let (_manifest, modules, work_replaces) = load_modules(host, &worktree, &options, &flags)?;
     let sums = load_sums(host, &worktree, &modules)?;
     let selected = select_modules(&modules, &sums, &work_replaces)?;
@@ -1447,7 +1472,7 @@ fn write_replay_stamp(
         &home
             .path("build/go/dirs")
             .join(&prepared.buildkey)
-            .join("cli-replay.json"),
+            .join(crate::REPLAY_STAMP_FILE),
         &bytes,
         FileMode::Private,
     )
@@ -1658,6 +1683,7 @@ fn chmod_readonly(path: &Path) -> Result<()> {
 
 fn hermetic_env(
     scratch: &Path,
+    tmp: &Path,
     modcache: &Path,
     tool: &Path,
     cgo_enabled: &str,
@@ -1681,9 +1707,10 @@ fn hermetic_env(
     env.insert("GOOS".to_string(), goos.to_string());
     env.insert("GOARCH".to_string(), goarch.to_string());
     env.insert("GO111MODULE".to_string(), "on".to_string());
-    env.insert("TMPDIR".to_string(), scratch_s.clone());
-    env.insert("TEMP".to_string(), scratch_s.clone());
-    env.insert("TMP".to_string(), scratch_s);
+    let tmp_s = norm_path(tmp);
+    env.insert("TMPDIR".to_string(), tmp_s.clone());
+    env.insert("TEMP".to_string(), tmp_s.clone());
+    env.insert("TMP".to_string(), tmp_s);
     // EnvSpec::Exact does not inherit the parent PATH. Windows needs
     // SystemRoot plus System32 so cmd.exe shims resolve, and the tool
     // directory so a bare tool name next to the pinned binary resolves.
@@ -2520,6 +2547,7 @@ mod tests {
     fn hermetic_env_disables_network_and_sumdb() {
         let env = hermetic_env(
             Path::new("/tmp/scratch"),
+            Path::new("/tmp/t"),
             Path::new("/home/cache"),
             Path::new("/tools/go"),
             "0",

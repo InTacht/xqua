@@ -80,8 +80,9 @@ pub struct RunArgs {
     /// Print the JSON envelope.
     #[arg(long)]
     pub json: bool,
-    /// Command and arguments, after `--`.
-    #[arg(last = true, required = true, value_name = "CMD")]
+    /// Command and arguments, after `--`. With --gate it can be left out; a typed
+    /// command must be the one that the gate declares.
+    #[arg(last = true, required_unless_present = "gate", value_name = "CMD")]
     pub command: Vec<String>,
 }
 
@@ -199,7 +200,7 @@ pub fn run_in_with_daemon(
     cwd: &Path,
     allow_auto_start: bool,
 ) -> Result<RunResult> {
-    if args.command.is_empty() {
+    if args.command.is_empty() && args.gate.is_none() {
         return Err(Error::usage(
             "run.empty_command",
             "xqua run needs a command after --",
@@ -268,6 +269,10 @@ pub fn run_in_with_daemon(
             (inputs, None)
         }
     };
+    let command = match &gate_info {
+        Some(gate) => &gate.spec.argv,
+        None => &args.command,
+    };
 
     // A declared gate whose argv is `xqua <sub> --via cargo ...` never spawns
     // `xqua`: the bridge runs in this process and cargo is the gate's own
@@ -277,31 +282,31 @@ pub fn run_in_with_daemon(
     // A declared `xqua exec ...` builds its binary the same way, then runs it as
     // the gate's own command.
     let exec_gate = match &gate_info {
-        Some(_) => crate::exec::parse_gate_argv(&args.command)?,
+        Some(_) => crate::exec::parse_gate_argv(command)?,
         None => None,
     };
     let engine = match (&gate_info, &exec_gate) {
         (Some(_), Some(exec)) => Some(exec.engine_args()?),
         (Some(_), None) => {
-            xqua_engine::parse_engine_argv_for_purpose(&args.command, xqua_bridge::Purpose::Gate)?
+            xqua_engine::parse_engine_argv_for_purpose(command, xqua_bridge::Purpose::Gate)?
         }
         (None, _) => None,
     };
     let bridge = match (&gate_info, &engine) {
-        (Some(_), None) => xqua_bridge::parse_bridge_argv(&args.command)?,
+        (Some(_), None) => xqua_bridge::parse_bridge_argv(command)?,
         _ => None,
     };
     let is_prove_gate = gate_info.is_some()
         && engine.is_none()
         && bridge.is_none()
-        && matches!(args.command.as_slice(), [a, b, ..] if a == "xqua" && b == "prove");
+        && matches!(command.as_slice(), [a, b, ..] if a == "xqua" && b == "prove");
     let prove_needs_rust = if is_prove_gate {
-        crate::prove::gate_needs_rust_build(home, host, &context, &args.command)?
+        crate::prove::gate_needs_rust_build(home, host, &context, command)?
     } else {
         false
     };
     let prove_lake_dir = if is_prove_gate {
-        crate::prove::gate_materialize_lake_dir(home, host, &context, &args.command)?
+        crate::prove::gate_materialize_lake_dir(home, host, &context, command)?
     } else {
         None
     };
@@ -436,8 +441,7 @@ pub fn run_in_with_daemon(
                 declared.insert(name, value);
             }
             let mut env = default_env(&declared);
-            let tool =
-                resolve_action_tool(&args.command[0], &context.worktree, &mut env, &declared)?;
+            let tool = resolve_action_tool(&command[0], &context.worktree, &mut env, &declared)?;
             if is_xqua_gate {
                 xqua_os::env_upsert(&mut env, GATE_COMMAND_ENV, "1".to_string());
             }
@@ -468,7 +472,7 @@ pub fn run_in_with_daemon(
                     file_hash: tool.file_hash,
                     version_hash: tool.version_hash,
                 },
-                argv: args.command.clone(),
+                argv: command.clone(),
                 cwd: cwd_rel,
                 inputs: inputs.clone(),
                 env,
@@ -520,7 +524,7 @@ pub fn run_in_with_daemon(
     let actor = actor_for(&context);
     let subject = subject_for(&context);
     let events = EventLog::new(home, host);
-    let mut request = json!({"argv": args.command, "gate": args.gate});
+    let mut request = json!({"argv": command, "gate": args.gate});
     if let Some(gate) = gate_info
         .as_ref()
         .filter(|gate| !gate.spec.ro_paths.is_empty())
@@ -558,7 +562,7 @@ pub fn run_in_with_daemon(
             &actor,
             &subject,
             &events,
-            &args.command,
+            command,
             args.json,
             args.no_cache,
             cwd,
@@ -577,7 +581,7 @@ pub fn run_in_with_daemon(
             &actor,
             &subject,
             &events,
-            &args.command,
+            command,
             args.no_cache,
         );
     }
@@ -2258,7 +2262,7 @@ fn prepare_gate(
             format!("the workspace does not declare gate {name}"),
         )
     })?;
-    if args.command != gate.argv {
+    if !args.command.is_empty() && args.command != gate.argv {
         return Err(Error::usage(
             "gate.argv_mismatch",
             format!(

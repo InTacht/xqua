@@ -206,8 +206,12 @@ impl Fs for RealFs {
     }
 
     fn remove_dir_all(&self, p: &Path) -> io::Result<()> {
-        clear_readonly_top_down(p)?;
-        fs::remove_dir_all(p)
+        // std goes down by descriptor, so no path is too long for it. Only modes
+        // stop it.
+        fs::remove_dir_all(p).or_else(|_| {
+            clear_readonly_top_down(p);
+            fs::remove_dir_all(p)
+        })
     }
 
     fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
@@ -456,35 +460,44 @@ fn set_readonly_platform(p: &Path, on: bool) -> io::Result<()> {
     fs::set_permissions(p, perms)
 }
 
-fn clear_readonly_top_down(p: &Path) -> io::Result<()> {
-    let meta = fs::symlink_metadata(p)?;
-    let is_link = crate::file_stat(p)?.is_some_and(|s| s.is_symlink);
-    if is_link || meta.file_type().is_symlink() {
-        return Ok(());
+/// Prepare the tree at `p` for its removal, as far as possible: the removal
+/// reports what is still in its way.
+fn clear_readonly_top_down(p: &Path) {
+    let (Ok(meta), Ok(stat)) = (fs::symlink_metadata(p), crate::file_stat(p)) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || stat.is_some_and(|s| s.is_symlink) {
+        return;
     }
-    if meta.permissions().readonly() {
-        clear_readonly_entry(p, meta.file_type().is_dir(), &meta)?;
-    }
-    if meta.file_type().is_dir() {
-        for entry in fs::read_dir(p)? {
-            let entry = entry?;
-            clear_readonly_top_down(&entry.path())?;
+    let _ = clear_readonly_entry(p, &meta);
+    if meta.file_type().is_dir()
+        && let Ok(entries) = fs::read_dir(p)
+    {
+        for entry in entries.flatten() {
+            clear_readonly_top_down(&entry.path());
         }
     }
-    Ok(())
 }
 
+/// The owner needs all access to a directory to empty it. The mode of a file
+/// does not matter for its removal, and changing it would also change the file
+/// that a hard link shares with another directory.
 #[cfg(unix)]
-fn clear_readonly_entry(p: &Path, is_dir: bool, meta: &fs::Metadata) -> io::Result<()> {
+fn clear_readonly_entry(p: &Path, meta: &fs::Metadata) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let mode = meta.permissions().mode();
-    let updated = if is_dir { mode | 0o300 } else { mode | 0o200 };
-    fs::set_permissions(p, fs::Permissions::from_mode(updated))
+    if !meta.is_dir() || mode & 0o700 == 0o700 {
+        return Ok(());
+    }
+    fs::set_permissions(p, fs::Permissions::from_mode(mode | 0o700))
 }
 
 #[cfg(not(unix))]
-fn clear_readonly_entry(p: &Path, _is_dir: bool, meta: &fs::Metadata) -> io::Result<()> {
+fn clear_readonly_entry(p: &Path, meta: &fs::Metadata) -> io::Result<()> {
     let mut perms = meta.permissions();
+    if !perms.readonly() {
+        return Ok(());
+    }
     #[allow(clippy::permissions_set_readonly_false)]
     perms.set_readonly(false);
     fs::set_permissions(p, perms)
@@ -875,6 +888,61 @@ mod dir_link_tests {
             .create_dir_link(&src, &dst)
             .expect_err("duplicate link must fail");
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod remove_tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    /// Removing a tree with locked directories changes no file that a hard link
+    /// shares with another directory.
+    #[test]
+    fn test_remove_dir_all_keeps_the_mode_of_hard_linked_files() {
+        let dir = xqua_test_support::scratch("real-remove-hard-link");
+        let kept = dir.join("kept");
+        fs::write(&kept, b"x").expect("write");
+        let set_mode = |path: &Path, mode| {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("mode");
+        };
+        set_mode(&kept, 0o444);
+        let tree = dir.join("tree");
+        for mode in [0o755, 0o555, 0o300, 0o000] {
+            let locked = tree.join("locked");
+            fs::create_dir_all(&locked).expect("dir");
+            fs::hard_link(&kept, locked.join("link")).expect("hard link");
+            set_mode(&locked, mode);
+            RealFs.remove_dir_all(&tree).expect("remove");
+            assert!(!tree.exists());
+            let meta = fs::metadata(&kept).expect("kept");
+            assert_eq!(meta.permissions().mode() & 0o777, 0o444, "{mode:o}");
+        }
+    }
+
+    /// A path that is too long for the system does not stop the removal, neither of
+    /// the long path itself nor of a locked directory next to it.
+    #[test]
+    fn test_remove_dir_all_of_a_deep_tree() {
+        let tree = xqua_test_support::scratch("real-remove-deep").join("tree");
+        for locked in [&[][..], &["a", "z"]] {
+            fs::create_dir_all(&tree).expect("tree");
+            let made = std::process::Command::new("sh")
+                .args(["-c", &xqua_test_support::deep_tree("755")])
+                .env("TMPDIR", &tree)
+                .status()
+                .expect("sh");
+            assert!(made.success());
+            for name in locked {
+                let dir = tree.join(name);
+                fs::create_dir(&dir).expect("dir");
+                fs::write(dir.join("f"), "").expect("file");
+                fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).expect("mode");
+            }
+            RealFs.remove_dir_all(&tree).expect("remove");
+            assert!(!tree.exists());
+        }
     }
 }
 

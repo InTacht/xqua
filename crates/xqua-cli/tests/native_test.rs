@@ -1778,6 +1778,80 @@ fn test_build_and_test_alternate_fresh_with_cdylib() {
     );
 }
 
+/// `panic = "abort"` applies to the bin that an integration test runs, not to
+/// the test and the libs it links. `build` and `test` keep both variants fresh.
+#[test]
+fn test_panic_abort_profile_runs_tests() {
+    let (_dir, home, ws) = local_ws_fixture(
+        "panic-abort",
+        &[(
+            "app",
+            "pub const DIR: &str = env!(\"CARGO_MANIFEST_DIR\");\n\
+             pub fn aborts() -> bool { cfg!(panic = \"abort\") }\n\
+             #[test]\nfn unit() { assert!(!aborts()); }\n",
+        )],
+    );
+    let root = std::fs::read_to_string(ws.join("Cargo.toml")).unwrap();
+    write(
+        &ws.join("Cargo.toml"),
+        &format!("{root}[profile.dev]\npanic = \"abort\"\n[profile.release]\npanic = \"abort\"\n"),
+    );
+    write(
+        &ws.join("app/src/main.rs"),
+        "fn main() { assert!(app::aborts() && cfg!(panic = \"abort\")); }\n",
+    );
+    write(
+        &ws.join("app/tests/i.rs"),
+        "#[test]\n#[should_panic]\nfn unwinds() {\n    assert!(app::aborts());\n}\n\
+         #[test]\nfn bin_aborts() {\n    let bin = env!(\"CARGO_BIN_EXE_app\");\n    \
+         assert!(std::process::Command::new(bin).status().unwrap().success());\n}\n",
+    );
+    settle();
+    for args in [
+        &["test", "--json"][..],
+        &["test", "--release", "--json"],
+        &["check", "--all-targets", "--json"],
+        &["build", "--all-targets", "--json"],
+    ] {
+        ok(&xqua(&home, &ws, args), &args.join(" "));
+    }
+    for args in [&["build", "--json"][..], &["test", "--json"]] {
+        let output = xqua(&home, &ws, args);
+        ok(&output, &args.join(" "));
+        assert_eq!(json(&output)["data"]["executed"], 0, "{args:?}");
+    }
+}
+
+/// An example with `test = true` runs, one without it does not, and a test with
+/// `test = false` runs only when it is named.
+#[test]
+fn test_example_and_disabled_test_targets() {
+    let (_dir, home, ws) = local_ws_fixture("example-tests", &[("app", "")]);
+    write(
+        &ws.join("app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+         [[example]]\nname = \"on\"\ntest = true\n[[example]]\nname = \"off\"\n\
+         [[test]]\nname = \"gui\"\ntest = false\n",
+    );
+    let body = |name: &str| format!("#[test]\nfn ran_{name}() {{}}\n");
+    write(
+        &ws.join("app/examples/on.rs"),
+        &format!("fn main() {{}}\n{}", body("on")),
+    );
+    write(&ws.join("app/examples/off.rs"), "not rust\n");
+    write(&ws.join("app/tests/gui.rs"), &body("gui"));
+    settle();
+    let output = xqua(&home, &ws, &["test"]);
+    ok(&output, "test");
+    let text = stdout(&output) + &stderr(&output);
+    assert!(text.contains("ran_on"), "{text}");
+    assert!(!text.contains("ran_gui"), "{text}");
+    let output = xqua(&home, &ws, &["test", "--test", "gui"]);
+    ok(&output, "test --test gui");
+    let text = stdout(&output) + &stderr(&output);
+    assert!(text.contains("ran_gui"), "{text}");
+}
+
 /// A suite that shows whether `other` runs at the same time, without a time
 /// limit that a busy machine can miss. In mode `meet` it waits for the other
 /// one to start; in mode `alone` it fails when it sees the other one running.

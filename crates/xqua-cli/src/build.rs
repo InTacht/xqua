@@ -1418,8 +1418,8 @@ fn run_polyglot_bridge(home: &Home, host: &Host<'_>, cli: &BridgeCli) -> Result<
     let has_js = detected.js_manifest.is_some()
         || detected.js_lock.is_some()
         || !detected.tsconfigs.is_empty();
-    let has_py = workspace_has_python(&detected);
-    let has_go = workspace_has_go(&detected);
+    let has_py = detected.auto_py && workspace_has_python(&detected);
+    let has_go = detected.auto_go && workspace_has_go(&detected);
     if !has_rust {
         refuse_trace_without_rust(cli)?;
     }
@@ -1742,7 +1742,7 @@ fn run_js_bridge_inner(
     let stamp_path = home
         .path("build/js/dirs")
         .join(&buildkey)
-        .join("cli-replay.json");
+        .join(xqua_engine::REPLAY_STAMP_FILE);
     let stored = host
         .fs
         .read(&stamp_path)
@@ -1957,7 +1957,7 @@ fn trailing_argv(argv: &[String]) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Replay gate for `build/py/dirs/<buildkey>/cli-replay.json`.
+/// Replay gate for `build/py/dirs/<buildkey>/cli-replay-v2.json`.
 ///
 /// The digest is `xqua/py-source/v1`. A `verified` stamp is replayed only when
 /// [`xqua_engine::verify_stored_read_patch`] still reports fresh.
@@ -2096,7 +2096,7 @@ fn run_py_bridge_inner(
     let stamp_path = home
         .path("build/py/dirs")
         .join(&buildkey)
-        .join("cli-replay.json");
+        .join(xqua_engine::REPLAY_STAMP_FILE);
     let stored = host
         .fs
         .read(&stamp_path)
@@ -2264,7 +2264,7 @@ fn go_mode_from_sub(sub: &str) -> Result<xqua_engine::GoMode> {
     }
 }
 
-/// Replay gate for `build/go/dirs/<buildkey>/cli-replay.json`.
+/// Replay gate for `build/go/dirs/<buildkey>/cli-replay-v2.json`.
 ///
 /// The digest is `xqua/go-source/v1`. A `verified` stamp is replayed only when
 /// [`xqua_engine::verify_stored_read_patch`] still reports fresh. Test stamps
@@ -2410,7 +2410,7 @@ fn run_go_bridge_inner(
     let stamp_path = home
         .path("build/go/dirs")
         .join(&buildkey)
-        .join("cli-replay.json");
+        .join(xqua_engine::REPLAY_STAMP_FILE);
     let stored = host
         .fs
         .read(&stamp_path)
@@ -2833,7 +2833,7 @@ fn compute_filter_prune(
                 });
             }
         }
-        for test in &manifest.tests {
+        for test in manifest.tests.iter().filter(|test| !test.example) {
             candidates.push(xqua_intel::PruneCandidateTarget {
                 pkg: manifest.name.clone(),
                 kind: xqua_intel::PruneTargetKind::Test,
@@ -4120,6 +4120,30 @@ pub(crate) fn relevant_engine_check_targets(
         .collect()
 }
 
+/// Add the affected targets with `test = false` when `argv` names targets, since
+/// `test = false` only takes them out of the default selection. Which of them the
+/// flags select is up to the engine or cargo.
+fn include_named_targets(impact: &mut xqua_intel::ImpactReport, argv: &[String]) {
+    let names_targets = argv.iter().take_while(|t| *t != "--").any(|t| {
+        matches!(
+            t.as_str(),
+            "--lib" | "--bin" | "--bins" | "--test" | "--all-targets"
+        ) || t.starts_with("--bin=")
+            || t.starts_with("--test=")
+    });
+    if !names_targets {
+        return;
+    }
+    let named = std::mem::take(&mut impact.disabled_targets);
+    impact
+        .affected_packages
+        .extend(named.iter().map(|t| t.package.clone()));
+    impact.affected_packages.sort();
+    impact.affected_packages.dedup();
+    impact.affected_targets.extend(named);
+    impact.affected_targets.sort();
+}
+
 /// Run `xqua check|clippy|test --affected` on the native engine (R8, R10).
 fn run_engine_affected(
     home: &Home,
@@ -4187,6 +4211,7 @@ fn run_engine_affected(
             relevant_engine_check_targets(args.argv(), &impact.affected_check_targets).len();
         (count == 0, count)
     } else {
+        include_named_targets(&mut impact, args.argv());
         args.affected_filter = Some(to_engine_affected_filter(&impact.affected_targets));
         let count = impact.affected_targets.len();
         (count == 0, count)
@@ -4359,7 +4384,7 @@ fn run_bridge_affected(
     } else {
         None
     };
-    let impact = crate::intel::compute_impact_auto(
+    let mut impact = crate::intel::compute_impact_auto(
         home,
         host,
         &cwd,
@@ -4370,6 +4395,9 @@ fn run_bridge_affected(
         },
         cli.allow_daemon_auto_start,
     )?;
+    if !is_check_mode {
+        include_named_targets(&mut impact, args.cargo_args());
+    }
 
     let skipped_json = |impact: &xqua_intel::ImpactReport| -> Value {
         let selected = if is_check_mode {
@@ -4614,12 +4642,20 @@ fn rewrite_cargo_args_for_affected(
         .filter(|m| norm_cwd.starts_with(xqua_intel::normalize_fs_path(&m.dir)))
         .max_by_key(|m| m.dir.components().count())
         .map(|m| m.name.clone());
+    let norm_root = xqua_intel::normalize_fs_path(&ws.root);
+    let root_package = ws
+        .members
+        .iter()
+        .find(|m| xqua_intel::normalize_fs_path(&m.dir) == norm_root)
+        .map(|m| m.name.clone());
 
     let base_scope: BTreeSet<String> = if !user_pkgs.is_empty() {
         user_pkgs.into_iter().collect()
     } else if user_workspace {
         all_members.into_iter().collect()
-    } else if let Some(member) = cwd_member {
+    } else if let Some(member) = cwd_member
+        && Some(&member) != root_package.as_ref()
+    {
         BTreeSet::from([member])
     } else if let Some(defaults) = default_members {
         let norm_defaults: BTreeSet<PathBuf> = defaults
@@ -4631,6 +4667,8 @@ fn rewrite_cargo_args_for_affected(
             .filter(|m| norm_defaults.contains(&xqua_intel::normalize_fs_path(&m.dir)))
             .map(|m| m.name.clone())
             .collect()
+    } else if let Some(root) = root_package {
+        BTreeSet::from([root])
     } else {
         all_members.into_iter().collect()
     };
@@ -5319,6 +5357,34 @@ mod tests {
         .expect("surviving packages");
         assert_eq!(surviving, vec!["c"]);
         assert_eq!(rewritten, vec!["-p", "c"]);
+
+        // A root package is selected alone at the root, unless there are
+        // default-members; --workspace still selects all.
+        std::fs::write(
+            ws_dir.join("Cargo.toml"),
+            "[package]\nname = \"root\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\nmembers = [\"a\", \"b\", \"c\"]\n",
+        )
+        .unwrap();
+        let rooted = xqua_eco_rust::manifest::load_workspace(&host, &root_manifest).unwrap();
+        let all = ["a", "b", "c", "root"].map(String::from);
+        let defaults = [ws_canon.join("b")];
+        for (argv, defaults, cwd, want) in [
+            (vec![], None, ws_canon.clone(), vec!["root"]),
+            (vec![], Some(&defaults[..]), ws_canon.clone(), vec!["b"]),
+            (vec![], None, ws_canon.join("c"), vec!["c"]),
+            (
+                vec!["--workspace".to_string()],
+                None,
+                ws_canon.clone(),
+                vec!["a", "b", "c", "root"],
+            ),
+        ] {
+            let (_, surviving) =
+                super::rewrite_cargo_args_for_affected(&argv, &rooted, defaults, &cwd, &all)
+                    .unwrap()
+                    .expect("surviving packages");
+            assert_eq!(surviving, want);
+        }
 
         // 5. Symlinked cwd canonicalized via host.fs preserves cwd-member Subset Law.
         #[cfg(unix)]

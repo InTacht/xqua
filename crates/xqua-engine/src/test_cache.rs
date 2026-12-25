@@ -23,7 +23,9 @@ use xqua_os::{Error, Result, is_enforced_sandbox_label};
 
 use crate::{keys, statcache::StatCache};
 
-pub const TEST_RESULT_DOMAIN: &str = "xqua/test-result/v1";
+/// v2: passes stored as v1 may rest on files that an earlier run left in the
+/// shared temp directory, so they are not used again.
+pub const TEST_RESULT_DOMAIN: &str = "xqua/test-result/v2";
 pub const TEST_RESULT_SCHEMA: &str = "xqua.test_result.v1";
 pub const MAX_EVIDENCE_TEST_KEYS: usize = 2048;
 

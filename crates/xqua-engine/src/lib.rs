@@ -43,6 +43,12 @@ mod test_run;
 mod testkit;
 mod uplift;
 
+/// The file in `build/{js,py,go}/dirs/<buildkey>/` that lets the CLI replay a
+/// pass. Up to 0.10.3 it was `cli-replay.json`, and those passes may rest on files
+/// that an earlier run left in the temp directory. They carry no version, so the
+/// new name keeps them out; older versions still find their own file.
+pub const REPLAY_STAMP_FILE: &str = "cli-replay-v2.json";
+
 pub use argv::{
     AffectedCheckTarget, AffectedFilter, AffectedTarget, AffectedTargetKind, CheckTargetKind,
     EngineArgs, GateTestCacheMode, ParsedTestFilter, parse_engine_argv,

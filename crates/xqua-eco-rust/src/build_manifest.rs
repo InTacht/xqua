@@ -89,7 +89,7 @@ mod serde_platform {
 
 use crate::{
     cfg::Platform,
-    manifest::{Workspace, normalize, read_document},
+    manifest::{Workspace, normalize, read_document, walk_glob},
 };
 
 /// One package as the build sees it.
@@ -178,7 +178,7 @@ pub struct BinTarget {
     pub harness: bool,
 }
 
-/// One integration test target.
+/// One integration test target, or an example with `test = true`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TestTarget {
     /// Test target name as declared (may contain `-`).
@@ -191,6 +191,36 @@ pub struct TestTarget {
     pub edition: String,
     /// Whether the standard test harness is used (`[[test]].harness`, default `true`).
     pub harness: bool,
+    /// Whether it runs without being named by `--test` (`[[test]].test`, default
+    /// `true`).
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub test: bool,
+    /// An `[[example]]` with `test = true`. It gets no bins of the package and
+    /// `--test` does not name it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub example: bool,
+}
+
+impl TestTarget {
+    /// `"example"` or `"test"`.
+    pub fn kind(&self) -> &'static str {
+        if self.example { "example" } else { "test" }
+    }
+}
+
+fn yes() -> bool {
+    true
+}
+
+// serde passes a reference.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// One entry of a feature's value list.
@@ -644,7 +674,14 @@ pub(crate) fn parse_build_manifest_from_docs(
     let build = parse_build_script(host, package, &dir, &manifest_path)?;
     let lib = parse_lib(host, doc, package, &name, &edition, &dir, &manifest_path)?;
     let bins = parse_bins(host, doc, package, &name, &edition, &dir, &manifest_path)?;
-    let tests = parse_tests(host, doc, package, &edition, &dir, &manifest_path)?;
+    let mut tests = parse_tests(host, doc, package, &edition, &dir, &manifest_path)?;
+    tests.extend(parse_tested_examples(
+        host,
+        doc,
+        &edition,
+        &dir,
+        &manifest_path,
+    )?);
 
     Ok(BuildManifest {
         name,
@@ -972,12 +1009,15 @@ fn parse_tests(
             .unwrap_or(edition)
             .to_string();
         let harness = bool_or_true(Some(table), "harness", path, "test.harness")?;
+        let test = bool_or_true(Some(table), "test", path, "test.test")?;
         explicit.push(TestTarget {
             name: test_name,
             path: test_path,
             required_features,
             edition: test_edition,
             harness,
+            test,
+            example: false,
         });
     }
     // Edition 2015 turns discovery off as soon as any test is declared.
@@ -1019,9 +1059,61 @@ fn parse_tests(
             required_features: Vec::new(),
             edition: edition.to_string(),
             harness: true,
+            test: true,
+            example: false,
         });
     }
     Ok(explicit)
+}
+
+/// The `[[example]]` entries with `test = true`.
+///
+/// ceiling: `--all-targets` leaves out other examples, where cargo builds and
+/// checks all of them and `cargo test` runs them too, revisit: when the engine
+/// supports `--examples`.
+fn parse_tested_examples(
+    host: &Host<'_>,
+    doc: &DocumentMut,
+    edition: &str,
+    dir: &Path,
+    path: &Path,
+) -> Result<Vec<TestTarget>> {
+    let mut out = Vec::new();
+    for table in array_of_tables(doc, "example", path)? {
+        if table.get("test").and_then(Item::as_bool) != Some(true) {
+            continue;
+        }
+        let name = table
+            .get("name")
+            .and_then(Item::as_str)
+            .ok_or_else(|| parse_error(path, "an [[example]] entry has no name"))?
+            .to_string();
+        let source = match table.get("path").and_then(Item::as_str) {
+            Some(text) => PathBuf::from(text),
+            // A published crate may leave the source out: that fails only
+            // when the example is built.
+            None => Some(PathBuf::from(format!("examples/{name}/main.rs")))
+                .filter(|main| exists_file(host, &dir.join(main)))
+                .unwrap_or_else(|| PathBuf::from(format!("examples/{name}.rs"))),
+        };
+        out.push(TestTarget {
+            name,
+            path: source,
+            required_features: match table.get("required-features") {
+                Some(item) => string_list(item, path, "example.required-features")?,
+                None => Vec::new(),
+            },
+            edition: table
+                .get("edition")
+                .and_then(Item::as_str)
+                .unwrap_or(edition)
+                .to_string(),
+            harness: bool_or_true(Some(table), "harness", path, "example.harness")?,
+            test: true,
+            example: true,
+        });
+    }
+    Ok(out)
 }
 
 fn parse_features(doc: &DocumentMut, path: &Path) -> Result<BTreeMap<String, Vec<FeatureValue>>> {
@@ -1380,6 +1472,50 @@ pub fn validate_profile_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// `workspace.default-members` with its patterns expanded, as absolute
+/// normalized directories.
+pub(crate) fn default_member_dirs(
+    host: &Host<'_>,
+    workspace: Option<&dyn TableLike>,
+    root_manifest: &Path,
+) -> Result<Option<Vec<PathBuf>>> {
+    let Some(item) = workspace.and_then(|ws| ws.get("default-members")) else {
+        return Ok(None);
+    };
+    let dir = root_manifest.parent().unwrap_or(Path::new("."));
+    let patterns = string_list(item, root_manifest, "workspace.default-members")?;
+    let mut dirs = Vec::new();
+    let mut seen = BTreeSet::new();
+    for pattern in patterns {
+        if pattern.contains(['{', '}', '!', '\\']) {
+            return Err(Error::operational(
+                "manifest.glob_unsupported",
+                format!(
+                    "workspace.default-members pattern {pattern:?} uses unsupported glob syntax"
+                ),
+            ));
+        }
+        if pattern.contains(['*', '?', '[']) {
+            let components: Vec<&str> = pattern.split('/').filter(|c| !c.is_empty()).collect();
+            let mut matches = Vec::new();
+            walk_glob(host, dir, &components, &mut matches)?;
+            matches.sort();
+            for matched in matches {
+                let norm = normalize(&matched);
+                if seen.insert(norm.clone()) {
+                    dirs.push(norm);
+                }
+            }
+        } else {
+            let norm = normalize(&dir.join(&pattern));
+            if seen.insert(norm.clone()) {
+                dirs.push(norm);
+            }
+        }
+    }
+    Ok(Some(dirs))
+}
+
 /// Parse the root manifest's resolver, `default-members`, and all built-in
 /// profiles, refusing unknown `[profile.*]` tables.
 pub fn parse_root(host: &Host<'_>, root_manifest: &Path) -> Result<RootInfo> {
@@ -1400,10 +1536,6 @@ pub fn parse_root_for_profile(
     active: Option<&str>,
 ) -> Result<RootInfo> {
     let root_manifest = normalize(root_manifest);
-    let dir = root_manifest
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."));
     let doc = read_document(host, &root_manifest)?;
     let workspace = as_table(doc.get("workspace"));
     let resolver = workspace
@@ -1411,15 +1543,7 @@ pub fn parse_root_for_profile(
         .or_else(|| as_table(doc.get("package")).and_then(|package| package.get("resolver")))
         .and_then(Item::as_str)
         .map(str::to_string);
-    let default_members = match workspace.and_then(|ws| ws.get("default-members")) {
-        Some(item) => Some(
-            string_list(item, &root_manifest, "workspace.default-members")?
-                .into_iter()
-                .map(|member| normalize(&dir.join(member)))
-                .collect(),
-        ),
-        None => None,
-    };
+    let default_members = default_member_dirs(host, workspace, &root_manifest)?;
     let mut profiles = Profiles::default();
     let profile_table = as_table(doc.get("profile"));
     if let Some(table) = profile_table {

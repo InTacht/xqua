@@ -106,13 +106,17 @@ pub fn run_in(home: &Home, host: &Host<'_>, args: &FmtArgs, cwd: &Path) -> Resul
         .as_ref()
         .is_some_and(|d| d.js_manifest.is_some() || d.js_lock.is_some() || !d.tsconfigs.is_empty());
     let has_py = detected.as_ref().is_some_and(|d| {
-        d.py_manifest.is_some() || d.py_lock.is_some() || !d.unsupported_py_locks.is_empty()
+        d.auto_py
+            && (d.py_manifest.is_some()
+                || d.py_lock.is_some()
+                || !d.unsupported_py_locks.is_empty())
     });
     let has_go = detected.as_ref().is_some_and(|d| {
-        d.go_mod.is_some()
-            || d.go_work.is_some()
-            || d.go_sum.is_some()
-            || !d.unsupported_go_locks.is_empty()
+        d.auto_go
+            && (d.go_mod.is_some()
+                || d.go_work.is_some()
+                || d.go_sum.is_some()
+                || !d.unsupported_go_locks.is_empty())
     });
     let has_rust = detected
         .as_ref()
@@ -709,30 +713,14 @@ fn rustfmt_inputs(
 ) -> Result<BTreeMap<String, Vec<PathBuf>>> {
     let workspace =
         xqua_eco_rust::manifest::load_workspace(host, &workspace_root.join("Cargo.toml"))?;
-    // A `[package]` that also opens `[workspace]` without listing members is
-    // still the package `cargo fmt` formats. An explicit empty member list on
-    // a virtual manifest has no package table and formats nothing.
-    let manifests = if workspace.members.is_empty() {
-        if manifest_declares_package(host, &workspace.manifest_path)? {
-            vec![xqua_eco_rust::build_manifest::parse_build_manifest(
-                host,
-                &workspace.manifest_path,
-                Some(&workspace),
-            )?]
-        } else {
-            Vec::new()
-        }
-    } else {
-        let mut manifests = Vec::new();
-        for member in select_fmt_members(host, &workspace, cwd, all) {
-            manifests.push(xqua_eco_rust::build_manifest::parse_build_manifest(
-                host,
-                &member.manifest_path,
-                Some(&workspace),
-            )?);
-        }
-        manifests
-    };
+    let mut manifests = Vec::new();
+    for member in select_fmt_members(host, &workspace, cwd, all) {
+        manifests.push(xqua_eco_rust::build_manifest::parse_build_manifest(
+            host,
+            &member.manifest_path,
+            Some(&workspace),
+        )?);
+    }
     let mut grouped: BTreeMap<String, BTreeSet<PathBuf>> = BTreeMap::new();
     for manifest in manifests {
         for (edition, path) in manifest_fmt_roots(host, &manifest) {
@@ -745,39 +733,26 @@ fn rustfmt_inputs(
         .collect())
 }
 
-fn manifest_declares_package(host: &Host<'_>, path: &Path) -> Result<bool> {
-    let bytes = host
-        .fs
-        .read(path)
-        .map_err(|err| Error::from_io("manifest.read", err))?;
-    let text = std::str::from_utf8(&bytes).map_err(|_| {
-        Error::operational("manifest.utf8", format!("{} is not UTF-8", path.display()))
-    })?;
-    Ok(text.lines().any(|line| {
-        let line = line.trim();
-        line == "[package]" || line.starts_with("[package.")
-    }))
-}
-
 fn select_fmt_members<'a>(
     host: &Host<'_>,
     workspace: &'a xqua_eco_rust::manifest::Workspace,
     cwd: &Path,
     all: bool,
 ) -> Vec<&'a xqua_eco_rust::manifest::Member> {
-    if all {
+    let canon = |path: &Path| {
+        host.fs
+            .canonicalize(path)
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let cwd = canon(cwd);
+    // At the workspace root `cargo fmt` formats every member, also when the
+    // root is a package.
+    if all || cwd == canon(&workspace.root) {
         return workspace.members.iter().collect();
     }
-    let cwd = host
-        .fs
-        .canonicalize(cwd)
-        .unwrap_or_else(|_| cwd.to_path_buf());
     let mut best: Option<(usize, &xqua_eco_rust::manifest::Member)> = None;
     for member in &workspace.members {
-        let dir = host
-            .fs
-            .canonicalize(&member.dir)
-            .unwrap_or_else(|_| member.dir.clone());
+        let dir = canon(&member.dir);
         if crate::run::path_contains(host, &dir, &cwd) {
             let len = dir.components().count();
             if best.as_ref().is_none_or(|(best_len, _)| len > *best_len) {
