@@ -2514,17 +2514,57 @@ fn cpu_quota_does_not_count_and_the_memory_limit_does() {
     let quota = "std::thread::available_parallelism().unwrap();";
     let memory = r#"let _ = std::fs::read("/sys/fs/cgroup/memory.max");"#;
     let net = r#"let _ = std::fs::read_dir("/sys/class/net");"#;
-    let suites = Suites::new(
-        "tc-quota",
-        "",
-        &[("quota", quota), ("memory", memory), ("net", net)],
-    );
-    for (suite, count) in [("quota", 0), ("memory", 1), ("net", 1)] {
+    // `available_parallelism` looks these up, also where they are missing.
+    let lookups = r#"for name in ["cgroup.controllers", "cgroup.procs", "xqua-none/cgroup.controllers"] {
+        let _ = std::path::Path::new("/sys/fs/cgroup").join(name).exists();
+    }"#;
+    let controllers = r#"let _ = std::fs::read("/sys/fs/cgroup/cgroup.controllers");"#;
+    let mut tests = vec![
+        ("quota", quota, 0),
+        ("memory", memory, 1),
+        ("net", net, 1),
+        ("lookups", lookups, 0),
+    ];
+    if Path::new("/sys/fs/cgroup/cgroup.controllers").exists() {
+        tests.push(("controllers", controllers, 1));
+    }
+    let bodies: Vec<_> = tests.iter().map(|(name, body, _)| (*name, *body)).collect();
+    let suites = Suites::new("tc-quota", "", &bodies);
+    for (suite, _, count) in tests {
         // The harness reads the quota itself unless it is told a number of threads.
         for args in [&[][..], &["--", "--test-threads=1"]] {
             let tests = suites.passes(&[&["--test", suite], args].concat());
             assert_eq!(tests["cache_withheld"], count, "{suite} {args:?}: {tests}");
         }
+    }
+}
+
+/// `mkdir` and others look for SELinux when they start.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn suites_that_run_coreutils_are_reused() {
+    let tools = r#"let dir = std::env::temp_dir();
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(args[0]).args(&args[1..]).current_dir(&dir).output();
+        assert!(out.unwrap().status.success(), "{args:?}");
+    };
+    run(&["mkdir", "a"]);
+    run(&["cp", "-r", "a", "b"]);
+    run(&["ls"]);"#;
+    let enforce = r#"let _ = std::fs::read("/sys/fs/selinux/enforce");"#;
+    let list = r#"let _ = std::fs::read_dir("/sys/fs/selinux").map(Iterator::count);"#;
+    let tests = [("tools", tools), ("enforce", enforce), ("list", list)];
+    let suites = Suites::new("tc-coreutils", "", &tests);
+    for (suite, count) in [("tools", 0), ("enforce", 1)] {
+        let tests = suites.passes(&["--test", suite]);
+        assert_eq!(tests["cache_withheld"], count, "{suite}: {tests}");
+    }
+    if Path::new("/sys/fs/selinux").exists() {
+        let tests = suites.passes(&["--test", "list"]);
+        assert_eq!(tests["cache_withheld"], 1, "{tests}");
     }
 }
 

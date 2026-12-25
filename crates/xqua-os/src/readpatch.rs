@@ -178,7 +178,8 @@ pub enum RawTraceKind {
     Opaque,
     /// A [`Path`](Self::Path) whose content from before the run the action took
     /// in: opened without truncation, executed, renamed, or linked. Also a path
-    /// that was absent when named and at the end.
+    /// that was absent when named and at the end, except below `/sys`. When
+    /// `sense_impurities == true`, opens are `Content` only there.
     Content,
 }
 

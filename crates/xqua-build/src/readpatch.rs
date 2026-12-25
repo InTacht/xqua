@@ -77,6 +77,8 @@ const CGROUPS: &str = "/sys/fs/cgroup";
 const CPU_QUOTA_FILES: &[&str] = &["cpu.max", "cpu.cfs_quota_us", "cpu.cfs_period_us"];
 /// What it only looks up, to find the directory with the quota.
 const CPU_QUOTA_LOOKUPS: &[&str] = &["cgroup.controllers", "cgroup.procs"];
+/// `libselinux` looks here when `ls`, `cp`, `mkdir`, and other programs start.
+const SELINUX: &str = "/sys/fs/selinux";
 /// Read by the allocator of rustc and rustdoc.
 const HUGE_PAGES: &str = "/sys/kernel/mm/transparent_hugepage";
 const NONDET_HOST_PROBES: &[&str] = &[
@@ -374,8 +376,8 @@ pub enum SysfsReads {
     /// A nondeterministic host probe.
     Impure,
     /// The same, except for the huge page setting, which `rustdoc` reads in every run.
-    /// `ceiling: a doctest that depends on it is replayed after it changed, revisit:
-    /// when the trace tells rustdoc from its doctests`.
+    /// `ceiling: a doctest that reads anything in its directory is replayed after that
+    /// changed, revisit: when the trace tells rustdoc from its doctests`.
     ImpureExceptRustdoc,
 }
 
@@ -389,8 +391,10 @@ impl SysfsReads {
         };
         let quota = path.starts_with(CGROUPS)
             && (named(CPU_QUOTA_FILES) || (kind == RawTraceKind::Path && named(CPU_QUOTA_LOOKUPS)));
+        let selinux = kind == RawTraceKind::Path && path == Path::new(SELINUX);
         let huge_pages = self == Self::ImpureExceptRustdoc && path.starts_with(HUGE_PAGES);
-        (quota || huge_pages) && !path.components().any(|comp| comp == Component::ParentDir)
+        (quota || selinux || huge_pages)
+            && !path.components().any(|comp| comp == Component::ParentDir)
     }
 }
 
@@ -2604,15 +2608,19 @@ mod tests {
             assert!(samples(Impure, path).is_empty(), "{path}");
         }
         // The names are only looked up, never read.
-        for name in ["cgroup.controllers", "cgroup.procs", "memory.max"] {
-            let path = format!("/sys/fs/cgroup/a.slice/{name}");
-            let count = usize::from(name == "memory.max");
+        for (path, count) in [
+            ("/sys/fs/cgroup/a.slice/cgroup.controllers", 0),
+            ("/sys/fs/cgroup/a.slice/cgroup.procs", 0),
+            ("/sys/fs/cgroup/a.slice/memory.max", 1),
+            ("/sys/fs/selinux", 0),
+            ("/sys/fs/selinux/enforce", 1),
+        ] {
             assert_eq!(
-                seen(RawTraceKind::Path, Impure, &path).len(),
+                seen(RawTraceKind::Path, Impure, path).len(),
                 count,
                 "{path}"
             );
-            assert_eq!(samples(Impure, &path).len(), 1, "{path}");
+            assert_eq!(samples(Impure, path).len(), 1, "{path}");
         }
         for (path, tests, rustdoc) in [
             ("/sys/fs/cgroup/a.slice/cpu.max", 0, 0),
