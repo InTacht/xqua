@@ -701,7 +701,8 @@ enum Event {
     Meta(usize),
     Finished {
         unit: usize,
-        /// The window sentinels rewritten before spawn, one per device.
+        /// The window sentinels rewritten before spawn, one per device. None if
+        /// another process ran the unit, which makes it racy.
         t0: Vec<Sentinel>,
         looks: Arc<Looks>,
         result: Box<Result<ResultRecord>>,
@@ -1822,7 +1823,7 @@ fn run_job(
                 let stat = clock::stat(path).ok().flatten();
                 stat.is_some_and(|stat| window_racy(&stat, &t0))
             });
-            let mut looks = Arc::new(Looks::take(clocks.clone(), young));
+            let mut looks = Arc::new(Looks::take(clocks, young));
             let sink = EngineSink {
                 unit: job.unit,
                 tx: events.clone(),
@@ -1850,8 +1851,9 @@ fn run_job(
                 looks: Some(Arc::clone(&looks)),
             });
             if matches!(outcome, Ok(Outcome::Replayed(_))) {
-                // Another process ran it, and may have started before the looks.
-                looks = Arc::new(Looks::take(clocks, []));
+                // Another process ran it, and may have started before the clock.
+                t0.clear();
+                looks = Arc::default();
             }
             let result = outcome.map(|outcome| outcome.record().clone());
             for dir in &job.temporary {
@@ -2978,16 +2980,15 @@ impl Coordinator<'_> {
         match self.read_patch_mode {
             ReadPatchMode::Off => false,
             ReadPatchMode::Require => true,
-            ReadPatchMode::Auto => {
-                let graph = self.graph();
-                if graph.units[unit].key.target == Target::Run {
-                    return true;
-                }
-                self.closure(unit)
-                    .iter()
-                    .any(|&d| graph.pkg(d).is_proc_macro())
-            }
+            ReadPatchMode::Auto => self.runs_script_or_macro(unit),
         }
+    }
+
+    fn runs_script_or_macro(&self, unit: usize) -> bool {
+        let graph = self.graph();
+        let mut closure = self.closure(unit).into_iter();
+        graph.units[unit].key.target == Target::Run
+            || closure.any(|dep| graph.pkg(dep).is_proc_macro())
     }
 
     /// Whether running `unit` executes code or a program that the project
@@ -2996,11 +2997,7 @@ impl Coordinator<'_> {
     fn runs_project_code(&self, unit: usize) -> bool {
         let graph = self.graph();
         let key = &graph.units[unit].key;
-        key.target == Target::Run
-            || self
-                .closure(unit)
-                .iter()
-                .any(|&d| graph.pkg(d).is_proc_macro())
+        self.runs_script_or_macro(unit)
             || !self.plan.rustflags_for(key.kind).is_empty()
             || !key.extra_rustc_args.is_empty()
             || (rustc_args::links(graph, unit)
@@ -6015,9 +6012,9 @@ impl Coordinator<'_> {
 
     /// Exit 0: digest inputs under the compile-window rule, digest outputs,
     /// and write the slot unless racy. A young input is not racy if it stood still
-    /// since its look, and any input is if something on its path was moved. A shared unit is published unless an
-    /// input is racy (vendor dep-info included); a run's publication
-    /// comes back as a job, and its slot is written after its `meta/`.
+    /// since its look, and any input is if something on its path was moved. A shared
+    /// unit is published unless an input is racy (vendor dep-info included); a run's
+    /// publication comes back as a job, and its slot is written after its `meta/`.
     fn finish_ok(
         &mut self,
         unit: usize,
@@ -6035,6 +6032,10 @@ impl Coordinator<'_> {
         let racy_vendor = std::cell::Cell::new(false);
         let mut racy_vendor_dep = false;
         let inputs = std::cell::RefCell::new(BTreeSet::new());
+        // A script or macro can read a file that is gone at the end. Only a trace shows
+        // it. Without one, a young input that stood still says nothing about the others.
+        let reads_known =
+            !self.runs_script_or_macro(unit) || record.read_patch_status == "verified";
         // Whether the rule applies to `path`, which is remembered then.
         let judged = |path: &Path| {
             let own =
@@ -6048,8 +6049,12 @@ impl Coordinator<'_> {
             if !judged(path) {
                 return;
             }
-            let still = looks.stood_still(path, Some(digest));
-            if still.unwrap_or_else(|| !window_racy(stat, t0)) {
+            let fine = match looks.stood_still(path, Some(digest)) {
+                Some(true) if reads_known => true,
+                Some(false) => false,
+                _ => !window_racy(stat, t0),
+            };
+            if fine {
                 return;
             }
             if vendor_dir.as_ref().is_some_and(|v| is_inside(path, v)) {
@@ -6237,6 +6242,8 @@ impl Coordinator<'_> {
                     .stat
                     .path(path, &mut window)
                     .map_err(hash_error(&self.plan.graph, unit))?;
+                // The compiler read it, so it was there for a part of the run.
+                racy.set(racy.get() || digest == ABSENT);
                 let key_name = if shared && is_path_pkg {
                     match resolve_within_pkg(path, &canon_pkg)
                         .or_else(|| resolve_within_store_runs(path, &self.layout.store_runs))

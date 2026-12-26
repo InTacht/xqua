@@ -32,12 +32,22 @@ struct Fx {
     home: PathBuf,
     ws: PathBuf,
     ctl: PathBuf,
+    read_patch: &'static str,
 }
 
 impl Fx {
     /// `None` where the tests do not run on ext4: every young file is racy there.
     fn new(tag: &str) -> Option<Self> {
-        let fx = Self::unbuilt(tag, MAIN, "", "");
+        Self::with(tag, "auto", &[])
+    }
+
+    /// Other or more files than usual.
+    fn with(tag: &str, read_patch: &'static str, files: &[(&str, &str)]) -> Option<Self> {
+        let mut fx = Self::unbuilt(tag, MAIN, "", "");
+        fx.read_patch = read_patch;
+        for (name, text) in files {
+            write(&fx.ws.join(name), text);
+        }
         let dir = std::fs::File::open(&fx.ws).expect("ws");
         if not_on_ext4(&dir) {
             eprintln!("skipped: {} is not on ext4", fx.ws.display());
@@ -124,7 +134,12 @@ impl Fx {
         );
         write(&ws.join("src/main.rs"), main);
         write(&ws.join("src/part.rs"), &part(1));
-        Self { home, ws, ctl }
+        Self {
+            home,
+            ws,
+            ctl,
+            read_patch: "auto",
+        }
     }
 
     fn first_build(&self) {
@@ -142,7 +157,7 @@ impl Fx {
         let mut command = command(&self.home, &self.ws);
         command
             .env("XQUA_TRUSTED_TOOLCHAINS", self.home.parent().expect("dir"))
-            .args(["build", "--json"])
+            .args(["build", "--json", "--read-patch", self.read_patch])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         command
@@ -221,9 +236,13 @@ impl Fx {
     /// The unit ran, its result is used, and nothing was stored: the build after it
     /// compiles again and has `value`.
     fn assert_refused(&self, data: &Value, value: u32) {
-        assert_eq!(unit(data)["racy"], true, "{data}");
+        self.assert_unit_refused(APP, data, value);
+    }
+
+    fn assert_unit_refused(&self, name: &str, data: &Value, value: u32) {
+        assert_eq!(named(data, name)["racy"], true, "{data}");
         let next = self.build();
-        assert_eq!(unit(&next)["fresh"], false, "{next}");
+        assert_eq!(named(&next, name)["fresh"], false, "{next}");
         assert_eq!(self.app(), value, "{next}");
     }
 
@@ -242,8 +261,20 @@ impl Fx {
 }
 
 fn unit(data: &Value) -> &Value {
+    named(data, APP)
+}
+
+fn named<'a>(data: &'a Value, name: &str) -> &'a Value {
     let units = data["receipt"]["units"].as_array().expect("units");
-    units.iter().find(|u| u["unit"] == APP).expect("the app")
+    units.iter().find(|u| u["unit"] == name).expect(name)
+}
+
+/// Write a file that stays young by its times, however long the start of xqua takes.
+fn write_ahead(path: &Path, text: &str) {
+    write(path, text);
+    let file = std::fs::File::options().write(true).open(path);
+    let ahead = SystemTime::now() + Duration::from_secs(3600);
+    file.expect("open").set_modified(ahead).expect("touch");
 }
 
 fn not_on_ext4(dir: &std::fs::File) -> bool {
@@ -472,6 +503,127 @@ fn test_folder_swap_in_a_traced_unit_is_refused() {
         let data = fx.build_with_macro(swap);
         fx.assert_refused(&data, value);
         std::thread::sleep(Duration::from_millis(1100));
+    }
+}
+
+/// A build script reads two files and deletes one before it ends. The package tree is
+/// hashed without that file, so only a trace, or the times of the other, show it.
+#[test]
+fn test_file_deleted_by_a_script_is_refused() {
+    const SCRIPT: &str = "app 0.1.0 (build-script run)";
+    let files = [
+        (
+            "src/main.rs",
+            "fn main() {\n    println!(\"{}\", env!(\"SUM\"));\n}\n",
+        ),
+        (
+            "build.rs",
+            "fn main() {\n    let read = |name| std::fs::read_to_string(name).map_or(0, |n| n.trim().parse::<u32>().unwrap());\n    let (a, b) = (read(\"a.txt\"), read(\"b.txt\"));\n    println!(\"cargo:rustc-env=SUM={}\", a + b);\n    if a == 2 {\n        let _ = std::fs::remove_file(\"b.txt\");\n    }\n}\n",
+        ),
+        ("a.txt", "1"),
+        ("b.txt", "0"),
+    ];
+    for read_patch in ["off", "auto"] {
+        let tag = format!("script-{read_patch}");
+        let Some(fx) = Fx::with(&tag, read_patch, &files) else {
+            return;
+        };
+        write(&fx.ws.join("b.txt"), "10");
+        std::thread::sleep(Duration::from_millis(1100));
+        fx.build();
+        assert_eq!(fx.app(), 11);
+        write_ahead(&fx.ws.join("a.txt"), "2");
+        let data = fx.build();
+        assert_eq!(fx.app(), 12, "the script read both files");
+        fx.assert_unit_refused(SCRIPT, &data, 2);
+    }
+}
+
+/// The dep-info names a file that is gone when the compiler ends.
+#[test]
+fn test_file_deleted_during_a_compile_is_refused() {
+    let main = format!("const _: &str = include_str!(\"gone.txt\");\n{MAIN}");
+    let files = [("src/main.rs", main.as_str()), ("src/gone.txt", "")];
+    let Some(fx) = Fx::with("deleted", "auto", &files) else {
+        return;
+    };
+    let gone = fx.ws.join("src/gone.txt");
+    for young in [true, false] {
+        write(&gone, "");
+        std::thread::sleep(Duration::from_millis(1100));
+        fx.build();
+        if young {
+            write_ahead(&fx.part(), &part(2));
+        } else {
+            write(&fx.part(), &part(3));
+            std::thread::sleep(Duration::from_millis(1100));
+        }
+        let data = fx.build_with(|| (), || std::fs::remove_file(&gone).expect("remove"));
+        assert_eq!(unit(&data)["racy"], true, "young: {young}: {data}");
+        let next = fx.command().output().expect("run xqua");
+        assert!(!next.status.success(), "young: {young}: stored without it");
+    }
+}
+
+/// A macro can read and delete a file that nothing but a trace shows.
+#[test]
+fn test_untraced_macro_keeps_one_second() {
+    if Fx::new("macro-probe").is_none() {
+        return;
+    }
+    let mut fx = Fx::traced("macro-off");
+    for (read_patch, racy) in [("auto", false), ("off", true)] {
+        fx.read_patch = read_patch;
+        write_ahead(&fx.part(), &part(2 + u32::from(racy)));
+        let data = fx.build();
+        assert_eq!(unit(&data)["racy"], racy, "{read_patch}: {data}");
+    }
+}
+
+/// Tasks and test results take no looks: an input that is young by its times is racy,
+/// although the last result names it and it stands still.
+#[test]
+fn test_tasks_and_tests_keep_one_second() {
+    let files = [
+        ("data.txt", "1"),
+        (
+            "tests/rt.rs",
+            "#[test]\nfn reads() {\n    std::fs::read_to_string(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/data.txt\")).unwrap();\n}\n",
+        ),
+        (
+            "xqua.toml",
+            "[workspace]\nschema = 1\nname = \"w\"\nmembers = []\n\n[[tasks]]\nname = \"copy\"\nargv = [\"sh\", \"-c\", \"cat data.txt > out.txt\"]\ninputs = [\"data.txt\"]\noutputs = [\"out.txt\"]\n",
+        ),
+    ];
+    let Some(fx) = Fx::with("others", "auto", &files) else {
+        return;
+    };
+    let run = |args: &[&str]| {
+        let mut command = command(&fx.home, &fx.ws);
+        command
+            .env("XQUA_TRUSTED_TOOLCHAINS", fx.home.parent().expect("dir"))
+            // It names a folder outside the project, which withholds a test result.
+            .env_remove("LD_LIBRARY_PATH");
+        let out = command.args(args).arg("--json").output().expect("run xqua");
+        ok_json(&out, args[0])["data"].clone()
+    };
+    let replays = || {
+        let tests = run(&["test"]);
+        let reports = tests["tests"]["suite_reports"].as_array().expect("suites");
+        let suite = reports.iter().find(|r| r["suite"] == "app::test:rt");
+        let task = run(&["task", "run", "copy"]);
+        [
+            suite.expect("rt")["status"] == "replayed_verified",
+            task["waves"][0]["tasks"][0]["replayed"] == true,
+        ]
+    };
+    replays();
+    std::thread::sleep(Duration::from_millis(1100));
+    replays();
+    assert_eq!(replays(), [true, true], "nothing changed");
+    write_ahead(&fx.ws.join("data.txt"), "2");
+    for _ in 0..2 {
+        assert_eq!(replays(), [false, false], "young");
     }
 }
 

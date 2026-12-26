@@ -85,6 +85,23 @@ mod tests {
         assert!(quiet(&path));
     }
 
+    /// The kernel grants a lease only to the owner of a file, or to root.
+    #[test]
+    fn test_file_of_another_user_is_never_quiet() {
+        use std::os::unix::fs::MetadataExt;
+        let Some(own) = fixture("quiet-owner") else {
+            return;
+        };
+        let uid = fs::metadata(&own).expect("stat").uid();
+        let other = File::open("/etc/passwd").expect("open");
+        let owner = other.metadata().expect("stat").uid();
+        if uid == 0 || owner == uid || !crate::sys::on_ext4(&other).expect("fstatfs") {
+            eprintln!("skipped: no file of another user on ext4");
+            return;
+        }
+        assert_eq!(quiet_file(&other).expect("look"), None);
+    }
+
     #[test]
     fn test_other_file_kinds_and_file_systems_are_never_quiet() {
         let Some(path) = fixture("quiet-kinds") else {
