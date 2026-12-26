@@ -27,6 +27,7 @@ pub const MAX_UNIX_SOCKET_PATH: usize = 103;
 pub const MAX_UNIX_SOCKET_PATH: usize = 107;
 
 /// Limit of each read and write on a connection between two users.
+#[cfg(unix)]
 pub(crate) const OTHER_USER_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Local IPC endpoint address.
