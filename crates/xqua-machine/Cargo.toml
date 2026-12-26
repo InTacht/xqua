@@ -11,9 +11,14 @@ description = "Runs GitHub Actions jobs of several organizations, each as its ow
 
 [dependencies]
 blake3 = { workspace = true }
+ring = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 toml_edit = { workspace = true }
+ureq = { workspace = true }
 xqua-home = { workspace = true }
 xqua-os = { workspace = true }
 
 [dev-dependencies]
+xqua-os-sim = { workspace = true }
 xqua-test-support = { workspace = true }

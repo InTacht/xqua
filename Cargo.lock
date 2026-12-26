@@ -1200,9 +1200,14 @@ name = "xqua-machine"
 version = "0.11.0"
 dependencies = [
  "blake3",
+ "ring",
+ "serde",
+ "serde_json",
  "toml_edit",
+ "ureq",
  "xqua-home",
  "xqua-os",
+ "xqua-os-sim",
  "xqua-test-support",
 ]
 
