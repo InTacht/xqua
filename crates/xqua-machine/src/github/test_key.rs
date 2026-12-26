@@ -11,7 +11,7 @@ type Prime = [u64; 16];
 const E: u64 = 65_537;
 
 /// A 2048-bit key as GitHub writes it: PKCS#1 in PEM.
-pub(super) fn pem() -> &'static str {
+pub(crate) fn pem() -> &'static str {
     static PEM: OnceLock<String> = OnceLock::new();
     PEM.get_or_init(|| {
         let base64 = super::base64url(&der()).replace('-', "+").replace('_', "/");

@@ -7,13 +7,13 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
-    io::Read as _,
+    io::{Read as _, Write},
     net::{IpAddr, SocketAddr},
     sync::{Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
 
-use ring::{rand::SystemRandom, signature};
+use ring::{digest, rand::SystemRandom, signature};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use xqua_home::Env;
@@ -22,7 +22,9 @@ use xqua_os::{Clock, Error, Result};
 use crate::{GithubOrg, MachineConfig, Trust, WaitingJob, config::contains};
 
 #[cfg(test)]
-mod test_key;
+pub(crate) mod fake;
+#[cfg(test)]
+pub(crate) mod test_key;
 #[cfg(test)]
 mod tests;
 
@@ -30,6 +32,8 @@ const API: &str = "https://api.github.com";
 /// Replaces [`API`]. Only https, or plain http to a loopback address.
 const API_VARIABLE: &str = "XQUA_GITHUB_API";
 const MAX_BODY: u64 = 32 * 1024 * 1024;
+/// The archives of the runner program have about 90 to 140 MB.
+const MAX_DOWNLOAD: u64 = 1024 * 1024 * 1024;
 const MAX_PAGES: u32 = 100;
 /// A token is renewed this many seconds before it expires.
 const TOKEN_MARGIN: u64 = 300;
@@ -79,11 +83,30 @@ pub struct Group {
     pub workflows: Option<Vec<String>>,
 }
 
+/// A job that a runner has taken.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TakenJob {
+    /// The name of its runner.
+    pub runner: String,
+    /// `owner/name`.
+    pub repo: String,
+    pub trust: Trust,
+    pub job_id: u64,
+    pub event: Option<String>,
+    /// The branch or tag of the run.
+    pub branch: Option<String>,
+    pub default_branch: Option<String>,
+    /// Unix seconds.
+    pub started_at: u64,
+}
+
 /// The result of one round.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Poll {
     /// When the calls ran out during the round, only the jobs found until then.
     pub jobs: Vec<WaitingJob>,
+    /// Jobs in progress, also those of other machines and of GitHub's own runners.
+    pub taken: Vec<TakenJob>,
     pub calls_left: u32,
     /// Calls that GitHub allows per hour.
     pub calls_limit: u32,
@@ -133,6 +156,15 @@ pub struct Jit {
     pub encoded: Secret,
 }
 
+/// The newest runner program for this system.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Release {
+    pub version: String,
+    pub url: String,
+    /// 64 lowercase hex digits.
+    pub sha256: String,
+}
+
 /// A runner that is registered at GitHub.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteRunner {
@@ -148,6 +180,7 @@ pub struct RemoteRunner {
 struct RepoItem {
     full_name: String,
     private: bool,
+    default_branch: Option<String>,
     #[serde(default)]
     archived: bool,
     #[serde(default)]
@@ -159,6 +192,7 @@ struct RunItem {
     id: u64,
     path: String,
     event: Option<String>,
+    head_branch: Option<String>,
     repository: Option<IdItem>,
     /// Where the code comes from. Missing when that repository was deleted.
     head_repository: Option<IdItem>,
@@ -194,6 +228,15 @@ struct JobItem {
     status: String,
     created_at: String,
     labels: Vec<String>,
+    /// Both are missing until a runner has the job.
+    runner_name: Option<String>,
+    started_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ResultItem {
+    status: String,
+    conclusion: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -220,6 +263,15 @@ struct RunnerItem {
 #[derive(Serialize, Deserialize)]
 struct LabelItem {
     name: String,
+}
+
+#[derive(Deserialize)]
+struct DownloadItem {
+    os: String,
+    architecture: String,
+    download_url: String,
+    filename: String,
+    sha256_checksum: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -365,8 +417,8 @@ impl<'a> Github<'a> {
         let key = org.to_ascii_lowercase();
         let known = lock(&self.pages).remove(&key).unwrap_or_default();
         let mut round = Round::new(self, token, org, known)?;
-        let mut jobs = Vec::new();
-        let result = round.waiting_jobs(group, config, &mut jobs);
+        let (mut jobs, mut taken) = (Vec::new(), Vec::new());
+        let result = round.waiting_jobs(group, config, &mut jobs, &mut taken);
         let Round {
             known: mut pages,
             seen,
@@ -383,6 +435,7 @@ impl<'a> Github<'a> {
             Err(error) if error.code != RATE_LIMITED => Err(error),
             _ => Ok(Poll {
                 jobs,
+                taken,
                 calls_left: rate.left,
                 calls_limit: rate.limit,
                 reset_at: rate.reset_at,
@@ -404,6 +457,97 @@ impl<'a> Github<'a> {
             runner_id: answer.runner.id,
             encoded: Secret(answer.encoded_jit_config),
         })
+    }
+
+    /// The runner program that GitHub offers `org` for this system.
+    pub fn runner_program(&self, token: &Token, org: &str) -> Result<Release> {
+        let path = format!("/orgs/{org}/actions/runners/downloads");
+        let answer = self.call("GET", &path, token, org, None)?;
+        let list: Vec<DownloadItem> = read(&check(answer, 200, org, &path)?, &path)?;
+        let (os, chip) = program_target();
+        let own = |item: &DownloadItem| item.os == os && item.architecture == chip;
+        let Some(item) = list.into_iter().find(own) else {
+            return Err(Error::operational(
+                "machine.unsupported_os",
+                format!("GitHub has no runner program for {os} on {chip}"),
+            ));
+        };
+        // For example `actions-runner-osx-arm64-2.339.1.tar.gz`.
+        let name = item.filename.trim_end_matches(".tar.gz");
+        let version = name.trim_end_matches(".zip").rsplit('-').next();
+        let version = version.filter(|text| {
+            text.bytes().all(|b| b.is_ascii_digit() || b == b'.') && !text.is_empty()
+        });
+        let sha256 = item
+            .sha256_checksum
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Error::operational(
+                "machine.program_unchecked",
+                format!("GitHub names no checksum for {:?}", item.filename),
+            ));
+        }
+        Ok(Release {
+            version: version.ok_or_else(|| unexpected(&path))?.to_string(),
+            url: Some(item.download_url)
+                .filter(|url| self.may_download(url))
+                .ok_or_else(|| unexpected(&path))?,
+            sha256,
+        })
+    }
+
+    /// Write the file at `url` to `out` and return its SHA-256. No token is sent.
+    pub fn download(&self, url: &str, out: &mut dyn Write) -> Result<String> {
+        if !self.may_download(url) {
+            return Err(unexpected("a download"));
+        }
+        let failed = |reason: &dyn fmt::Debug| {
+            Error::operational(
+                "machine.download",
+                format!("cannot download the runner program: {reason:?}"),
+            )
+        };
+        // GitHub redirects to another host. The address there is signed, so it is in no
+        // error.
+        let agent = ureq::AgentBuilder::new()
+            .https_only(self.api.starts_with("https:"))
+            .timeout_connect(Duration::from_secs(10))
+            .timeout_read(Duration::from_secs(60))
+            .build();
+        let mut body = match agent.get(url).call() {
+            Ok(response) => response.into_reader().take(MAX_DOWNLOAD),
+            Err(ureq::Error::Status(status, _)) => return Err(failed(&status)),
+            Err(ureq::Error::Transport(error)) => return Err(failed(&error.kind())),
+        };
+        let mut hash = digest::Context::new(&digest::SHA256);
+        let mut buffer = vec![0; 64 * 1024];
+        loop {
+            let n = body
+                .read(&mut buffer)
+                .map_err(|error| failed(&error.kind()))?;
+            if n == 0 {
+                return Ok(xqua_os::hex(hash.finish().as_ref()));
+            }
+            hash.update(&buffer[..n]);
+            out.write_all(&buffer[..n])
+                .map_err(|error| Error::from_io("machine.download", error))?;
+        }
+    }
+
+    /// What GitHub reports for a job that has ended, for example `success`. `None` while
+    /// it has not.
+    pub fn job_result(
+        &self,
+        token: &Token,
+        org: &str,
+        repo: &str,
+        job_id: u64,
+    ) -> Result<Option<String>> {
+        let path = format!("/repos/{repo}/actions/jobs/{job_id}");
+        let answer = self.call("GET", &path, token, org, None)?;
+        let job: ResultItem = read(&check(answer, 200, org, &path)?, &path)?;
+        Ok(job.conclusion.filter(|_| job.status == "completed"))
     }
 
     /// All runners of `org`, also those of other machines.
@@ -450,6 +594,11 @@ impl<'a> Github<'a> {
             }
             _ => check(answer, 204, org, &path).map(|_| Removal::Removed),
         }
+    }
+
+    /// Only a GitHub on a loopback address may name another plain address.
+    fn may_download(&self, url: &str) -> bool {
+        allowed_url(url) && (url.starts_with("https:") || self.api.starts_with("http:"))
     }
 
     fn now(&self) -> u64 {
@@ -556,6 +705,7 @@ impl<'r, 'a> Round<'r, 'a> {
         group: &Group,
         config: &MachineConfig,
         found: &mut Vec<WaitingJob>,
+        taken: &mut Vec<TakenJob>,
     ) -> Result<()> {
         let repos: Vec<RepoItem> = self.list("/installation/repositories", "repositories")?;
         for repo in repos {
@@ -567,7 +717,7 @@ impl<'r, 'a> Round<'r, 'a> {
             } else {
                 Trust::Public
             };
-            let repo = repo.full_name;
+            let (repo, default_branch) = (repo.full_name, repo.default_branch);
             // In this order a run that starts in between is still seen.
             let mut runs = BTreeMap::new();
             for status in ["queued", "in_progress"] {
@@ -587,6 +737,19 @@ impl<'r, 'a> Round<'r, 'a> {
                 let path = format!("/repos/{repo}/actions/runs/{}/jobs?filter=latest", run.id);
                 let jobs: Vec<JobItem> = self.list_if_present(&path, "jobs")?;
                 for job in jobs {
+                    if let ("in_progress", Some(runner)) = (job.status.as_str(), &job.runner_name) {
+                        let started_at = job.started_at.as_deref().and_then(unix_seconds);
+                        taken.push(TakenJob {
+                            runner: runner.clone(),
+                            repo: repo.clone(),
+                            trust,
+                            job_id: job.id,
+                            event: run.event.clone(),
+                            branch: run.head_branch.clone(),
+                            default_branch: default_branch.clone(),
+                            started_at: started_at.ok_or_else(|| unexpected(&path))?,
+                        });
+                    }
                     if job.status != "queued" {
                         continue;
                     }
@@ -707,6 +870,21 @@ impl Group {
     }
 }
 
+/// GitHub's names of this system and processor in the list of runner programs.
+pub(crate) fn program_target() -> (&'static str, &'static str) {
+    let os = match std::env::consts::OS {
+        "macos" => "osx",
+        "windows" => "win",
+        other => other,
+    };
+    let chip = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "x64",
+        other => other,
+    };
+    (os, chip)
+}
+
 /// The signed statement with which the App `app_id` asks for a token. It is valid
 /// for nine minutes, and starts a minute ago because clocks differ.
 pub fn app_jwt(app_id: u64, pem: &[u8], now_secs: u64) -> Result<String> {
@@ -814,8 +992,8 @@ fn unix_seconds(text: &str) -> Option<u64> {
     Some(((days * 24 + hour) * 60 + minute) * 60 + second)
 }
 
-fn api_base(raw: &str) -> Result<String> {
-    let base = raw.trim_end_matches('/');
+/// Whether `url` is an https address, or http with a loopback IP address.
+fn allowed_url(url: &str) -> bool {
     let plain = |rest: &str| {
         rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '[')
             && rest
@@ -829,12 +1007,16 @@ fn api_base(raw: &str) -> Result<String> {
             .or_else(|_| host.parse::<IpAddr>())
             .is_ok_and(|ip| ip.is_loopback())
     };
-    let allowed = match base.split_once("://") {
+    match url.split_once("://") {
         Some(("https", rest)) => plain(rest),
         Some(("http", rest)) => plain(rest) && loopback(rest),
         _ => false,
-    };
-    if !allowed {
+    }
+}
+
+fn api_base(raw: &str) -> Result<String> {
+    let base = raw.trim_end_matches('/');
+    if !allowed_url(base) {
         return Err(Error::usage(
             "machine.bad_api",
             format!("{API_VARIABLE} must be an https address, or http with a loopback IP address"),

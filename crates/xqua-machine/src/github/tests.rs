@@ -1,205 +1,9 @@
 //! Tests against a small HTTP server on a loopback address.
 
-use std::{
-    io::{BufRead as _, BufReader, Write as _},
-    net::{SocketAddr, TcpListener, TcpStream},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    thread::JoinHandle,
-};
-
 use xqua_home::MapEnv;
 use xqua_os_sim::SimClock;
 
-use super::*;
-
-struct Request {
-    method: String,
-    /// Path and query.
-    path: String,
-    auth: String,
-    etag: Option<String>,
-    agent: String,
-    body: Value,
-}
-
-#[derive(Clone)]
-struct Reply {
-    status: u16,
-    headers: Vec<(&'static str, String)>,
-    body: String,
-}
-
-fn reply(status: u16, body: Value) -> Reply {
-    Reply {
-        status,
-        headers: Vec::new(),
-        body: if status == 204 {
-            String::new()
-        } else {
-            body.to_string()
-        },
-    }
-}
-
-impl Reply {
-    fn with(mut self, name: &'static str, value: impl ToString) -> Self {
-        self.headers.push((name, value.to_string()));
-        self
-    }
-
-    fn calls(self, left: u32, reset_at: u64) -> Self {
-        self.with("X-RateLimit-Limit", 5000)
-            .with("X-RateLimit-Remaining", left)
-            .with("X-RateLimit-Reset", reset_at)
-    }
-}
-
-/// Answers `(method, path with query)`. Unknown paths get 404.
-type Routes = BTreeMap<(&'static str, String), Reply>;
-
-struct Server {
-    address: SocketAddr,
-    routes: Arc<Mutex<Routes>>,
-    log: Arc<Mutex<Vec<Request>>>,
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl Server {
-    fn start() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let address = listener.local_addr().expect("address");
-        let routes = Arc::new(Mutex::new(Routes::new()));
-        let log = Arc::new(Mutex::new(Vec::new()));
-        let stop = Arc::new(AtomicBool::new(false));
-        let (served, seen, ended) = (Arc::clone(&routes), Arc::clone(&log), Arc::clone(&stop));
-        let thread = std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                if ended.load(Ordering::SeqCst) {
-                    return;
-                }
-                let mut stream = stream.expect("connection");
-                let request = read_request(&stream);
-                let key = (request.method.as_str(), request.path.clone());
-                let found = lock(&served)
-                    .iter()
-                    .find(|((method, path), _)| (*method, path) == (key.0, &key.1))
-                    .map(|(_, reply)| reply.clone());
-                let mut reply = found.unwrap_or_else(|| reply(404, json!({})));
-                let unchanged = |(name, value): &(&str, String)| {
-                    *name == "ETag" && Some(value) == request.etag.as_ref()
-                };
-                if reply.headers.iter().any(unchanged) {
-                    reply.status = 304;
-                    reply.body.clear();
-                }
-                lock(&seen).push(request);
-                let mut text = format!(
-                    "HTTP/1.1 {} Status\r\nConnection: close\r\nContent-Length: {}\r\n",
-                    reply.status,
-                    reply.body.len()
-                );
-                for (name, value) in &reply.headers {
-                    text.push_str(&format!("{name}: {value}\r\n"));
-                }
-                text.push_str("\r\n");
-                text.push_str(&reply.body);
-                stream.write_all(text.as_bytes()).expect("answer");
-            }
-        });
-        Self {
-            address,
-            routes,
-            log,
-            stop,
-            thread: Some(thread),
-        }
-    }
-
-    fn set(&self, method: &'static str, path: impl Into<String>, reply: Reply) {
-        lock(&self.routes).insert((method, path.into()), reply);
-    }
-
-    /// Serve one full page of a list.
-    fn list(&self, path: &str, key: &str, items: Value) {
-        self.set("GET", first_page(path), reply(200, json!({ key: items })));
-    }
-
-    fn github<'a>(&self, clock: &'a SimClock) -> Github<'a> {
-        let env = MapEnv::new().with_var(API_VARIABLE, format!("http://{}", self.address));
-        Github::new(&env, clock).expect("client")
-    }
-
-    fn take_log(&self) -> Vec<Request> {
-        std::mem::take(&mut *lock(&self.log))
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        let _ = TcpStream::connect(self.address);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-
-fn read_request(stream: &TcpStream) -> Request {
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    reader.read_line(&mut line).expect("request line");
-    let mut words = line.split(' ').map(String::from);
-    let (method, path) = (words.next().expect("method"), words.next().expect("path"));
-    let mut headers = BTreeMap::new();
-    loop {
-        let mut line = String::new();
-        reader.read_line(&mut line).expect("header");
-        let Some((name, value)) = line.trim().split_once(':') else {
-            break;
-        };
-        headers.insert(name.to_ascii_lowercase(), value.trim().to_string());
-    }
-    let length = headers
-        .get("content-length")
-        .map_or(0, |n| n.parse().expect("length"));
-    let mut body = vec![0; length];
-    reader.read_exact(&mut body).expect("body");
-    Request {
-        method,
-        path,
-        auth: headers.remove("authorization").unwrap_or_default(),
-        etag: headers.remove("if-none-match"),
-        agent: headers.remove("user-agent").unwrap_or_default(),
-        body: serde_json::from_slice(&body).unwrap_or(Value::Null),
-    }
-}
-
-fn first_page(path: &str) -> String {
-    let separator = if path.contains('?') { '&' } else { '?' };
-    format!("{path}{separator}per_page=100&page=1")
-}
-
-fn org(name: &str, id: u64) -> GithubOrg {
-    GithubOrg {
-        org: name.to_string(),
-        app_id: id,
-        installation_id: id,
-        group: "Default".to_string(),
-        max_jobs: None,
-    }
-}
-
-fn token(name: &str) -> Token {
-    Token {
-        org: name.to_string(),
-        secret: Secret::new(format!("secret-{name}")),
-        expires_at: u64::MAX,
-    }
-}
+use super::{fake::*, *};
 
 fn everything() -> Group {
     Group {
@@ -226,19 +30,6 @@ fn labels() -> Vec<String> {
     config().labels(Trust::Public, &[]).expect("labels")
 }
 
-fn repo(name: &str, private: bool) -> Value {
-    json!({"full_name": name, "private": private, "size": 1})
-}
-
-fn run(id: u64) -> Value {
-    json!({"id": id, "path": ".github/workflows/ci.yml@main", "referenced_workflows": [], "event": "push",
-           "repository": {"id": 1}, "head_repository": {"id": 1}})
-}
-
-fn job(id: u64, status: &str, labels: &[&str]) -> Value {
-    json!({"id": id, "status": status, "created_at": "2026-12-26T10:00:00Z", "labels": labels})
-}
-
 /// One queued run with the queued job `id` in the repository `name`.
 fn add_queued(server: &Server, name: &str, id: u64) {
     let runs = format!("/repos/{name}/actions/runs");
@@ -258,10 +49,6 @@ fn add_queued(server: &Server, name: &str, id: u64) {
 
 fn ids(poll: &Poll) -> Vec<u64> {
     poll.jobs.iter().map(|job| job.job_id).collect()
-}
-
-fn token_reply(text: &str, expires_at: &str) -> Reply {
-    reply(201, json!({"token": text, "expires_at": expires_at}))
 }
 
 #[test]
@@ -512,6 +299,7 @@ fn unchanged_answer_304_reuses_the_last_list() {
 fn low_rate_limit_doubles_the_interval() {
     let poll = |calls_left| Poll {
         jobs: Vec::new(),
+        taken: Vec::new(),
         calls_left,
         calls_limit: 5000,
         reset_at: 1_300,
@@ -926,4 +714,70 @@ fn secret_debug_prints_redacted() {
     assert_eq!(format!("{secret:?}"), "[REDACTED]");
     assert_eq!(secret.expose(), "hidden");
     assert!(!format!("{:?}", token("o")).contains("secret-o"));
+}
+
+#[test]
+fn taken_jobs_name_their_runner_and_origin() {
+    let server = Server::start();
+    let clock = SimClock::new();
+    let github = server.github(&clock);
+    let mut own = repo("o/r", false);
+    own["default_branch"] = json!("main");
+    server.list("/installation/repositories", "repositories", json!([own]));
+    let (mut push, mut fork) = (run(1), run(2));
+    push["head_branch"] = json!("main");
+    fork["event"] = json!("pull_request");
+    fork["head_repository"] = json!({"id": 9});
+    let runs = "/repos/o/r/actions/runs";
+    server.list(&format!("{runs}?status=queued"), "workflow_runs", json!([]));
+    let list = json!([push, fork]);
+    server.list(&format!("{runs}?status=in_progress"), "workflow_runs", list);
+    for id in [1, 2] {
+        // The labels do not matter: a job that should not be here must be seen.
+        let mut taken = job(id * 10, "in_progress", &["other"]);
+        taken["runner_name"] = json!(format!("xq{id}"));
+        taken["started_at"] = json!("2026-12-26T10:00:00Z");
+        let mut ended = job(id * 10 + 1, "completed", &["other"]);
+        ended["runner_name"] = json!("old");
+        let jobs = json!([taken, ended]);
+        server.list(&format!("{runs}/{id}/jobs?filter=latest"), "jobs", jobs);
+    }
+    let poll = github.waiting_jobs(&token("o"), "o", &everything(), &config());
+    let taken = poll.expect("poll").taken;
+    let first = TakenJob {
+        runner: "xq1".to_string(),
+        repo: "o/r".to_string(),
+        trust: Trust::Public,
+        job_id: 10,
+        event: Some("push".to_string()),
+        branch: Some("main".to_string()),
+        default_branch: Some("main".to_string()),
+        started_at: 1_798_279_200,
+    };
+    let second = TakenJob {
+        runner: "xq2".to_string(),
+        trust: Trust::Untrusted,
+        job_id: 20,
+        event: Some("pull_request".to_string()),
+        branch: None,
+        ..first.clone()
+    };
+    assert_eq!(taken, [first, second]);
+}
+
+#[test]
+fn job_result_is_none_until_the_job_has_ended() {
+    let server = Server::start();
+    let clock = SimClock::new();
+    let github = server.github(&clock);
+    for (status, conclusion, expected) in [
+        ("in_progress", Value::Null, None),
+        ("completed", json!("success"), Some("success")),
+        ("completed", json!("cancelled"), Some("cancelled")),
+    ] {
+        let job = json!({"status": status, "conclusion": conclusion});
+        server.set("GET", "/repos/o/r/actions/jobs/7", reply(200, job));
+        let result = github.job_result(&token("o"), "o", "o/r", 7).expect(status);
+        assert_eq!(result.as_deref(), expected);
+    }
 }

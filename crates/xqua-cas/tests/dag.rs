@@ -116,9 +116,11 @@ fn allowed_edges(name: &str) -> Option<&'static [&'static str]> {
         ],
         "xqua-machine" => &[
             "blake3",
+            "flate2",
             "ring",
             "serde",
             "serde_json",
+            "tar",
             "toml_edit",
             "ureq",
             "xqua-home",

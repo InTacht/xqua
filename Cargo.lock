@@ -1012,6 +1012,7 @@ dependencies = [
  "xqua-home",
  "xqua-intel",
  "xqua-loops",
+ "xqua-machine",
  "xqua-mcp",
  "xqua-os",
  "xqua-prove",
@@ -1200,9 +1201,11 @@ name = "xqua-machine"
 version = "0.11.0"
 dependencies = [
  "blake3",
+ "flate2",
  "ring",
  "serde",
  "serde_json",
+ "tar",
  "toml_edit",
  "ureq",
  "xqua-home",

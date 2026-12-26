@@ -1,8 +1,11 @@
-//! Who a job is. Every job runs as its own temporary operating system user, and
-//! this gives that user its readable label and its short system name.
+//! Who a job is, and as which operating system user it runs. A user belongs to one
+//! slot of one organization and class. It is made once, and every job gets a new home.
+
+use serde::{Deserialize, Serialize};
 
 /// The service that a job comes from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Source {
     /// GitHub.
     Gh,
@@ -13,7 +16,8 @@ pub enum Source {
 }
 
 /// How far the code of a job is trusted. Jobs of different classes share nothing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Trust {
     /// From a private repository.
     Private,
@@ -23,47 +27,82 @@ pub enum Trust {
     Untrusted,
 }
 
-/// One run of a runner, for at most one job.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct JobIdentity {
+/// The operating system user of one slot. It never serves another organization or
+/// another class.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserIdentity {
     pub source: Source,
     pub trust: Trust,
     pub org: String,
-    /// Made by xqua, because the runner exists before its job is known.
-    pub run: String,
+    /// Counted from 1, for each organization and class.
+    pub slot: usize,
 }
 
-impl JobIdentity {
+impl UserIdentity {
     /// The full name of the user, for people. Two identities can share a label, but
-    /// not a [`JobIdentity::system_name`].
+    /// not a [`UserIdentity::system_name`].
     pub fn label(&self) -> String {
-        let [source, trust, org, run] = self.parts();
-        format!("{source}-ci-{trust}--{org}--{run}")
+        label(self.source, self.trust, &self.org, &self.last())
     }
 
     /// The name of the user: `xq` and 16 hex digits. Windows allows 20 characters.
     /// Other programs compute the same name, so this must never change.
     pub fn system_name(&self) -> String {
         let mut hasher = blake3::Hasher::new();
-        for part in self.parts() {
+        for part in [
+            self.source.name(),
+            self.trust.name(),
+            &self.org,
+            &self.last(),
+        ] {
             hasher.update(&(part.len() as u64).to_le_bytes());
             hasher.update(part.as_bytes());
         }
         format!("xq{}", &hasher.finalize().to_hex()[..16])
     }
 
-    fn parts(&self) -> [&str; 4] {
-        let source = match self.source {
+    fn last(&self) -> String {
+        format!("slot{}", self.slot)
+    }
+}
+
+/// One run of a runner, for at most one job.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobIdentity {
+    pub user: UserIdentity,
+    /// Made by xqua, because the runner exists before its job is known.
+    pub run: String,
+}
+
+impl JobIdentity {
+    /// The name of the job in records and logs.
+    pub fn label(&self) -> String {
+        let user = &self.user;
+        label(user.source, user.trust, &user.org, &self.run)
+    }
+}
+
+fn label(source: Source, trust: Trust, org: &str, last: &str) -> String {
+    format!("{}-ci-{}--{org}--{last}", source.name(), trust.name())
+}
+
+impl Source {
+    fn name(self) -> &'static str {
+        match self {
             Source::Gh => "gh",
             Source::Gl => "gl",
             Source::Jk => "jk",
-        };
-        let trust = match self.trust {
+        }
+    }
+}
+
+impl Trust {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
             Trust::Private => "private",
             Trust::Public => "public",
             Trust::Untrusted => "untrusted",
-        };
-        [source, trust, &self.org, &self.run]
+        }
     }
 }
 
@@ -71,19 +110,19 @@ impl JobIdentity {
 mod tests {
     use super::*;
 
-    fn identity(org: &str, run: &str) -> JobIdentity {
-        JobIdentity {
+    fn user(org: &str, slot: usize) -> UserIdentity {
+        UserIdentity {
             source: Source::Gh,
             trust: Trust::Private,
             org: org.to_string(),
-            run: run.to_string(),
+            slot,
         }
     }
 
     #[test]
     fn system_name_is_18_lowercase_characters() {
-        for (org, run) in [("Example-Org", "01k3"), ("", ""), (&"X".repeat(500), "ä")] {
-            let name = identity(org, run).system_name();
+        for (org, slot) in [("Example-Org", 1), ("", 0), (&"X".repeat(500), usize::MAX)] {
+            let name = user(org, slot).system_name();
             assert_eq!(name.len(), 18, "{name}");
             let digits = name.strip_prefix("xq").expect("prefix");
             assert!(
@@ -97,22 +136,42 @@ mod tests {
 
     #[test]
     fn system_name_is_pinned() {
-        let one = identity("Example-Org", "01k3");
-        assert_eq!(one.label(), "gh-ci-private--Example-Org--01k3");
-        assert_eq!(one.system_name(), "xq6dd044b197e8055a");
-        let other = JobIdentity {
+        let one = user("Example-Org", 1);
+        assert_eq!(one.label(), "gh-ci-private--Example-Org--slot1");
+        assert_eq!(one.system_name(), "xq7bcf0a0978227a03");
+        let job = JobIdentity {
+            user: one.clone(),
+            run: "01k3".to_string(),
+        };
+        assert_eq!(job.label(), "gh-ci-private--Example-Org--01k3");
+        let other = UserIdentity {
             source: Source::Jk,
             trust: Trust::Untrusted,
+            slot: 12,
             ..one
         };
-        assert_eq!(other.label(), "jk-ci-untrusted--Example-Org--01k3");
-        assert_eq!(other.system_name(), "xq20de7d8c74aee83d");
+        assert_eq!(other.label(), "jk-ci-untrusted--Example-Org--slot12");
+        assert_eq!(other.system_name(), "xqcddf61aed5e6f4e9");
     }
 
     #[test]
     fn parts_cannot_be_confused() {
-        let (one, other) = (identity("a--b", "c"), identity("a", "b--c"));
-        assert_eq!(one.label(), other.label());
-        assert_ne!(one.system_name(), other.system_name());
+        let one = user("a", 1);
+        let names = [
+            one.clone(),
+            user("a", 2),
+            user("a--slot1", 1),
+            UserIdentity {
+                trust: Trust::Public,
+                ..one.clone()
+            },
+            UserIdentity {
+                source: Source::Gl,
+                ..one
+            },
+        ]
+        .map(|user| user.system_name());
+        let unique: std::collections::BTreeSet<_> = names.iter().collect();
+        assert_eq!(unique.len(), names.len());
     }
 }

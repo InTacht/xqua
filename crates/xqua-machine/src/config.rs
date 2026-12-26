@@ -8,12 +8,10 @@ use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, value};
 use xqua_home::Home;
 use xqua_os::{Error, FileMode, Host, Result, atomic_write};
 
-use crate::{Trust, WaitingJob};
+use crate::{Source, Trust, UserIdentity, WaitingJob, tools::XCODE};
 
 /// Added to the pool name in the label of runners for private repositories.
 const PRIVATE_SUFFIX: &str = "-private";
-/// Start of the labels of all Xcode versions.
-const XCODE: &str = "xcode";
 /// Labels that GitHub's own documentation gives a meaning, in lower case.
 const GENERAL_LABELS: &[&str] = &[
     "self-hosted",
@@ -102,6 +100,24 @@ impl MachineConfig {
         missing.cloned().collect()
     }
 
+    /// The operating system users that this machine needs: one per organization, class
+    /// and slot. An organization has as many slots as it may have jobs.
+    pub fn users(&self) -> Vec<UserIdentity> {
+        let mut users = Vec::new();
+        for org in &self.github {
+            let slots = org.max_jobs.unwrap_or(self.jobs).min(self.jobs);
+            for trust in [Trust::Private, Trust::Public] {
+                users.extend((1..=slots).map(|slot| UserIdentity {
+                    source: Source::Gh,
+                    trust,
+                    org: org.org.clone(),
+                    slot,
+                }));
+            }
+        }
+        users
+    }
+
     /// The label that names this pool, which differs between the classes.
     pub(crate) fn pool_label(&self, trust: Trust) -> Option<String> {
         match trust {
@@ -175,7 +191,7 @@ impl GithubOrg {
 
     fn validate(&self) -> Result<()> {
         // The name becomes part of request paths.
-        if !is_word(&self.org, 39, |b| b.is_ascii_alphanumeric() || b == b'-') {
+        if !is_org_name(&self.org) {
             return Err(invalid(format!(
                 "{:?} is not an organization name",
                 self.org
@@ -191,6 +207,11 @@ impl GithubOrg {
         check_number("installation_id", self.installation_id)?;
         check_number("max_jobs", self.max_jobs.map_or(1, |n| n as u64))
     }
+}
+
+/// Whether `org` can be the name of an organization, and so also a file name.
+pub(crate) fn is_org_name(org: &str) -> bool {
+    is_word(org, 39, |b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 /// Whether `labels` has `label`. GitHub ignores the case of labels.
@@ -525,6 +546,24 @@ installation_id = 456
         refused(&|c| c.github[0].max_jobs = Some(0), "no jobs for an org");
         refused(&|c| c.github[0].app_id = u64::MAX, "app id");
         assert!(!home.path("machine").exists(), "nothing is written");
+    }
+
+    #[test]
+    fn every_org_class_and_slot_has_its_user() {
+        let users = config().users();
+        let labels: Vec<_> = users.iter().map(UserIdentity::label).collect();
+        assert_eq!(
+            labels,
+            [
+                "gh-ci-private--Example-Org--slot1",
+                "gh-ci-private--Example-Org--slot2",
+                "gh-ci-public--Example-Org--slot1",
+                "gh-ci-public--Example-Org--slot2",
+                // Its own limit is one job.
+                "gh-ci-private--other--slot1",
+                "gh-ci-public--other--slot1",
+            ]
+        );
     }
 
     fn strings(labels: &[&str]) -> Vec<String> {
