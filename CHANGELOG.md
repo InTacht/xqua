@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+### Added
+
+- `xqua machine` and `xqua connect github <ORG>`: a Mac can run the GitHub Actions jobs of several organizations. Each job gets a user that serves only its organization and its class (public or private), a new home, and no access to the local network. Jobs from forks are refused. The guide is [Machines for GitHub Actions](docs/machines.md); read there what is not protected before you use it.
+  - `sudo xqua machine setup` prepares the Mac and shows what it changes first, and `sudo xqua machine remove` undoes it. `join`, `ls`, `check`, `drain`, `resume`, `leave`, `unblock`, and `tools` are for daily use.
+  - `sudo xqua connect github <ORG>` makes a private GitHub App for the organization in your browser. Its key stays on the Mac, and no job user can read it.
+  - `sudo xqua machine tools add rust` and `tools add xcode --from <FILE>` install tools for all jobs.
+  - Other systems answer `machine.unsupported_os`.
+
 ### Changed
 
 - `xqua-bridge` and `xqua-os`: the first build of a `Cargo.lock` starts sooner. The folders of its registry crates are written by several threads, and on Linux and macOS without an fsync for each file. The first run after a restart of the machine compares them with the content store and writes damaged ones again. See [Registry Crates](docs/build-engine.md#registry-crates).

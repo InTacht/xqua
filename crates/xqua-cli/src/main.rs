@@ -28,6 +28,7 @@ mod intel;
 mod key;
 mod lock;
 mod loops;
+mod machine;
 mod mcp;
 mod metadata;
 mod native;
@@ -151,6 +152,10 @@ enum Cmd {
     Remote(remote::RemoteArgs),
     /// Run the self-hostable HTTP/1.1 or `--stdio` remote CAS server.
     Server(server::ServerArgs),
+    /// Run the GitHub Actions jobs of your organizations on this Mac.
+    Machine(machine::MachineArgs),
+    /// Connect this machine to an organization.
+    Connect(machine::ConnectArgs),
     /// Install, uninstall, or inspect the transparent `cargo` multi-call shim.
     Shim(shim::ShimArgs),
     /// Unified fuzz, DST simulation, and Lean 4 / Rust formal verification (`xqua prove`).
@@ -718,6 +723,28 @@ fn main() -> anyhow::Result<()> {
             if let Err(error) = server::run(&host, &args, timeout_ns) {
                 output::finish("server", json, Err(error));
             }
+            Ok(())
+        }
+        Cmd::Machine(args) => {
+            let command = args.command();
+            match machine::run(&args, timeout_ns) {
+                Ok((output, false)) => {
+                    if args.json() {
+                        output::print_data(command, false, output.data);
+                    } else {
+                        println!("{}", output.human);
+                    }
+                    std::process::exit(2);
+                }
+                result => {
+                    output::finish(command, args.json(), result.map(|(output, _)| output));
+                }
+            }
+            Ok(())
+        }
+        Cmd::Connect(args) => {
+            let result = machine::run_connect(&args, timeout_ns);
+            output::finish("connect.github", args.json(), result);
             Ok(())
         }
         Cmd::Shim(args) => {

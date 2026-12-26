@@ -12,7 +12,7 @@ Repository law for `InTacht/xqua`. Zero em dashes (`\u2014`) in prose, comments,
 - **Platform and Storage**: `xqua-os` (single OS seam, ranked locks, process supervision, write-ahead barrier), `xqua-os-sim` (dev-only deterministic seam), `xqua-home` (home layout v2, `config.toml`), `xqua-cas` (BLAKE3 CAS, record packs, run journal), `xqua-record` (evidence chain, event log, receipts).
 - **Workspaces and Sessions**: `xqua-git` (canonical repo IDs, bare mirrors), `xqua-workspace` (`xqua.toml`, checkouts), `xqua-session` (worktrees, total transition table, gated landing), `xqua-loops` (content-addressed loop pack store, byte-budget enforcement, deterministic workspace agent projections).
 - **Execution and Rust/JS/Python/Go Toolchains**: `xqua-build` (action keys, scheduler, ephemeral runner), `xqua-daemon` (`xquad` Unix-socket scheduler), `xqua-eco-rust` (manifests, `Cargo.lock` v3/v4, `xqua.lock`, toolchains), `xqua-eco-js` (`package.json`, `package-lock.json` v2/v3, `tsconfig.json`, `[[toolchain.js]]`), `xqua-eco-python` (`pyproject.toml`, `uv.lock`, `pylock.toml`, `[[toolchain.python]]`), `xqua-eco-go` (`go.mod`, `go.work`, `go.sum`, `[[toolchain.go]]`), `xqua-fetch` (sparse registry, npm CAS fetch, PyPI wheel fetch, and Go module proxy fetch with a safe ZIP reader), `xqua-bridge` (`--via cargo` bridge), `xqua-engine` (native Rust engine, JS/TS with virtual `node_modules`, Python with virtual `site-packages`, and Go with a read-only `GOMODCACHE`), `xqua-intel` (offline per-commit Rust, JS/TS, Python, and Go symbol index, in-memory overlay, and conservative affected-test analysis).
-- **Agent Protocol, Remote CAS, CLI, and Fixtures**: `xqua-mcp` (pure deterministic stdio MCP protocol/catalog crate, `#![forbid(unsafe_code)]`, zero workspace deps), `xqua-remote` (4-transport zero-trust `RemoteCas` over `file://`, `https://`, `s3://`, `ssh://` plus self-hostable HTTP/1.1 & `--stdio` `xqua server`, `#![forbid(unsafe_code)]`), `xqua-machine` (GitHub Actions jobs of several organizations, each as an operating system user of its organization with a new home, `#![forbid(unsafe_code)]`, not used by a command yet), `xqua-cli` (`xqua` binary), `xqua-test-support` (test-only homes and HTTP/1.1 fixture registry).
+- **Agent Protocol, Remote CAS, CLI, and Fixtures**: `xqua-mcp` (pure deterministic stdio MCP protocol/catalog crate, `#![forbid(unsafe_code)]`, zero workspace deps), `xqua-remote` (4-transport zero-trust `RemoteCas` over `file://`, `https://`, `s3://`, `ssh://` plus self-hostable HTTP/1.1 & `--stdio` `xqua server`, `#![forbid(unsafe_code)]`), `xqua-machine` (GitHub Actions jobs of several organizations, each as an operating system user of its organization with a new home, `#![forbid(unsafe_code)]`, used by `xqua machine` and `xqua connect`), `xqua-cli` (`xqua` binary), `xqua-test-support` (test-only homes and HTTP/1.1 fixture registry).
 
 See [docs/architecture.md](docs/architecture.md) for the complete crate table and dependency graph.
 
@@ -103,7 +103,7 @@ xqua task run verify --json
 # cli, scheduler, fetch_lock, cargo_bridge, engine, engine_portable,
 # shared_cache, perf_budget, capacity_bench, clean, diag_and_fix,
 # journal_wal, native_test, native_clippy, cargoless_toolchain, ergonomics,
-# exec, fmt, intel, lock_update, loops, mcp, progress, readpatch, sandbox,
+# exec, fmt, intel, lock_update, loops, machine, mcp, progress, readpatch, sandbox,
 # scope_gate, signing_proof, task
 
 # Full fresh-home dogfood pass (self-cleaning ephemeral dir)
@@ -141,6 +141,7 @@ Exit codes across CLI commands: `0` ok, `1` usage, `2` operational, `3` home ref
 - [docs/storage-and-journal.md](docs/storage-and-journal.md): BLAKE3 CAS, record packs, run journal, write-ahead barrier, repair, and home v2 migration.
 - [docs/build-engine.md](docs/build-engine.md): Manifests, `Cargo.lock`, sparse fetch, `xqua.lock`, `--via cargo`, native engine, shared store, and ceilings.
 - [docs/workspaces-and-sessions.md](docs/workspaces-and-sessions.md): `xqua.toml` (including root `xqua.toml` self-dogfood configuration), git bare stores, session state machine, gated landing, signing, and evidence/event logs.
+- [docs/machines.md](docs/machines.md): a Mac that runs the GitHub Actions jobs of several organizations (`xqua machine`, `xqua connect`), and what is protected.
 - [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md): Contribution rules and security boundaries.
 - [website/README.md](website/README.md): xqua.dev static site (`website/`). Every claim on the page must trace to this repository's docs; no performance numbers; unshipped work is labelled planned.
 

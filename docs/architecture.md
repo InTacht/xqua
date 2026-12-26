@@ -28,7 +28,7 @@
 | `xqua-engine` | Library | `#![forbid(unsafe_code)]` | Native content-keyed build, test, and fix engine (`xqua build`, `check`, `test`, `clippy`, `fix`): unit graph, keys, capacity grants, jobserver FIFO, stat caches, shared output store, doctests, diagnostic parsing, transactional auto-fixes, and binary uplift. |
 | `xqua-intel` | Library | `#![forbid(unsafe_code)]` | Offline per-commit Rust, JS/TS, Python, and Go symbol index (`<home>/intel/commits/`), pure `GitTreeFs` commit indexing, in-memory worktree overlay, byte-budgeted context cones (`xqua intel context`), conservative affected-target impact analysis, and the bounded `WarmIntelEngine` hosted by `xquad`. |
 | `xqua-loops` | Library | `#![forbid(unsafe_code)]` | Content-addressed loop pack store (`<home>/loops/`), canonical SHA-256 hashing (`xqua/loop-pack/v1`), byte-budget enforcement, and deterministic workspace agent projections (`xqua loops`, `xqua agents sync`). |
-| `xqua-machine` | Library | `#![forbid(unsafe_code)]` | Machine configuration (`<home>/machine/machine.toml`), the operating system user of each organization, class and slot, the fair choice of the next GitHub Actions job across organizations, a client for GitHub's API with one token per organization, the download of GitHub's runner program, one build cache per organization and class, the loop that starts, checks, limits and cleans jobs through a `JobHost`, and the helper that does this as root on macOS. The helper answers only the user of the supervisor on its socket, acts only on users in its own record, and takes no path and no program from a request. In development: no command uses it yet. |
+| `xqua-machine` | Library | `#![forbid(unsafe_code)]` | Machine configuration (`<home>/machine/machine.toml`), the operating system user of each organization, class and slot, the fair choice of the next GitHub Actions job across organizations, a client for GitHub's API with one token per organization, the download of GitHub's runner program, one build cache per organization and class, the loop that starts, checks, limits and cleans jobs through a `JobHost`, and the helper that does this as root on macOS. The helper answers only the user of the supervisor on its socket, acts only on users in its own record, and takes no path and no program from a request. `xqua machine` and `xqua connect` use it, see [Machines for GitHub Actions](machines.md). |
 | `xqua-mcp` | Library | `#![forbid(unsafe_code)]` | Pure deterministic stdio MCP protocol, JSON-RPC 2.0 lifecycle, static 7-tool catalog, `xqua_discover` progressive loader, and byte-budget truncation with zero workspace dependencies (`xqua mcp`). |
 | `xqua-prove` | Library | `#![forbid(unsafe_code)]` | Unified verification lanes (`xqua prove`): stable-Rust fuzzing, `ddmin` crash shrinking, CAS corpus store (`prove/corpus/`), `[scope].protected`-checked crash-to-test promotion, workspace & built-in DST orchestration, pinned Lean 4 `.olean`/certificate caching + whole-workspace axiom auditing, optional Rust formal backends (`kani`, `anneal`, `smt`), and Anneal-style proof summaries. |
 | `xqua-remote` | Library | `#![forbid(unsafe_code)]` | Four-transport zero-trust `RemoteCas` (`file://`, `https://`, `s3://` with pure-Rust SigV4, `ssh://` over `--stdio`), `XQR1` record framing, `SharedUnitEnvelope`, and pure-Rust HTTP/1.1 & `--stdio` `xqua server` over lock-free `ObjectStore` with `StorageIndex` LRU eviction. |
@@ -61,7 +61,6 @@ xqua-eco-rust, xqua-eco-js, xqua-eco-python, xqua-eco-go
 
 Dev-only:  xqua-os-sim -> xqua-os, xqua-rs
 Standalone: xqua-sim-packs -> xqua-rs (linked by no other crate)
-            xqua-machine -> xqua-home, xqua-os (no command uses it yet)
 Test-only: xqua-test-support (zero deps)
 ```
 
@@ -251,6 +250,7 @@ Contended blocking waits (`lock_with`) block in the kernel (on a duplicate file 
 Additional rules:
 
 - **Worker rank floor**: Engine worker threads set `xqua_os::rank_floor(28)`, ensuring a worker can never take any coordinator or store lock below rank `28`.
+- **Machine locks**: `machine/config.lock`, `machine/supervisor.lock`, and the lock of the helper in its own state folder have no rank. No ranked lock is taken while `config.lock` is held, and the other two are held by the services for as long as they run.
 - **Canonical lock chains**:
   - CAS GC: `(20x, 29x, 30x, 50, 60)`
   - Package fetch: `(15, 24)` released, then `(15, 20s -> 29s -> drop 20s)` -> `(15, 29s, 50, 60)` -> `(15, 29s, 40x)`
