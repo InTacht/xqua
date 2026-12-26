@@ -409,6 +409,8 @@ jobs:
             echo "::error::rustup is missing on this Mac. Install it from https://rustup.rs"
             exit 1
           fi
+          # GitHub's Macs have clippy for `stable`, and a test needs it.
+          "$HOME/.cargo/bin/rustup" toolchain install stable --profile minimal --component clippy --component rustfmt
       - name: Check out
         if: needs.changes.outputs.rust == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
