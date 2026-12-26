@@ -360,10 +360,8 @@ jobs:
   portable:
     # The portable matrix verifies the CLI, simulation crates, core engine
     # crates, and cross-platform native engine suite on Linux arm64, macOS,
-    # and Windows. Same-repo macOS runs use Blacksmith to avoid GitHub
-    # macos-26 queue timeouts; external fork PRs fall back to GitHub-hosted
-    # macos-26. Ubuntu and Windows stay on GitHub-hosted runners. Keep name
-    # as `${{ matrix.os }} (portable)` so ruleset 28877774 matches
+    # and Windows, on GitHub-hosted runners. Keep name as
+    # `${{ matrix.os }} (portable)` so ruleset 28877774 matches
     # `macos-26 (portable)`.
     name: ${{ matrix.os }} (portable)
     needs: changes
@@ -371,7 +369,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04-arm, macos-26, windows-2022]
-    runs-on: ${{ needs.changes.outputs.rust != 'true' && 'ubuntu-24.04' || (matrix.os == 'macos-26' && github.repository == 'InTacht/xqua' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'blacksmith-6vcpu-macos-26' || matrix.os) }}
+    runs-on: ${{ needs.changes.outputs.rust != 'true' && 'ubuntu-24.04' || matrix.os }}
     steps:
       - name: Check out
         if: needs.changes.outputs.rust == 'true'
