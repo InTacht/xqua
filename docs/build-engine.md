@@ -178,6 +178,7 @@ The sandbox has limits that some tests cannot work with: they get no terminal, c
 
 ### Compile-Window Rule and Stat Caches
 
+- **Folder lookups**: when the traced reads of a unit are turned into its record, each folder on the way to a path is looked up once per record. What is recorded does not depend on it.
 - **Compile-window rule**: Before spawning each unit, the worker refreshes `<root>/target/.xqua-engine/clock/w<n>` (`t0`). After exit `0`, any input outside `<engine dir>` and `build/vendor/c` with `mtime >= t0 - 1s` or `ctime >= t0 - 1s` (or on another device) marks the unit `racy`: outputs are used, the receipt records `racy`, and no slot is written so the next run recompiles.
 - **Dev-run stat caches** (all bypassed in gates):
   - **Unit stat cache** (`<engine dir>/<profile>/statcache`): Maps `(dev, ino, size, mtime_ns, ctime_ns, blob, hashed_at_ns)` against a run sentinel (`clock/run`), trusting entries strictly older than `hashed_at_ns - 1s`. Also caches single-level directory listing digests (`dir_digest`) via `std::fs::read_dir` (zero fsyncs, zero `dirs_read` budget impact). A file on a device without a sentinel (neither the xqua home nor the workspace) is never stored. It is hashed once per run and remembered in memory only when its filesystem is local, not a network one, and both its times are more than 3 s older than the run start (above the 2 s tick of FAT and exFAT); otherwise every use hashes it.

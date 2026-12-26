@@ -2,7 +2,7 @@
 //! directory-listing hashing, and Phase-2 replay verification.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     ffi::{OsStr, OsString},
     fs::File,
     io,
@@ -931,6 +931,7 @@ fn materialize(
     let mut network_attempt_samples: BTreeSet<String> = BTreeSet::new();
     let mut nondet_probe_samples: BTreeSet<String> = BTreeSet::new();
     let mut lookups = parents.map(ParentLookups::new);
+    let mut folders = Folders::default();
 
     let (vanished, events): (Vec<_>, Vec<_>) = events
         .into_iter()
@@ -957,6 +958,7 @@ fn materialize(
             &mut observed_symlinks,
             &mut observed_paths,
             lookups.as_mut(),
+            &mut folders,
         ) {
             Ok(EventEffect::None) => {}
             Ok(EventEffect::OutsideRoot(sample)) => {
@@ -1024,6 +1026,7 @@ fn materialize(
             &mut BTreeMap::new(),
             &mut paths,
             lookups.as_mut(),
+            &mut folders,
         );
         paths.extend(lookups.into_iter().flat_map(|lookups| lookups.held));
         racy |= match resolved {
@@ -1270,6 +1273,29 @@ fn materialize(
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many path parts [`process_raw_event`] looked up.
+    static LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Folders on the way to the paths of one capture that are no links, or are
+/// absent. A compiler looks for each of its tools in every `PATH` folder, and
+/// each level of such a path can cost milliseconds on a mounted Windows drive.
+/// It only saves the lookup: every check of the path itself runs each time.
+#[derive(Default)]
+struct Folders {
+    plain: HashSet<PathBuf>,
+}
+
+impl Folders {
+    fn remember(&mut self, path: &Path, on_the_way: bool) {
+        if on_the_way {
+            self.plain.insert(path.to_path_buf());
+        }
+    }
+}
+
 enum TruncateReason {
     NonUtf8Path,
 }
@@ -1353,6 +1379,7 @@ fn process_raw_event(
     observed_symlinks: &mut BTreeMap<String, (String, FileStat)>,
     observed_paths: &mut BTreeMap<String, ObservedFlags>,
     mut lookups: Option<&mut ParentLookups<'_>>,
+    folders: &mut Folders,
 ) -> std::result::Result<EventEffect, TruncateReason> {
     if event.abs_path.is_empty() {
         return Ok(EventEffect::None);
@@ -1500,6 +1527,12 @@ fn process_raw_event(
                 {
                     return Ok(EventEffect::None);
                 }
+                let on_the_way = !queue.is_empty();
+                if on_the_way && folders.plain.contains(&cur) {
+                    continue;
+                }
+                #[cfg(test)]
+                LOOKUPS.set(LOOKUPS.get() + 1);
                 match std::fs::symlink_metadata(&cur) {
                     Ok(meta) if meta.file_type().is_symlink() => {
                         direct = false;
@@ -1599,8 +1632,8 @@ fn process_raw_event(
                             }
                         }
                     }
-                    Ok(_) => {}
-                    Err(err) if is_absent_io(&err) => {}
+                    Ok(_) => folders.remember(&cur, on_the_way),
+                    Err(err) if is_absent_io(&err) => folders.remember(&cur, on_the_way),
                     Err(_) => {
                         if path_is_inside(&cur, canonical_root) {
                             return Ok(EventEffect::OutsideRoot(format!(
@@ -2885,6 +2918,89 @@ mod tests {
             assert_eq!(samples(Impure, path).len(), tests, "{path}");
             assert_eq!(samples(ImpureExceptRustdoc, path).len(), rustdoc, "{path}");
         }
+    }
+
+    /// The folders remembered within a capture change nothing in it: it equals
+    /// the captures of each path alone, in any order, with links in the way too.
+    #[cfg(unix)]
+    #[test]
+    fn test_patch_equal_with_and_without_folder_memory() {
+        use RawTraceKind::{Content, Dir, Path as Look};
+        let world = Parents::new("rp-folders");
+        let ws = &world.ws;
+        fs::create_dir_all(ws.join("src/deep")).expect("deep");
+        fs::create_dir_all(world.up.join("side")).expect("side");
+        for file in ["src/a.rs", "src/deep/b.rs", "../side/c.rs"] {
+            fs::write(ws.join(file), file).expect("file");
+        }
+        for (to, link) in [
+            ("src", "in"),
+            ("in/deep", "twice"),
+            ("../side", "out"),
+            ("loop", "loop"),
+            ("nowhere", "dangling"),
+        ] {
+            std::os::unix::fs::symlink(to, ws.join(link)).expect("link");
+        }
+        let events: Vec<_> = [
+            (Content, "src/a.rs"),
+            (Content, "in/a.rs"),
+            (Content, "src/deep/b.rs"),
+            (Look, "in/deep/b.rs"),
+            (Dir, "twice"),
+            (Look, "twice/b.rs"),
+            (Look, "in/../src/a.rs"),
+            (Content, "out/c.rs"),
+            (Look, "loop/x"),
+            (Look, "dangling/x"),
+            (Look, "none/x"),
+            (Look, "none/y/z"),
+            (Look, "src/a.rs/x"),
+            (Dir, "src"),
+            (Content, "../Cargo.toml"),
+        ]
+        .map(|(kind, path)| (kind, ws.join(path)))
+        .into();
+        let mut reversed = events.clone();
+        reversed.reverse();
+
+        let together = world.capture_plain(&events);
+        let alone: Vec<_> = events
+            .iter()
+            .map(|event| world.capture_plain(std::slice::from_ref(event)))
+            .collect();
+        let entries: BTreeSet<_> = alone.iter().flat_map(|patch| &patch.entries).collect();
+        assert!(entries.len() > 10, "{entries:?}");
+        assert_eq!(together.entries.iter().collect::<BTreeSet<_>>(), entries);
+        let outside: BTreeSet<_> = alone
+            .iter()
+            .flat_map(|patch| &patch.outside_root_samples)
+            .collect();
+        assert_eq!(
+            together
+                .outside_root_samples
+                .iter()
+                .collect::<BTreeSet<_>>(),
+            outside
+        );
+        assert_eq!(together, world.capture_plain(&reversed));
+        assert_eq!(world.capture(&events), world.capture(&reversed));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_folders_are_looked_up_once_per_capture() {
+        let world = Parents::new("rp-folders-once");
+        let folder = world.exempt.join("bin/none");
+        let lookups = |tools: usize| {
+            let events: Vec<_> = (0..tools)
+                .map(|n| (RawTraceKind::Path, folder.join(format!("tool{n}"))))
+                .collect();
+            LOOKUPS.set(0);
+            world.capture_plain(&events);
+            LOOKUPS.get()
+        };
+        assert_eq!(lookups(50) - lookups(1), 49);
     }
 
     #[test]

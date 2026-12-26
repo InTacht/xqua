@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 ### Changed
 
 - `xqua-home`, `xqua-build`, `xqua-engine`, and `xqua-cli`: builds and tests use more jobs on machines with more than 4 CPUs and at least 10 GiB of memory: one per 2 GiB of memory, up to the CPU count, instead of at most 4. Memory limits of containers count. All other machines, homes with their own `mem_bytes` or `mem_per_job` under `[jobs]`, and jobs whose memory limit cannot be read keep their number. The values that earlier versions wrote into every `config.toml` count as unset, and the file is not changed. `-j N` can now also go above the default number, up to `[jobs] cpu`, but not above a memory limit that you wrote. `xqua doctor` shows the number and its source. To keep at most 4 jobs, set `cpu = 4` under `[jobs]` in the `config.toml` of the xqua home, or pass `-j 4`. See [Number of jobs](docs/build-engine.md#capacity-grants-jobserver-and-scheduling).
+- `xqua-build`: after a compile whose reads are recorded, xqua looks each folder up once instead of once per path in it. This saves time where lookups are slow, as in the Windows folders that WSL adds to `PATH`.
 
 ## [0.11.0] - 2026-12-25
 
