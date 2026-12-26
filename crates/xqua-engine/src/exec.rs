@@ -17,8 +17,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use xqua_bridge::{CrateHold, HoldOutcome, Note, Purpose};
 use xqua_build::{
-    ActionSpec, CrateReads, DiagnosticSummary, DiagnosticsReport, FsClock, Looks, Outcome,
-    ProcessOutcome, RUN_CANCELLED, ReadPatch, ReadPatchEntry, ReadPatchVerification,
+    ActionSpec, CrateLooks, CrateReads, DiagnosticSummary, DiagnosticsReport, FsClock, Looks,
+    Outcome, ProcessOutcome, RUN_CANCELLED, ReadPatch, ReadPatchEntry, ReadPatchVerification,
     RegistryUnitReads, RelPath, RemoteActionStore, ReplayPolicy, ResultRecord, RunRequest,
     Scheduler, Sink, SlotWait, Stream, ToolId, UnitSandbox, WarmFileHasher,
     read_patch_status_allows_replay, tool_at, verify_read_patch_sandboxed,
@@ -617,6 +617,8 @@ struct ExecJob {
     crate_reads: Option<CrateReads>,
     /// What to look at before the unit starts, if it is young then.
     known_inputs: BTreeSet<PathBuf>,
+    /// The looks at the crates of the lock.
+    crate_looks: Arc<CrateLooks>,
     /// Directories made for this one run, removed after it: that of
     /// [`Coordinator::make_links`] and the scratch of a shared compile.
     /// Whatever stays goes with the next cleanup of the store.
@@ -1823,7 +1825,7 @@ fn run_job(
                 let stat = clock::stat(path).ok().flatten();
                 stat.is_some_and(|stat| window_racy(&stat, &t0))
             });
-            let mut looks = Arc::new(Looks::take(clocks, young));
+            let mut looks = Arc::new(Looks::take(clocks, young).with_crates(job.crate_looks));
             let sink = EngineSink {
                 unit: job.unit,
                 tx: events.clone(),
@@ -5779,6 +5781,7 @@ impl Coordinator<'_> {
             read_patch_root,
             crate_reads,
             known_inputs,
+            crate_looks: self.crates.looks(),
         })))
     }
 
@@ -6049,15 +6052,18 @@ impl Coordinator<'_> {
             if !judged(path) {
                 return;
             }
+            // The crate of the unit is compared as a whole at the end, so a file of it
+            // that is gone then shows without a trace.
+            let in_vendor = vendor_dir.as_ref().is_some_and(|v| is_inside(path, v));
             let fine = match looks.stood_still(path, Some(digest)) {
-                Some(true) if reads_known => true,
+                Some(true) if reads_known || in_vendor => true,
                 Some(false) => false,
                 _ => !window_racy(stat, t0),
             };
             if fine {
                 return;
             }
-            if vendor_dir.as_ref().is_some_and(|v| is_inside(path, v)) {
+            if in_vendor {
                 racy_vendor.set(true);
             } else {
                 racy.set(true);
@@ -6226,10 +6232,9 @@ impl Coordinator<'_> {
                     // local slot; publication checks them.
                     judged(path);
                     if shared
-                        && clock::stat(path)
-                            .ok()
-                            .flatten()
-                            .is_none_or(|stat| window_racy(&stat, t0))
+                        && clock::stat(path).ok().flatten().is_none_or(|stat| {
+                            window_racy(&stat, t0) && looks.stood_still(path, None) != Some(true)
+                        })
                     {
                         racy_vendor_dep = true;
                     }

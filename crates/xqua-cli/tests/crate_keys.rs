@@ -1082,6 +1082,153 @@ fn test_crate_edited_before_publish() {
     assert_eq!(run_app(&ws), ["done"]);
 }
 
+fn first_build_crates() -> Vec<Krate> {
+    let mut crates = foreign_crates();
+    crates.extend([
+        Krate::new(
+            "upfile",
+            "1.0.0",
+            "",
+            &[],
+            &[
+                ("src/lib.rs", "include!(\"../value.rs\");\n"),
+                ("value.rs", "pub fn v() -> u32 {\n    8\n}\n"),
+            ],
+        ),
+        Krate::script(
+            "lists",
+            "std::fs::read_dir(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/src\")).unwrap().count().to_string()",
+        ),
+        // No `rerun-if-changed`: the whole package is an input.
+        Krate::new(
+            "whole",
+            "1.0.0",
+            "",
+            &[],
+            &[
+                ("src/lib.rs", "pub fn v() -> u32 {\n    9\n}\n"),
+                ("build.rs", "fn main() {}\n"),
+            ],
+        ),
+    ]);
+    crates
+}
+
+/// The crates were written right before the units that compile them, and there
+/// was no wait in between where the file system allows that. All results are
+/// stored all the same.
+#[test]
+fn test_first_build_withholds_nothing() {
+    let deps: Vec<Dep> = vec![
+        ("mid", "1.0.0"),
+        ("native-sys", "1.0.0"),
+        ("reader", "1.0.0"),
+        ("expands", "1.0.0"),
+        ("macscript", "1.0.0"),
+        ("upfile", "1.0.0"),
+        ("lists", "1.0.0"),
+        ("whole", "1.0.0"),
+    ];
+    let exprs = [
+        "mid::v()",
+        "native_sys::v()",
+        "reader::seen()",
+        "expands::v()",
+        "macscript::seen()",
+        "upfile::v()",
+        "lists::seen()",
+        "whole::v()",
+    ];
+    let values = ["11", "77", "31", "42", "43", "8", "1", "9"];
+    let mut waits = Vec::new();
+    // A busy machine can be slow without waiting for the crates.
+    for round in 0..4 {
+        let world = World::new(&format!("ck-first-{round}"), first_build_crates());
+        let ws = world.checkout("ws", &deps, &exprs);
+        let first = world.build(&ws, &[]);
+        for (label, ran, shared) in first.units() {
+            assert!(ran, "{label} is {shared}");
+            let reason = shared.strip_prefix("withheld:").unwrap_or_default();
+            assert!(
+                !["racy", "racy_vendor", "crate_changed"].contains(&reason),
+                "{label} is {shared}"
+            );
+        }
+        assert_eq!(run_app(&ws), values);
+        world.build(&ws, &[]).assert_ran(&[]);
+        let dir = fs::File::open(&world.home).expect("home");
+        let on_ext4 = xqua_os::quiet_dir(&dir).expect("fstatfs").is_some();
+        let took = first.data["receipt"]["vendor_verify_ms"].as_u64();
+        waits.push(took.expect("time"));
+        if !on_ext4 || waits[round] < 900 {
+            return;
+        }
+    }
+    panic!("every first build waited: {waits:?} ms");
+}
+
+/// The crate has its old bytes and times again when the compiler ends, but it
+/// compiled others.
+#[test]
+fn test_crate_changed_and_restored_during_compile() {
+    let set = |name: &str, value: u32| {
+        format!(
+            "#[proc_macro]\npub fn {name}(_: proc_macro::TokenStream) -> proc_macro::TokenStream {{\n    let dir = std::env::var(\"CARGO_MANIFEST_DIR\").unwrap();\n    let file = std::path::Path::new(&dir).join(\"src/value.rs\");\n    let time = std::fs::metadata(&file).unwrap().modified().unwrap();\n    std::fs::write(&file, \"pub fn v() -> u32 {{ {value} }}\\n\").unwrap();\n    std::fs::File::options().write(true).open(&file).unwrap().set_modified(time).unwrap();\n    proc_macro::TokenStream::new()\n}}\n"
+        )
+    };
+    let swaps = set("change", 2) + &set("restore", 1);
+    let mut crates = chain();
+    crates.extend([
+        Krate::new(
+            "swaps",
+            "1.0.0",
+            "[lib]\nproc-macro = true\n",
+            &[],
+            &[("src/lib.rs", &swaps)],
+        ),
+        Krate::new(
+            "swapped",
+            "1.0.0",
+            "",
+            &[("swaps", "1.0.0")],
+            &[
+                (
+                    "src/lib.rs",
+                    "swaps::change!();\ninclude!(\"value.rs\");\nswaps::restore!();\n",
+                ),
+                ("src/value.rs", "pub fn v() -> u32 { 1 }\n"),
+            ],
+        ),
+        // Reads a file of its own crate that is gone at the end.
+        Krate::script(
+            "ghost",
+            "{ let f = concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/ghost\"); std::fs::write(f, \"seen\").unwrap(); let v = std::fs::read_to_string(f).unwrap(); std::fs::remove_file(f).unwrap(); v }",
+        ),
+    ]);
+    let world = World::new("ck-restored", crates);
+    sandbox(&world, "off");
+    let deps = [("swapped", "1.0.0"), ("ghost", "1.0.0"), ("leaf", "1.0.0")];
+    let ws = world.checkout("ws", &deps, &["swapped::v()", "ghost::seen()"]);
+    for (round, args) in [&[][..], &[], &["--read-patch", "off"]]
+        .into_iter()
+        .enumerate()
+    {
+        let build = world.build(&ws, args);
+        assert_eq!(run_app(&ws), ["2", "seen"], "{round}");
+        for label in ["swapped 1.0.0 (lib)".to_string(), run_label("ghost 1.0.0")] {
+            assert!(build.ran_labels().contains(&label), "{round}: {label}");
+            let want = match args {
+                [] => "withheld:crate_changed",
+                _ => "withheld:readpatch_off",
+            };
+            assert_eq!(build.shared(&label), want, "{round}: {label}");
+        }
+    }
+    let lib = crate_dir(&world.home, "swapped-1.0.0").join("src/value.rs");
+    let text = fs::read_to_string(lib).expect("value");
+    assert_eq!(text, "pub fn v() -> u32 { 1 }\n");
+}
+
 /// Tools look for `Cargo.toml` in every directory above the crate. Nothing is
 /// there, so the unit is still shared and survives a lock edit.
 #[test]
