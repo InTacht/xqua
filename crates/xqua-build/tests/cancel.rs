@@ -106,6 +106,7 @@ fn test_scheduler_cancel_tree() {
             read_patch_root: None,
             crate_reads: None,
             staged_snapshots: None,
+            looks: None,
         })
         .expect("run");
     handle.join().expect("canceller");
@@ -290,6 +291,7 @@ fn probed_run(tag: &str, argv: &[&str], cancel_ms: Option<u64>) -> (ProcessOutco
             read_patch_root: None,
             crate_reads: None,
             staged_snapshots: None,
+            looks: None,
         })
         .expect("run");
     if let Some(handle) = canceller {

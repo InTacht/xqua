@@ -2290,6 +2290,7 @@ fn execute(
         read_patch_root: None,
         crate_reads: None,
         staged_snapshots: None,
+        looks: None,
         sink: if json {
             Box::new(crate::build::EnvelopeSink)
         } else {

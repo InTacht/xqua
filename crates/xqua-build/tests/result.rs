@@ -93,6 +93,7 @@ fn test_output_truncation_records_marker() {
             read_patch_root: None,
             crate_reads: None,
             staged_snapshots: None,
+            looks: None,
         })
         .expect("run");
     let record = outcome.record();
@@ -131,6 +132,7 @@ fn test_action_result_nonzero_replays() {
             read_patch_root: None,
             crate_reads: None,
             staged_snapshots: None,
+            looks: None,
         })
         .expect("first run");
     match &first {
@@ -160,6 +162,7 @@ fn test_action_result_nonzero_replays() {
             read_patch_root: None,
             crate_reads: None,
             staged_snapshots: None,
+            looks: None,
         })
         .expect("second run");
     match second {
@@ -215,6 +218,7 @@ fn test_action_result_cancelled_not_replayed() {
             read_patch_root: None,
             crate_reads: None,
             staged_snapshots: None,
+            looks: None,
         })
         .expect("first run");
     handle.join().expect("canceller");
@@ -250,6 +254,7 @@ fn test_action_result_cancelled_not_replayed() {
             read_patch_root: None,
             crate_reads: None,
             staged_snapshots: None,
+            looks: None,
         })
         .expect("second run");
     handle.join().expect("canceller");

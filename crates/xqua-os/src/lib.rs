@@ -25,6 +25,7 @@ mod lock;
 mod memory;
 mod probe;
 mod process;
+mod quiet;
 mod readpatch;
 mod real;
 mod sandbox;
@@ -68,6 +69,7 @@ pub use process::{
     DetachedChild, DirectCommand, ProcessTree, SupervisedCommand, SupervisedStdio, kill_pid,
     spawn_detached,
 };
+pub use quiet::{quiet_dir, quiet_file};
 pub use readpatch::{
     MAX_TRACE_EVENTS_RAW, MAX_TRACE_PATH_BYTES, MAX_TRACE_PIPE_BYTES, RawTraceEvent, RawTraceKind,
     ReadPatchBackend, ReadPatchMode, ReadPatchProbe, ReadPatchStatus, TraceHandle, TraceOutcome,

@@ -3243,6 +3243,35 @@ fn test_gate_engine_in_process() {
     }
 }
 
+/// A gate takes no looks: a source that is young by its times is racy, although it
+/// stands still and the slot of the dev run before names it.
+#[test]
+fn test_gate_keeps_one_second() {
+    let g = gate_fixture("e2d-gate-second");
+    g.declare("build", &ENGINE_GATE);
+    let dev = xqua(&g.fx.home, &g.worktree, &["build", "--in", &g.session]);
+    ok(&dev, "dev build");
+    let source = g.worktree.join("util/src/lib.rs");
+    write(&source, &format!("{UTIL_LIB}\n// edited\n"));
+    commit_all(&g.worktree, "an edit");
+    let ahead = std::time::SystemTime::now() + Duration::from_secs(3600);
+    let file = std::fs::File::options().write(true).open(&source);
+    file.expect("open").set_modified(ahead).expect("touch");
+    ok(&g.gate("build", &ENGINE_GATE, &[]), "gate");
+    let receipts = g.fx.home.join("build/receipts");
+    let receipt = dir_names(&receipts)
+        .iter()
+        .filter(|name| name.starts_with("engine-"))
+        .map(|name| std::fs::read(receipts.join(name)).expect("receipt"))
+        .map(|bytes| serde_json::from_slice::<Value>(&bytes).expect("json"))
+        .find(|receipt| receipt["purpose"] == "gate")
+        .expect("a gate receipt");
+    assert_eq!(
+        unit(&serde_json::json!({ "receipt": receipt }), UTIL_LIB_U)["racy"],
+        true
+    );
+}
+
 /// A gate forwards no caller environment to rustc or build
 /// scripts. A commit that needs `RUSTC_BOOTSTRAP` builds in a dev run with
 /// the caller's value, and its gate still fails and seals no evidence.

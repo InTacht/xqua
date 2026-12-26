@@ -1137,12 +1137,12 @@ pub(crate) fn digest_user_linker_inputs(
     }
     let mut dir_digests = Vec::with_capacity(inputs.lib_dirs.len());
     for dir in &inputs.lib_dirs {
-        let digest = stat.path(dir, &mut |_, _| {})?;
+        let digest = stat.path(dir, &mut |_, _, _| {})?;
         dir_digests.push((dir.to_string_lossy().into_owned(), digest));
     }
     let mut rsp_digests = Vec::with_capacity(inputs.response_files.len());
     for rsp in &inputs.response_files {
-        let digest = stat.path(rsp, &mut |_, _| {})?;
+        let digest = stat.path(rsp, &mut |_, _, _| {})?;
         rsp_digests.push((rsp.to_string_lossy().into_owned(), digest));
     }
     let payload = keys::canon(&(dir_digests, rsp_digests));
