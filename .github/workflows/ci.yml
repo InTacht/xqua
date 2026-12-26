@@ -200,7 +200,7 @@ jobs:
       - name: Test-hooks suites
         if: needs.changes.outputs.rust == 'true'
         run: |
-          xqua test -p xqua-cli --features test-hooks --read-patch off --test scheduler --test journal_wal --test capacity_bench
+          xqua test -p xqua-cli --features test-hooks --read-patch off --test scheduler --test journal_wal --test capacity_bench --test native_test
           xqua test -p xqua-daemon --features test-hooks
       - name: Simulation smoke
         if: needs.changes.outputs.rust == 'true'
@@ -317,6 +317,7 @@ jobs:
             --test exec \
             --test fetch_lock \
             --test fmt \
+            --test gate_settings \
             --test go_ecosystem \
             --test init \
             --test intel \
@@ -347,6 +348,7 @@ jobs:
           # "seccomp probe failed pre-attach (code=11)" when this step is traced.
           # untrusted_repo covers traced build scripts only when it is untraced itself.
           xqua test -p xqua-cli --read-patch off \
+            --test crate_keys \
             --test external_path_deps \
             --test js_tsgo_flow \
             --test prove \
