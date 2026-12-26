@@ -147,6 +147,11 @@ impl StatCache {
         xqua_os::replace_file(&tmp, &self.path)
     }
 
+    /// The sentinels rewritten at the start of this run.
+    pub(crate) fn sentinels(&self) -> &[Sentinel] {
+        &self.sentinels
+    }
+
     fn sentinel(&self, dev: u64) -> Option<&Sentinel> {
         self.sentinels.iter().find(|s| s.dev == dev)
     }
@@ -358,18 +363,18 @@ impl StatCache {
     }
 
     /// A path's digest: a file's blob, a directory's tree digest, or
-    /// `ABSENT`. Every file stat seen is passed to `seen`.
+    /// `ABSENT`. Every file is passed to `seen`, with its stat and its blob.
     pub(crate) fn path(
         &mut self,
         path: &Path,
-        seen: &mut dyn FnMut(&Path, &Stat),
+        seen: &mut dyn FnMut(&Path, &Stat, &str),
     ) -> io::Result<String> {
         match stat(path).map_err(|e| at(path, e))? {
             None => Ok(ABSENT.to_string()),
             Some(meta) if meta.is_dir => self.tree(path, &|_| false, seen),
             Some(_) => Ok(match self.file(path)? {
                 Some(hashed) => {
-                    seen(path, &hashed.stat);
+                    seen(path, &hashed.stat, &hashed.blob);
                     format!("f:{}", hashed.blob)
                 }
                 None => ABSENT.to_string(),
@@ -389,7 +394,7 @@ impl StatCache {
         &mut self,
         root: &Path,
         skip: &dyn Fn(&Path) -> bool,
-        seen: &mut dyn FnMut(&Path, &Stat),
+        seen: &mut dyn FnMut(&Path, &Stat, &str),
     ) -> io::Result<String> {
         let mut files: Vec<TreeFile> = Vec::new();
         let mut links = BTreeSet::new();
@@ -450,7 +455,7 @@ impl StatCache {
     pub(crate) fn out_dir_tree(&mut self, root: &Path) -> io::Result<String> {
         let mut files = Vec::new();
         let mut links = BTreeSet::new();
-        let seen = &mut |_: &Path, _: &Stat| {};
+        let seen = &mut |_: &Path, _: &Stat, _: &str| {};
         self.walk(root, root, &mut files, &mut links, None, seen, &mut |_| {
             Visit::Read
         })?;
@@ -492,7 +497,7 @@ impl StatCache {
         files: &mut Vec<TreeFile>,
         links: &mut BTreeSet<PathBuf>,
         mut budget: Option<(&Path, &mut LinkCap)>,
-        seen: &mut dyn FnMut(&Path, &Stat),
+        seen: &mut dyn FnMut(&Path, &Stat, &str),
         visit: &mut dyn FnMut(&Path) -> Visit,
     ) -> io::Result<()> {
         let mut stack = vec![start.to_path_buf()];
@@ -530,7 +535,7 @@ impl StatCache {
                 {
                     links.insert(path);
                 } else if let Some(hashed) = self.file(&path)? {
-                    seen(&path, &hashed.stat);
+                    seen(&path, &hashed.stat, &hashed.blob);
                     files.push((relative(&path, root), hashed.stat.executable, hashed.blob));
                 }
             }
@@ -692,8 +697,8 @@ mod tests {
         assert_eq!(cache.hashed, 1, "a racy entry is never trusted");
         // An entry hashed long after the write is trusted.
         let later = Sentinel {
-            dev: sentinel.dev,
             mtime_ns: sentinel.mtime_ns + 5 * MARGIN_NS,
+            ..sentinel
         };
         let mut cache = StatCache::load(&cache_path, vec![later], false);
         cache.file(&file).unwrap();
@@ -711,7 +716,7 @@ mod tests {
         // A path on a device without a sentinel is never cached.
         let foreign = Sentinel {
             dev: sentinel.dev.wrapping_add(1),
-            mtime_ns: later.mtime_ns,
+            ..later
         };
         let mut cache = StatCache::load(&dir.join("other"), vec![foreign], false);
         cache.file(&file).unwrap();
@@ -729,6 +734,7 @@ mod tests {
         let foreign = |offset| Sentinel {
             dev: clock.dev.wrapping_add(1),
             mtime_ns: clock.mtime_ns + offset,
+            ..clock
         };
         let cache_path = dir.join("statcache");
         let hashes_on = |sentinel, bypass, fs_kind| {
@@ -770,8 +776,8 @@ mod tests {
         std::fs::write(&file, b"one").unwrap();
         let sentinel = touch(&dir.join("clock")).unwrap();
         let later = Sentinel {
-            dev: sentinel.dev,
             mtime_ns: sentinel.mtime_ns + 5 * MARGIN_NS,
+            ..sentinel
         };
         let cache_path = dir.join("statcache");
         let mut cache = StatCache::load(&cache_path, vec![later], false);
@@ -780,7 +786,7 @@ mod tests {
         // A gate run rehashes even a trusted entry and writes nothing.
         let mut gate = StatCache::load(&cache_path, vec![later], true);
         gate.file(&file).unwrap();
-        gate.path(&dir, &mut |_, _| {}).unwrap();
+        gate.path(&dir, &mut |_, _, _| {}).unwrap();
         assert_eq!(
             gate.hashed, 4,
             "the file, then a.rs, clock, and statcache in the tree"
@@ -804,7 +810,7 @@ mod tests {
         std::fs::write(outside.join("deep/b"), b"one").unwrap();
         let digest = || {
             StatCache::load(Path::new(""), Vec::new(), true)
-                .path(&root, &mut |_, _| {})
+                .path(&root, &mut |_, _, _| {})
                 .unwrap()
         };
         let plain = digest();
@@ -830,7 +836,7 @@ mod tests {
         // A filesystem root is refused by name rather than walked.
         symlink("/", root.join("everything")).unwrap();
         let error = StatCache::load(Path::new(""), Vec::new(), true)
-            .path(&root, &mut |_, _| {})
+            .path(&root, &mut |_, _, _| {})
             .unwrap_err()
             .to_string();
         assert!(error.contains("pkg/everything: "), "{error}");
@@ -885,7 +891,7 @@ mod tests {
         std::thread::spawn(move || {
             let digest = |path: &Path| {
                 StatCache::load(Path::new(""), Vec::new(), true)
-                    .path(path, &mut |_, _| {})
+                    .path(path, &mut |_, _, _| {})
                     .unwrap()
             };
             // As when a FIFO replaces a file after the type check.
@@ -923,7 +929,9 @@ mod tests {
             let mut cache = StatCache::load(Path::new(""), Vec::new(), true)
                 .refusing_links_to([home.to_path_buf()].into_iter());
             cache.link_cap = LinkCap { entries, bytes };
-            cache.path(&root, &mut |_, _| {}).map_err(|e| e.to_string())
+            cache
+                .path(&root, &mut |_, _, _| {})
+                .map_err(|e| e.to_string())
         };
         // Only what the link adds counts.
         let whole = digest(3, 30, &dir.join("none")).unwrap();
@@ -969,14 +977,14 @@ mod tests {
         let mut cache = StatCache::load(Path::new(""), Vec::new(), true);
         assert!(cache.file(&dir.join("sub")).unwrap().is_none());
         assert_ne!(
-            cache.path(&dir.join("sub"), &mut |_, _| {}).unwrap(),
+            cache.path(&dir.join("sub"), &mut |_, _, _| {}).unwrap(),
             ABSENT
         );
         #[cfg(unix)]
         {
             let looped = dir.join("sub/looped");
             std::os::unix::fs::symlink("looped", &looped).unwrap();
-            let error = cache.path(&dir, &mut |_, _| {}).unwrap_err().to_string();
+            let error = cache.path(&dir, &mut |_, _, _| {}).unwrap_err().to_string();
             assert!(
                 error.starts_with(&format!("{}: ", looped.display())),
                 "{error}"
@@ -993,9 +1001,11 @@ mod tests {
         std::fs::write(dir.join(".git"), b"gitdir: /elsewhere\n").unwrap();
         let sentinel = touch(&dir.join("clock")).unwrap();
         let mut cache = StatCache::load(&dir.join("statcache"), vec![sentinel], false);
-        let through = cache.path(&dir.join(".git/HEAD"), &mut |_, _| {}).unwrap();
+        let through = cache
+            .path(&dir.join(".git/HEAD"), &mut |_, _, _| {})
+            .unwrap();
         let missing = cache
-            .path(&dir.join("missing/HEAD"), &mut |_, _| {})
+            .path(&dir.join("missing/HEAD"), &mut |_, _, _| {})
             .unwrap();
         assert_eq!(through, missing);
         assert!(cache.file(&dir.join(".git/HEAD")).unwrap().is_none());
@@ -1024,8 +1034,8 @@ mod tests {
 
         // Settled directory hits cache.
         let later = Sentinel {
-            dev: sentinel.dev,
             mtime_ns: sentinel.mtime_ns + 5 * MARGIN_NS,
+            ..sentinel
         };
         let mut cache = StatCache::load(&cache_path, vec![later], false);
         assert_eq!(cache.dir_digest(&sub).unwrap().unwrap(), first);
@@ -1092,8 +1102,8 @@ mod tests {
         let cache_path = dir.join("statcache");
         let sentinel = touch(&dir.join("clock")).unwrap();
         let later = Sentinel {
-            dev: sentinel.dev,
             mtime_ns: sentinel.mtime_ns + 5 * MARGIN_NS,
+            ..sentinel
         };
         let hasher = MockWarmHasher::new(MockReply::Blob("warm-blob-1".to_string()));
         let mut cache = StatCache::load(&cache_path, vec![later], false)
@@ -1125,8 +1135,8 @@ mod tests {
         let cache_path = dir.join("statcache");
         let sentinel = touch(&dir.join("clock")).unwrap();
         let later = Sentinel {
-            dev: sentinel.dev,
             mtime_ns: sentinel.mtime_ns + 5 * MARGIN_NS,
+            ..sentinel
         };
         let hasher = MockWarmHasher::new(MockReply::Blob("wrong-warm-blob".to_string()));
         let mut gate = StatCache::load(&cache_path, vec![later], true)
@@ -1170,8 +1180,8 @@ mod tests {
         let cache_path = dir.join("statcache");
         let sentinel = touch(&dir.join("clock")).unwrap();
         let later = Sentinel {
-            dev: sentinel.dev,
             mtime_ns: sentinel.mtime_ns + 5 * MARGIN_NS,
+            ..sentinel
         };
         let hasher = MockWarmHasher::new(MockReply::MutateAndReturn("stale-blob".to_string()));
         let mut cache = StatCache::load(&cache_path, vec![later], false)

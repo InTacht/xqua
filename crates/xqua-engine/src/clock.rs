@@ -4,6 +4,7 @@
 
 use std::{ffi::OsStr, io, path::Path};
 
+use xqua_build::FsClock;
 use xqua_os::HeldDir;
 
 /// One `stat` result with nanosecond times.
@@ -62,11 +63,21 @@ pub(crate) fn absent(error: &io::Error) -> bool {
     }
 }
 
-/// A rewritten sentinel: its device and its fresh mtime.
+/// A rewritten sentinel: its device and its fresh times.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Sentinel {
     pub(crate) dev: u64,
     pub(crate) mtime_ns: i128,
+    pub(crate) ctime_ns: i128,
+}
+
+impl From<Sentinel> for FsClock {
+    fn from(sentinel: Sentinel) -> Self {
+        FsClock {
+            dev: sentinel.dev,
+            ns: sentinel.mtime_ns.min(sentinel.ctime_ns),
+        }
+    }
 }
 
 /// Rewrite the sentinel at `path` and read its mtime back.
@@ -79,6 +90,7 @@ pub(crate) fn touch(path: &Path) -> io::Result<Sentinel> {
     Ok(Sentinel {
         dev: meta.dev,
         mtime_ns: meta.mtime_ns,
+        ctime_ns: meta.ctime_ns,
     })
 }
 
@@ -88,6 +100,7 @@ pub(crate) fn touch_in(dir: &HeldDir, name: &str) -> io::Result<Sentinel> {
     dir.touch(OsStr::new(name)).map(|stat| Sentinel {
         dev: stat.dev,
         mtime_ns: stat.mtime_ns,
+        ctime_ns: stat.ctime_ns,
     })
 }
 
@@ -125,6 +138,7 @@ mod tests {
         let t0 = Sentinel {
             dev: 7,
             mtime_ns: 10 * MARGIN_NS,
+            ctime_ns: 10 * MARGIN_NS,
         };
         assert!(!racy(&at(8 * MARGIN_NS, 8 * MARGIN_NS, 7), &t0));
         // Same tick as t0 and inside the margin.
@@ -134,5 +148,17 @@ mod tests {
         assert!(racy(&at(1, 10 * MARGIN_NS, 7), &t0));
         // Another device is never trusted.
         assert!(racy(&at(1, 1, 8), &t0));
+    }
+
+    #[test]
+    fn test_looks_use_the_smaller_time_of_the_clock_file() {
+        for (mtime_ns, ctime_ns) in [(3, 5), (5, 3)] {
+            let sentinel = Sentinel {
+                dev: 7,
+                mtime_ns,
+                ctime_ns,
+            };
+            assert_eq!(FsClock::from(sentinel), FsClock { dev: 7, ns: 3 });
+        }
     }
 }

@@ -17,11 +17,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use xqua_bridge::{CrateHold, HoldOutcome, Note, Purpose};
 use xqua_build::{
-    ActionSpec, CrateReads, DiagnosticSummary, DiagnosticsReport, ProcessOutcome, RUN_CANCELLED,
-    ReadPatch, ReadPatchEntry, ReadPatchVerification, RegistryUnitReads, RelPath,
-    RemoteActionStore, ReplayPolicy, ResultRecord, RunRequest, Scheduler, Sink, SlotWait, Stream,
-    ToolId, UnitSandbox, WarmFileHasher, read_patch_status_allows_replay, tool_at,
-    verify_read_patch_sandboxed,
+    ActionSpec, CrateReads, DiagnosticSummary, DiagnosticsReport, FsClock, Looks, Outcome,
+    ProcessOutcome, RUN_CANCELLED, ReadPatch, ReadPatchEntry, ReadPatchVerification,
+    RegistryUnitReads, RelPath, RemoteActionStore, ReplayPolicy, ResultRecord, RunRequest,
+    Scheduler, Sink, SlotWait, Stream, ToolId, UnitSandbox, WarmFileHasher,
+    read_patch_status_allows_replay, tool_at, verify_read_patch_sandboxed,
 };
 use xqua_cas::{BlobKey, Cas, Confirmed, RootConfirm};
 use xqua_home::{Config, Home};
@@ -615,6 +615,8 @@ struct ExecJob {
     read_patch_root: Option<PathBuf>,
     /// The crate directories a registry unit may read.
     crate_reads: Option<CrateReads>,
+    /// What to look at before the unit starts, if it is young then.
+    known_inputs: BTreeSet<PathBuf>,
     /// Directories made for this one run, removed after it: that of
     /// [`Coordinator::make_links`] and the scratch of a shared compile.
     /// Whatever stays goes with the next cleanup of the store.
@@ -701,6 +703,7 @@ enum Event {
         unit: usize,
         /// The window sentinels rewritten before spawn, one per device.
         t0: Vec<Sentinel>,
+        looks: Arc<Looks>,
         result: Box<Result<ResultRecord>>,
         /// Every lock rank the worker has taken under its floor of 28.
         ranks: Vec<u8>,
@@ -1706,6 +1709,7 @@ impl Drop for PanicGuard<'_> {
             PanicKind::Exec => Event::Finished {
                 unit,
                 t0: Vec::new(),
+                looks: Arc::default(),
                 result: Box::new(Err(error)),
                 ranks: Vec::new(),
             },
@@ -1813,33 +1817,43 @@ fn run_job(
                     t0.push(sentinel);
                 }
             }
+            let clocks: Vec<FsClock> = t0.iter().copied().map(FsClock::from).collect();
+            let young = job.known_inputs.into_iter().filter(|path| {
+                let stat = clock::stat(path).ok().flatten();
+                stat.is_some_and(|stat| window_racy(&stat, &t0))
+            });
+            let mut looks = Arc::new(Looks::take(clocks.clone(), young));
             let sink = EngineSink {
                 unit: job.unit,
                 tx: events.clone(),
                 buf: Vec::new(),
                 watching: job.pipelined,
             };
-            let result = sched
-                .execute(RunRequest {
-                    spec: job.spec,
-                    workdir: job.workdir,
-                    session: session.to_string(),
-                    checkout: checkout.to_string(),
-                    no_cache: true,
-                    cancel: Some(cancel.clone()),
-                    slot_wait: SlotWait::UntilCancelled,
-                    base_env: job.base_env,
-                    scratch: job.scratch,
-                    inherit: job.inherit,
-                    sandbox: Some(job.sandbox),
-                    sink: Box::new(sink),
-                    read_patch: job.read_patch,
-                    read_patch_allowed_ro: job.read_patch_allowed_ro,
-                    read_patch_root: job.read_patch_root,
-                    crate_reads: job.crate_reads,
-                    staged_snapshots: None,
-                })
-                .map(|outcome| outcome.record().clone());
+            let outcome = sched.execute(RunRequest {
+                spec: job.spec,
+                workdir: job.workdir,
+                session: session.to_string(),
+                checkout: checkout.to_string(),
+                no_cache: true,
+                cancel: Some(cancel.clone()),
+                slot_wait: SlotWait::UntilCancelled,
+                base_env: job.base_env,
+                scratch: job.scratch,
+                inherit: job.inherit,
+                sandbox: Some(job.sandbox),
+                sink: Box::new(sink),
+                read_patch: job.read_patch,
+                read_patch_allowed_ro: job.read_patch_allowed_ro,
+                read_patch_root: job.read_patch_root,
+                crate_reads: job.crate_reads,
+                staged_snapshots: None,
+                looks: Some(Arc::clone(&looks)),
+            });
+            if matches!(outcome, Ok(Outcome::Replayed(_))) {
+                // Another process ran it, and may have started before the looks.
+                looks = Arc::new(Looks::take(clocks, []));
+            }
+            let result = outcome.map(|outcome| outcome.record().clone());
             for dir in &job.temporary {
                 let _ = remove_dir(dir);
             }
@@ -1847,6 +1861,7 @@ fn run_job(
             Event::Finished {
                 unit: job.unit,
                 t0,
+                looks,
                 result: Box::new(result),
                 ranks: floor.taken(),
             }
@@ -2454,6 +2469,7 @@ impl Coordinator<'_> {
             Event::Finished {
                 unit,
                 t0,
+                looks,
                 result,
                 ranks,
             } => {
@@ -2513,7 +2529,7 @@ impl Coordinator<'_> {
                 }
                 match record.outcome {
                     ProcessOutcome::Exited { exit: 0 } => {
-                        if let Some(job) = self.finish_ok(unit, &record, &t0)? {
+                        if let Some(job) = self.finish_ok(unit, &record, &t0, &looks)? {
                             self.publishing += 1;
                             self.send(jobs, job, ensure)?;
                         }
@@ -3786,7 +3802,7 @@ impl Coordinator<'_> {
         if self.graph().pkg(unit).registry.is_some() || self.kind(unit) == Kind::Run {
             return Ok(self.pre[unit].clone());
         }
-        let tree = self.package_tree(unit, &mut |_, _| {})?;
+        let tree = self.package_tree(unit, &mut |_, _, _| {})?;
         let fp16 = tree.strip_prefix("t:").unwrap_or(&tree);
         let fp16 = &fp16[..16.min(fp16.len())];
         Ok(format!("{}-{fp16}", self.pre[unit]))
@@ -4527,7 +4543,7 @@ impl Coordinator<'_> {
                     };
                     let digest = self
                         .stat
-                        .path(&path, &mut |_, _| {})
+                        .path(&path, &mut |_, _, _| {})
                         .map_err(hash_error(&self.plan.graph, unit))?;
                     script_digests.insert(format!("native:{}", path.display()), digest);
                 }
@@ -5082,8 +5098,18 @@ impl Coordinator<'_> {
             return Ok(tree);
         }
         if name == "<package-tree>" {
-            return self.package_tree(unit, &mut |_, _| {});
+            return self.package_tree(unit, &mut |_, _, _| {});
         }
+        let Some(path) = self.manifest_path(unit, name) else {
+            return Ok(ABSENT.to_string());
+        };
+        self.stat
+            .path(&path, &mut |_, _, _| {})
+            .map_err(hash_error(&self.plan.graph, unit))
+    }
+
+    /// The path of one manifest entry. `None` for a malformed name.
+    fn manifest_path(&self, unit: usize, name: &str) -> Option<PathBuf> {
         let path = if name == "<PKG>" {
             self.graph().pkg(unit).manifest.dir.clone()
         } else if let Some(rel) = name.strip_prefix("<PKG>/") {
@@ -5092,7 +5118,7 @@ impl Coordinator<'_> {
                     .split('/')
                     .any(|p| p.is_empty() || p == "." || p == "..")
             {
-                return Ok(ABSENT.to_string());
+                return None;
             }
             let mut out = self.graph().pkg(unit).manifest.dir.clone();
             for part in rel.split('/') {
@@ -5105,7 +5131,7 @@ impl Coordinator<'_> {
                     .split('/')
                     .any(|p| p.is_empty() || p == "." || p == "..")
             {
-                return Ok(ABSENT.to_string());
+                return None;
             }
             let mut out = self.layout.store_runs.clone();
             for part in rel.split('/') {
@@ -5118,7 +5144,7 @@ impl Coordinator<'_> {
                     .split('/')
                     .any(|p| p.is_empty() || p == "." || p == "..")
             {
-                return Ok(ABSENT.to_string());
+                return None;
             }
             let mut out = self.plan.inputs.workspace_root.clone();
             for part in rel.split('/') {
@@ -5128,12 +5154,69 @@ impl Coordinator<'_> {
         } else {
             PathBuf::from(name)
         };
-        self.stat
-            .path(&path, &mut |_, _| {})
-            .map_err(hash_error(&self.plan.graph, unit))
+        Some(path)
     }
 
-    fn package_tree(&mut self, unit: usize, seen: &mut dyn FnMut(&Path, &Stat)) -> Result<String> {
+    /// The files and folders that the unit's previous slot names: the worker looks at
+    /// the young ones before the unit starts. Of a tree, only files that are young
+    /// already are listed. Nothing for a gate, which trusts no look, and for a registry
+    /// unit, whose crate is checked as a whole.
+    fn known_inputs(&mut self, unit: usize) -> BTreeSet<PathBuf> {
+        let mut known = BTreeSet::new();
+        let registry = self.graph().pkg(unit).registry.is_some();
+        if self.gate || registry || !cfg!(target_os = "linux") {
+            return known;
+        }
+        let slot = std::fs::read(self.slot_path(unit)).ok();
+        let Some(slot) = slot.and_then(|bytes| serde_json::from_slice::<Slot>(&bytes).ok()) else {
+            return known;
+        };
+        let sentinels = self.stat.sentinels().to_vec();
+        let mut young = BTreeSet::new();
+        let mut seen = |path: &Path, stat: &Stat, _: &str| {
+            if window_racy(stat, &sentinels) {
+                young.insert(path.to_path_buf());
+            }
+        };
+        for name in slot.manifest.keys() {
+            // An error here is one of the unit itself, which reports it.
+            if name == "<package-tree>" {
+                let _ = self.package_tree(unit, &mut seen);
+            } else if let Some(path) = self.manifest_path(unit, name) {
+                if path.is_dir() {
+                    let _ = self.stat.path(&path, &mut seen);
+                } else {
+                    known.insert(path);
+                }
+            }
+        }
+        known.append(&mut young);
+        if let Some(patch) = &slot.read_patch {
+            let root = self.unit_read_patch_root(unit);
+            // The capture names them below the real root.
+            let real = canon_simplified(self.host, &root);
+            for entry in &patch.entries {
+                match entry {
+                    ReadPatchEntry::File { path, .. }
+                    | ReadPatchEntry::Dir { path, .. }
+                    | ReadPatchEntry::DirExists { path } => {
+                        known.extend([root.join(path), real.join(path)]);
+                    }
+                    ReadPatchEntry::Absent { .. } | ReadPatchEntry::Symlink { .. } => {}
+                }
+            }
+        }
+        known.retain(|path| {
+            !path.starts_with(&self.layout.engine_dir) && !path.starts_with(&self.layout.store_runs)
+        });
+        known
+    }
+
+    fn package_tree(
+        &mut self,
+        unit: usize,
+        seen: &mut dyn FnMut(&Path, &Stat, &str),
+    ) -> Result<String> {
         if let Some((_, tree)) = self.vendor_entry(unit) {
             return Ok(tree);
         }
@@ -5610,6 +5693,7 @@ impl Coordinator<'_> {
                 self.rustc_tool.clone()
             }
         };
+        let known_inputs = self.known_inputs(unit);
         let pipelined = graph.is_pure_rlib(unit) && graph.units[unit].key.mode == UnitMode::Build;
         let mut inherit = match &self.claims[unit] {
             Some(claim) => vec![claim.inheritable().map_err(io("build.shared_claim"))?],
@@ -5697,6 +5781,7 @@ impl Coordinator<'_> {
             read_patch_allowed_ro,
             read_patch_root,
             crate_reads,
+            known_inputs,
         })))
     }
 
@@ -5929,7 +6014,8 @@ impl Coordinator<'_> {
     }
 
     /// Exit 0: digest inputs under the compile-window rule, digest outputs,
-    /// and write the slot unless racy. A shared unit is published unless an
+    /// and write the slot unless racy. A young input is not racy if it stood still
+    /// since its look, and any input is if something on its path was moved. A shared unit is published unless an
     /// input is racy (vendor dep-info included); a run's publication
     /// comes back as a job, and its slot is written after its `meta/`.
     fn finish_ok(
@@ -5937,6 +6023,7 @@ impl Coordinator<'_> {
         unit: usize,
         record: &ResultRecord,
         t0: &[Sentinel],
+        looks: &Looks,
     ) -> Result<Option<Job>> {
         let graph = &self.plan.graph;
         let is_run = graph.units[unit].key.target == Target::Run;
@@ -5947,15 +6034,25 @@ impl Coordinator<'_> {
         let racy = std::cell::Cell::new(t0.is_empty());
         let racy_vendor = std::cell::Cell::new(false);
         let mut racy_vendor_dep = false;
-        let mut window = |path: &Path, stat: &Stat| {
-            if is_inside(path, &engine_dir) || (!goes_up(path) && store.in_published_root(path)) {
+        let inputs = std::cell::RefCell::new(BTreeSet::new());
+        // Whether the rule applies to `path`, which is remembered then.
+        let judged = |path: &Path| {
+            let own =
+                is_inside(path, &engine_dir) || (!goes_up(path) && store.in_published_root(path));
+            if !own {
+                inputs.borrow_mut().insert(path.to_path_buf());
+            }
+            !own
+        };
+        let mut window = |path: &Path, stat: &Stat, digest: &str| {
+            if !judged(path) {
                 return;
             }
-            let in_vendor = vendor_dir.as_ref().is_some_and(|v| is_inside(path, v));
-            if !window_racy(stat, t0) {
+            let still = looks.stood_still(path, Some(digest));
+            if still.unwrap_or_else(|| !window_racy(stat, t0)) {
                 return;
             }
-            if in_vendor {
+            if vendor_dir.as_ref().is_some_and(|v| is_inside(path, v)) {
                 racy_vendor.set(true);
             } else {
                 racy.set(true);
@@ -6122,6 +6219,7 @@ impl Coordinator<'_> {
                 {
                     // The checkout rule exempts vendor paths from the window rule for the
                     // local slot; publication checks them.
+                    judged(path);
                     if shared
                         && clock::stat(path)
                             .ok()
@@ -6257,12 +6355,13 @@ impl Coordinator<'_> {
                 }
                 for rp_entry in &p.entries {
                     match rp_entry {
-                        ReadPatchEntry::File { path, .. } | ReadPatchEntry::Dir { path, .. } => {
+                        ReadPatchEntry::File { path, blob: digest }
+                        | ReadPatchEntry::Dir { path, digest } => {
                             let full = rp_root.join(path);
                             match clock::stat(&full)
                                 .map_err(|e| hash_error(graph, unit)(at(&full, e)))?
                             {
-                                Some(st) => window(&full, &st),
+                                Some(st) => window(&full, &st, digest),
                                 None => {
                                     if vendor_dir.as_ref().is_some_and(|v| full.starts_with(v)) {
                                         racy_vendor.set(true);
@@ -6272,9 +6371,11 @@ impl Coordinator<'_> {
                                 }
                             }
                         }
-                        ReadPatchEntry::DirExists { .. }
-                        | ReadPatchEntry::Symlink { .. }
-                        | ReadPatchEntry::Absent { .. } => {}
+                        ReadPatchEntry::DirExists { path }
+                        | ReadPatchEntry::Symlink { path, .. }
+                        | ReadPatchEntry::Absent { path } => {
+                            judged(&rp_root.join(path));
+                        }
                     }
                 }
             }
@@ -6329,7 +6430,8 @@ impl Coordinator<'_> {
                 shared_patch,
             )
         };
-        let racy = racy.get();
+        // Once, after the last input was hashed: a folder can be swapped in between.
+        let racy = racy.get() || looks.path_moved(inputs.take());
         let racy_vendor = racy_vendor.get() || racy_vendor_dep;
         self.reports[unit].key = self.key[unit].clone();
         self.reports[unit].racy = racy;
