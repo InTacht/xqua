@@ -38,6 +38,7 @@ xqua-git = { workspace = true }
 xqua-home = { workspace = true }
 xqua-intel = { workspace = true }
 xqua-loops = { workspace = true }
+xqua-machine = { workspace = true }
 xqua-mcp = { workspace = true }
 xqua-os = { workspace = true }
 xqua-prove = { workspace = true }

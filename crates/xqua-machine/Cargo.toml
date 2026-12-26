@@ -1,0 +1,26 @@
+[package]
+name = "xqua-machine"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+publish = false
+description = "Runs GitHub Actions jobs of several organizations, each as an operating system user of its organization with a new home."
+
+[dependencies]
+blake3 = { workspace = true }
+flate2 = { workspace = true }
+ring = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tar = { workspace = true }
+toml_edit = { workspace = true }
+ureq = { workspace = true }
+xqua-home = { workspace = true }
+xqua-os = { workspace = true }
+
+[dev-dependencies]
+xqua-os-sim = { workspace = true }
+xqua-test-support = { workspace = true }
