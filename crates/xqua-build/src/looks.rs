@@ -389,6 +389,10 @@ mod tests {
         let old = digest(&fx.a);
         let planted = digest(&fx.dir.join("other/a"));
         assert_eq!(looks.stood_still(&fx.a, Some(&planted)), Some(false));
+        // Other bytes under the same times.
+        let mut other = fx.looks(fx.clock());
+        other.before.get_mut(&fx.a).expect("look").digest = planted.clone();
+        assert_eq!(other.stood_still(&fx.a, Some(&planted)), Some(false));
         fs::write(&fx.a, "two").expect("change");
         assert_eq!(looks.stood_still(&fx.a, Some(&old)), Some(false));
         assert_eq!(looks.stood_still(&fx.a, Some(&planted)), Some(false));
