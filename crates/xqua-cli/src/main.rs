@@ -941,6 +941,10 @@ pub(crate) fn print_bridge_human_summary(
                     .get("suites_quarantined")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0);
+                let suites_cancelled = tests
+                    .get("suites_cancelled")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
                 if no_run {
                     eprintln!("tests: no-run (0 suites executed)");
                 } else {
@@ -956,6 +960,9 @@ pub(crate) fn print_bridge_human_summary(
                     }
                     if suites_quarantined > 0 {
                         line.push_str(&format!(" quarantined={suites_quarantined}"));
+                    }
+                    if suites_cancelled > 0 {
+                        line.push_str(&format!(" cancelled={suites_cancelled}"));
                     }
                     eprintln!("{line}");
                 }

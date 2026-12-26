@@ -2032,6 +2032,71 @@ fn sleep_forever() {
         "slow sibling was not cancelled fast enough: {elapsed:?}"
     );
     assert!(!marker.exists(), "slow sibling wrote marker despite cancel");
+    // The summary must say that results are missing: the slow suite was
+    // stopped, and the doctests of both packages never started.
+    let err = stderr(&out);
+    let hint = "after a failure in another suite; run with --no-fail-fast to see all results";
+    for want in [
+        format!("note: suite slow_wait::lib stopped {hint}"),
+        format!("note: suite fast_fail::doctest not started {hint}"),
+        format!("note: suite slow_wait::doctest not started {hint}"),
+    ] {
+        assert!(err.contains(&want), "{want}: {err}");
+    }
+    assert_eq!(env["data"]["tests"]["suites_cancelled"], 3, "{env}");
+    assert_eq!(env["data"]["tests"]["suites"], 1, "{env}");
+}
+
+#[test]
+fn test_parallel_fail_fast_names_suite_that_never_started() {
+    let slow = r#"#[test]
+fn sleep_forever() {
+    std::thread::sleep(std::time::Duration::from_secs(30));
+}
+"#;
+    let (_, home, ws) = local_ws_fixture(
+        "native-par-ff-unstarted",
+        &[
+            // The largest test binary starts first, so the padding puts the
+            // failing suite in the first two and leaves one that never starts.
+            (
+                "fast_fail",
+                r#"#[cfg(test)]
+static PAD: [u8; 1 << 20] = [1; 1 << 20];
+#[test]
+fn boom() {
+    std::hint::black_box(&PAD);
+    panic!("fast_fail_boom");
+}
+"#,
+            ),
+            ("slow_wait", slow),
+            ("zz_never", slow),
+        ],
+    );
+    ok(
+        &xqua(&home, &ws, &["test", "--workspace", "--no-run"]),
+        "precompile fail-fast unstarted",
+    );
+    let start = Instant::now();
+    let out = xqua(&home, &ws, &["test", "--workspace", "--tests", "-j", "2"]);
+    let elapsed = start.elapsed();
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(101), "{err}");
+    assert!(elapsed < Duration::from_secs(5), "{elapsed:?}: {err}");
+    let hint = "after a failure in another suite; run with --no-fail-fast to see all results";
+    let notes = |how: &str| {
+        err.lines()
+            .filter(|l| {
+                ["slow_wait", "zz_never"]
+                    .iter()
+                    .any(|s| *l == format!("note: suite {s}::lib {how} {hint}"))
+            })
+            .count()
+    };
+    assert_eq!((notes("stopped"), notes("not started")), (1, 1), "{err}");
+    let want = "tests: suites=1 passed=0 failed=1 ignored=0 doctests=0/0 cancelled=2";
+    assert!(err.contains(want), "{want}: {err}");
 }
 
 #[test]
@@ -2091,6 +2156,8 @@ fn fail3b() { panic!("f3b"); }
     assert_eq!(tests["failed"], 3, "{env}");
     assert_eq!(tests["ignored"], 1, "{env}");
     assert_eq!(tests["no_run"], false, "{env}");
+    assert_eq!(tests["suites_cancelled"], 0, "{env}");
+    assert!(!stderr(&out).contains("note: suite"), "{}", stderr(&out));
 }
 
 #[test]

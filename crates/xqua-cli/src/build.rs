@@ -3448,6 +3448,9 @@ pub(crate) fn engine_proof_summary(argv: &[String], done: &EngineDone) -> Verifi
         if t.suites_pruned > 0 && done.affected_proof.is_none() {
             unverified.push(format!("tests:pruned_by_filter={}", t.suites_pruned));
         }
+        if t.suites_cancelled > 0 {
+            unverified.push(format!("tests:cancelled={}", t.suites_cancelled));
+        }
     }
     if run.test_witness_cap_exceeded() {
         unverified.push("test_witness_cap_exceeded".to_string());
