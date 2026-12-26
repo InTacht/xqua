@@ -562,8 +562,9 @@ pub fn plan_with_cwd(
         Purpose::Gate => BTreeMap::new(),
         Purpose::Dev => process_env,
     };
-    // A parent xqua sets this for its tests. It is no input of anything.
+    // A parent xqua sets these for its tests. They are no input of anything.
     xqua_os::env_remove(&mut caller_env, xqua_bridge::CRATES_HELD_ENV);
+    xqua_os::env_remove(&mut caller_env, xqua_os::IN_SUITE_ENV);
     check_env(&caller_env, args.mode)?;
     if inputs.toolchain.cargo.is_none() {
         xqua_os::env_remove(&mut caller_env, "CARGO");

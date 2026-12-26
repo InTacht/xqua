@@ -37,6 +37,7 @@ fn xqua_cmd(home: &Path, cwd: &Path) -> Command {
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_OPTIONAL_LOCKS", "0")
+        .env_remove("XQUA_IN_SUITE")
         .env_remove("XQUA_IN_ACTION")
         .env_remove("XQUA_ACTION_KEY")
         .env_remove("XQUA_SHIM_BYPASS")
@@ -59,6 +60,7 @@ fn shim_cmd(prog: &Path, home: &Path, cwd: &Path, path_env: &str) -> Command {
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_OPTIONAL_LOCKS", "0")
+        .env_remove("XQUA_IN_SUITE")
         .env_remove("XQUA_IN_ACTION")
         .env_remove("XQUA_ACTION_KEY")
         .env_remove("XQUA_SHIM_BYPASS")
@@ -472,6 +474,7 @@ fn test_shim_anti_recursion_post_upgrade_copy_and_transparent_fallback() {
         .env("PATH", &path_env)
         .env_remove("XQUA_SHIM_BYPASS")
         .env_remove("XQUA_SHIM_DEPTH")
+        .env_remove("XQUA_IN_SUITE")
         .env_remove("XQUA_IN_ACTION")
         .args(["metadata", "--format-version", "1", "--no-deps"]);
     let meta_out = direct_arg0.output().expect("arg0 metadata");

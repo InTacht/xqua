@@ -30,6 +30,7 @@ fn command(home: &Path, cwd: &Path) -> Command {
         .env("XQUA_HOME", home)
         // Fixture toolchains sit in the scratch directory beside the home.
         .env("XQUA_TRUSTED_TOOLCHAINS", home.parent().expect("scratch"))
+        .env_remove("XQUA_IN_SUITE")
         .env_remove("XQUA_IN_ACTION")
         .env_remove("XQUA_ACTION_KEY")
         .env_remove("RUSTC_WRAPPER")

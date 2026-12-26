@@ -29,6 +29,7 @@ fn prepare_home(home: &Path, grace_secs: u64) {
 fn run(home: &Path, args: &[&str]) -> Output {
     std::process::Command::new(env!("CARGO_BIN_EXE_xqua"))
         .env("XQUA_HOME", home)
+        .env_remove("XQUA_IN_SUITE")
         .args(args)
         .output()
         .expect("run xqua")

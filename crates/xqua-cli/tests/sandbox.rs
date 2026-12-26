@@ -2430,6 +2430,7 @@ mod path_grants {
                 .arg(user.to_string())
                 .current_dir(&ws)
                 .env("XQUA_HOME", &home)
+                .env_remove("XQUA_IN_SUITE")
                 .env_remove("XQUA_IN_ACTION")
                 .output()
                 .expect("unshare");

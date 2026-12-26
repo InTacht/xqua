@@ -147,6 +147,16 @@ pub fn fs_kind(path: &Path) -> io::Result<FsKind> {
     crate::sys::fs_kind_real(path)
 }
 
+/// Set by `xqua test` for the suites it runs. An `xqua` that a test starts does
+/// not ask the machine what would count as a read of the suite. Never part of
+/// a key.
+pub const IN_SUITE_ENV: &str = "XQUA_IN_SUITE";
+
+/// Whether a test suite of an `xqua test` started this process.
+pub fn in_suite() -> bool {
+    std::env::var_os(IN_SUITE_ENV).is_some()
+}
+
 /// Insert or replace `key` in `env`. On Windows, any existing keys matching
 /// `key` ASCII-case-insensitively are removed first so `"Path"` and `"PATH"`
 /// never collide in the same environment map.

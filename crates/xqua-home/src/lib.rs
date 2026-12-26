@@ -27,7 +27,7 @@ pub use config::{
     MIN_WATCH_MAX_ROOTS, NpmRegistryConfig, ProveConfig, PypiRegistryConfig, PythonConfig,
     QuarantineMode, RemoteMode, RepoPosture, TestCacheMode, TestConfig, TestConfinementMode,
     TestEnvIsolation, TestSandboxMode, WatchConfig, default_gc_budget, default_job_memory,
-    invalid_test_env_allowlist_reason,
+    invalid_test_env_allowlist_reason, machine_job_memory,
 };
 pub use env::{Env, MapEnv, RealEnv};
 pub use path_grants::{Consent, RemoteConsent, home_locations};
@@ -676,7 +676,7 @@ impl Home {
         }
         // Not looked up where the CPU count decides alone.
         if config.job_memory_source != JobMemorySource::User && config.jobs_cpu > 4 {
-            config.mem_bytes = default_job_memory(xqua_os::usable_memory());
+            config.mem_bytes = machine_job_memory();
         }
         Ok(config)
     }

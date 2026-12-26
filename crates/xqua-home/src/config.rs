@@ -637,7 +637,7 @@ pub struct Config {
     /// Total job slots.
     pub jobs_cpu: u32,
     /// Total memory budget in bytes. Unless the user set it, `Home::config`
-    /// sizes it from the machine with [`default_job_memory`].
+    /// sizes it from the machine with [`machine_job_memory`].
     pub mem_bytes: u64,
     /// Memory reserved per running job in bytes.
     pub mem_per_job: u64,
@@ -900,6 +900,18 @@ impl JobMemorySource {
 /// every version before 0.11.1 allowed. Unknown memory gets those 4.
 pub fn default_job_memory(memory: Option<u64>) -> u64 {
     memory.unwrap_or(0).max(GENERATED_MEM_BYTES)
+}
+
+/// [`default_job_memory`] of this machine. Inside a test suite the memory is
+/// not looked up, because that is a read of the machine by the suite: the
+/// default is that of unknown memory there.
+pub fn machine_job_memory() -> u64 {
+    let memory = if xqua_os::in_suite() {
+        None
+    } else {
+        xqua_os::usable_memory()
+    };
+    default_job_memory(memory)
 }
 
 /// The `[gc] budget_bytes` default: 20% of the disk that holds the home,

@@ -374,8 +374,7 @@ fn test_home_config_0_10_1_generated_file_gets_new_gc_budget() {
     assert_eq!(config.gc_budget_source, GcBudgetSource::GeneratedDefault);
     assert_eq!((config.jobs_cpu, config.gc_grace_secs), (16, 3600));
     assert_eq!(config.job_memory_source, JobMemorySource::GeneratedDefault);
-    let memory = xqua_os::usable_memory();
-    assert_eq!(config.mem_bytes, xqua_home::default_job_memory(memory));
+    assert_eq!(config.mem_bytes, xqua_home::machine_job_memory());
     let after = std::fs::read_to_string(home.path("config.toml")).expect("read config");
     assert_eq!(after, text);
 }
@@ -388,7 +387,7 @@ fn test_home_config_sizes_unset_job_memory_from_machine() {
     let host = Host::real();
     let env = MapEnv::new().with_var("XQUA_HOME", dir.to_str().expect("utf-8"));
     let home = Home::resolve(&env, &host).expect("resolve");
-    let want = xqua_home::default_job_memory(xqua_os::usable_memory());
+    let want = xqua_home::machine_job_memory();
     let memory = |jobs: &str| {
         let text = format!("[jobs]\ncpu = 64\n{jobs}");
         std::fs::write(home.path("config.toml"), text).expect("write config");
