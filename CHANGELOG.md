@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
   - A program that opens an edited file for writing in the few microseconds in which xqua looks at it waits that long. One that opens it with `O_NONBLOCK` can get `EWOULDBLOCK` and has to try again. The same holds for the files of new crates, see below.
 - `xqua-bridge` and `xqua-engine`: the first build of a `Cargo.lock`, and the first after new crates were added to it, no longer waits a second before it compiles anything, on Linux with ext4. xqua proves instead that nobody writes to the new crates while it checks them. If a program has a file of a new crate open for writing, the wait stays. It also stays in gates and on all other systems and file systems. See [Registry Crates](docs/build-engine.md#registry-crates).
   - New crates get their check record from the first run that finds them a second old, so the run after the first build compares them once more.
+  - If you build within a second after your own source files were written, for example right after `git clone`, a crate of your workspace that starts to compile in that second is compiled once more by the next build. The result is correct, but it is neither kept nor shared. Before, the wait hid this when the build had new crates; without new crates it was always so. It matters for a CI job that builds right after the checkout and saves its cache: the cache then lacks those crates.
 
 ### Fixed
 

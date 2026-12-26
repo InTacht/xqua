@@ -11,7 +11,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use flate2::{Compression, write::GzEncoder};
@@ -1514,6 +1514,36 @@ fn test_crate_temp_dir_path_in_output() {
     assert!(!pushed.contains(pre), "{pushed}");
 }
 
+/// A build right after a checkout, with a new crate in the lock. Nothing waits for the
+/// crate, so nothing makes the files of the workspace older either, and no earlier
+/// result names them for a look. The result is right but not kept.
+#[test]
+fn test_new_workspace_files_beside_a_new_crate_compile_twice() {
+    const APP: &str = "app 0.1.0 (bin app)";
+    let world = World::new("ck-young-ws", chain());
+    let ws = world.checkout("ws", &CHAIN, &["mid::v()", "leaf::v()"]);
+    let main = ws.join("src/main.rs");
+    let touch = |time: SystemTime| {
+        let file = fs::File::options().write(true).open(&main);
+        file.expect("open").set_modified(time).expect("touch");
+    };
+    // Young by its times, however late the compiler starts.
+    touch(SystemTime::now() + Duration::from_secs(3600));
+    let first = world.build(&ws, &[]);
+    first.assert_ran(&["app 0.1.0", "base 1.0.0", "leaf 1.0.0", "mid 1.0.0"]);
+    assert_eq!(first.shared(APP), "withheld:racy");
+    assert_eq!(first.shared("leaf 1.0.0 (lib)"), "published");
+    assert_eq!(run_app(&ws), ["11", "5"]);
+    touch(SystemTime::now());
+    std::thread::sleep(Duration::from_millis(1100));
+    // It would be a hit if the first result were in the shared store.
+    let second = world.build(&ws, &[]);
+    second.assert_ran(&["app 0.1.0"]);
+    assert_eq!(second.shared(APP), "published");
+    assert_eq!(run_app(&ws), ["11", "5"]);
+    world.build(&ws, &[]).assert_ran(&[]);
+}
+
 /// A lock edit leaves the key of this suite as it is. What a run left in its
 /// temporary directory, or where older versions had it, is not there for the
 /// next one, which would pass on it.
@@ -1526,7 +1556,8 @@ fn test_crate_test_temp_dir_is_empty_after_lock_edit() {
         &ws.join("tests/left.rs"),
         "#[test]\nfn left() {\n    let file = std::env::temp_dir().join(\"left\");\n    let there = file.exists();\n    std::fs::write(&file, \"\").unwrap();\n    assert!(there, \"XQ_EMPTY\");\n}\n",
     );
-    // The first run does not wait for the crates, so the suite would be too young.
+    // The first run does not wait for the crates, so the suite would be too young: see
+    // `test_new_workspace_files_beside_a_new_crate_compile_twice`.
     std::thread::sleep(Duration::from_millis(1100));
     let test = || {
         let out = xqua(&world.home, &ws, &["test", "--test", "left", "--json"]);
