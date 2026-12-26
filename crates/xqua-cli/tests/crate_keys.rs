@@ -1273,6 +1273,9 @@ fn test_crate_home_is_named_to_tests() {
         &ws.join("tests/held.rs"),
         "#[test]\nfn held() {\n    assert_eq!(std::env::var(\"XQUA_CRATES_HELD\").unwrap().len(), 32);\n}\n",
     );
+    // The suite was written after the checkout, and would be too young beside new crates:
+    // see `test_new_workspace_files_beside_a_new_crate_compile_twice`.
+    std::thread::sleep(Duration::from_millis(1100));
     // A value from the caller names another home.
     let test = |caller: &str| {
         let out = common::command(&world.home, &ws)

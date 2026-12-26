@@ -327,14 +327,47 @@ fn test_crate_on_two_devices() {
 #[test]
 fn test_crate_records_carry_over_to_a_new_lock() {
     let dir = scratch("crate-records");
-    let home = home_at(&dir.join("home"), NO_GRACE);
+    records_carry_over(&dir.join("home"));
+}
+
+/// Where no file can be leased, the first hold waits and already records.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_crate_records_carry_over_without_leases() {
+    let shm = PathBuf::from(format!("/dev/shm/xqua-records-{}", std::process::id()));
+    if std::fs::create_dir(&shm).is_err() {
+        eprintln!("skipped: no tmpfs");
+        return;
+    }
+    let result = std::panic::catch_unwind(|| {
+        assert!(!has_leases(&shm));
+        records_carry_over(&shm.join("home"));
+    });
+    std::fs::remove_dir_all(&shm).expect("remove");
+    result.expect("tmpfs");
+}
+
+/// Whether a hold of new crates can do without the wait.
+fn has_leases(dir: &std::path::Path) -> bool {
+    let dir = xqua_os::open_read_nonblocking(dir);
+    dir.is_ok_and(|dir| xqua_os::quiet_dir(&dir).expect("fstatfs").is_some())
+}
+
+fn records_carry_over(dir: &std::path::Path) {
+    let home = home_at(dir, NO_GRACE);
     let trees = trees(&Cas::new(&home, &real_host()));
     // Crates have to be a second old for a record.
     let settle = || std::thread::sleep(Duration::from_millis(1100));
-    drop(hold(&home, SET_A, &trees[..1], Purpose::Dev));
+    let (new, _) = hold(&home, SET_A, &trees[..1], Purpose::Dev);
+    assert_eq!(new.verify(), VendorVerify::Full, "every crate is new");
+    drop(new);
     settle();
     let (first, _) = hold(&home, SET_A, &trees[..1], Purpose::Dev);
-    assert_eq!(first.verify(), VendorVerify::Full);
+    let recorded = match has_leases(dir) {
+        true => VendorVerify::Full,
+        false => VendorVerify::Stat,
+    };
+    assert_eq!(first.verify(), recorded);
     first.finish(&real_host(), &home, SET_A).expect("used");
     drop(first);
     let (same, notes) = hold(&home, SET_B, &trees[..1], Purpose::Dev);
