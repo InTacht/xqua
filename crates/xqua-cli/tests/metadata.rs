@@ -42,6 +42,7 @@ fn base_cmd(home: &Path, cwd: &Path, clean_cargo_home: &Path) -> Command {
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_OPTIONAL_LOCKS", "0")
+        .env_remove("XQUA_IN_SUITE")
         .env_remove("XQUA_IN_ACTION")
         .env_remove("XQUA_ACTION_KEY")
         .env_remove("RUSTC_WRAPPER")

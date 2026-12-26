@@ -2052,8 +2052,9 @@ fn execute_suite_traced(
             sense_impurities: true,
         })
     };
-    // Added after every key, so an xqua that the test starts can tell that this
-    // one holds the crates of its home until the test ends.
+    // Both are added after every key, for an xqua that the test starts.
+    xqua_os::env_upsert(&mut child_env, xqua_os::IN_SUITE_ENV, "1".to_string());
+    // This one holds the crates of its home until the test ends.
     if plan.inputs.crates.iter().next().is_some() {
         xqua_os::env_upsert(
             &mut child_env,

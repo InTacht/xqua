@@ -1,6 +1,6 @@
 //! One hash function and one canonical JSON encoder for every id.
 
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 
 use serde::Serialize;
 use xqua_os::{Error, Result};
@@ -57,6 +57,27 @@ pub fn hash_stream(domain: &str, reader: &mut dyn Read) -> io::Result<[u8; 32]> 
     prefix(&mut hasher, domain);
     io::copy(reader, &mut hasher)?;
     Ok(*hasher.finalize().as_bytes())
+}
+
+/// Copy `reader` to `writer` and return the hash of the bytes written.
+pub fn hash_copy(
+    domain: &str,
+    reader: &mut dyn Read,
+    writer: &mut dyn Write,
+) -> io::Result<[u8; 32]> {
+    let mut hasher = blake3::Hasher::new();
+    prefix(&mut hasher, domain);
+    let mut buffer = vec![0u8; 128 * 1024];
+    loop {
+        let read = match reader.read(&mut buffer) {
+            Ok(0) => return Ok(*hasher.finalize().as_bytes()),
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        writer.write_all(&buffer[..read])?;
+        hasher.update(&buffer[..read]);
+    }
 }
 
 /// Hash an in-memory byte stream under a domain.

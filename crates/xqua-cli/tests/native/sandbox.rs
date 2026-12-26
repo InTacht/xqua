@@ -131,6 +131,7 @@ fn native_exe_change_is_refused() {
         command
             .current_dir(&fx.ws)
             .env("XQUA_HOME", &fx.home)
+            .env_remove("XQUA_IN_SUITE")
             .env_remove("XQUA_IN_ACTION")
             .args(["task", "run", name, "--json"]);
         json_stdout(&command.output().expect("run copy"))

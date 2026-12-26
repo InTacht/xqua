@@ -186,6 +186,7 @@ fn native_exe_swap_runs_the_original() {
     let out = Command::new(&exe)
         .current_dir(&fx.ws)
         .env("XQUA_HOME", &fx.home)
+        .env_remove("XQUA_IN_SUITE")
         .env_remove("XQUA_IN_ACTION")
         .env_remove("RUSTC_WRAPPER")
         .env_remove("CARGO_TARGET_DIR")

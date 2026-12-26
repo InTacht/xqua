@@ -37,6 +37,7 @@ fn xqua_restricted(home: &Path, cwd: &Path, args: &[&str]) -> Output {
         .env_remove("RUSTUP_TOOLCHAIN")
         .env_remove("RUSTC")
         .env_remove("RUSTDOC")
+        .env_remove("XQUA_IN_SUITE")
         .env_remove("XQUA_IN_ACTION")
         .env_remove("XQUA_ACTION_KEY")
         .env_remove("RUSTC_WRAPPER")

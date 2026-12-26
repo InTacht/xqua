@@ -21,7 +21,7 @@ use serde_json::json;
 use xqua_bridge::Note;
 use xqua_cas::{
     BlobKey, TreeHash,
-    hash::{DOMAIN_BLOB, DOMAIN_TREE, hash_bytes, hash_stream, hex_encode, is_hex64},
+    hash::{DOMAIN_BLOB, DOMAIN_TREE, hash_bytes, hash_copy, hash_stream, hex_encode, is_hex64},
     validate_tree_entry_path,
 };
 use xqua_home::{Config, Home};
@@ -371,6 +371,41 @@ pub(crate) fn blob_of(path: &Path) -> io::Result<String> {
         DOMAIN_BLOB,
         &mut file as &mut dyn Read,
     )?))
+}
+
+/// Copy `src` to the new file `dst`, with its permissions, and return the blob
+/// id of the copy. A clone writes no bytes, so it is read for that. Otherwise
+/// the bytes are hashed on their way.
+///
+/// `ceiling: Windows copies and then reads the copy, because only its own copy
+/// call clones there, revisit: when xqua_os::reflink_new clones on ReFS`.
+fn copy_hashed(src: &Path, dst: &Path) -> io::Result<String> {
+    if cfg!(windows) {
+        std::fs::copy(src, dst)?;
+        return blob_of(dst);
+    }
+    copy_cloned_hashed(xqua_os::reflink_new, src, dst)
+}
+
+/// As [`copy_hashed`], with `clone` as the way to clone a file.
+fn copy_cloned_hashed(
+    clone: fn(&Path, &Path) -> io::Result<()>,
+    src: &Path,
+    dst: &Path,
+) -> io::Result<String> {
+    if clone(src, dst).is_ok() {
+        std::fs::set_permissions(dst, std::fs::metadata(src)?.permissions())?;
+        return blob_of(dst);
+    }
+    copy_bytes_hashed(src, dst)
+}
+
+fn copy_bytes_hashed(src: &Path, dst: &Path) -> io::Result<String> {
+    let mut from = File::open(src)?;
+    let mut to = File::create_new(dst)?;
+    let id = hash_copy(DOMAIN_BLOB, &mut from, &mut to)?;
+    to.set_permissions(from.metadata()?.permissions())?;
+    Ok(hex_encode(&id))
 }
 
 fn nonce() -> String {
@@ -913,22 +948,18 @@ impl Store {
             std::fs::create_dir_all(parent).map_err(io("build.shared_fetch"))?;
             let tmp = parent.join(format!(".xqua-fetch-{}", nonce()));
             let src = dir.join(&file.file);
-            if let Err(error) = std::fs::copy(&src, &tmp) {
-                let _ = std::fs::remove_file(&tmp);
-                if error.kind() == io::ErrorKind::NotFound {
-                    return Ok(Some(Corrupt {
-                        file: src.to_string_lossy().into_owned(),
-                        want: file.blob.clone(),
-                        got: keys::ABSENT.to_string(),
-                    }));
-                }
-                return Err(Error::from_io("build.shared_fetch", error));
-            }
-            let got = match blob_of(&tmp) {
+            let got = match copy_hashed(&src, &tmp) {
                 Ok(got) => got,
                 Err(error) => {
                     let _ = set_mode(&tmp, 0o644);
                     let _ = std::fs::remove_file(&tmp);
+                    if error.kind() == io::ErrorKind::NotFound {
+                        return Ok(Some(Corrupt {
+                            file: src.to_string_lossy().into_owned(),
+                            want: file.blob.clone(),
+                            got: keys::ABSENT.to_string(),
+                        }));
+                    }
                     return Err(Error::from_io("build.shared_fetch", error));
                 }
             };
@@ -960,12 +991,11 @@ impl Store {
         Ok(stage)
     }
 
-    /// Copy `src` into the stage as `name`, hashing the copy; a hash other
+    /// Copy `src` into the stage as `name` and hash the copy; a hash other
     /// than `want` exits 4 `engine.output_changed`.
     fn stage_file(stage: &Path, name: &str, src: &Path, want: &str) -> Result<FileRef> {
         let dst = stage.join(name);
-        std::fs::copy(src, &dst).map_err(io("build.store_write"))?;
-        let got = blob_of(&dst).map_err(io("build.store_write"))?;
+        let got = copy_hashed(src, &dst).map_err(io("build.store_write"))?;
         if got != want {
             return Err(Error::invariant(
                 "engine.output_changed",
@@ -2398,6 +2428,63 @@ mod tests {
             sandbox_network: false,
         };
         (entry, directives, out)
+    }
+
+    /// A clone as a file system without reflink can make one: the new file
+    /// has the bytes, but not the permissions.
+    fn cloned(src: &Path, dst: &Path) -> io::Result<()> {
+        let mut to = File::create_new(dst)?;
+        io::copy(&mut File::open(src)?, &mut to).map(|_| ())
+    }
+
+    /// The id that comes with a copy is that of the bytes on disk, with and
+    /// without a clone, and the copy keeps the permissions. No way of copying
+    /// adds an fsync to those of a shared entry.
+    #[test]
+    fn test_copy_hash_equals_reread_hash() {
+        let dir = xqua_test_support::scratch("copy-hash");
+        let block = 128 * 1024;
+        for (n, len) in [0, 1, block - 1, block, block + 1, 3 * block + 5]
+            .into_iter()
+            .enumerate()
+        {
+            let src = dir.join(format!("src-{n}"));
+            let bytes: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            std::fs::write(&src, &bytes).expect("src");
+            set_mode(&src, 0o555).expect("mode");
+            for (how, copy) in [
+                ("any", copy_hashed as fn(&Path, &Path) -> io::Result<String>),
+                ("bytes", copy_bytes_hashed),
+                ("clone", |src, dst| copy_cloned_hashed(cloned, src, dst)),
+                ("no clone", |src, dst| {
+                    copy_cloned_hashed(|_, _| Err(io::ErrorKind::Unsupported.into()), src, dst)
+                }),
+            ] {
+                let dst = dir.join(format!("{how}-{n}"));
+                // The count is that of the whole process, and other tests sync
+                // meanwhile: one quiet copy shows that copying adds none.
+                let mut quiet = false;
+                let mut id = String::new();
+                for _ in 0..200 {
+                    let _ = std::fs::remove_file(&dst);
+                    let before = xqua_os::io_stats().fsyncs;
+                    id = copy(&src, &dst).expect("copy");
+                    quiet = xqua_os::io_stats().fsyncs == before;
+                    if quiet {
+                        break;
+                    }
+                }
+                assert!(quiet, "{how} {len}: a copy syncs");
+                assert_eq!(id, blob_of(&dst).expect("copy id"), "{how} {len}");
+                assert_eq!(id, blob_of(&src).expect("source id"), "{how} {len}");
+                assert!(std::fs::read(&dst).expect("copy") == bytes, "{how} {len}");
+                #[cfg(unix)]
+                assert_eq!(mode(&dst), 0o555, "{how} {len}");
+            }
+        }
+        let missing = copy_hashed(&dir.join("none"), &dir.join("new")).expect_err("no source");
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+        assert!(!dir.join("new").exists());
     }
 
     #[test]

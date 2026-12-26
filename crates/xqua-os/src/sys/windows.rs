@@ -62,6 +62,7 @@ use windows_sys::Win32::{
             ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
             PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, WaitNamedPipeW,
         },
+        SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
         Threading::{
             CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateEventW,
             CreateProcessAsUserW, CreateProcessW, CreateSemaphoreW, DETACHED_PROCESS,
@@ -1120,6 +1121,14 @@ pub fn free_bytes(path: &Path) -> io::Result<Option<u64>> {
 /// caller's quota when per-user quotas are on.
 pub fn total_bytes(path: &Path) -> io::Result<u64> {
     disk_space(path).map(|(_, total)| total)
+}
+
+/// Bytes of physical memory.
+pub(crate) fn physical_memory() -> Option<u64> {
+    let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+    (ok != 0).then_some(status.ullTotalPhys)
 }
 
 /// `(available, total)` bytes for the caller on the volume holding `path`.
