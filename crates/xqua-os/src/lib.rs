@@ -21,6 +21,7 @@ mod ipc;
 mod jobserver;
 mod link;
 mod lock;
+mod memory;
 mod probe;
 mod process;
 mod readpatch;
@@ -56,6 +57,7 @@ pub use lock::{
     DEFAULT_LOCK_TIMEOUT_NS, RankFloor, RankedFile, flock_excludes, held_ranks, lock, lock_file,
     lock_with, rank_floor, try_lock, try_lock_file, try_lock_with,
 };
+pub use memory::usable_memory;
 pub use probe::{
     TRUSTED_TOOLCHAINS_ENV, XQUA_SHIM_MARKER_PREFIX, XQUA_SHIM_MARKER_SUFFIX, exec_passthrough,
     is_xqua_shim_binary, spawn_probe, trusted_toolchain_dir,

@@ -260,6 +260,50 @@ fn test_engine_j4_reaches_four() {
     );
 }
 
+/// The most rustc that `check` with `args` runs at once in a home with these
+/// `[jobs]` keys. Every lib waits until `want` of them run, or 3 s.
+fn most_at_once(tag: &str, jobs: &str, args: &[&str], want: u64) -> u64 {
+    let fx = fixture(tag, want as usize);
+    let config = fx.home.join("config.toml");
+    let base = std::fs::read_to_string(&config).expect("config");
+    write(&config, &format!("[jobs]\n{jobs}\n{base}"));
+    let live = fx.dir.join("live");
+    std::fs::create_dir_all(&live).expect("live");
+    let body = format!(
+        "#!/bin/sh\nd={dir}\ncase \" $* \" in *\" --crate-name l\"[0-9]*)\n  : > $d/live/$$\n  i=0\n  while [ $(ls $d/live | wc -l) -lt {want} ] && [ $i -lt 60 ]; do\n    sleep 0.05\n    i=$((i + 1))\n  done\n  ls $d/live | wc -l >> $d/counts\n  sleep 0.2\n  {real} \"$@\"\n  code=$?\n  rm -f $d/live/$$\n  exit $code\n  ;;\nesac\nexec {real} \"$@\"\n",
+        dir = fx.dir.display(),
+        real = real_tool("rustc").display()
+    );
+    use_toolchain(&fx, &hook_toolchain(&fx.dir.join("tc"), &body));
+    settle();
+    let out = engine(&fx, &[&["check"], args].concat());
+    assert_exit(&out, 0, "check");
+    std::fs::read_to_string(fx.dir.join("counts"))
+        .expect("counts")
+        .lines()
+        .map(|line| line.trim().parse().expect("count"))
+        .max()
+        .expect("a lib ran")
+}
+
+/// `-j` above the default number of jobs really runs that many units at once,
+/// so it also raises the slots that all runs of a home share. A limit the user
+/// wrote is a hard cap.
+#[test]
+fn test_explicit_jobs_above_memory_limit() {
+    let pair = "cpu = 1024\nmem_bytes = 8589934592\nmem_per_job = 2147483648\n";
+    let default = xqua_home::default_job_memory(xqua_os::usable_memory()) >> 31;
+    // On a machine with very much memory this would need too many processes.
+    if default <= 32 {
+        let more = default + 2;
+        let jobs = more.to_string();
+        assert_eq!(most_at_once("jobs-raise", pair, &["-j", &jobs], more), more);
+    }
+    let user = "cpu = 1024\nmem_bytes = 8589934593\nmem_per_job = 2147483648\n";
+    assert_eq!(most_at_once("jobs-cap", user, &["-j", "6"], 6), 4);
+    assert_eq!(most_at_once("jobs-lower", pair, &["-j", "2"], 4), 2);
+}
+
 /// Every way a dispatch ends returns its grant: the run then ends with its
 /// own exit code, never `engine.grant_leak` and never a hang. Here: success,
 /// a failed unit, a cancelled unit, and a result store failure. The paths

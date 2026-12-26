@@ -19,14 +19,15 @@ pub use config::{
     DEFAULT_PYPI_SIMPLE_URL, DEFAULT_QUARANTINE_THRESHOLD, DEFAULT_QUARANTINE_TTL_SECS,
     DEFAULT_WATCH_ENABLED, DEFAULT_WATCH_HASH_CACHE_BYTES, DEFAULT_WATCH_HASH_CACHE_MAX_ENTRIES,
     DEFAULT_WATCH_MAX_DIRS_PER_ROOT, DEFAULT_WATCH_MAX_ROOTS, FlakeDetectMode, GcBudgetSource,
-    GoConfig, GoRegistryConfig, JsConfig, MAX_FLAKE_RETRIES, MAX_PROVE_FUZZ_MAX_RUNS,
-    MAX_PROVE_FUZZ_TIMEOUT_MS, MAX_QUARANTINE_THRESHOLD, MAX_QUARANTINE_TTL_SECS,
-    MAX_WATCH_HASH_CACHE_BYTES, MAX_WATCH_HASH_CACHE_MAX_ENTRIES, MAX_WATCH_MAX_DIRS_PER_ROOT,
-    MAX_WATCH_MAX_ROOTS, MIN_PROVE_FUZZ_MAX_RUNS, MIN_PROVE_FUZZ_TIMEOUT_MS,
-    MIN_QUARANTINE_THRESHOLD, MIN_WATCH_MAX_DIRS_PER_ROOT, MIN_WATCH_MAX_ROOTS, NpmRegistryConfig,
-    ProveConfig, PypiRegistryConfig, PythonConfig, QuarantineMode, RemoteMode, RepoPosture,
-    TestCacheMode, TestConfig, TestConfinementMode, TestEnvIsolation, TestSandboxMode, WatchConfig,
-    default_gc_budget, invalid_test_env_allowlist_reason,
+    GoConfig, GoRegistryConfig, JobMemorySource, JsConfig, MAX_FLAKE_RETRIES,
+    MAX_PROVE_FUZZ_MAX_RUNS, MAX_PROVE_FUZZ_TIMEOUT_MS, MAX_QUARANTINE_THRESHOLD,
+    MAX_QUARANTINE_TTL_SECS, MAX_WATCH_HASH_CACHE_BYTES, MAX_WATCH_HASH_CACHE_MAX_ENTRIES,
+    MAX_WATCH_MAX_DIRS_PER_ROOT, MAX_WATCH_MAX_ROOTS, MIN_PROVE_FUZZ_MAX_RUNS,
+    MIN_PROVE_FUZZ_TIMEOUT_MS, MIN_QUARANTINE_THRESHOLD, MIN_WATCH_MAX_DIRS_PER_ROOT,
+    MIN_WATCH_MAX_ROOTS, NpmRegistryConfig, ProveConfig, PypiRegistryConfig, PythonConfig,
+    QuarantineMode, RemoteMode, RepoPosture, TestCacheMode, TestConfig, TestConfinementMode,
+    TestEnvIsolation, TestSandboxMode, WatchConfig, default_gc_budget, default_job_memory,
+    invalid_test_env_allowlist_reason,
 };
 pub use env::{Env, MapEnv, RealEnv};
 pub use path_grants::{Consent, RemoteConsent, home_locations};
@@ -654,7 +655,8 @@ impl Home {
     }
 
     /// Parse the home config, warning on unknown keys. An unset
-    /// `[gc] budget_bytes` is sized from the disk that holds the home.
+    /// `[gc] budget_bytes` is sized from the disk that holds the home, and unset
+    /// `[jobs]` memory from the memory of the machine.
     pub fn config(&self, host: &Host<'_>) -> Result<Config> {
         let path = self.root.join("config.toml");
         let mut config = match host.fs.read(&path) {
@@ -671,6 +673,10 @@ impl Home {
         if config.gc_budget_source != GcBudgetSource::User {
             let disk = xqua_os::total_bytes(&self.root).ok();
             config.gc_budget_bytes = default_gc_budget(disk);
+        }
+        // Not looked up where the CPU count decides alone.
+        if config.job_memory_source != JobMemorySource::User && config.jobs_cpu > 4 {
+            config.mem_bytes = default_job_memory(xqua_os::usable_memory());
         }
         Ok(config)
     }

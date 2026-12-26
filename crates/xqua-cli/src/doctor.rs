@@ -2,6 +2,7 @@
 
 use clap::Args;
 use serde_json::{Value, json};
+use xqua_build::Budget;
 use xqua_cas::{Cas, Journal, journal::Kind};
 use xqua_daemon::DaemonPolicy;
 use xqua_engine::{DEFAULT_TEST_NETWORK, PostureSource, TestPosture};
@@ -204,6 +205,16 @@ pub fn run_in(
             "{} bytes ({})",
             config.gc_budget_bytes,
             config.gc_budget_source.as_str()
+        ),
+    ));
+    checks.push(check(
+        "jobs",
+        true,
+        format!(
+            "{} at once ({}; cpu = {})",
+            Budget::from_config(&config).max_jobs(),
+            config.job_memory_source.as_str(),
+            config.jobs_cpu
         ),
     ));
     checks.push(check("test_sandbox", true, test_sandbox(&config.test)));

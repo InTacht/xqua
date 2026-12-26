@@ -154,7 +154,7 @@ pub struct EnginePlan {
     /// (`RUSTC_*`, `SOURCE_DATE_EPOCH`), folded into every `rustc_pre` and
     /// recorded in the receipt.
     pub(crate) rustc_reads: BTreeMap<String, String>,
-    pub(crate) jobs: u32,
+    pub jobs: u32,
     pub(crate) rustdoc: PathBuf,
     /// The `rustfmt` beside the resolved `rustc`, when that component is
     /// installed. Build scripts get it as `RUSTFMT`.
@@ -755,7 +755,7 @@ pub fn plan_with_cwd(
         }
         None => (None, ctx.purpose == Purpose::Dev),
     };
-    let budget = Budget::from_config(config).max_jobs();
+    let budget = Budget::for_jobs(config, args.jobs).max_jobs();
     let jobs = args.jobs.unwrap_or(budget).min(budget).max(1);
     let rustdoc = inputs
         .toolchain

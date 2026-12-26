@@ -143,6 +143,10 @@ The sandbox has limits that some tests cannot work with: they get no terminal, c
 
 ### Capacity Grants, Jobserver, and Scheduling
 
+- **Number of jobs** (`xqua doctor` shows it and its source): the smaller of `[jobs] cpu` in `config.toml` (default: the CPUs xqua may use) and `mem_bytes / mem_per_job`.
+  - When both memory keys are unset, that is one job per 2 GiB of memory, but at least 4. Memory is the physical memory, or on Linux the lowest `memory.max` (cgroup v1: `memory.limit_in_bytes`) of the cgroup xqua runs in and those above it. If the memory or such a limit cannot be read, 4 jobs run. ceiling: a sandboxed test suite that itself runs `xqua` with this default on a machine with more than 4 CPUs is not reused, because reading the cgroup limit counts as a read of the machine, revisit: when such suites are common. Set `[jobs]` memory in the home of the test to avoid it.
+  - `mem_bytes = 8589934592` together with `mem_per_job = 2147483648` counts as unset, because `xqua` 0.11.0 and earlier wrote both into every new `config.toml`. Any other value, or one of the keys alone, is your limit. To run at most 4 jobs, write `mem_bytes = 8589934593` and `mem_per_job = 2147483648`, or `cpu = 4`.
+  - `-j N` lowers the number for one run. It also raises it, up to `cpu`, unless you wrote a memory limit.
 - `crates/xqua-engine/src/capacity.rs` enforces a tight bound of `jobs` live capacity grants (`Grant` is non-`Clone`, non-`Copy`, checked against leaks with `engine.grant_leak`).
 - On Unix (Linux and macOS), `<engine dir>/jobserver.fifo` is seeded with `jobs - 1` tokens (receipt `"jobserver": "fifo"`); on Windows, a named Win32 semaphore (`xqua-js-<enginekey>-<rand8>`, receipt `"jobserver": "semaphore"`) holds the `jobs - 1` tokens. Each dispatched unit takes the implicit token when free, else one jobserver token, allowing full `jobs`-way concurrency across `rustc` and `cc-rs`/jobserver-aware build scripts.
 - Coordinator state follows a total transition table (`engine.invalid_transition`). Workers run under `rank_floor(28)` and `catch_unwind` (a worker panic emits `engine.worker_panic`, returns the grant, and prevents coordinator hangs).
