@@ -78,7 +78,7 @@ xqua check -p xqua-rs --features dual_runtime --all-targets
 
 # Workspace tests and opt-in test-hooks crash/barrier suites (via xqua)
 xqua test --workspace
-xqua test -p xqua-cli --features test-hooks --test scheduler --test journal_wal --test capacity_bench
+xqua test -p xqua-cli --features test-hooks --test scheduler --test journal_wal --test capacity_bench --test native_test
 xqua test -p xqua-daemon --features test-hooks
 
 # Python checks and unit tests (keep source clean of __pycache__)

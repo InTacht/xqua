@@ -35,7 +35,7 @@ The `sandbox` suite makes bind mounts in a user namespace (`grant_bind_mounts_re
 When touching scheduler crash windows, capacity grants, or the write-ahead barrier, also run the opt-in `test-hooks` suites:
 
 ```sh
-xqua test -p xqua-cli --features test-hooks --test scheduler --test journal_wal --test capacity_bench
+xqua test -p xqua-cli --features test-hooks --test scheduler --test journal_wal --test capacity_bench --test native_test
 xqua test -p xqua-daemon --features test-hooks
 ```
 
