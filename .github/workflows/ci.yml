@@ -376,8 +376,7 @@ jobs:
     #
     # With the repository variable MAC_RUNNER set to `mini`, our own code runs
     # its macOS job on our Mac. Forks, bots, and everything without that
-    # variable use GitHub's Macs. This condition only chooses the machine: the
-    # Mac itself refuses other jobs (scripts/runner/job_started.sh).
+    # variable use GitHub's Macs.
     name: ${{ matrix.os }} (portable)
     needs: changes
     strategy:
@@ -393,7 +392,7 @@ jobs:
       || matrix.os }}
     timeout-minutes: 60
     steps:
-      - name: Remove what earlier jobs left on our own Mac
+      - name: Prepare our own Mac
         # A GitHub-hosted machine starts empty; ours keeps files between jobs.
         if: runner.environment == 'self-hosted'
         shell: bash
@@ -403,6 +402,12 @@ jobs:
           if [ -d "$home" ]; then
             chmod -R u+w "$home"
             rm -rf "$home"
+          fi
+          # The runner service does not read the shell profile.
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          if [ ! -x "$HOME/.cargo/bin/rustup" ]; then
+            echo "::error::rustup is missing on this Mac. Install it from https://rustup.rs"
+            exit 1
           fi
       - name: Check out
         if: needs.changes.outputs.rust == 'true'
