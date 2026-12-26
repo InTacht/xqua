@@ -905,12 +905,12 @@ fn test_vendor_markerless() {
 }
 
 /// A real filesystem that logs every durability-relevant operation.
-struct RecordingFs {
+pub(crate) struct RecordingFs {
     log: Mutex<Vec<(String, PathBuf)>>,
 }
 
 impl RecordingFs {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             log: Mutex::new(Vec::new()),
         }
@@ -923,7 +923,7 @@ impl RecordingFs {
             .push((op.to_string(), path.to_path_buf()));
     }
 
-    fn take(&self) -> Vec<(String, PathBuf)> {
+    pub(crate) fn take(&self) -> Vec<(String, PathBuf)> {
         std::mem::take(&mut *self.log.lock().expect("log"))
     }
 }

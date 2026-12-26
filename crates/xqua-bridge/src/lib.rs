@@ -44,6 +44,8 @@ mod vendor;
 mod vendor_stat;
 
 #[cfg(test)]
+mod crate_boot_tests;
+#[cfg(test)]
 mod crate_tests;
 #[cfg(test)]
 mod tests;

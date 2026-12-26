@@ -1,7 +1,8 @@
 //! The dev-run stat cache of crate directories.
 //!
 //! ```text
-//! <home>/build/vendor/statcache/c-<vendor_id>.json   one per lock set
+//! <home>/build/vendor/statcache/c3-<vendor_id>.json   one per lock set
+//! <home>/build/vendor/statcache/c-<vendor_id>.json    of 0.11.0, never read
 //! ```
 //!
 //! One record per crate: the tuples of every file and directory below the
@@ -10,6 +11,15 @@
 //! least 1 s older than that clock, as in [`crate::vendor_stat`]. Records name
 //! crates, not locks, so a new lock set starts from those of the set that was
 //! used last. A missing or torn file only costs a full check.
+//!
+//! Crates are written without fsync, so a crash of the machine can lose any
+//! part of one that was checked. The records of a file therefore count only in
+//! the boot they were made in: see [`Validity`].
+//!
+//! `ceiling: a disk that fails to write back, or is lost and attached again,
+//! within one boot is only noticed by a gate, and virtual machines started from
+//! one memory snapshot share a boot id, revisit: if a kernel reports lost
+//! writes of files that are closed`.
 
 use std::{
     collections::BTreeMap,
@@ -17,18 +27,58 @@ use std::{
 };
 
 use xqua_home::Home;
+use xqua_os::BootId;
 
 use crate::{
     crate_dir::{self, CrateDir},
+    vendor::Durability,
     vendor_stat::{self, Clock, Cursor, MARGIN_NS, Tuple, entry_line, parse_entry, trusted},
 };
 
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 /// The margin of a crate with entries on another device than the clock, whose
 /// times can be as coarse as 2 s.
 const OTHER_DEVICE_MARGIN_NS: i128 = 3 * MARGIN_NS;
 const MAX_SETTLE_ATTEMPTS: usize = 4;
 const SETTLE_SLACK_NS: i128 = 15_000_000;
+
+/// How long the records of a full check hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Validity {
+    /// In this boot: the crates may never have reached the disk.
+    Boot(BootId),
+    /// In every boot. Only for a system where all versions of xqua sync each
+    /// crate that they write.
+    Synced,
+}
+
+impl Validity {
+    /// The validity in the boot `id`. `None` when no record may be read or
+    /// written: the kernel names no boot, although crates of this home can be
+    /// from a run that did not sync them.
+    pub(crate) fn in_boot(id: Option<BootId>) -> Option<Self> {
+        match id {
+            Some(id) => Some(Validity::Boot(id)),
+            None if cfg!(windows) => Some(Validity::Synced),
+            None => None,
+        }
+    }
+
+    /// How crates have to be written under `validity`.
+    pub(crate) fn durability(validity: Option<Self>) -> Durability {
+        match validity {
+            Some(Validity::Boot(_)) => Durability::BootScoped,
+            Some(Validity::Synced) | None => Durability::Synced,
+        }
+    }
+
+    fn word(&self) -> String {
+        match self {
+            Validity::Boot(id) => format!("boot-{id}"),
+            Validity::Synced => "synced".to_string(),
+        }
+    }
+}
 
 /// Every file and directory below one crate directory, sorted by path.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -108,8 +158,13 @@ impl Record {
     }
 }
 
-/// Records by crate id.
-pub(crate) type Records = BTreeMap<String, Record>;
+/// The records of one lock set that hold under `validity`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Records {
+    validity: Validity,
+    /// By crate id.
+    pub(crate) crates: BTreeMap<String, Record>,
+}
 
 /// Walk one crate directory. `None` when it is missing, or holds anything but
 /// regular files and directories.
@@ -156,21 +211,32 @@ pub(crate) fn settle(home: &Home, crates: &[&CrateDir]) -> Option<Clock> {
 
 pub(crate) fn path(home: &Home, vendor_id: &str) -> PathBuf {
     home.path("build/vendor/statcache")
+        .join(format!("c3-{vendor_id}.json"))
+}
+
+/// The records of 0.11.0, which do not say in which boot they were made.
+pub(crate) fn path_v2(home: &Home, vendor_id: &str) -> PathBuf {
+    home.path("build/vendor/statcache")
         .join(format!("c-{vendor_id}.json"))
 }
 
-/// The records of one lock set; empty when there are none.
-pub(crate) fn load(home: &Home, vendor_id: &str) -> Records {
-    std::fs::read(path(home, vendor_id))
+/// The records of one lock set; empty when none hold under `validity`.
+pub(crate) fn load(home: &Home, vendor_id: &str, validity: Validity) -> Records {
+    let crates = std::fs::read(path(home, vendor_id))
         .ok()
-        .and_then(|bytes| decode(&bytes, vendor_id))
-        .unwrap_or_default()
+        .and_then(|bytes| decode(&bytes, vendor_id, validity))
+        .unwrap_or_default();
+    Records { validity, crates }
 }
 
 /// The records of the most recently used other lock set that has some.
-pub(crate) fn load_latest_other(home: &Home, vendor_id: &str) -> Records {
+pub(crate) fn load_latest_other(home: &Home, vendor_id: &str, validity: Validity) -> Records {
+    let none = Records {
+        validity,
+        crates: BTreeMap::new(),
+    };
     let Ok(entries) = std::fs::read_dir(home.path("build/vendor/used")) else {
-        return Records::new();
+        return none;
     };
     let mut others: Vec<(std::time::SystemTime, String)> = entries
         .flatten()
@@ -184,9 +250,9 @@ pub(crate) fn load_latest_other(home: &Home, vendor_id: &str) -> Records {
     others
         .iter()
         .rev()
-        .map(|(_, id)| load(home, id))
-        .find(|records| !records.is_empty())
-        .unwrap_or_default()
+        .map(|(_, id)| load(home, id, validity))
+        .find(|records| !records.crates.is_empty())
+        .unwrap_or(none)
 }
 
 /// Replace the file of one lock set, without fsync.
@@ -206,15 +272,19 @@ pub(crate) fn store(home: &Home, vendor_id: &str, records: &Records) {
 }
 
 /// ```text
-/// xqua-crate-stat <v> <vendor_id> <crate_count>
+/// xqua-crate-stat <v> <boot-<id>|synced> <vendor_id> <crate_count>
 /// c <crate_id> <dev> <hashed_at_ns> <other_dev_count> <file_count> <dir_count>
 /// o <len>:<path> <dev>
 /// f <len>:<path> <size> <mtime> <ctime> <ino> <mode>
 /// d <len>:<path> <size> <mtime> <ctime> <ino> <mode>
 /// ```
 fn encode(vendor_id: &str, records: &Records) -> Vec<u8> {
-    let mut out = format!("xqua-crate-stat {VERSION} {vendor_id} {}\n", records.len());
-    for (id, record) in records {
+    let mut out = format!(
+        "xqua-crate-stat {VERSION} {} {vendor_id} {}\n",
+        records.validity.word(),
+        records.crates.len()
+    );
+    for (id, record) in &records.crates {
         let stats = &record.stats;
         out.push_str(&format!(
             "c {id} {} {} {} {} {}\n",
@@ -236,16 +306,17 @@ fn encode(vendor_id: &str, records: &Records) -> Vec<u8> {
     out.into_bytes()
 }
 
-fn decode(bytes: &[u8], vendor_id: &str) -> Option<Records> {
+fn decode(bytes: &[u8], vendor_id: &str, validity: Validity) -> Option<BTreeMap<String, Record>> {
     let mut cur = Cursor::new(bytes);
     if cur.word()? != "xqua-crate-stat"
         || cur.word()?.parse::<u32>().ok()? != VERSION
+        || cur.word()? != validity.word()
         || cur.word()? != vendor_id
     {
         return None;
     }
     let count: usize = cur.last()?.parse().ok()?;
-    let mut records = Records::new();
+    let mut records = BTreeMap::new();
     for _ in 0..count {
         if cur.word()? != "c" {
             return None;
@@ -329,18 +400,33 @@ mod tests {
             files: vec![("a-1.0.0/f g.rs".into(), tuple)],
             dirs: vec![("a-1.0.0".into(), tuple)],
         };
-        let records = Records::from([(
+        let boot = |text: &str| Validity::Boot(BootId::parse(text).expect("id"));
+        let here = boot("11111111-1111-1111-1111-111111111111");
+        let other = boot("11111111-1111-1111-1111-111111111112");
+        let crates = BTreeMap::from([(
             "0".repeat(32),
             Record {
                 hashed_at_ns: 99,
                 stats,
             },
         )]);
-        let bytes = encode("set", &records);
-        assert_eq!(decode(&bytes, "set"), Some(records));
-        assert_eq!(decode(&bytes, "other"), None);
-        for cut in 0..bytes.len() {
-            assert_eq!(decode(&bytes[..cut], "set"), None, "torn at {cut}");
+        for (validity, wrong) in [
+            (here, [other, Validity::Synced]),
+            (Validity::Synced, [here, other]),
+        ] {
+            let records = Records {
+                validity,
+                crates: crates.clone(),
+            };
+            let bytes = encode("set", &records);
+            assert_eq!(decode(&bytes, "set", validity), Some(crates.clone()));
+            assert_eq!(decode(&bytes, "other", validity), None);
+            for wrong in wrong {
+                assert_eq!(decode(&bytes, "set", wrong), None, "{validity:?}");
+            }
+            for cut in 0..bytes.len() {
+                assert_eq!(decode(&bytes[..cut], "set", validity), None, "at {cut}");
+            }
         }
     }
 }
