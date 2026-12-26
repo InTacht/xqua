@@ -329,6 +329,10 @@ fn test_crate_records_carry_over_to_a_new_lock() {
     let dir = scratch("crate-records");
     let home = home_at(&dir.join("home"), NO_GRACE);
     let trees = trees(&Cas::new(&home, &real_host()));
+    // Crates have to be a second old for a record.
+    let settle = || std::thread::sleep(Duration::from_millis(1100));
+    drop(hold(&home, SET_A, &trees[..1], Purpose::Dev));
+    settle();
     let (first, _) = hold(&home, SET_A, &trees[..1], Purpose::Dev);
     assert_eq!(first.verify(), VendorVerify::Full);
     first.finish(&real_host(), &home, SET_A).expect("used");
@@ -340,6 +344,8 @@ fn test_crate_records_carry_over_to_a_new_lock() {
     let (wider, _) = hold(&home, SET_B, &trees, Purpose::Dev);
     assert_eq!(wider.verify(), VendorVerify::Full, "one crate is new");
     drop(wider);
+    settle();
+    drop(hold(&home, SET_B, &trees, Purpose::Dev));
     let (warm, _) = hold(&home, SET_B, &trees, Purpose::Dev);
     assert_eq!(warm.verify(), VendorVerify::Stat);
     drop(warm);

@@ -26,8 +26,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use xqua_build::CrateLook;
 use xqua_home::Home;
-use xqua_os::BootId;
+use xqua_os::{BootId, FileStat};
 
 use crate::{
     crate_dir::{self, CrateDir},
@@ -41,6 +42,9 @@ const VERSION: u32 = 3;
 const OTHER_DEVICE_MARGIN_NS: i128 = 3 * MARGIN_NS;
 const MAX_SETTLE_ATTEMPTS: usize = 4;
 const SETTLE_SLACK_NS: i128 = 15_000_000;
+/// How long [`tick`] may take. The clock of a kernel moves every 1 to 10 ms.
+const MAX_TICKS: usize = 100;
+const TICK: std::time::Duration = std::time::Duration::from_millis(1);
 
 /// How long the records of a full check hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,6 +129,49 @@ impl CrateStats {
         }
     }
 
+    /// True when any later change gives an entry a change time that is not older
+    /// than `clock`, provided that nobody can write to its files now.
+    pub(crate) fn older_than(&self, clock: &Clock) -> bool {
+        self.dev == clock.dev
+            && self.other_devs.is_empty()
+            && self.tuples().all(|tuple| tuple.2 < clock.oldest_ns())
+    }
+
+    /// The looks at the entries below `top`, which has the stat `top_stat`, by
+    /// their path from the folder of all crates. All are on one device.
+    pub(crate) fn looks(
+        &self,
+        top: &Path,
+        top_stat: FileStat,
+        mut blobs: BTreeMap<String, String>,
+    ) -> Vec<(PathBuf, CrateLook)> {
+        let id = PathBuf::from(top.file_name().unwrap_or_default());
+        let mut looks = Vec::with_capacity(self.files.len() + self.dirs.len() + 1);
+        for (list, is_dir) in [(&self.files, false), (&self.dirs, true)] {
+            for (rel, tuple) in list {
+                let (size, mtime_ns, ctime_ns, ino, mode) = *tuple;
+                let stat = FileStat {
+                    dev: self.dev,
+                    ino,
+                    size,
+                    mtime_ns,
+                    ctime_ns,
+                    is_dir,
+                    is_symlink: false,
+                    mode,
+                };
+                let blob = blobs.remove(rel);
+                looks.push((id.join(rel), CrateLook { stat, blob }));
+            }
+        }
+        let look = CrateLook {
+            stat: top_stat,
+            blob: None,
+        };
+        looks.push((id, look));
+        looks
+    }
+
     /// True when every time is outside the window of `clock`, so a stat record
     /// may replace the next full check.
     pub(crate) fn trusted(&self, clock: &Clock) -> bool {
@@ -180,6 +227,30 @@ pub(crate) fn walk(top: &Path) -> Option<CrateStats> {
 
 pub(crate) fn file_count(top: &Path) -> usize {
     walk(top).map_or(0, |stats| stats.files.len())
+}
+
+/// On ext4, write the clock file until it is newer than every change time of
+/// `crates`, which normally takes one tick of the kernel. `None` elsewhere, and
+/// when it does not get there.
+pub(crate) fn tick(home: &Home, crates: &[&CrateDir]) -> Option<Clock> {
+    let root = xqua_os::open_read_nonblocking(&crate_dir::crates_root(home)).ok()?;
+    xqua_os::quiet_dir(&root).ok()??;
+    let newest = crate_dir::pooled(crates, |krate| {
+        let top = xqua_os::file_stat(krate.top()).ok()??;
+        let below = walk(krate.top())?.tuples().map(|tuple| tuple.2).max();
+        below.max(Some(top.ctime_ns))
+    })?
+    .into_iter()
+    .flatten()
+    .max();
+    for _ in 0..MAX_TICKS {
+        let clock = vendor_stat::touch_clock(home)?;
+        if newest.is_none_or(|newest| newest < clock.oldest_ns()) {
+            return Some(clock);
+        }
+        std::thread::sleep(TICK);
+    }
+    None
 }
 
 /// Wait until the change time of every file of `crates` is outside the clock
@@ -377,6 +448,7 @@ mod tests {
         let at = |dev: u64, margins: i128| Clock {
             dev,
             mtime_ns: margins * MARGIN_NS + 1,
+            ctime_ns: margins * MARGIN_NS + 1,
         };
         let verdict = |stats: &CrateStats, clock: Clock| {
             assert_eq!(stats.settled(&clock), stats.trusted(&clock));
