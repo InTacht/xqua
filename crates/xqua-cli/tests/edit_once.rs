@@ -5,14 +5,15 @@
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 use std::{
-    io::{BufRead, BufReader, Write},
+    io::Write,
     os::unix::fs::{MetadataExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    process::{Command, Stdio},
     time::{Duration, Instant, SystemTime},
 };
 
 use serde_json::Value;
+use xqua_test_support::MappedFile;
 
 mod common;
 use common::{command, ok_json, write};
@@ -286,44 +287,17 @@ fn ctime(path: &Path) -> (i64, i64) {
     (meta.ctime(), meta.ctime_nsec())
 }
 
-/// A program that keeps a file mapped writable after it closed it.
-struct Mapped {
-    child: Child,
-    to: ChildStdin,
-    from: BufReader<ChildStdout>,
-}
+/// The number in `part.rs`, changed through a mapping.
+struct Mapped(MappedFile);
 
 impl Mapped {
     /// `None` without Python.
     fn new(path: &Path) -> Option<Self> {
-        const PROGRAM: &str = "import mmap, sys\nf = open(sys.argv[1], 'r+b')\nm = mmap.mmap(f.fileno(), 0)\nf.close()\nfor line in sys.stdin:\n    m[23:27] = line.strip().encode()\n    print('ok', flush=True)\n";
-        let child = Command::new("python3")
-            .args(["-S", "-c", PROGRAM])
-            .arg(path)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn();
-        let Ok(mut child) = child else {
-            eprintln!("skipped: no python3");
-            return None;
-        };
-        let to = child.stdin.take().expect("stdin");
-        let from = BufReader::new(child.stdout.take().expect("stdout"));
-        Some(Self { child, to, from })
+        MappedFile::new(path).map(Self)
     }
 
     fn store(&mut self, value: u32) {
-        writeln!(self.to, "{value:04}").expect("store");
-        let mut line = String::new();
-        self.from.read_line(&mut line).expect("answer");
-        assert_eq!(line, "ok\n");
-    }
-}
-
-impl Drop for Mapped {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.0.store(23, &format!("{value:04}"));
     }
 }
 

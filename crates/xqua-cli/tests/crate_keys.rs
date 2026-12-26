@@ -1526,6 +1526,8 @@ fn test_crate_test_temp_dir_is_empty_after_lock_edit() {
         &ws.join("tests/left.rs"),
         "#[test]\nfn left() {\n    let file = std::env::temp_dir().join(\"left\");\n    let there = file.exists();\n    std::fs::write(&file, \"\").unwrap();\n    assert!(there, \"XQ_EMPTY\");\n}\n",
     );
+    // The first run does not wait for the crates, so the suite would be too young.
+    std::thread::sleep(Duration::from_millis(1100));
     let test = || {
         let out = xqua(&world.home, &ws, &["test", "--test", "left", "--json"]);
         let all = format!(

@@ -3,9 +3,8 @@
 
 use std::{
     fs::{File, OpenOptions},
-    io::{BufRead, BufReader, Write},
+    io::Write,
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant, SystemTime},
 };
@@ -13,6 +12,7 @@ use std::{
 use xqua_cas::Cas;
 use xqua_fetch::LockedTree;
 use xqua_home::Home;
+use xqua_test_support::MappedFile;
 
 use crate::{
     Purpose, VendorPhase, VendorProgress, VendorVerify,
@@ -106,53 +106,6 @@ impl Fx {
 fn set_modified(path: &Path, time: SystemTime) {
     let file = OpenOptions::new().write(true).open(path).expect("open");
     file.set_modified(time).expect("touch");
-}
-
-/// A program that keeps a file mapped writable after it closed it.
-struct Mapped {
-    child: Child,
-    to: ChildStdin,
-    from: BufReader<ChildStdout>,
-}
-
-impl Mapped {
-    /// `None` without Python.
-    fn new(path: &Path) -> Option<Self> {
-        const PROGRAM: &str = "import mmap, sys\nf = open(sys.argv[1], 'r+b')\nm = mmap.mmap(f.fileno(), 0)\nf.close()\nprint('ok', flush=True)\nfor line in sys.stdin:\n    m[0:1] = line[0:1].encode()\n    print('ok', flush=True)\n";
-        let child = Command::new("python3")
-            .args(["-S", "-c", PROGRAM])
-            .arg(path)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn();
-        let Ok(mut child) = child else {
-            eprintln!("skipped: no python3");
-            return None;
-        };
-        let to = child.stdin.take().expect("stdin");
-        let from = BufReader::new(child.stdout.take().expect("stdout"));
-        let mut mapped = Self { child, to, from };
-        mapped.answer();
-        Some(mapped)
-    }
-
-    fn answer(&mut self) {
-        let mut line = String::new();
-        self.from.read_line(&mut line).expect("answer");
-        assert_eq!(line, "ok\n");
-    }
-
-    fn store(&mut self, byte: char) {
-        writeln!(self.to, "{byte}").expect("store");
-        self.answer();
-    }
-}
-
-impl Drop for Mapped {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
 }
 
 /// The records keep their margin of one second, so the next run compares the
@@ -304,20 +257,20 @@ fn test_crate_edited_right_after_publish() {
     // A store into a page that is dirty already moves no time, so only the
     // refused lease tells of this one, and the check waits as before.
     let mapped = fx("quiet-map-before").expect("ext4");
-    let Some(mut program) = Mapped::new(&mapped.file()) else {
+    let Some(mut program) = MappedFile::new(&mapped.file()) else {
         return;
     };
-    program.store('[');
+    program.store(0, "[");
     let (hold, took) = mapped.hold(Purpose::Dev);
     assert!(took >= WAIT, "waited {took:?} next to a mapping");
     drop(hold);
 
     let mapped = fx("quiet-map-after").expect("ext4");
     let (hold, _) = mapped.hold(Purpose::Dev);
-    let mut program = Mapped::new(&mapped.file()).expect("python3");
+    let mut program = MappedFile::new(&mapped.file()).expect("python3");
     assert!(mapped.unchanged(&hold));
-    program.store('x');
-    program.store('[');
+    program.store(0, "x");
+    program.store(0, "[");
     assert!(!mapped.unchanged(&hold));
 }
 

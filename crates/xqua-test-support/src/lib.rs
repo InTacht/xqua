@@ -14,7 +14,10 @@ use std::{
 };
 
 mod cleanup;
+mod mapped;
 pub mod registry;
+
+pub use mapped::MappedFile;
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
