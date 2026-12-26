@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use xqua_os::Result;
+use xqua_os::{Error, Result};
 
 use crate::{Secret, UserIdentity};
 
@@ -99,4 +99,15 @@ pub struct HostFacts {
     /// The labels of the installed tools. `None`: they could not be read, which changes
     /// nothing.
     pub tools: Option<Vec<String>>,
+}
+
+/// Fail on a system that cannot be a machine.
+pub fn check_system() -> Result<()> {
+    if cfg!(target_os = "macos") {
+        return Ok(());
+    }
+    Err(Error::operational(
+        "machine.unsupported_os",
+        "a machine for jobs needs macOS",
+    ))
 }

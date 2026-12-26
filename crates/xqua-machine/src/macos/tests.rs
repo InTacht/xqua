@@ -10,6 +10,8 @@ fn places(tag: &str) -> Places {
         user_folders: dir.join("folders"),
         messages: dir.join("messages"),
         applications: dir.join("Applications"),
+        services: dir.join("services"),
+        supervisor: dir.join("db/supervisor"),
     };
     for path in [&places.users, &places.temporary[0], &places.applications] {
         std::fs::create_dir(path).expect("dir");
@@ -45,8 +47,8 @@ fn new_user_is_never_in_staff() {
         system: &system,
         places: &places,
     };
-    mac.create_group().expect("group");
-    mac.create_group().expect("again");
+    mac.make_group(GROUP, GROUP_ID).expect("group");
+    mac.make_group(GROUP, GROUP_ID).expect("again");
     let user = identity(1);
     let name = user.system_name();
     let own = mac.free_id(&BTreeSet::new()).expect("id");
@@ -98,7 +100,9 @@ fn foreign_ids_and_groups_are_refused() {
         places: &places,
     };
     system.state().groups.insert("other".to_string(), 61000);
-    let error = mac.create_group().expect_err("the id is in use");
+    let error = mac
+        .make_group(GROUP, GROUP_ID)
+        .expect_err("the id is in use");
     assert_eq!(error.code, "machine.foreign_name");
     let other = BTreeMap::from([("UniqueID".to_string(), "61005".to_string())]);
     system.state().users.insert("other".to_string(), other);

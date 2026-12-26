@@ -269,10 +269,15 @@ pub fn load(home: &Home, host: &Host<'_>) -> Result<Option<MachineConfig>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(Error::from_io("machine.config_read", error)),
     };
-    let text = std::str::from_utf8(&bytes).map_err(|_| invalid("not UTF-8"))?;
+    parse_config(&bytes).map(Some)
+}
+
+/// The configuration in the text of a `machine.toml`.
+pub(crate) fn parse_config(bytes: &[u8]) -> Result<MachineConfig> {
+    let text = std::str::from_utf8(bytes).map_err(|_| invalid("not UTF-8"))?;
     let config = parse(text)?;
     config.validate()?;
-    Ok(Some(config))
+    Ok(config)
 }
 
 /// Validate `config` and replace `machine.toml` with it atomically.

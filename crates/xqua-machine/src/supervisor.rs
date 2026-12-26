@@ -203,6 +203,12 @@ impl<'a> Supervisor<'a> {
         }
     }
 
+    /// The last readable configuration.
+    #[cfg(unix)]
+    pub(crate) fn config(&self) -> Option<&MachineConfig> {
+        self.config.as_ref()
+    }
+
     /// Look at everything once and do what is due. Call it again after
     /// [`Report::wait`] seconds.
     pub fn tick(&mut self) -> Report {

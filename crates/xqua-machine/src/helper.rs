@@ -28,18 +28,23 @@ use crate::{
     check::hook_script,
     check_read_only, clone_tree,
     config::is_org_name,
-    macos::{Enabled, FIREWALL_AGE, JobId, Mac, Places, RealSystem, Start, System, take_start},
+    host::check_system,
+    macos::{
+        Enabled, FIREWALL_AGE, GROUP, GROUP_ID, JobId, Mac, Places, RECORD, RealSystem, Start,
+        System, take_start,
+    },
     program::install_program,
 };
 
+mod rust;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod wire;
 
 pub use wire::HelperClient;
-use wire::{Answer, Request, receive_request, send};
+pub(crate) use wire::Request;
+use wire::{Answer, receive_request, send};
 
-const RECORD: &str = "record.json";
 const FIREWALL: &str = "firewall.json";
 const VERSION: u32 = 1;
 /// Folders in the state folder, and who may look into them.
@@ -171,28 +176,8 @@ impl Helper {
     /// supervisor. `supervisor` is the id of its user and `program` the folder
     /// `machine/program` in its xqua home, without links. No helper may be running.
     ///
-    /// The caller installs this program at [`Helper::program`].
-    pub fn install(supervisor: u32, program: &Path) -> Result<Self> {
-        check_system()?;
-        Self::install_with(Arc::new(RealSystem), Places::real(), supervisor, program)
-    }
-
-    /// The helper that [`Helper::install`] made.
-    pub fn open() -> Result<Self> {
-        check_system()?;
-        let places = Places::real();
-        for path in [places.state.as_path(), &places.users, &places.program()] {
-            check_closed(path)?;
-        }
-        Self::open_with(Arc::new(RealSystem), places)
-    }
-
-    /// Where launchd finds the program of the helper. It belongs to root.
-    pub fn program() -> PathBuf {
-        Places::real().program()
-    }
-
-    fn install_with(
+    /// The caller installs this program at [`Places::program`].
+    pub(crate) fn install_with(
         system: Arc<dyn System>,
         places: Places,
         supervisor: u32,
@@ -228,11 +213,21 @@ impl Helper {
         };
         write_json(&places, RECORD, &record)?;
         let helper = Self::open_locked(system, places, only)?;
-        helper.mac().create_group()?;
+        helper.mac().make_group(GROUP, GROUP_ID)?;
         Ok(helper)
     }
 
-    fn open_with(system: Arc<dyn System>, places: Places) -> Result<Self> {
+    /// The helper that `xqua machine setup` made.
+    pub fn open() -> Result<Self> {
+        check_system()?;
+        let places = Places::real();
+        for path in [places.state.as_path(), &places.users, &places.program()] {
+            check_closed(path)?;
+        }
+        Self::open_with(Arc::new(RealSystem), places)
+    }
+
+    pub(crate) fn open_with(system: Arc<dyn System>, places: Places) -> Result<Self> {
         let only = only_helper(&places)?;
         Self::open_locked(system, places, only)
     }
@@ -515,6 +510,16 @@ impl Helper {
         open.filter(|(name, _)| busy.insert((*name).clone()))
             .map(|(name, _)| Work::Clean(name.clone()))
             .collect()
+    }
+
+    /// Do a request and the work after it.
+    #[cfg(test)]
+    pub(crate) fn do_now(&self, request: Request) -> Result<()> {
+        let (_, work) = self.handle(request)?;
+        if let Some(work) = work {
+            self.run(work);
+        }
+        Ok(())
     }
 
     /// Do `work` to its end, and then the clean-up, if one was asked for or is needed.
@@ -803,7 +808,7 @@ impl Helper {
         }
     }
 
-    fn status(&self) -> Result<HostStatus> {
+    pub(crate) fn status(&self) -> Result<HostStatus> {
         let running = self.mac().jobs()?;
         let state = lock(&self.state);
         let mut users = BTreeMap::new();
@@ -886,7 +891,7 @@ impl Helper {
 
     /// Load the rules when an address changed, and every minute. Without rules nothing
     /// counts as checked.
-    fn keep_firewall(&self) {
+    pub(crate) fn keep_firewall(&self) {
         let now = self.now();
         let mut network = lock(&self.network);
         if network.rules.is_some() && now.abs_diff(network.looked_at) < ADDRESS_AGE {
@@ -1034,18 +1039,8 @@ fn check_identity(user: &UserIdentity) -> Result<()> {
     Err(Error::invariant("machine.unknown_user", message))
 }
 
-fn check_system() -> Result<()> {
-    if cfg!(target_os = "macos") {
-        return Ok(());
-    }
-    Err(Error::operational(
-        "machine.unsupported_os",
-        "a machine for jobs needs macOS",
-    ))
-}
-
 /// Fail unless only root can change `path` and what leads to it.
-fn check_closed(path: &Path) -> Result<()> {
+pub(crate) fn check_closed(path: &Path) -> Result<()> {
     for part in path.ancestors() {
         let meta = std::fs::symlink_metadata(part).map_err(|error| {
             let message = format!("{}: {error}", part.display());
@@ -1057,6 +1052,12 @@ fn check_closed(path: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The names of the users in the record of the helper.
+pub(crate) fn known_users(places: &Places) -> Result<BTreeSet<String>> {
+    let users = read_record(places)?.map(|record| record.users);
+    Ok(users.unwrap_or_default().into_keys().collect())
 }
 
 fn read_record(places: &Places) -> Result<Option<Record>> {

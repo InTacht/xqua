@@ -28,8 +28,12 @@ mod tests;
 pub(crate) use firewall::{Enabled, FIREWALL_AGE};
 
 /// The only group of a job user. It owns nothing.
-const GROUP: &str = "xqua-jobs";
-const GROUP_ID: u32 = 61000;
+pub(crate) const GROUP: &str = "xqua-jobs";
+pub(crate) const GROUP_ID: u32 = 61000;
+/// The user and the group of the supervisor. Its id is outside the range that the
+/// firewall rules are for.
+pub(crate) const SUPERVISOR: &str = "xqua-supervisor";
+pub(crate) const SUPERVISOR_ID: u32 = 60990;
 const FIRST_ID: u32 = 61000;
 const LAST_ID: u32 = 61999;
 /// Groups that no job user may be in: wheel, staff and admin. A member of staff can
@@ -50,6 +54,18 @@ const SCUTIL: &str = "/usr/sbin/scutil";
 const PFCTL: &str = "/sbin/pfctl";
 const NC: &str = "/usr/bin/nc";
 
+pub(crate) const SH: &str = "/bin/sh";
+pub(crate) const PKGUTIL: &str = "/usr/sbin/pkgutil";
+pub(crate) const CODESIGN: &str = "/usr/bin/codesign";
+pub(crate) const SPCTL: &str = "/usr/sbin/spctl";
+pub(crate) const PLUTIL: &str = "/usr/bin/plutil";
+pub(crate) const CHOWN: &str = "/usr/sbin/chown";
+pub(crate) const CHMOD: &str = "/bin/chmod";
+pub(crate) const ENV: &str = "/usr/bin/env";
+
+/// The record of the helper, in its state folder.
+pub(crate) const RECORD: &str = "record.json";
+
 const ENVIRONMENT: [(&str, &str); 3] = [
     ("PATH", "/usr/bin:/bin:/usr/sbin:/sbin"),
     ("LC_ALL", "C"),
@@ -64,6 +80,9 @@ const START_LIMIT: Duration = Duration::from_secs(15);
 
 /// Start of the names of the launchd jobs of the runners.
 const JOB_LABEL: &str = "dev.xqua.machine.job.";
+/// The names of the launchd jobs of the two services.
+pub(crate) const HELPER_LABEL: &str = "dev.xqua.machine.helper";
+pub(crate) const SUPERVISOR_LABEL: &str = "dev.xqua.machine.supervisor";
 /// The arguments with which launchd starts the program of the helper for a runner,
 /// followed by the name of the user. It must then call [`crate::run_job`].
 pub const RUN_JOB: [&str; 2] = ["machine", "run-job"];
@@ -108,6 +127,12 @@ pub(crate) trait System: Clock + Send + Sync {
     /// The user and the group that own the files of a job user.
     fn owner(&self, id: JobId) -> (u32, u32);
 
+    /// The user and the group of the supervisor.
+    fn supervisor(&self) -> (u32, u32);
+
+    /// The group of the administrators.
+    fn admins(&self) -> u32;
+
     /// Open a port at an address of this machine.
     fn listen(&self, address: Ipv4Addr) -> io::Result<TcpListener>;
 
@@ -143,6 +168,14 @@ impl System for RealSystem {
         (id.0, GROUP_ID)
     }
 
+    fn supervisor(&self) -> (u32, u32) {
+        (SUPERVISOR_ID, SUPERVISOR_ID)
+    }
+
+    fn admins(&self) -> u32 {
+        80
+    }
+
     fn listen(&self, address: Ipv4Addr) -> io::Result<TcpListener> {
         TcpListener::bind(SocketAddr::from((address, 0)))
     }
@@ -153,6 +186,7 @@ impl System for RealSystem {
 }
 
 /// The folders that the helper works in. None of these paths has a link.
+#[derive(Clone)]
 pub(crate) struct Places {
     /// Everything that the helper keeps.
     pub(crate) state: PathBuf,
@@ -165,6 +199,10 @@ pub(crate) struct Places {
     /// Has a folder for each user, named by the id.
     pub(crate) messages: PathBuf,
     pub(crate) applications: PathBuf,
+    /// Has the property lists of the services.
+    pub(crate) services: PathBuf,
+    /// The home folder of the supervisor.
+    pub(crate) supervisor: PathBuf,
 }
 
 impl Places {
@@ -182,6 +220,8 @@ impl Places {
             user_folders: PathBuf::from("/private/var/folders"),
             messages: PathBuf::from("/private/var/db/mds/messages"),
             applications: PathBuf::from("/Applications"),
+            services: PathBuf::from("/Library/LaunchDaemons"),
+            supervisor: PathBuf::from("/private/var/db/xqua-supervisor"),
         }
     }
 
@@ -192,6 +232,15 @@ impl Places {
     /// The program of the helper, which `setup` installs.
     pub(crate) fn program(&self) -> PathBuf {
         self.state.join("bin/xqua")
+    }
+
+    pub(crate) fn is_set_up(&self) -> bool {
+        self.state.join(RECORD).exists()
+    }
+
+    /// Where the supervisor tells the administrators what happens.
+    pub(crate) fn status(&self) -> PathBuf {
+        self.state.join("status")
     }
 
     /// Has the registrations on their way to a runner. Only root can look into it.
@@ -235,6 +284,43 @@ pub(crate) struct Start {
     pub(crate) env: BTreeMap<String, String>,
 }
 
+/// A user as this module makes it: hidden, without a password, and in one group.
+pub(crate) struct Account {
+    pub(crate) name: String,
+    /// For people.
+    label: String,
+    id: u32,
+    pub(crate) group: u32,
+    home: PathBuf,
+    shell: &'static str,
+}
+
+impl Account {
+    fn job(identity: &UserIdentity, id: JobId, places: &Places) -> Self {
+        let name = identity.system_name();
+        Self {
+            label: identity.label(),
+            id: id.0,
+            group: GROUP_ID,
+            home: places.home(&name),
+            shell: "/bin/zsh",
+            name,
+        }
+    }
+
+    pub(crate) fn supervisor(places: &Places) -> Self {
+        Self {
+            name: SUPERVISOR.to_string(),
+            label: "xqua machine supervisor".to_string(),
+            id: SUPERVISOR_ID,
+            group: SUPERVISOR_ID,
+            home: places.supervisor.clone(),
+            // Nobody logs in as it.
+            shell: "/usr/bin/false",
+        }
+    }
+}
+
 /// The operations on one Mac.
 #[derive(Clone, Copy)]
 pub(crate) struct Mac<'a> {
@@ -243,7 +329,7 @@ pub(crate) struct Mac<'a> {
 }
 
 impl Mac<'_> {
-    fn run(&self, call: Call<'_>) -> Result<ToolOutput> {
+    pub(crate) fn run(&self, call: Call<'_>) -> Result<ToolOutput> {
         // As root, `kill -9 -1` would end everything on this Mac.
         if call.program == KILL && call.user.is_none() {
             let message = "processes are ended as their own user only";
@@ -303,41 +389,64 @@ impl Mac<'_> {
             .ok_or_else(|| Error::operational("machine.no_free_id", "no user id is free"))
     }
 
-    pub(crate) fn create_group(&self) -> Result<()> {
+    /// Create the group `name` with this id, if it does not exist.
+    pub(crate) fn make_group(&self, name: &str, id: u32) -> Result<()> {
         let groups = self.ids("/Groups", "PrimaryGroupID")?;
-        let taken = |(name, id): (&String, &i64)| name == GROUP || *id == i64::from(GROUP_ID);
-        if groups.get(GROUP) == Some(&i64::from(GROUP_ID)) {
+        let taken = |(other, used): (&String, &i64)| other == name || *used == i64::from(id);
+        if groups.get(name) == Some(&i64::from(id)) {
             return Ok(());
         }
         if groups.iter().any(taken) {
-            let message = format!("the group {GROUP} or the group id {GROUP_ID} is in use");
+            let message = format!("the group {name} or the group id {id} is in use");
             return Err(Error::operational("machine.foreign_name", message));
         }
-        let id = GROUP_ID.to_string();
-        let args = ["-q", "-o", "create", "-i", &id, GROUP];
+        let id = id.to_string();
+        let args = ["-q", "-o", "create", "-i", &id, name];
+        done(DSEDITGROUP, self.root(DSEDITGROUP, &args)?).map(drop)
+    }
+
+    /// Delete a group that [`Mac::make_group`] made, if it exists.
+    pub(crate) fn delete_group(&self, name: &str) -> Result<()> {
+        if !self.ids("/Groups", "PrimaryGroupID")?.contains_key(name) {
+            return Ok(());
+        }
+        let args = ["-q", "-o", "delete", name];
         done(DSEDITGROUP, self.root(DSEDITGROUP, &args)?).map(drop)
     }
 
     /// Create the user of `identity`, or set all its properties again. The caller has it
     /// in its record already, so `known` users are ours.
     pub(crate) fn create_user(&self, identity: &UserIdentity, id: JobId) -> Result<()> {
-        let name = identity.system_name();
+        self.make_account(&Account::job(identity, id, self.places))
+    }
+
+    /// Create a user, or set all its properties again. A name or an id that somebody
+    /// else has is refused.
+    pub(crate) fn make_account(&self, account: &Account) -> Result<()> {
+        let Account {
+            name,
+            label,
+            id,
+            group,
+            home,
+            shell,
+        } = account;
         for (other, used) in self.all_users()? {
-            if (other == name) != (used == i64::from(id.0)) {
-                let message = format!("the name {name} or the user id {} is in use", id.0);
+            if (other == *name) != (used == i64::from(*id)) {
+                let message = format!("the name {name} or the user id {id} is in use");
                 return Err(Error::operational("machine.foreign_name", message));
             }
         }
         let path = format!("/Users/{name}");
-        let home = self.places.home(&name).display().to_string();
-        let (number, group) = (id.0.to_string(), GROUP_ID.to_string());
-        let (label, uuid) = (identity.label(), user_uuid(&name));
+        let home = home.display().to_string();
+        let (number, group) = (id.to_string(), group.to_string());
+        let uuid = user_uuid(name);
         done(DSCL, self.root(DSCL, &[".", "-create", &path])?)?;
         for (key, value) in [
             ("UniqueID", number.as_str()),
             ("PrimaryGroupID", &group),
-            ("RealName", &label),
-            ("UserShell", "/bin/zsh"),
+            ("RealName", label),
+            ("UserShell", shell),
             ("NFSHomeDirectory", &home),
             ("IsHidden", "1"),
             ("Password", "*"),
@@ -345,11 +454,19 @@ impl Mac<'_> {
         ] {
             done(DSCL, self.root(DSCL, &[".", "-create", &path, key, value])?)?;
         }
-        self.check_user(&name, id)
+        self.check_account(account)
     }
 
-    /// Fail unless the user is as [`Mac::create_user`] makes it.
+    /// Fail unless the job user is as [`Mac::create_user`] makes it.
     pub(crate) fn check_user(&self, name: &str, id: JobId) -> Result<()> {
+        self.check(name, id.0, GROUP_ID, &self.places.home(name))
+    }
+
+    pub(crate) fn check_account(&self, account: &Account) -> Result<()> {
+        self.check(&account.name, account.id, account.group, &account.home)
+    }
+
+    fn check(&self, name: &str, id: u32, group: u32, home: &Path) -> Result<()> {
         let wrong = |why: &str| {
             let message = format!("the user {name} {why}; run `sudo xqua machine setup` again");
             Error::operational("machine.job_user", message)
@@ -359,8 +476,8 @@ impl Mac<'_> {
             return Err(wrong("does not exist"));
         }
         let fields: Vec<_> = output.stdout.trim_end().split(':').collect();
-        let home = self.places.home(name).display().to_string();
-        let own = [name, &id.0.to_string(), &GROUP_ID.to_string(), &home];
+        let home = home.display().to_string();
+        let own = [name, &id.to_string(), &group.to_string(), &home];
         let found = [0, 2, 3, 8].map(|field| fields.get(field).copied().unwrap_or(""));
         if fields.len() != 10 || found != own {
             return Err(wrong("has another id, group or home"));
@@ -396,6 +513,25 @@ impl Mac<'_> {
             Some((name.to_string(), pid.parse::<u32>().is_ok()))
         });
         Ok(jobs.collect())
+    }
+
+    pub(crate) fn has_service(&self, label: &str) -> Result<bool> {
+        let output = done(LAUNCHCTL, self.root(LAUNCHCTL, &["list"])?)?;
+        let mut lines = output.stdout.lines();
+        Ok(lines.any(|line| line.split('\t').nth(2) == Some(label)))
+    }
+
+    /// Ask launchd to end a service. It is gone when [`Mac::has_service`] says so.
+    pub(crate) fn stop_service(&self, label: &str) -> Result<()> {
+        // It can have ended meanwhile, which is an error for `launchctl`.
+        self.root(LAUNCHCTL, &["bootout", &format!("system/{label}")])
+            .map(drop)
+    }
+
+    pub(crate) fn start_service(&self, list: &Path) -> Result<()> {
+        let list = list.display().to_string();
+        let args = ["bootstrap", "system", &list];
+        done(LAUNCHCTL, self.root(LAUNCHCTL, &args)?).map(drop)
     }
 
     /// Start the runner of a user as its own launchd job, which goes on without the
@@ -435,7 +571,7 @@ impl Mac<'_> {
         started.and(removed)
     }
 
-    fn end(&self, limit: Duration) -> u64 {
+    pub(crate) fn end(&self, limit: Duration) -> u64 {
         let limit = u64::try_from(limit.as_nanos()).unwrap_or(u64::MAX);
         self.system.mono_ns().saturating_add(limit)
     }
@@ -594,7 +730,7 @@ fn folders(dir: &HeldDir) -> io::Result<Vec<HeldDir>> {
 }
 
 /// Fail unless the program ended well.
-fn done(program: &str, output: ToolOutput) -> Result<ToolOutput> {
+pub(crate) fn done(program: &str, output: ToolOutput) -> Result<ToolOutput> {
     if output.code == Some(0) {
         return Ok(output);
     }
@@ -628,7 +764,7 @@ fn user_uuid(name: &str) -> String {
 fn property_list(program: &Path, name: &str) -> String {
     let args = [&program.display().to_string(), RUN_JOB[0], RUN_JOB[1], name]
         .map(|arg| {
-            let arg = arg.replace('&', "&amp;").replace('<', "&lt;");
+            let arg = xml_text(arg);
             format!("    <string>{arg}</string>\n")
         })
         .concat();
@@ -654,6 +790,11 @@ fn property_list(program: &Path, name: &str) -> String {
 </plist>
 "#
     )
+}
+
+/// `text` for a property list.
+pub(crate) fn xml_text(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;")
 }
 
 /// Take the file that [`Mac::start_job`] wrote for the user `name` in the folder

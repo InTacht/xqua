@@ -235,6 +235,70 @@ fn copy_job_files(
     Ok(())
 }
 
+/// Copy Rust from `home`, where the user `owner` installed it, into the folder `to`, from
+/// which the homes of all jobs are made. Everything else in `home` stays out.
+///
+/// Links must stay in the home. An absolute one becomes relative, because a job has
+/// another home.
+#[cfg(unix)]
+pub(crate) fn publish_tools(home: &Path, to: &HeldDir, owner: u32) -> io::Result<()> {
+    let from = HeldDir::open(home)?;
+    for folder in [".cargo/bin", ".rustup"] {
+        let Some(tools) = job_folder(&from, folder)? else {
+            return Err(io::Error::other(format!("{folder} is missing")));
+        };
+        let depth = folder.split('/').count();
+        copy_tools(&tools, &make_dirs(to, folder)?, home, owner, depth)?;
+    }
+    Ok(())
+}
+
+/// `depth` is the number of folders between `home` and `from`, itself included.
+#[cfg(unix)]
+fn copy_tools(
+    from: &HeldDir,
+    to: &HeldDir,
+    home: &Path,
+    owner: u32,
+    depth: usize,
+) -> io::Result<()> {
+    if depth > DEPTH {
+        return Err(too_deep());
+    }
+    for entry in from.entries()? {
+        let name = OsStr::new(&entry.name);
+        let refused = |why: String| {
+            let path = from.path().join(name);
+            io::Error::other(format!("{} {why}", path.display()))
+        };
+        match entry.kind {
+            EntryKind::Dir => {
+                let new = to.create_dir(name)?;
+                copy_tools(&from.open_dir(name)?, &new, home, owner, depth + 1)?;
+                new.set_mode(entry.mode & 0o755)?;
+            }
+            EntryKind::File => {
+                if !from.copy_file(name, to, &|file| file.owner == Some(owner))? {
+                    return Err(refused("belongs to somebody else".to_string()));
+                }
+            }
+            EntryKind::Link => {
+                let mut target = from.read_link(name)?;
+                if let Ok(inner) = target.strip_prefix(home) {
+                    let up: PathBuf = std::iter::repeat_n("..", depth).collect();
+                    target = up.join(inner);
+                }
+                if !stays_inside(&target, depth) {
+                    return Err(refused(format!("leads to {}", target.display())));
+                }
+                to.create_link(&target, name)?;
+            }
+            EntryKind::Other => return Err(refused("is not a file".to_string())),
+        }
+    }
+    Ok(())
+}
+
 /// Folders inside each other that are copied. Each level needs stack and open files.
 const DEPTH: usize = 48;
 

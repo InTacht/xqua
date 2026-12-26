@@ -454,7 +454,7 @@ impl<'a> Github<'a> {
             return Ok(None);
         }
         let found: InstallationItem = read(&check(answer, 200, org, &path)?, &path)?;
-        Ok(Some(found.id).filter(|_| found.app_id == app_id))
+        Ok((found.app_id == app_id).then_some(found.id))
     }
 
     fn ask_as_app(&self, path: &str, org: &str, app_id: u64, pem: &[u8]) -> Result<Answer> {

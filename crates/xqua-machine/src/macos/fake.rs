@@ -36,6 +36,19 @@ pub(crate) struct MacState {
     /// Whether the firewall lets job users reach this Mac, and the internet.
     pub(crate) inside_open: bool,
     pub(crate) outside_closed: bool,
+    /// The services of xqua that launchd knows.
+    pub(crate) services: BTreeSet<String>,
+    /// The script that installs Rust fails.
+    pub(crate) fail_rust: bool,
+    /// Where an installed Rust puts one more link.
+    pub(crate) rust_link: Option<PathBuf>,
+    /// Who signed every package.
+    pub(crate) signed_by: String,
+    /// Programs that say no.
+    pub(crate) refuse: Vec<&'static str>,
+    pub(crate) xcode_version: String,
+    /// Versions of Xcode that do not work.
+    pub(crate) broken_xcodes: Vec<&'static str>,
     /// launchd does not take new jobs.
     pub(crate) fail_bootstrap: bool,
     /// Programs that fail.
@@ -55,6 +68,8 @@ impl FakeMac {
             state: Arc::new(Mutex::new(MacState {
                 ns: 1_000_000_000_000_000,
                 users: BTreeMap::from([("root".to_string(), root)]),
+                signed_by: "signed Apple Software".to_string(),
+                xcode_version: "27.3".to_string(),
                 groups: BTreeMap::from([("wheel".to_string(), 0), ("staff".to_string(), 20)]),
                 ..MacState::default()
             })),
@@ -102,6 +117,14 @@ impl System for FakeMac {
 
     fn owner(&self, _id: JobId) -> (u32, u32) {
         self.owner
+    }
+
+    fn supervisor(&self) -> (u32, u32) {
+        self.owner
+    }
+
+    fn admins(&self) -> u32 {
+        self.owner.1
     }
 
     fn listen(&self, _address: Ipv4Addr) -> io::Result<TcpListener> {
@@ -178,6 +201,10 @@ impl MacState {
                     .insert(name.to_string(), id.parse().expect("id"));
                 answer(0, "")
             }
+            (DSEDITGROUP, None, ["-q", "-o", "delete", name]) => {
+                self.groups.remove(*name).expect("a group");
+                answer(0, "")
+            }
             (ID, None, ["-P", name]) => match self.users.get(*name) {
                 Some(user) => {
                     let get = |key| user.get(key).map_or("", String::as_str);
@@ -204,7 +231,31 @@ impl MacState {
                     let pid = if *running { "77" } else { "-" };
                     text += &format!("{pid}\t0\t{JOB_LABEL}{name}\n");
                 }
+                for label in &self.services {
+                    text += &format!("55\t0\t{label}\n");
+                }
                 answer(0, text)
+            }
+            (LAUNCHCTL, None, ["bootstrap", "system", list]) if list.contains("/services/") => {
+                use std::os::unix::fs::MetadataExt as _;
+                let list = Path::new(list);
+                let mode = std::fs::metadata(list).expect("list").mode();
+                assert_eq!(mode & 0o777, 0o644);
+                let name = list.file_stem().expect("name").to_str().expect("text");
+                assert!(
+                    self.services.insert(name.to_string()),
+                    "it is loaded already"
+                );
+                answer(0, "")
+            }
+            (LAUNCHCTL, None, ["bootout", target])
+                if [HELPER_LABEL, SUPERVISOR_LABEL]
+                    .iter()
+                    .any(|l| target.ends_with(l)) =>
+            {
+                let label = target.strip_prefix("system/").expect("a service");
+                let known = self.services.remove(label);
+                answer(if known { 0 } else { 3 }, "")
             }
             (LAUNCHCTL, None, ["bootstrap", ..]) if self.fail_bootstrap => answer(5, ""),
             (LAUNCHCTL, None, ["bootstrap", "system", list]) => {
@@ -317,7 +368,87 @@ impl MacState {
                 };
                 answer(i32::from(!open), "")
             }
+            (SH, Some(_), ["-s"]) if self.fail_rust => Ok(ToolOutput {
+                code: Some(1),
+                stdout: String::new(),
+                stderr: "no network\n".to_string(),
+            }),
+            (SH, Some(_), ["-s"]) => {
+                let home = call.input.split('\'').nth(1).expect("home");
+                install_rust(Path::new(home), self.rust_link.as_deref());
+                answer(0, "")
+            }
+            (PKGUTIL, None, ["--check-signature", _]) => {
+                let status = format!("Package \"x\":\n   Status: {}\n", self.signed_by);
+                answer(0, status)
+            }
+            (SH, None, ["-c", script, dir, _]) => {
+                assert_eq!(*script, "cd \"$0\" && exec /usr/bin/xip --expand \"$1\"");
+                let app = Path::new(dir).join("Xcode.app/Contents");
+                std::fs::create_dir_all(app.join("Developer")).expect("app");
+                std::fs::write(app.join("version.plist"), "").expect("version");
+                answer(0, "")
+            }
+            (CODESIGN, None, ["--verify", "--strict", rule, _]) => {
+                assert_eq!(
+                    *rule,
+                    "-R=anchor apple and identifier \"com.apple.dt.Xcode\""
+                );
+                answer(i32::from(self.refuse.contains(&CODESIGN)), "")
+            }
+            (SPCTL, None, ["--assess", "--type", "execute", _]) => {
+                answer(i32::from(self.refuse.contains(&SPCTL)), "")
+            }
+            (
+                PLUTIL,
+                None,
+                [
+                    "-extract",
+                    "CFBundleShortVersionString",
+                    "raw",
+                    "-o",
+                    "-",
+                    _,
+                ],
+            ) => answer(0, format!("{}\n", self.xcode_version)),
+            (CHOWN, None, ["-R", "root:wheel", _]) | (CHMOD, None, ["-R", "go-w", _]) => {
+                answer(0, "")
+            }
+            (ENV, None, [variable, "/usr/bin/xcodebuild", rest @ ..]) => {
+                let dir = variable.strip_prefix("DEVELOPER_DIR=").expect("a version");
+                assert!(Path::new(dir).is_dir(), "{line}");
+                match rest {
+                    ["-license", "accept"] | ["-runFirstLaunch"] => answer(0, ""),
+                    ["-checkFirstLaunchStatus"] => {
+                        let mut broken = self.broken_xcodes.iter();
+                        answer(i32::from(broken.any(|version| dir.contains(version))), "")
+                    }
+                    _ => panic!("{line}"),
+                }
+            }
             _ => panic!("unknown call: {line}"),
         }
+    }
+}
+
+/// What rustup leaves in the home of the user that installs it.
+fn install_rust(home: &Path, link: Option<&Path>) {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    let bin = home.join(".cargo/bin");
+    let toolchain = home.join(".rustup/toolchains/stable/bin");
+    for dir in [&bin, &toolchain] {
+        std::fs::create_dir_all(dir).expect("dir");
+    }
+    for file in [bin.join("rustup"), toolchain.join("rustc")] {
+        std::fs::write(&file, "new").expect("file");
+        let mode = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(&file, mode).expect("mode");
+    }
+    symlink("rustup", bin.join("cargo")).expect("link");
+    symlink(bin.join("rustup"), bin.join("rustc")).expect("link");
+    std::fs::write(home.join(".rustup/settings.toml"), "").expect("settings");
+    std::fs::write(home.join(".cargo/credentials.toml"), "x").expect("other file");
+    if let Some(target) = link {
+        symlink(target, bin.join("other")).expect("link");
     }
 }

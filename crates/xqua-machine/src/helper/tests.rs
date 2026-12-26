@@ -20,7 +20,7 @@ struct World {
     owner: (u32, u32),
 }
 
-fn identity(trust: Trust, org: &str, slot: usize) -> UserIdentity {
+pub(crate) fn identity(trust: Trust, org: &str, slot: usize) -> UserIdentity {
     UserIdentity {
         source: Source::Gh,
         trust,
@@ -29,7 +29,7 @@ fn identity(trust: Trust, org: &str, slot: usize) -> UserIdentity {
     }
 }
 
-fn places(dir: &Path) -> Places {
+pub(crate) fn places(dir: &Path) -> Places {
     Places {
         state: dir.join("state"),
         users: dir.join("Users"),
@@ -37,6 +37,8 @@ fn places(dir: &Path) -> Places {
         user_folders: dir.join("folders"),
         messages: dir.join("messages"),
         applications: dir.join("Applications"),
+        services: dir.join("services"),
+        supervisor: dir.join("db/supervisor"),
     }
 }
 
@@ -102,11 +104,7 @@ impl World {
 
     /// Do a request and the work after it.
     fn ask(&self, request: Request) -> Result<()> {
-        let (_, work) = self.helper.handle(request)?;
-        if let Some(work) = work {
-            self.helper.run(work);
-        }
-        Ok(())
+        self.helper.do_now(request)
     }
 
     fn prepare(&self, user: &UserIdentity) -> Result<()> {
