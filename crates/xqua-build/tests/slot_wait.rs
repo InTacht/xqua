@@ -136,6 +136,7 @@ fn test_slot_wait_until_cancelled() {
             read_patch_root: None,
             crate_reads: None,
             staged_snapshots: None,
+            looks: None,
         });
         finished.store(true, Ordering::SeqCst);
         result
@@ -187,6 +188,7 @@ fn test_slot_wait_until_cancelled_needs_token() {
         read_patch_root: None,
         crate_reads: None,
         staged_snapshots: None,
+        looks: None,
     }) {
         Ok(_) => panic!("an untimed wait without a token is refused"),
         Err(error) => error,
@@ -239,6 +241,7 @@ fn test_execute_renews_lock_deadline() {
         read_patch_root: None,
         crate_reads: None,
         staged_snapshots: None,
+        looks: None,
     });
     holder.join().expect("holder");
     let outcome = result.expect("the wait renews its deadline");

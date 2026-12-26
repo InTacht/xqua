@@ -324,6 +324,7 @@ impl JsPrepared {
             pre_output_parent_stats: &parents,
             t0,
             staged_snapshots: None,
+            looks: None,
             crate_reads: None,
         };
         let captured = materialize_read_patch(trace_outcome, self.read_patch_mode, &norm)?;

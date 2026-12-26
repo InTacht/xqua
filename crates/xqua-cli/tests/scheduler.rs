@@ -1300,6 +1300,7 @@ fn test_sibling_child_never_holds_action_lock() {
         read_patch_root: None,
         crate_reads: None,
         staged_snapshots: None,
+        looks: None,
         sink: Box::new(NullSink),
     };
     for supervised in [false, true] {

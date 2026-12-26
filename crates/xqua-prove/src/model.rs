@@ -866,6 +866,7 @@ pub fn materialize_prove_read_patch(
         pre_output_parent_stats: &empty_parent_stats,
         t0,
         staged_snapshots: None,
+        looks: None,
         crate_reads: None,
     };
     let captured = materialize_read_patch(traced.trace.clone(), mode, &cfg)?;

@@ -652,6 +652,7 @@ fn run_job(shared: Arc<Shared>, job: Job) {
         read_patch_root: None,
         crate_reads: None,
         staged_snapshots: None,
+        looks: None,
     };
     let outcome = scheduler.execute(request);
     let message: JobOutcome = match outcome {

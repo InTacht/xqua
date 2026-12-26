@@ -196,6 +196,7 @@ fn execute(dir: &Path, home: &Home, fs: &LogFs, script: &str) -> (String, Vec<Lo
             read_patch_root: None,
             crate_reads: None,
             staged_snapshots: None,
+            looks: None,
         })
         .expect("run");
     let Outcome::Executed(record) = outcome else {

@@ -95,6 +95,7 @@ fn test_bridge_lock_order() {
             read_patch_root: None,
             crate_reads: None,
             staged_snapshots: None,
+            looks: None,
         })
         .expect("execution under 21 and 27");
     assert_eq!(outcome.record().outcome, ProcessOutcome::Exited { exit: 0 });
@@ -224,6 +225,7 @@ fn test_bridge_lock_order_real_path() {
                 read_patch_root: None,
                 crate_reads: None,
                 staged_snapshots: None,
+                looks: None,
             })
             .expect("cargo under 21 and 27");
         assert_eq!(
