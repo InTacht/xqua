@@ -224,6 +224,7 @@ fn remove_set_files(host: &Host<'_>, home: &Home, id: &str) {
         vendor::used_path(home, id),
         crate::vendor_stat::entry_path(home, id),
         crate_stat::path(home, id),
+        crate_stat::path_v2(home, id),
     ] {
         let _ = host.fs.remove_file(&path);
     }

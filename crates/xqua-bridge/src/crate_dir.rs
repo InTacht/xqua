@@ -17,13 +17,16 @@
 //! locks. A bad crate is only ever removed, under rank 16 exclusive with no
 //! other lock held; the next round writes it again.
 //!
+//! Where the kernel names its boots, crates are not synced: their bytes are in
+//! the CAS, and after a restart every crate is compared with it again.
+//!
 //! A gate compares every byte with the CAS tree manifest. A dev run may accept
 //! a crate through [`crate::crate_stat`] instead.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use serde_json::{Value, json};
@@ -38,9 +41,9 @@ use xqua_os::{Error, FileMode, Host, LockHandle, LockMode, Result, lock_with, tr
 
 use crate::{
     Note, Purpose, VendorVerify, crate_gc,
-    crate_stat::{self, CrateStats, Record},
+    crate_stat::{self, CrateStats, Record, Validity},
     trash, vendor,
-    vendor::{DIR_MODE, FILE_MODE, step},
+    vendor::{DIR_MODE, Durability, FILE_MODE, step},
 };
 
 /// The marker file name beside the package directory.
@@ -48,7 +51,7 @@ pub(crate) const CRATE_MARKER: &str = ".xqua-crate.json";
 const MARKER_VERSION: u64 = 1;
 /// How often a run starts over before it gives up.
 pub const CRATE_ROUNDS: usize = 3;
-/// Verification threads: `min(8, available_parallelism)`.
+/// Threads that write or check crates: `min(8, available_parallelism)`.
 const MAX_WORKERS: usize = 8;
 
 /// Names the home whose rank 16 lock a parent `xqua` holds while this process
@@ -445,7 +448,10 @@ pub(crate) fn pooled<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) 
 }
 
 fn worker_failed() -> Error {
-    Error::invariant("vendor.worker", "a crate verification worker failed")
+    Error::invariant(
+        "vendor.worker",
+        "a thread that writes or checks crates failed",
+    )
 }
 
 /// Compare one crate directory with its CAS tree: the exact set of files and
@@ -527,7 +533,7 @@ pub fn hold_crates(
         home,
         cas,
         (&inputs.vendor_id, &inputs.trees, &inputs.crates),
-        purpose,
+        (purpose, Validity::in_boot(xqua_os::boot_id())),
         notes,
         on_progress,
     )
@@ -540,7 +546,7 @@ pub(crate) fn hold_set(
     home: &Home,
     cas: &Cas<'_>,
     (vendor_id, trees, set): (&str, &[LockedTree], &CrateSet),
-    purpose: Purpose,
+    (purpose, validity): (Purpose, Option<Validity>),
     notes: &mut Vec<Note>,
     on_progress: Option<VendorProgressCb<'_>>,
 ) -> Result<HoldOutcome> {
@@ -583,24 +589,25 @@ pub(crate) fn hold_set(
             continue;
         }
         let started = host.clock.mono_ns();
-        let (mut records, mut rewrite) = if dev {
-            let mut records = crate_stat::load(&home, vendor_id);
-            let missing = crates
+        let mut records = validity
+            .filter(|_| dev)
+            .map(|validity| crate_stat::load(&home, vendor_id, validity));
+        let mut rewrite = false;
+        if let (Some(records), Some(validity)) = (&mut records, validity) {
+            rewrite = crates
                 .iter()
-                .any(|krate| !records.contains_key(krate.id.as_str()));
-            if missing {
-                for (id, record) in crate_stat::load_latest_other(&home, vendor_id) {
-                    records.entry(id).or_insert(record);
+                .any(|krate| !records.crates.contains_key(krate.id.as_str()));
+            if rewrite {
+                let other = crate_stat::load_latest_other(&home, vendor_id, validity);
+                for (id, record) in other.crates {
+                    records.crates.entry(id).or_insert(record);
                 }
             }
-            (records, missing)
-        } else {
-            (BTreeMap::new(), false)
-        };
+        }
         let mut held: BTreeMap<CrateId, Held> = BTreeMap::new();
-        if dev
+        if let Some(records) = &records
             && let Some(live) = pooled(&crates, |krate| {
-                records.get(krate.id.as_str())?.matches(krate.top())
+                records.crates.get(krate.id.as_str())?.matches(krate.top())
             })
         {
             for (krate, stats) in crates.iter().zip(live) {
@@ -628,7 +635,16 @@ pub(crate) fn hold_set(
             VendorVerify::Full
         };
         if !check.is_empty() {
-            publish_missing(host, &home, cas, vendor_id, &check, notes, on_progress)?;
+            let durability = Validity::durability(validity);
+            publish_missing(
+                host,
+                &home,
+                cas,
+                (vendor_id, &check),
+                durability,
+                notes,
+                on_progress,
+            )?;
             // One wait for the whole batch, before the check, so the tuples
             // below are final and one full read serves the stat cache, too.
             let clock = crate_stat::settle(&home, &check);
@@ -640,14 +656,14 @@ pub(crate) fn hold_set(
                     continue;
                 };
                 let settled = clock.is_some_and(|clock| stats.settled(&clock));
-                if dev {
+                if let Some(records) = &mut records {
                     rewrite = true;
                     match clock {
-                        Some(clock) if stats.trusted(&clock) => records.insert(
+                        Some(clock) if stats.trusted(&clock) => records.crates.insert(
                             krate.id.as_str().to_string(),
                             Record::new(stats.clone(), &clock),
                         ),
-                        _ => records.remove(krate.id.as_str()),
+                        _ => records.crates.remove(krate.id.as_str()),
                     };
                 }
                 held.insert(
@@ -663,8 +679,10 @@ pub(crate) fn hold_set(
                 return Ok(HoldOutcome::NeedsRepair(bad));
             }
         }
-        if rewrite {
-            records.retain(|id, _| crates.iter().any(|krate| krate.id.as_str() == id));
+        if let Some(mut records) = records.filter(|_| rewrite) {
+            records
+                .crates
+                .retain(|id, _| crates.iter().any(|krate| krate.id.as_str() == id));
             crate_stat::store(&home, vendor_id, &records);
         }
         let bytes = held
@@ -735,13 +753,14 @@ fn verify_all(
     verified.into_iter().collect()
 }
 
-/// Write every crate of `check` that has no directory yet.
+/// Write every crate of `check` that has no directory yet, at most
+/// [`MAX_WORKERS`] at once.
 fn publish_missing(
     host: &Host<'_>,
     home: &Home,
     cas: &Cas<'_>,
-    vendor_id: &str,
-    check: &[&CrateDir],
+    (vendor_id, check): (&str, &[&CrateDir]),
+    durability: Durability,
     notes: &mut Vec<Note>,
     on_progress: Option<VendorProgressCb<'_>>,
 ) -> Result<()> {
@@ -753,6 +772,9 @@ fn publish_missing(
     if absent.is_empty() {
         return Ok(());
     }
+    // The journal tells of the run before its first crate, also when no fsync
+    // below would see to that.
+    host.barrier()?;
     crate_gc::forget_measure(host, home);
     let started = host.clock.mono_ns();
     let report = |done: usize, label: Option<&str>, finished: bool| {
@@ -768,14 +790,29 @@ fn publish_missing(
         }
     };
     report(0, None, false);
+    let done = AtomicUsize::new(0);
+    let stopped = AtomicBool::new(false);
+    let written = pooled(&absent, |krate| {
+        if stopped.load(Ordering::Relaxed) {
+            return Ok(0);
+        }
+        let bytes = publish(host, home, cas, krate, durability);
+        if bytes.is_ok() {
+            let done = done.fetch_add(1, Ordering::Relaxed) + 1;
+            report(done, Some(&krate.pkg_name()), false);
+        } else {
+            stopped.store(true, Ordering::Relaxed);
+        }
+        bytes
+    })
+    .ok_or_else(worker_failed)?;
     let mut bytes = 0u64;
-    for (index, krate) in absent.iter().enumerate() {
-        bytes += publish(host, home, cas, krate)?;
-        report(index + 1, Some(&krate.pkg_name()), false);
+    for one in written {
+        bytes += one?;
     }
     for dir in [home.path("build/vendor/staging"), crates_root(home)] {
-        host.fs
-            .sync_dir(&dir)
+        durability
+            .sync_dir(host, &dir)
             .map_err(|e| Error::from_io("vendor.write", e))?;
     }
     step(host, "parents_sync")?;
@@ -791,7 +828,7 @@ fn publish_missing(
     Ok(())
 }
 
-/// Stage one crate, make it durable, and rename it into place. When another
+/// Stage one crate and rename it into place, synced if asked. When another
 /// run was faster, its copy stays and this one is deleted; the caller verifies
 /// whatever is there.
 pub(crate) fn publish(
@@ -799,6 +836,7 @@ pub(crate) fn publish(
     home: &Home,
     cas: &Cas<'_>,
     krate: &CrateDir,
+    durability: Durability,
 ) -> Result<u64> {
     let fs = host.fs;
     let io = |e: std::io::Error| Error::from_io("vendor.write", e);
@@ -817,19 +855,20 @@ pub(crate) fn publish(
         cas,
         &krate.tree,
         &stage.join(krate.pkg_name()),
+        durability,
         &mut dirs,
         |_, data| bytes += data.len() as u64,
     )?;
-    vendor::seal_dirs(host, &dirs)?;
+    vendor::seal_dirs(host, &dirs, durability)?;
     let marker = stage.join(CRATE_MARKER);
     fs.write_new(&marker, &krate.marker(bytes)?, FileMode::Private)
         .map_err(io)?;
     fs.set_file_mode(&marker, FILE_MODE).map_err(io)?;
     step(host, "marker")?;
-    fs.sync_file(&marker).map_err(io)?;
+    durability.sync_file(host, &marker).map_err(io)?;
     step(host, "marker_sync")?;
     fs.set_file_mode(&stage, DIR_MODE).map_err(io)?;
-    fs.sync_dir(&stage).map_err(io)?;
+    durability.sync_dir(host, &stage).map_err(io)?;
     step(host, "staging_sync")?;
     fs.create_dir_all(&crates_root(home)).map_err(io)?;
     if let Err(error) = fs.rename(&stage, krate.top()) {

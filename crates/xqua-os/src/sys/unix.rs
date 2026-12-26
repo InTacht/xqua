@@ -1107,6 +1107,29 @@ pub fn random_16() -> io::Result<[u8; 16]> {
     Ok(out)
 }
 
+/// The UUID that the kernel makes for each boot.
+#[cfg(target_os = "macos")]
+pub(crate) fn boot_session_uuid() -> Option<String> {
+    let mut out = [0u8; 64];
+    let mut len = out.len();
+    // SAFETY: the name ends with NUL, `out` has room for `len` bytes, and no
+    // new value is set.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"kern.bootsessionuuid".as_ptr(),
+            out.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    let text = std::ffi::CStr::from_bytes_until_nul(&out).ok()?;
+    text.to_str().ok().map(str::to_string)
+}
+
 #[cfg(target_os = "linux")]
 pub fn fs_kind_real(path: &Path) -> io::Result<FsKind> {
     let table = std::fs::read_to_string("/proc/self/mounts")?;

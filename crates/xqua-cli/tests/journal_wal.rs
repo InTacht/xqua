@@ -484,7 +484,10 @@ fn test_write_ahead_single_owner() {
                         .flatten()
                         .map(|e| e.path()),
                 );
-            } else if path.extension().is_some_and(|x| x == "rs") {
+            } else if path.extension().is_some_and(|x| x == "rs")
+                // Unit tests that make a barrier of their own.
+                && !path.ends_with("xqua-bridge/src/crate_boot_tests.rs")
+            {
                 let text = std::fs::read_to_string(&path).expect("src");
                 for (idx, line) in text.lines().enumerate() {
                     let code = line.split("//").next().unwrap_or("");
