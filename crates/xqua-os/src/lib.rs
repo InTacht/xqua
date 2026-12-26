@@ -11,6 +11,7 @@
 use std::{collections::BTreeMap, io, path::Path};
 
 mod atomic;
+mod boot;
 mod error;
 mod exposure;
 mod fskind;
@@ -37,6 +38,7 @@ mod wal;
 mod watch;
 
 pub use atomic::{atomic_write, atomic_write_mode, mode_or, replace_unsynced};
+pub use boot::{BootId, boot_id};
 pub use error::{EXIT_HOME, EXIT_INVARIANT, EXIT_OK, EXIT_OPERATIONAL, EXIT_USAGE, Error, Result};
 pub use exposure::{
     BRIDGE_STATE, DAEMON_SECRET, bridge_cache_path, create_private_file, erase_private_file,
