@@ -2,7 +2,9 @@
 
 A Mac of your own can run the GitHub Actions jobs of several organizations. Each job gets an operating system user that serves only its organization and its class (public or private repository), and a new home. After the job, its processes and files are removed.
 
-This needs macOS on Apple silicon or Intel, and an administrator. Other systems answer `machine.unsupported_os`.
+This is a preview. It has not been tried on many Macs yet, so begin with a Mac and with repositories that can wait.
+
+This needs a Mac with Apple silicon, and an administrator. Other systems answer `machine.unsupported_os`.
 
 Read [What is protected](#what-is-protected) before you connect a repository. Run only the code of people you trust.
 
@@ -21,7 +23,7 @@ xqua machine check
 ```
 
 - `setup` shows what it changes and asks. `--yes` answers for you. The second run makes the users for the jobs of the new organization.
-- `join` says how many jobs run at the same time and which label this machine has. `--pool` is `mac` and `--jobs` is `1` unless you set them.
+- `join` says how many jobs run at the same time and which label this machine has. `--pool` is `mac` and `--jobs` is `1` unless you set them. The label must not be one of GitHub's own, such as `macos-26`, because jobs for GitHub's Macs would then come here.
 - `connect` is described [below](#add-an-organization).
 - `tools add` is optional. Jobs that need no Rust and no Xcode run without it.
 - `check` names everything that keeps this Mac from taking jobs, and exits 2 if there is something. Some minutes can pass after `setup` until the runner program is downloaded and all checks are done.
@@ -49,7 +51,9 @@ sudo xqua machine setup
 
 The key of the App stays on this Mac. If you do not finish within 10 minutes, run the same command again. It goes on where it stopped.
 
-Run it again also to connect anew, for example after the App was deleted. The old connection works until GitHub confirms the new one.
+Run it again also to connect anew, for example after the App was deleted. The old connection works until GitHub confirms the new one, and the runner groups stay unless you name others.
+
+If GitHub refuses the key, the clock of the Mac may be wrong. Turn on the automatic time in the system settings and run the command again.
 
 `--no-browser` only prints the address of the page. A Mac that you reach through SSH needs a forwarded port for it, with the number from the printed address: `ssh -L 50123:127.0.0.1:50123 <mac>`.
 
@@ -63,7 +67,7 @@ GitHub decides with runner groups which repositories can use a runner. Without a
 | `--public-group <GROUP>` | Jobs of public repositories |
 | `--private-group <GROUP>` | Jobs of private and internal repositories |
 
-GitHub does not send jobs of public repositories to a group unless the group allows it: Organization settings, Actions, Runner groups, "Allow public repositories".
+GitHub does not send jobs of public repositories to a group unless the group allows it: Organization settings, Actions, Runner groups, "Allow public repositories". `xqua machine ls` and `check` name the repositories of the App that a group keeps out, and what to change.
 
 ## Labels
 
@@ -84,6 +88,21 @@ jobs:
 
 Runners of private jobs have no general label such as `self-hosted`, so a job never gets on one by accident. A job with a label that this Mac lacks is not taken, and `xqua machine ls` names the label.
 
+## Which jobs are accepted
+
+A job must come from the repository itself, not from a fork, and its workflow must have been started by one of these events:
+
+- `push`
+- `pull_request`
+- `schedule`
+- `workflow_dispatch`
+- `repository_dispatch`
+- `release`
+
+All other events need GitHub's runners, for example `pull_request_target`, `issue_comment`, `workflow_run`, and `merge_group`. They can start your code with content from outside, or GitHub does not say what started them.
+
+A waiting job that is not accepted stays in the queue at GitHub, and `ls` names it. A runner can still get such a job, because GitHub decides which one it sends. Then the machine stops it before its first step. `ls` shows the last 20 of these refusals with the reason until the service starts again. The reason is also printed in the log of the job, but GitHub may show it only while the page is open, and later reports only that the runner was lost.
+
 ## Daily use
 
 | Command | What it does |
@@ -93,7 +112,8 @@ Runners of private jobs have no general label such as `self-hosted`, so a job ne
 | `sudo xqua machine drain` | Finishes the present jobs and takes no new ones, also after a restart. |
 | `sudo xqua machine resume` | Takes jobs again. |
 | `sudo xqua machine unblock <SLOT>` | Tries a clean-up that failed again. `ls` shows the name of the slot. |
-| `sudo xqua machine join --runner github --jobs 4` | Changes the number of jobs. Run `setup` after it. |
+| `sudo xqua machine join --runner github --jobs 4` | Changes the number of jobs. Run `setup` after it if there are more. |
+| `sudo xqua machine join --runner github --job-minutes 240` | Changes how long a job may run. |
 | `sudo xqua machine leave ExampleOrg` | Disconnects one organization, or all without a name. |
 | `sudo xqua machine tools add rust` | Installs the present stable Rust, or updates it. |
 | `sudo xqua machine tools add xcode --from <FILE>` | Adds a version of Xcode. |
@@ -101,7 +121,9 @@ Runners of private jobs have no general label such as `self-hosted`, so a job ne
 
 After an upgrade of `xqua`, run `sudo xqua machine setup` again. The services use their own copy of the program. Running jobs go on.
 
-A job ends after 120 minutes. To change that, set `job_minutes` in `/private/var/db/xqua-supervisor/xqua/machine/machine.toml`. `max_jobs` in the entry of an organization limits its jobs at the same time.
+A job is stopped after 120 minutes, unless `join --job-minutes` says something else.
+
+`leave` deletes the key of the organization on this Mac. The users of its jobs and its build caches stay until `remove`, so that you can connect it again. No job uses them meanwhile. The App at GitHub stays until you delete it there; `leave` prints the page.
 
 The logs are `/private/var/db/xqua-machine/helper.log` and `/private/var/db/xqua-supervisor/supervisor.log`. Only root can read them.
 
@@ -130,7 +152,7 @@ Two things stay: the installed versions of Xcode, and the Apps at GitHub. `remov
 - **Organizations and classes**: users, homes, and build caches are never shared between two organizations, or between public and private repositories.
 - **Build caches**: a job gets a copy. Changes are kept only after a successful `push`, `schedule` or `workflow_dispatch` job on the default branch.
 - **Forks**: jobs of pull requests from forks are refused, and so are jobs whose origin GitHub does not name.
-- **Local network**: jobs reach the internet and the name servers of the Mac, but no private addresses and not the network addresses of the Mac itself (TCP and UDP). If the firewall rules cannot be loaded or checked, no job starts.
+- **Local network**: over TCP and UDP, jobs reach the internet and the name servers of the Mac, but no private IPv4 and IPv6 addresses and not the network addresses of the Mac itself. The limits of this are [below](#what-is-not-protected). If the firewall rules cannot be loaded or checked, no job starts.
 - **Keys**: no job user can read the key of an App. A job gets a registration that works for one job.
 - **Changes to the Mac**: job users are no administrators and are not in the group `staff`.
 
@@ -140,7 +162,9 @@ All jobs share one macOS and its kernel. Users separate people who make mistakes
 
 - **Loopback** (`127.0.0.1`, `::1`): open, because tests use local ports. A job reaches the local ports of other jobs and of the services of this Mac. Protect such services with a password.
 - **`fe80` addresses, ping, and Bonjour**: the firewall of macOS does not limit them reliably for single users. A job can find devices in the local network with them.
+- **Devices with a public address**: with IPv6, most devices in a home or office have a public address. To the firewall of the Mac they are a part of the internet, so a job can reach them. Close them in your router and on the devices.
 - **Command lines**: every user of a Mac sees the arguments of all running programs. Do not pass secrets as arguments in a workflow. Use environment variables or standard input.
 - **Files that everyone may read**: a job can read them, for example in `/Applications`, `/opt/homebrew` or `/Users/Shared`.
+- **Places that everyone may write to**: a job can also write there, for example in `/Users/Shared`, `/tmp`, or a folder with too open permissions. Its files in `/tmp`, `/var/tmp`, `/Users/Shared`, and `/Library/Caches` are removed after it. A change to a file of somebody else stays.
 - **Shared load**: jobs share processors, memory, and disk. One job can slow others down.
 - **The internet**: a job can send everything that it can read.

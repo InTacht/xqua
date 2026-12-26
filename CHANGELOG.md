@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ### Added
 
-- `xqua machine` and `xqua connect github <ORG>`: a Mac can run the GitHub Actions jobs of several organizations. Each job gets a user that serves only its organization and its class (public or private), a new home, and no access to the local network. Jobs from forks are refused. The guide is [Machines for GitHub Actions](docs/machines.md); read there what is not protected before you use it.
+- `xqua machine` and `xqua connect github <ORG>` (preview, not tried on many Macs yet): a Mac with Apple silicon can run the GitHub Actions jobs of several organizations. Each job gets a user that serves only its organization and its class (public or private), and a new home. A firewall keeps jobs from private addresses over TCP and UDP; `fe80` addresses, ping, Bonjour, loopback, and devices with a public address stay reachable. Jobs from forks are refused, and so are jobs of events that are not in the guide. The guide is [Machines for GitHub Actions](docs/machines.md); read there what is not protected before you use it.
   - `sudo xqua machine setup` prepares the Mac and shows what it changes first, and `sudo xqua machine remove` undoes it. `join`, `ls`, `check`, `drain`, `resume`, `leave`, `unblock`, and `tools` are for daily use.
   - `sudo xqua connect github <ORG>` makes a private GitHub App for the organization in your browser. Its key stays on the Mac, and no job user can read it.
   - `sudo xqua machine tools add rust` and `tools add xcode --from <FILE>` install tools for all jobs.
