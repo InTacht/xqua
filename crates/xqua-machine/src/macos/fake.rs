@@ -1,0 +1,323 @@
+//! A Mac without a Mac: it understands the programs that the helper calls, and nothing
+//! else. What must never happen is a panic here.
+
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use super::*;
+
+#[derive(Clone)]
+pub(crate) struct FakeMac {
+    state: Arc<Mutex<MacState>>,
+    /// The user and group of the tests, who own the files of all job users.
+    owner: (u32, u32),
+}
+
+#[derive(Default)]
+pub(crate) struct MacState {
+    ns: u64,
+    /// All users with their properties.
+    pub(crate) users: BTreeMap<String, BTreeMap<String, String>>,
+    pub(crate) groups: BTreeMap<String, i64>,
+    /// More groups of all new users.
+    pub(crate) more_groups: Vec<u32>,
+    pub(crate) processes: Vec<Process>,
+    /// The launchd jobs by name, and whether they run.
+    pub(crate) jobs: BTreeMap<String, bool>,
+    pub(crate) crontabs: BTreeSet<String>,
+    /// The user and the number of each entry.
+    pub(crate) at: Vec<(u32, u32)>,
+    /// What every runner got.
+    pub(crate) starts: Vec<Start>,
+    /// Every call as `user program arguments`, with `root` or the id.
+    pub(crate) calls: Vec<String>,
+    pub(crate) rules: String,
+    pub(crate) firewall_on: bool,
+    pub(crate) tokens: Vec<String>,
+    /// Whether the firewall lets job users reach this Mac, and the internet.
+    pub(crate) inside_open: bool,
+    pub(crate) outside_closed: bool,
+    /// launchd does not take new jobs.
+    pub(crate) fail_bootstrap: bool,
+    /// Programs that fail.
+    pub(crate) broken: Vec<&'static str>,
+}
+
+pub(crate) struct Process {
+    pub(crate) user: u32,
+    /// How many times it comes back after a kill.
+    pub(crate) lives: u32,
+}
+
+impl FakeMac {
+    pub(crate) fn new(owner: (u32, u32)) -> Self {
+        let root = BTreeMap::from([("UniqueID".to_string(), "0".to_string())]);
+        Self {
+            state: Arc::new(Mutex::new(MacState {
+                ns: 1_000_000_000_000_000,
+                users: BTreeMap::from([("root".to_string(), root)]),
+                groups: BTreeMap::from([("wheel".to_string(), 0), ("staff".to_string(), 20)]),
+                ..MacState::default()
+            })),
+            owner,
+        }
+    }
+
+    pub(crate) fn state(&self) -> MutexGuard<'_, MacState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn pass(&self, seconds: u64) {
+        self.state().ns += seconds * 1_000_000_000;
+    }
+
+    /// The id of a user.
+    pub(crate) fn id(&self, name: &str) -> u32 {
+        let id = self.state().users[name]["UniqueID"].clone();
+        id.parse().expect("id")
+    }
+
+    /// Whether the runner of a user has ended.
+    pub(crate) fn end_job(&self, name: &str) {
+        let id = self.id(name);
+        let mut state = self.state();
+        *state.jobs.get_mut(name).expect("job") = false;
+        state.processes.retain(|process| process.user != id);
+    }
+}
+
+impl Clock for FakeMac {
+    fn mono_ns(&self) -> u64 {
+        self.state().ns
+    }
+
+    fn wall_ms(&self) -> u64 {
+        self.state().ns / 1_000_000
+    }
+}
+
+impl System for FakeMac {
+    fn run(&self, call: &Call<'_>) -> io::Result<ToolOutput> {
+        self.state().run(call)
+    }
+
+    fn owner(&self, _id: JobId) -> (u32, u32) {
+        self.owner
+    }
+
+    fn listen(&self, _address: Ipv4Addr) -> io::Result<TcpListener> {
+        TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+    }
+
+    fn pause(&self, time: Duration) {
+        self.state().ns += time.as_nanos() as u64;
+        std::thread::yield_now();
+    }
+}
+
+fn answer(code: i32, stdout: impl Into<String>) -> io::Result<ToolOutput> {
+    Ok(ToolOutput {
+        code: Some(code),
+        stdout: stdout.into(),
+        stderr: String::new(),
+    })
+}
+
+impl MacState {
+    fn number(&self, name: &str) -> Option<i64> {
+        self.users.get(name)?.get("UniqueID")?.parse().ok()
+    }
+
+    fn run(&mut self, call: &Call<'_>) -> io::Result<ToolOutput> {
+        let user = call.user.map(u32::from);
+        let who = user.map_or("root".to_string(), |id| id.to_string());
+        let line = format!("{who} {} {}", call.program, call.args.join(" "));
+        assert!(
+            !line.contains("SECRET") && !call.input.contains("SECRET"),
+            "{line}"
+        );
+        self.calls.push(line.clone());
+        // Each call takes a moment.
+        self.ns += 1_000_000;
+        if self.broken.contains(&call.program) {
+            return answer(70, "");
+        }
+        let args = call.args;
+        match (call.program, user, args) {
+            (DSCL, None, [".", "-list", "/Users", "UniqueID"]) => {
+                let mut text = String::new();
+                for name in self.users.keys() {
+                    if let Some(id) = self.number(name) {
+                        text += &format!("{name:<24} {id}\n");
+                    }
+                }
+                answer(0, text)
+            }
+            (DSCL, None, [".", "-list", "/Groups", "PrimaryGroupID"]) => {
+                let lines = self.groups.iter().map(|(n, id)| format!("{n}   {id}\n"));
+                answer(0, lines.collect::<String>())
+            }
+            (DSCL, None, [".", "-create", path, rest @ ..]) => {
+                let name = path.strip_prefix("/Users/").expect("a user");
+                let user = self.users.entry(name.to_string()).or_default();
+                match rest {
+                    [] => {}
+                    [key, value] => {
+                        user.insert(key.to_string(), value.to_string());
+                    }
+                    _ => panic!("{line}"),
+                }
+                answer(0, "")
+            }
+            (DSCL, None, [".", "-delete", path]) => {
+                let name = path.strip_prefix("/Users/").expect("a user");
+                self.users.remove(name).expect("a user");
+                answer(0, "")
+            }
+            (DSEDITGROUP, None, ["-q", "-o", "create", "-i", id, name]) => {
+                self.groups
+                    .insert(name.to_string(), id.parse().expect("id"));
+                answer(0, "")
+            }
+            (ID, None, ["-P", name]) => match self.users.get(*name) {
+                Some(user) => {
+                    let get = |key| user.get(key).map_or("", String::as_str);
+                    let text = format!(
+                        "{name}:********:{}:{}::0:0:{}:{}:{}\n",
+                        get("UniqueID"),
+                        get("PrimaryGroupID"),
+                        get("RealName"),
+                        get("NFSHomeDirectory"),
+                        get("UserShell"),
+                    );
+                    answer(0, text)
+                }
+                None => answer(1, ""),
+            },
+            (ID, None, ["-G", name]) => {
+                let more = self.more_groups.iter().map(|id| format!(" {id}"));
+                let first = &self.users[*name]["PrimaryGroupID"];
+                answer(0, format!("{first} 12 61{}\n", more.collect::<String>()))
+            }
+            (LAUNCHCTL, None, ["list"]) => {
+                let mut text = "PID\tStatus\tLabel\n1\t0\tcom.apple.x\n".to_string();
+                for (name, running) in &self.jobs {
+                    let pid = if *running { "77" } else { "-" };
+                    text += &format!("{pid}\t0\t{JOB_LABEL}{name}\n");
+                }
+                answer(0, text)
+            }
+            (LAUNCHCTL, None, ["bootstrap", ..]) if self.fail_bootstrap => answer(5, ""),
+            (LAUNCHCTL, None, ["bootstrap", "system", list]) => {
+                use std::os::unix::fs::MetadataExt as _;
+                let list = Path::new(list);
+                let mode = std::fs::metadata(list).expect("list").mode();
+                assert_eq!(mode & 0o777, 0o600);
+                let text = std::fs::read_to_string(list).expect("list");
+                assert!(!text.contains("SECRET"), "{text}");
+                let name = list.file_stem().expect("name").to_str().expect("text");
+                assert!(!self.jobs.contains_key(name), "it is loaded already");
+                assert!(text.contains(&format!("<string>{JOB_LABEL}{name}</string>")));
+                let start = take_start(list.parent().expect("folder"), name).expect("start");
+                self.processes.push(Process {
+                    user: start.id.into(),
+                    lives: 0,
+                });
+                self.jobs.insert(name.to_string(), true);
+                self.starts.push(start);
+                answer(0, "")
+            }
+            (LAUNCHCTL, None, ["bootout", target]) => {
+                if let Some(name) = target.strip_prefix(&format!("system/{JOB_LABEL}")) {
+                    return answer(
+                        if self.jobs.remove(name).is_some() {
+                            0
+                        } else {
+                            3
+                        },
+                        "",
+                    );
+                }
+                let id = target.strip_prefix("user/").expect("a user");
+                assert!(JobId::try_from(id.parse::<u32>().expect("id")).is_ok());
+                answer(3, "")
+            }
+            (KILL, Some(id), ["-9", "-1"]) => {
+                self.processes.retain_mut(|process| {
+                    let stays = process.user != id || process.lives > 0;
+                    if process.user == id && process.lives != u32::MAX {
+                        process.lives = process.lives.saturating_sub(1);
+                    }
+                    stays
+                });
+                answer(0, "")
+            }
+            (PS, None, ["-axo", "uid=,ruid=,stat="]) => {
+                let lines = self.processes.iter();
+                let lines = lines.map(|p| format!("{0:>5} {0:>5} S\n", p.user));
+                answer(0, format!("    0     0 Ss\n{}", lines.collect::<String>()))
+            }
+            (CRONTAB, None, ["-u", name, "-l"]) => {
+                answer(i32::from(!self.crontabs.contains(*name)), "")
+            }
+            (CRONTAB, None, ["-u", name, "-r"]) => {
+                assert!(self.crontabs.remove(*name));
+                answer(0, "")
+            }
+            (ATQ, Some(id), []) => {
+                let own = self.at.iter().filter(|(user, _)| *user == id);
+                let lines = own.map(|(_, n)| format!("{n}\tSat Dec 26 20:00:00 2026\n"));
+                answer(0, lines.collect::<String>())
+            }
+            (ATRM, Some(id), [number]) => {
+                let entry = (id, number.parse().expect("number"));
+                self.at.retain(|own| *own != entry);
+                answer(0, "")
+            }
+            (IFCONFIG, None, ["-a"]) => answer(
+                0,
+                "lo0: flags\n\tinet 127.0.0.1 netmask 0xff000000\nen0: flags\n\tinet 192.0.2.7 netmask 0xffffff00\n",
+            ),
+            (SCUTIL, None, ["--dns"]) => answer(0, "  nameserver[0] : 192.0.2.1\n"),
+            (PFCTL, None, ["-a", "com.apple/xqua", "-f", "-"]) => {
+                self.rules = call.input.to_string();
+                answer(0, "")
+            }
+            (PFCTL, None, ["-a", "com.apple/xqua", "-F", "rules"]) => {
+                self.rules.clear();
+                answer(0, "")
+            }
+            (PFCTL, None, ["-s", "info"]) => {
+                let on = if self.firewall_on {
+                    "Enabled"
+                } else {
+                    "Disabled"
+                };
+                answer(0, format!("Status: {on} for 0 days\n"))
+            }
+            (PFCTL, None, ["-E"]) => {
+                self.firewall_on = true;
+                let token = format!("1234{}", self.tokens.len());
+                self.tokens.push(token.clone());
+                Ok(ToolOutput {
+                    code: Some(0),
+                    stdout: String::new(),
+                    stderr: format!("pf enabled\nToken : {token}\n"),
+                })
+            }
+            (PFCTL, None, ["-X", token]) => {
+                self.tokens.retain(|own| own != token);
+                self.firewall_on = !self.tokens.is_empty();
+                answer(0, "")
+            }
+            (NC, Some(_), ["-z", "-w", _, host, _]) => {
+                let open = if *host == "192.0.2.7" {
+                    self.inside_open
+                } else {
+                    !self.outside_closed
+                };
+                answer(i32::from(!open), "")
+            }
+            _ => panic!("unknown call: {line}"),
+        }
+    }
+}

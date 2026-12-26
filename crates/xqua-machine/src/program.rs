@@ -19,7 +19,7 @@ use xqua_os::{Error, FileMode, Host, Result, atomic_write};
 use crate::{Github, Token, cache::stays_inside};
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 const DIR: &str = "machine/program";
 const RECORD: &str = "program.json";
@@ -57,8 +57,7 @@ pub fn current_program(home: &Home, host: &Host<'_>) -> Result<Option<Program>> 
         Err(error) => return Err(Error::from_io("machine.program_read", error)),
     };
     // An unreadable record is replaced like a missing one.
-    let record = serde_json::from_slice::<Record>(&bytes).ok();
-    let Some(record) = record.filter(|record| record.v == 1) else {
+    let Some(record) = read_record(&bytes) else {
         return Ok(None);
     };
     let archive = dir.join(archive_name(&record.sha256));
@@ -71,6 +70,66 @@ pub fn current_program(home: &Home, host: &Host<'_>) -> Result<Option<Program>> 
         archive,
         checked_at: record.checked_at,
     }))
+}
+
+fn read_record(bytes: &[u8]) -> Option<Record> {
+    let record = serde_json::from_slice::<Record>(bytes).ok();
+    record.filter(|record| record.v == 1)
+}
+
+/// The program that the user `owner` keeps in the folder `from`, unpacked in `to` in a
+/// folder named by its checksum. Everything else in `to` is removed.
+///
+/// `owner` can change `from` at any time, so the archive is copied first, then checked,
+/// and only the copy is unpacked. No link in `from` is followed.
+#[cfg(unix)]
+pub(crate) fn install_program(
+    host: &Host<'_>,
+    from: &Path,
+    owner: u32,
+    to: &Path,
+) -> Result<PathBuf> {
+    use std::ffi::OsStr;
+
+    use xqua_os::{HeldDir, HeldEntry};
+
+    let failed = |error: io::Error| {
+        let message = format!("GitHub's runner program in {}: {error}", from.display());
+        Error::operational("machine.program_read", message)
+    };
+    let from_dir = HeldDir::open(from).map_err(failed)?;
+    let bytes = from_dir.read_file(OsStr::new(RECORD), 64 * 1024);
+    // The checksum becomes the name of a folder.
+    let hex = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+    let record = read_record(&bytes.map_err(failed)?)
+        .filter(|record| record.sha256.len() == 64 && record.sha256.bytes().all(hex));
+    let record = record.ok_or_else(|| failed(io::ErrorKind::InvalidData.into()))?;
+    let dir = HeldDir::open(to).map_err(failed)?;
+    let program = to.join(&record.sha256);
+    let entries = dir.entries().map_err(failed)?;
+    if entries.iter().any(|entry| entry.name == record.sha256) {
+        return Ok(program);
+    }
+    // Parts of an earlier try.
+    for entry in entries.iter().filter(|entry| entry.name.contains('.')) {
+        dir.remove_tree(OsStr::new(&entry.name)).map_err(failed)?;
+    }
+    let name = archive_name(&record.sha256);
+    let own = |file: &HeldEntry| file.owner == Some(owner) && file.len <= MAX_BYTES;
+    let copied = from_dir.copy_file(OsStr::new(&name), &dir, &own);
+    if !copied.map_err(failed)? {
+        return Err(failed(io::Error::other("the archive is not a usable file")));
+    }
+    let part = to.join("new.part");
+    let unpacked = unpack_program(host, &to.join(&name), &record.sha256, &part);
+    dir.remove_tree(OsStr::new(&name)).map_err(failed)?;
+    unpacked?;
+    dir.replace(OsStr::new("new.part"), OsStr::new(&record.sha256))
+        .map_err(failed)?;
+    for entry in entries {
+        dir.remove_tree(OsStr::new(&entry.name)).map_err(failed)?;
+    }
+    Ok(program)
 }
 
 /// Ask GitHub for the newest program, at most once a day, and download it if it is

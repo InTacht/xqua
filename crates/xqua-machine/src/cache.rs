@@ -2,13 +2,12 @@
 //! gets a copy of it, and only trusted jobs of the default branch replace it.
 
 use std::{
+    ffi::OsStr,
     io,
     path::{Component, Path, PathBuf},
 };
 
-use xqua_os::{
-    Error, FileMode, FileStat, Fs, Host, Result, Sharing, atomic_write, share_file_with_mode,
-};
+use xqua_os::{EntryKind, Error, FileMode, HeldDir, HeldEntry, Host, Result, atomic_write};
 
 use crate::{TakenJob, Trust, config::is_org_name};
 
@@ -60,7 +59,7 @@ impl Caches {
             let message = format!("{} is damaged", dir.join(CURRENT).display());
             Error::operational("machine.cache_read", message)
         })?;
-        clone_tree(host, &dir.join(name), home)
+        clone_tree(&dir.join(name), home)
     }
 
     /// Replace the cache of `org` with the one in `home`, the home of an ended job
@@ -89,9 +88,10 @@ impl Caches {
         let name = xqua_os::random_16_hex().map_err(failed)?;
         let new = dir.join(&name);
         let copied = fs.create_dir_all(&new).and_then(|()| {
+            let (home, to) = (HeldDir::open(home)?, HeldDir::open(&new)?);
             for folder in KEPT {
-                if is_real_dir(fs, home, folder)? {
-                    copy_job_files(fs, &home.join(folder), &new.join(folder), owner)?;
+                if let Some(from) = job_folder(&home, folder)? {
+                    copy_job_files(&from, &make_dirs(&to, folder)?, owner, DEPTH)?;
                 }
             }
             atomic_write(
@@ -136,45 +136,52 @@ pub fn may_promote(job: &TakenJob, result: &str) -> bool {
         && job.branch == job.default_branch
 }
 
-/// Copy everything in the folder `from` into `to`, copy-on-write where the file system
-/// can. Links must stay inside, and no file may exist in both.
+/// Copy everything in the folder `from` into the folder `to`, copy-on-write where the
+/// file system can. The copy belongs to this user. Links must stay inside, and no file
+/// may exist in both.
 ///
 /// `ceiling: one file at a time, revisit: if preparing a home takes too long`.
-pub fn clone_tree(host: &Host<'_>, from: &Path, to: &Path) -> Result<()> {
-    clone_dir(host.fs, from, to, 0)
+pub fn clone_tree(from: &Path, to: &Path) -> Result<()> {
+    let held = |path| HeldDir::open(path).map_err(|error| Error::from_io("machine.clone", error));
+    clone_dir(&held(from)?, &held(to)?, 0)
 }
 
 /// `depth` is the number of folders between the root of the copy and `from`.
-fn clone_dir(fs: &dyn Fs, from: &Path, to: &Path, depth: usize) -> Result<()> {
-    let failed = |path: &Path, error: io::Error| {
-        let message = format!("{}: {error}", path.display());
+fn clone_dir(from: &HeldDir, to: &HeldDir, depth: usize) -> Result<()> {
+    let failed = |name: &str, error: io::Error| {
+        let message = format!("{}: {error}", from.path().join(name).display());
         Error::operational("machine.clone", message)
     };
-    let new = fs.file_stat(to).map_err(|e| failed(to, e))?.is_none();
-    fs.create_dir_all(to).map_err(|e| failed(to, e))?;
-    for entry in fs.read_dir_strict(from).map_err(|e| failed(from, e))? {
-        let (from, to) = (from.join(&entry.name), to.join(&entry.name));
-        let Some(meta) = fs.file_stat(&from).map_err(|e| failed(&from, e))? else {
-            return Err(failed(&from, io::ErrorKind::NotFound.into()));
-        };
-        if meta.is_symlink {
-            let target = fs.read_link(&from).map_err(|e| failed(&from, e))?;
-            if !stays_inside(&target, depth) {
-                let message = format!("{} leads to {}", from.display(), target.display());
-                return Err(Error::operational("machine.clone_link", message));
-            }
-            fs.create_symlink(&target, &to)
-                .map_err(|e| failed(&to, e))?;
-        } else if meta.is_dir {
-            clone_dir(fs, &from, &to, depth + 1)?;
-        } else {
-            copy_file(fs, &from, &to, &meta).map_err(|e| failed(&from, e))?;
-        }
+    if depth > DEPTH {
+        return Err(failed("", too_deep()));
     }
-    if new && let Some(meta) = fs.file_stat(from).map_err(|e| failed(from, e))? {
-        // Last, because the folder can be read-only.
-        fs.set_file_mode(to, meta.mode & 0o777)
-            .map_err(|e| failed(to, e))?;
+    for entry in from.entries().map_err(|e| failed("", e))? {
+        let failed = |error| failed(&entry.name, error);
+        let name = OsStr::new(&entry.name);
+        match entry.kind {
+            EntryKind::Link => {
+                let target = from.read_link(name).map_err(failed)?;
+                if !stays_inside(&target, depth) {
+                    let link = from.path().join(name);
+                    let message = format!("{} leads to {}", link.display(), target.display());
+                    return Err(Error::operational("machine.clone_link", message));
+                }
+                to.create_link(&target, name).map_err(failed)?;
+            }
+            EntryKind::Dir => {
+                let inner = from.open_dir(name).map_err(failed)?;
+                let (new, is_new) = make_dir(to, name).map_err(failed)?;
+                clone_dir(&inner, &new, depth + 1)?;
+                if is_new {
+                    // Last, because the folder can be read-only.
+                    new.set_mode(entry.mode & 0o777).map_err(failed)?;
+                }
+            }
+            EntryKind::File => {
+                from.copy_file(name, to, &|_| true).map_err(failed)?;
+            }
+            EntryKind::Other => return Err(failed(io::Error::other("not a file"))),
+        }
     }
     Ok(())
 }
@@ -196,54 +203,75 @@ pub(crate) fn stays_inside(target: &Path, depth: usize) -> bool {
             .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
 }
 
-/// Copy what a job left in `from`, see [`Caches::promote`].
-fn copy_job_files(fs: &dyn Fs, from: &Path, to: &Path, owner: Option<u32>) -> io::Result<()> {
-    fs.create_dir_all(to)?;
-    for entry in fs.read_dir_strict(from)? {
-        let (from, to) = (from.join(&entry.name), to.join(&entry.name));
-        let Some(meta) = fs.file_stat(&from)? else {
-            continue;
-        };
-        if meta.is_symlink {
-            continue;
-        }
-        if meta.is_dir {
-            copy_job_files(fs, &from, &to, owner)?;
-        } else if fs.is_regular_file(&from)? && belongs_to(&from, owner)? {
-            copy_file(fs, &from, &to, &meta)?;
+/// Copy what a job left in `from`, see [`Caches::promote`]. `depth` more folders inside
+/// each other are allowed.
+fn copy_job_files(
+    from: &HeldDir,
+    to: &HeldDir,
+    owner: Option<u32>,
+    depth: usize,
+) -> io::Result<()> {
+    if depth == 0 {
+        return Err(too_deep());
+    }
+    let of_job = |file: &HeldEntry| match owner {
+        Some(_) => file.owner == owner,
+        None => file.links == 1,
+    };
+    for entry in from.entries()? {
+        let name = OsStr::new(&entry.name);
+        match entry.kind {
+            EntryKind::Dir => {
+                let new = to.create_dir(name)?;
+                copy_job_files(&from.open_dir(name)?, &new, owner, depth - 1)?;
+                new.set_mode(entry.mode & 0o777)?;
+            }
+            EntryKind::File => {
+                from.copy_file(name, to, &of_job)?;
+            }
+            EntryKind::Link | EntryKind::Other => {}
         }
     }
-    match fs.file_stat(from)? {
-        Some(meta) => fs.set_file_mode(to, meta.mode & 0o777),
-        None => Ok(()),
+    Ok(())
+}
+
+/// Folders inside each other that are copied. Each level needs stack and open files.
+const DEPTH: usize = 48;
+
+fn too_deep() -> io::Error {
+    io::Error::other("too many folders inside each other")
+}
+
+/// The folder `name` of `dir`, and whether it was made now.
+fn make_dir(dir: &HeldDir, name: &OsStr) -> io::Result<(HeldDir, bool)> {
+    match dir.create_dir(name) {
+        Ok(new) => Ok((new, true)),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            Ok((dir.open_dir(name)?, false))
+        }
+        Err(error) => Err(error),
     }
 }
 
-fn copy_file(fs: &dyn Fs, from: &Path, to: &Path, meta: &FileStat) -> io::Result<()> {
-    share_file_with_mode(fs, from, to, meta.mode & 0o777, false, Sharing::Reflink).map(|_| ())
+/// The folder at `path` below `dir`, made if it is missing.
+fn make_dirs(dir: &HeldDir, path: &str) -> io::Result<HeldDir> {
+    match path.split_once('/') {
+        None => Ok(make_dir(dir, OsStr::new(path))?.0),
+        Some((first, rest)) => make_dirs(&make_dir(dir, OsStr::new(first))?.0, rest),
+    }
 }
 
-fn belongs_to(path: &Path, owner: Option<u32>) -> io::Result<bool> {
-    #[cfg(unix)]
-    if let Some(id) = owner {
-        use std::os::unix::fs::MetadataExt as _;
-        return Ok(std::fs::symlink_metadata(path)?.uid() == id);
+/// The folder at `path` below `home`, if it exists and is reached without a link.
+fn job_folder(home: &HeldDir, path: &str) -> io::Result<Option<HeldDir>> {
+    let (first, rest) = path.split_once('/').unwrap_or((path, ""));
+    let entry = home.open_dir(OsStr::new(first));
+    match entry {
+        Ok(dir) if rest.is_empty() => Ok(Some(dir)),
+        Ok(dir) => job_folder(&dir, rest),
+        // The kind of the error for a link differs between systems.
+        Err(error) => match home.entries()?.iter().find(|entry| entry.name == first) {
+            Some(entry) if entry.kind == EntryKind::Dir => Err(error),
+            _ => Ok(None),
+        },
     }
-    let _ = owner;
-    xqua_os::is_single_link(path)
-}
-
-/// Whether `folder` exists below `home` and is reached without a link.
-fn is_real_dir(fs: &dyn Fs, home: &Path, folder: &str) -> io::Result<bool> {
-    let mut path = home.to_path_buf();
-    for part in folder.split('/') {
-        path.push(part);
-        if !fs
-            .file_stat(&path)?
-            .is_some_and(|meta| meta.is_dir && !meta.is_symlink)
-        {
-            return Ok(false);
-        }
-    }
-    Ok(true)
 }

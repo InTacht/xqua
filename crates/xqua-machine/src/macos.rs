@@ -1,0 +1,662 @@
+//! What xqua does to users, processes, files and the firewall of a Mac. Everything goes
+//! through [`System`], a few small operations, so that the rest is tested on any Unix.
+//!
+//! Programs are called by their absolute path with a fixed environment. The names in
+//! their arguments come from the record of the helper and never from a caller.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
+    io,
+    net::{Ipv4Addr, SocketAddr, TcpListener},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use serde::{Deserialize, Serialize};
+use xqua_os::{Clock, EntryKind, Error, HeldDir, HeldEntry, RealClock, Result, Tool, ToolOutput};
+
+use crate::{UserIdentity, Xcode};
+
+mod firewall;
+
+#[cfg(test)]
+pub(crate) mod fake;
+#[cfg(test)]
+mod tests;
+
+pub(crate) use firewall::{Enabled, FIREWALL_AGE};
+
+/// The only group of a job user. It owns nothing.
+const GROUP: &str = "xqua-jobs";
+const GROUP_ID: u32 = 61000;
+const FIRST_ID: u32 = 61000;
+const LAST_ID: u32 = 61999;
+/// Groups that no job user may be in: wheel, staff and admin. A member of staff can
+/// read the homes of others.
+const FORBIDDEN_GROUPS: [&str; 3] = ["0", "20", "80"];
+
+const DSCL: &str = "/usr/bin/dscl";
+const DSEDITGROUP: &str = "/usr/sbin/dseditgroup";
+const ID: &str = "/usr/bin/id";
+const LAUNCHCTL: &str = "/bin/launchctl";
+const KILL: &str = "/bin/kill";
+const PS: &str = "/bin/ps";
+const CRONTAB: &str = "/usr/bin/crontab";
+const ATQ: &str = "/usr/bin/atq";
+const ATRM: &str = "/usr/bin/atrm";
+const IFCONFIG: &str = "/sbin/ifconfig";
+const SCUTIL: &str = "/usr/sbin/scutil";
+const PFCTL: &str = "/sbin/pfctl";
+const NC: &str = "/usr/bin/nc";
+
+const ENVIRONMENT: [(&str, &str); 3] = [
+    ("PATH", "/usr/bin:/bin:/usr/sbin:/sbin"),
+    ("LC_ALL", "C"),
+    ("HOME", "/var/empty"),
+];
+/// Longest time for one program.
+const CALL_LIMIT: Duration = Duration::from_secs(30);
+/// Longest time to end all processes of a user.
+const STOP_LIMIT: Duration = Duration::from_secs(60);
+/// Longest time until launchd has started a runner.
+const START_LIMIT: Duration = Duration::from_secs(15);
+
+/// Start of the names of the launchd jobs of the runners.
+const JOB_LABEL: &str = "dev.xqua.machine.job.";
+/// The arguments with which launchd starts the program of the helper for a runner,
+/// followed by the name of the user. It must then call [`crate::run_job`].
+pub const RUN_JOB: [&str; 2] = ["machine", "run-job"];
+
+/// The id of a job user. No other id can be written as one, above all not root's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "u32", into = "u32")]
+pub(crate) struct JobId(u32);
+
+impl TryFrom<u32> for JobId {
+    type Error = String;
+
+    fn try_from(id: u32) -> std::result::Result<Self, String> {
+        match id {
+            FIRST_ID..=LAST_ID => Ok(Self(id)),
+            _ => Err(format!("{id} is not the id of a job user")),
+        }
+    }
+}
+
+impl From<JobId> for u32 {
+    fn from(id: JobId) -> u32 {
+        id.0
+    }
+}
+
+/// A program of the system to run.
+pub(crate) struct Call<'a> {
+    pub(crate) program: &'static str,
+    pub(crate) args: &'a [&'a str],
+    /// `None`: as root.
+    pub(crate) user: Option<JobId>,
+    pub(crate) input: &'a str,
+}
+
+/// The small operations that need a Mac or root.
+pub(crate) trait System: Clock + Send + Sync {
+    fn run(&self, call: &Call<'_>) -> io::Result<ToolOutput>;
+
+    /// The user and the group that own the files of a job user.
+    fn owner(&self, id: JobId) -> (u32, u32);
+
+    /// Open a port at an address of this machine.
+    fn listen(&self, address: Ipv4Addr) -> io::Result<TcpListener>;
+
+    fn pause(&self, time: Duration);
+}
+
+/// This Mac.
+pub(crate) struct RealSystem;
+
+impl Clock for RealSystem {
+    fn mono_ns(&self) -> u64 {
+        RealClock.mono_ns()
+    }
+
+    fn wall_ms(&self) -> u64 {
+        RealClock.wall_ms()
+    }
+}
+
+impl System for RealSystem {
+    fn run(&self, call: &Call<'_>) -> io::Result<ToolOutput> {
+        xqua_os::run_tool(&Tool {
+            program: Path::new(call.program),
+            args: call.args,
+            env: &ENVIRONMENT,
+            user: call.user.map(|id| (id.0, GROUP_ID)),
+            input: call.input,
+            limit: CALL_LIMIT,
+        })
+    }
+
+    fn owner(&self, id: JobId) -> (u32, u32) {
+        (id.0, GROUP_ID)
+    }
+
+    fn listen(&self, address: Ipv4Addr) -> io::Result<TcpListener> {
+        TcpListener::bind(SocketAddr::from((address, 0)))
+    }
+
+    fn pause(&self, time: Duration) {
+        std::thread::sleep(time);
+    }
+}
+
+/// The folders that the helper works in. None of these paths has a link.
+pub(crate) struct Places {
+    /// Everything that the helper keeps.
+    pub(crate) state: PathBuf,
+    /// Has one home for each user.
+    pub(crate) users: PathBuf,
+    /// Folders in which every user can write.
+    pub(crate) temporary: Vec<PathBuf>,
+    /// Has the temporary folders that macOS makes for each user.
+    pub(crate) user_folders: PathBuf,
+    /// Has a folder for each user, named by the id.
+    pub(crate) messages: PathBuf,
+    pub(crate) applications: PathBuf,
+}
+
+impl Places {
+    pub(crate) fn real() -> Self {
+        let paths = [
+            "/private/tmp",
+            "/private/var/tmp",
+            "/Users/Shared",
+            "/Library/Caches",
+        ];
+        Self {
+            state: PathBuf::from("/private/var/db/xqua-machine"),
+            users: PathBuf::from("/Users"),
+            temporary: paths.map(PathBuf::from).to_vec(),
+            user_folders: PathBuf::from("/private/var/folders"),
+            messages: PathBuf::from("/private/var/db/mds/messages"),
+            applications: PathBuf::from("/Applications"),
+        }
+    }
+
+    pub(crate) fn home(&self, name: &str) -> PathBuf {
+        self.users.join(name)
+    }
+
+    /// The program of the helper, which `setup` installs.
+    pub(crate) fn program(&self) -> PathBuf {
+        self.state.join("bin/xqua")
+    }
+
+    /// Has the registrations on their way to a runner. Only root can look into it.
+    pub(crate) fn starts(&self) -> PathBuf {
+        self.state.join("start")
+    }
+
+    /// The installed versions of Xcode, from the names of the apps.
+    pub(crate) fn xcodes(&self) -> io::Result<Vec<Xcode>> {
+        let names = match std::fs::read_dir(&self.applications) {
+            Ok(names) => names,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        };
+        let mut found = Vec::new();
+        for entry in names {
+            let entry = entry?;
+            let name = entry.file_name();
+            let version = name
+                .to_str()
+                .and_then(|name| name.strip_prefix("Xcode-")?.strip_suffix(".app"))
+                .filter(|v| v.split('.').all(|part| part.parse::<u32>().is_ok()));
+            if let Some(version) = version {
+                found.push(Xcode {
+                    version: version.to_string(),
+                    app: entry.path(),
+                });
+            }
+        }
+        Ok(found)
+    }
+}
+
+/// What launchd needs to know to start a runner. It holds the registration.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Start {
+    pub(crate) id: JobId,
+    pub(crate) program: PathBuf,
+    pub(crate) dir: PathBuf,
+    pub(crate) env: BTreeMap<String, String>,
+}
+
+/// The operations on one Mac.
+#[derive(Clone, Copy)]
+pub(crate) struct Mac<'a> {
+    pub(crate) system: &'a dyn System,
+    pub(crate) places: &'a Places,
+}
+
+impl Mac<'_> {
+    fn run(&self, call: Call<'_>) -> Result<ToolOutput> {
+        // As root, `kill -9 -1` would end everything on this Mac.
+        if call.program == KILL && call.user.is_none() {
+            let message = "processes are ended as their own user only";
+            return Err(Error::invariant("machine.kill_as_root", message));
+        }
+        self.system.run(&call).map_err(|error| {
+            let message = format!("{}: {error}", call.program);
+            Error::operational("machine.host_command", message)
+        })
+    }
+
+    fn root(&self, program: &'static str, args: &[&str]) -> Result<ToolOutput> {
+        self.run(Call {
+            program,
+            args,
+            user: None,
+            input: "",
+        })
+    }
+
+    fn user(&self, id: JobId, program: &'static str, args: &[&str]) -> Result<ToolOutput> {
+        self.run(Call {
+            program,
+            args,
+            user: Some(id),
+            input: "",
+        })
+    }
+
+    /// The names of all users or groups, with their ids.
+    fn ids(&self, path: &str, key: &str) -> Result<BTreeMap<String, i64>> {
+        let output = done(DSCL, self.root(DSCL, &[".", "-list", path, key])?)?;
+        let lines = output.stdout.lines().filter_map(|line| {
+            let (name, id) = line.rsplit_once(char::is_whitespace)?;
+            Some((name.trim_end().to_string(), id.parse().ok()?))
+        });
+        Ok(lines.collect())
+    }
+
+    pub(crate) fn all_users(&self) -> Result<BTreeMap<String, i64>> {
+        let users = self.ids("/Users", "UniqueID")?;
+        if !users.contains_key("root") {
+            let message = "macOS did not list its users";
+            return Err(Error::operational("machine.host_command", message));
+        }
+        Ok(users)
+    }
+
+    /// The lowest id that no user has and that is not in `taken`.
+    pub(crate) fn free_id(&self, taken: &BTreeSet<JobId>) -> Result<JobId> {
+        let used = self.all_users()?;
+        (FIRST_ID + 1..=LAST_ID)
+            .map(JobId)
+            .find(|id| !taken.contains(id) && !used.values().any(|used| *used == i64::from(id.0)))
+            .ok_or_else(|| Error::operational("machine.no_free_id", "no user id is free"))
+    }
+
+    pub(crate) fn create_group(&self) -> Result<()> {
+        let groups = self.ids("/Groups", "PrimaryGroupID")?;
+        let taken = |(name, id): (&String, &i64)| name == GROUP || *id == i64::from(GROUP_ID);
+        if groups.get(GROUP) == Some(&i64::from(GROUP_ID)) {
+            return Ok(());
+        }
+        if groups.iter().any(taken) {
+            let message = format!("the group {GROUP} or the group id {GROUP_ID} is in use");
+            return Err(Error::operational("machine.foreign_name", message));
+        }
+        let id = GROUP_ID.to_string();
+        let args = ["-q", "-o", "create", "-i", &id, GROUP];
+        done(DSEDITGROUP, self.root(DSEDITGROUP, &args)?).map(drop)
+    }
+
+    /// Create the user of `identity`, or set all its properties again. The caller has it
+    /// in its record already, so `known` users are ours.
+    pub(crate) fn create_user(&self, identity: &UserIdentity, id: JobId) -> Result<()> {
+        let name = identity.system_name();
+        for (other, used) in self.all_users()? {
+            if (other == name) != (used == i64::from(id.0)) {
+                let message = format!("the name {name} or the user id {} is in use", id.0);
+                return Err(Error::operational("machine.foreign_name", message));
+            }
+        }
+        let path = format!("/Users/{name}");
+        let home = self.places.home(&name).display().to_string();
+        let (number, group) = (id.0.to_string(), GROUP_ID.to_string());
+        let (label, uuid) = (identity.label(), user_uuid(&name));
+        done(DSCL, self.root(DSCL, &[".", "-create", &path])?)?;
+        for (key, value) in [
+            ("UniqueID", number.as_str()),
+            ("PrimaryGroupID", &group),
+            ("RealName", &label),
+            ("UserShell", "/bin/zsh"),
+            ("NFSHomeDirectory", &home),
+            ("IsHidden", "1"),
+            ("Password", "*"),
+            ("GeneratedUID", &uuid),
+        ] {
+            done(DSCL, self.root(DSCL, &[".", "-create", &path, key, value])?)?;
+        }
+        self.check_user(&name, id)
+    }
+
+    /// Fail unless the user is as [`Mac::create_user`] makes it.
+    pub(crate) fn check_user(&self, name: &str, id: JobId) -> Result<()> {
+        let wrong = |why: &str| {
+            let message = format!("the user {name} {why}; run `sudo xqua machine setup` again");
+            Error::operational("machine.job_user", message)
+        };
+        let output = self.root(ID, &["-P", name])?;
+        if output.code != Some(0) {
+            return Err(wrong("does not exist"));
+        }
+        let fields: Vec<_> = output.stdout.trim_end().split(':').collect();
+        let home = self.places.home(name).display().to_string();
+        let own = [name, &id.0.to_string(), &GROUP_ID.to_string(), &home];
+        let found = [0, 2, 3, 8].map(|field| fields.get(field).copied().unwrap_or(""));
+        if fields.len() != 10 || found != own {
+            return Err(wrong("has another id, group or home"));
+        }
+        let groups = done(ID, self.root(ID, &["-G", name])?)?.stdout;
+        let groups: Vec<_> = groups.split_whitespace().collect();
+        if groups.is_empty() || groups.iter().any(|id| FORBIDDEN_GROUPS.contains(id)) {
+            return Err(wrong("is in the group wheel, staff or admin"));
+        }
+        Ok(())
+    }
+
+    /// Delete a user that has no process and no home any more. macOS allows this only
+    /// from a terminal, and can show a dialog.
+    pub(crate) fn delete_user(&self, name: &str) -> Result<()> {
+        if self.all_users()?.contains_key(name) {
+            let path = format!("/Users/{name}");
+            done(DSCL, self.root(DSCL, &[".", "-delete", &path])?)?;
+        }
+        if self.all_users()?.contains_key(name) {
+            let message = format!("macOS did not delete the user {name}");
+            return Err(Error::operational("machine.host_command", message));
+        }
+        Ok(())
+    }
+
+    /// The users that have a launchd job for a runner, and whether it is running.
+    pub(crate) fn jobs(&self) -> Result<BTreeMap<String, bool>> {
+        let output = done(LAUNCHCTL, self.root(LAUNCHCTL, &["list"])?)?;
+        let jobs = output.stdout.lines().filter_map(|line| {
+            let mut fields = line.split('\t');
+            let (pid, name) = (fields.next()?, fields.nth(1)?.strip_prefix(JOB_LABEL)?);
+            Some((name.to_string(), pid.parse::<u32>().is_ok()))
+        });
+        Ok(jobs.collect())
+    }
+
+    /// Start the runner of a user as its own launchd job, which goes on without the
+    /// helper.
+    ///
+    /// The registration waits in a file that only root can read, and not in the
+    /// property list: `launchctl print` shows the environment in it to every user.
+    /// launchd starts [`run_job`] as root, which removes that file and then becomes the
+    /// job user for good.
+    pub(crate) fn start_job(&self, name: &str, start: &Start) -> Result<()> {
+        let failed = |error| Error::from_io("machine.start", error);
+        let (file, list) = (format!("{name}.json"), format!("{name}.plist"));
+        let (file, list) = (OsStr::new(&file), OsStr::new(&list));
+        let text = serde_json::to_vec(start).map_err(|error| failed(error.into()))?;
+        let dir = HeldDir::open(&self.places.starts()).map_err(failed)?;
+        dir.write(file, &text, 0o600).map_err(failed)?;
+        let started = (|| {
+            let text = property_list(&self.places.program(), name);
+            dir.write(list, text.as_bytes(), 0o600).map_err(failed)?;
+            let path = self.places.starts().join(list).display().to_string();
+            let args = ["bootstrap", "system", &path];
+            done(LAUNCHCTL, self.root(LAUNCHCTL, &args)?)?;
+            // Its process shows in the list from the moment that the file is gone.
+            let end = self.end(START_LIMIT);
+            let waits = |entry: &HeldEntry| OsStr::new(&entry.name) == file;
+            while dir.entries().map_err(failed)?.iter().any(waits) {
+                if self.system.mono_ns() >= end {
+                    let message = "launchd did not start the runner";
+                    return Err(Error::operational("machine.start", message));
+                }
+                self.system.pause(Duration::from_millis(50));
+            }
+            Ok(())
+        })();
+        let _ = dir.remove_tree(list);
+        let removed = dir.remove_tree(file).map_err(failed);
+        started.and(removed)
+    }
+
+    fn end(&self, limit: Duration) -> u64 {
+        let limit = u64::try_from(limit.as_nanos()).unwrap_or(u64::MAX);
+        self.system.mono_ns().saturating_add(limit)
+    }
+
+    /// End all processes of a user and what could start new ones. Succeeds only when
+    /// none is left.
+    pub(crate) fn stop(&self, name: &str, id: JobId) -> Result<()> {
+        let end = self.end(STOP_LIMIT);
+        let job = format!("system/{JOB_LABEL}{name}");
+        let user = format!("user/{}", id.0);
+        let mut problem = None;
+        loop {
+            // Neither exists in most rounds, and only what is left at the end counts.
+            for target in [&job, &user] {
+                problem = self.root(LAUNCHCTL, &["bootout", target]).err();
+            }
+            self.remove_timers(name, id)?;
+            // This also ends what cron started since the last round.
+            problem = self.user(id, KILL, &["-9", "-1"]).err().or(problem);
+            let left = self.processes(id)?;
+            if left == 0 && !self.jobs()?.contains_key(name) {
+                return Ok(());
+            }
+            if self.system.mono_ns() >= end {
+                let problem = problem.map(|error| format!(": {error}"));
+                let message = format!("{left} still run{}", problem.unwrap_or_default());
+                return Err(Error::operational("machine.processes_left", message));
+            }
+            self.system.pause(Duration::from_millis(200));
+        }
+    }
+
+    /// Remove the entries for `cron` and `at`.
+    fn remove_timers(&self, name: &str, id: JobId) -> Result<()> {
+        // Both programs fail for a user who has no entries or may have none.
+        if self.root(CRONTAB, &["-u", name, "-l"])?.code == Some(0) {
+            done(CRONTAB, self.root(CRONTAB, &["-u", name, "-r"])?)?;
+        }
+        let jobs = self.user(id, ATQ, &[])?;
+        for line in jobs.stdout.lines() {
+            let number = line.split_whitespace().next().unwrap_or("");
+            if !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()) {
+                done(ATRM, self.user(id, ATRM, &[number])?)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// How many processes run as this user, or were started by it as another one.
+    pub(crate) fn processes(&self, id: JobId) -> Result<usize> {
+        let args = ["-axo", "uid=,ruid=,stat="];
+        let output = done(PS, self.root(PS, &args)?)?;
+        let number = id.0.to_string();
+        let mut root = false;
+        let mut count = 0;
+        for line in output.stdout.lines() {
+            let mut fields = line.split_whitespace();
+            let (user, real) = (fields.next(), fields.next());
+            root |= user == Some("0");
+            // A process that has ended waits for its parent as `Z`.
+            let ended = fields.next().is_some_and(|stat| stat.starts_with('Z'));
+            count += usize::from(!ended && [user, real].contains(&Some(&number)));
+        }
+        if !root {
+            let message = "macOS did not list its processes";
+            return Err(Error::operational("machine.host_command", message));
+        }
+        Ok(count)
+    }
+
+    /// Remove all files of a user without processes. Returns how many entries macOS did
+    /// not let go, or the step that failed.
+    pub(crate) fn wipe(&self, name: &str, id: JobId) -> std::result::Result<u64, (String, Error)> {
+        let step = |what: &str| {
+            let what = what.to_string();
+            |error: io::Error| (what, Error::from_io("machine.clean", error))
+        };
+        let (owner, _) = self.system.owner(id);
+        let mut tries = 3;
+        loop {
+            let home = HeldDir::open(&self.places.users);
+            match home.and_then(|users| users.remove_tree(OsStr::new(name))) {
+                Ok(()) => break,
+                Err(error) if tries == 0 => return Err(step("home")(error)),
+                Err(_) => tries -= 1,
+            }
+            self.system.pause(Duration::from_millis(500));
+        }
+        for path in &self.places.temporary {
+            let removed = existing(path).and_then(|dir| match dir {
+                Some(dir) => dir.remove_owned(owner),
+                None => Ok(()),
+            });
+            removed.map_err(step(&path.display().to_string()))?;
+        }
+        let left = self.wipe_user_folders(owner);
+        let left = left.map_err(step(&self.places.user_folders.display().to_string()))?;
+        let messages = existing(&self.places.messages).and_then(|dir| match dir {
+            Some(dir) => dir.remove_tree(OsStr::new(&id.0.to_string())),
+            None => Ok(()),
+        });
+        messages.map_err(step(&self.places.messages.display().to_string()))?;
+        Ok(left)
+    }
+
+    /// Empty the folders of a user below `/var/folders`. The folders themselves stay,
+    /// because macOS protects them, and with them some entries.
+    fn wipe_user_folders(&self, owner: u32) -> io::Result<u64> {
+        let mut left = 0;
+        let Some(root) = existing(&self.places.user_folders)? else {
+            return Ok(0);
+        };
+        // They have names such as `zz/abc/T`, and only the last one is the user's for sure.
+        for first in folders(&root)? {
+            for second in folders(&first)? {
+                for entry in second.entries()? {
+                    if entry.owner != Some(owner) {
+                        continue;
+                    }
+                    let name = OsStr::new(&entry.name);
+                    if entry.kind == EntryKind::Dir {
+                        left += second.open_dir(name)?.remove_allowed()?;
+                    } else {
+                        second.remove_tree(name)?;
+                    }
+                }
+            }
+        }
+        Ok(left)
+    }
+}
+
+/// `path`, if it exists.
+fn existing(path: &Path) -> io::Result<Option<HeldDir>> {
+    match HeldDir::open(path) {
+        Ok(dir) => Ok(Some(dir)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// The folders in `dir`, without those that go away meanwhile.
+fn folders(dir: &HeldDir) -> io::Result<Vec<HeldDir>> {
+    let entries = dir.entries()?.into_iter();
+    let dirs = entries.filter(|entry| entry.kind == EntryKind::Dir);
+    dirs.filter_map(|entry| match dir.open_dir(OsStr::new(&entry.name)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        result => Some(result),
+    })
+    .collect()
+}
+
+/// Fail unless the program ended well.
+fn done(program: &str, output: ToolOutput) -> Result<ToolOutput> {
+    if output.code == Some(0) {
+        return Ok(output);
+    }
+    let why = output.stderr.trim();
+    let message = format!("{program} failed with {:?}: {why}", output.code);
+    Err(Error::operational("machine.host_command", message))
+}
+
+/// The id by which macOS knows the user, always the same for one name. So it finds the
+/// protected folder of an earlier user with this name again.
+fn user_uuid(name: &str) -> String {
+    let hash = blake3::derive_key("xqua 2026-12-26 id of a job user on macOS", name.as_bytes());
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&hash[..16]);
+    // Version 8, for own ways to make one.
+    bytes[6] = bytes[6] & 0x0f | 0x80;
+    bytes[8] = bytes[8] & 0x3f | 0x80;
+    let hex = xqua_os::hex(&bytes).to_uppercase();
+    let parts = [
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..],
+    ];
+    parts.join("-")
+}
+
+/// The launchd job of a runner. `ProcessType` and `SessionCreate` are as in GitHub's own
+/// one.
+fn property_list(program: &Path, name: &str) -> String {
+    let args = [&program.display().to_string(), RUN_JOB[0], RUN_JOB[1], name]
+        .map(|arg| {
+            let arg = arg.replace('&', "&amp;").replace('<', "&lt;");
+            format!("    <string>{arg}</string>\n")
+        })
+        .concat();
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>{JOB_LABEL}{name}</string>
+  <key>ProgramArguments</key>
+  <array>
+{args}  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>ExitTimeOut</key>
+  <integer>2</integer>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+  <key>SessionCreate</key>
+  <true/>
+</dict>
+</plist>
+"#
+    )
+}
+
+/// Take the file that [`Mac::start_job`] wrote for the user `name` in the folder
+/// `starts`, and remove it.
+pub(crate) fn take_start(starts: &Path, name: &str) -> Result<Start> {
+    let failed = |error| Error::from_io("machine.start", error);
+    let dir = HeldDir::open(starts).map_err(failed)?;
+    let file = format!("{name}.json");
+    let file = OsStr::new(&file);
+    let bytes = dir.read_file(file, 1 << 20).map_err(failed)?;
+    dir.remove_file(file).map_err(failed)?;
+    // The error of the parser could quote the registration.
+    serde_json::from_slice(&bytes)
+        .map_err(|_| Error::operational("machine.start", "the file for this runner is damaged"))
+}

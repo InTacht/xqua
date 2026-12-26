@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
 use xqua_os::Result;
 
 use crate::{Secret, UserIdentity};
@@ -47,7 +48,7 @@ pub trait JobHost {
 }
 
 /// The answer to [`JobHost::status`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostStatus {
     /// Must be the version of the supervisor.
     pub version: String,
@@ -56,7 +57,7 @@ pub struct HostStatus {
     pub facts: HostFacts,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobUser {
     pub phase: Phase,
     /// Whether [`JobHost::allow`] took effect for the present home.
@@ -65,7 +66,7 @@ pub struct JobUser {
     pub problem: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Phase {
     /// No home and no process.
     Empty,
@@ -85,7 +86,7 @@ pub enum Phase {
 
 /// What only the host can measure. `None` means that it could not, and then
 /// nothing new starts.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostFacts {
     /// Free bytes on the disk that holds the homes.
     pub free_bytes: Option<u64>,

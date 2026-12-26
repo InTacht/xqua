@@ -9,7 +9,7 @@ use super::*;
 use crate::github::fake::{Reply, Server, file, reply};
 
 /// Entries as type, path or name, content or link target, and mode.
-fn archive(entries: &[(tar::EntryType, &str, &str, u32)]) -> Vec<u8> {
+pub(crate) fn archive(entries: &[(tar::EntryType, &str, &str, u32)]) -> Vec<u8> {
     let mut builder = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
     for (kind, path, text, mode) in entries {
         let mut header = tar::Header::new_gnu();
@@ -34,7 +34,7 @@ const FILE: tar::EntryType = tar::EntryType::Regular;
 const DIR: tar::EntryType = tar::EntryType::Directory;
 const LINK: tar::EntryType = tar::EntryType::Symlink;
 
-fn sha256(bytes: &[u8]) -> String {
+pub(crate) fn sha256(bytes: &[u8]) -> String {
     xqua_os::hex(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref())
 }
 

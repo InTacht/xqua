@@ -310,13 +310,13 @@ fn failed_promotion_keeps_the_old_cache() {
 fn clone_keeps_inner_links_and_refuses_outer_ones() {
     use std::os::unix::fs::symlink;
     let (dir, _) = setup("mc-clone");
-    let host = Host::real();
     let from = dir.join("prepared");
     write(&from.join(".cargo/bin/rustup"), "rustup");
     symlink("rustup", from.join(".cargo/bin/cargo")).expect("link");
     symlink("../.cargo/bin", from.join(".cargo/again")).expect("link");
     let to = dir.join("job");
-    clone_tree(&host, &from, &to).expect("clone");
+    fs::create_dir(&to).expect("dir");
+    clone_tree(&from, &to).expect("clone");
     let link = to.join(".cargo/bin/cargo");
     assert_eq!(fs::read_link(&link).expect("link"), Path::new("rustup"));
     assert_eq!(fs::read_to_string(link).expect("read"), "rustup");
@@ -327,8 +327,28 @@ fn clone_keeps_inner_links_and_refuses_outer_ones() {
     {
         let bad = from.join(".cargo/bad");
         symlink(target, &bad).expect("link");
-        let error = clone_tree(&host, &from, &dir.join(format!("bad{n}"))).expect_err(target);
+        let to = dir.join(format!("bad{n}"));
+        fs::create_dir(&to).expect("dir");
+        let error = clone_tree(&from, &to).expect_err(target);
         assert_eq!(error.code, "machine.clone_link", "{target}");
         fs::remove_file(bad).expect("remove");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_job_cannot_exhaust_the_helper_with_deep_folders() {
+    let (dir, caches) = setup("mc-deep");
+    promote(&caches, &dir, Trust::Public, "o", "old");
+    let home = dir.join("job");
+    write(&home.join(CRATE), "new");
+    let deep = "n=$(printf 'd/%.0s' $(seq 100)) && cd \"$TMPDIR\" && for i in 1 2 3 4 5 6 7 8 9 10; do mkdir -p $n && cd -P $n || exit 1; done";
+    xqua_test_support::sh_with_tmpdir(deep, &home.join(".cargo/registry"));
+    caches
+        .promote(&Host::real(), Trust::Public, "o", &home, me(&dir))
+        .expect_err("too deep");
+    assert_eq!(
+        found(&caches, &dir, Trust::Public, "o").as_deref(),
+        Some("old")
+    );
 }

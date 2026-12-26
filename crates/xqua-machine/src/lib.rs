@@ -8,8 +8,12 @@ mod cache;
 mod check;
 mod config;
 mod github;
+#[cfg(unix)]
+mod helper;
 mod host;
 mod identity;
+#[cfg(unix)]
+mod macos;
 mod program;
 mod slots;
 mod supervisor;
@@ -22,8 +26,12 @@ pub use github::{
     Github, Group, Jit, JitRequest, Poll, Release, RemoteRunner, Removal, Secret, TakenJob, Token,
     app_jwt,
 };
+#[cfg(unix)]
+pub use helper::{Helper, HelperClient, run_job};
 pub use host::{HostFacts, HostStatus, JobHost, JobUser, Phase};
 pub use identity::{JobIdentity, Source, Trust, UserIdentity};
+#[cfg(unix)]
+pub use macos::RUN_JOB;
 pub use program::{Program, current_program, refresh_program, unpack_program};
 pub use slots::{LiveJob, Untaken, WaitingJob, next_job};
 pub use supervisor::{JobReport, OrgReport, Report, State, Supervisor, set_drain};
