@@ -29,7 +29,8 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # A run on `main` finishes, so that it can save its caches.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -197,20 +198,12 @@ jobs:
           xqua test --workspace --exclude xqua-cli --exclude xqua-os
           xqua test -p xqua-os --read-patch off
           xqua test -p xqua-cli --bins
-      - name: Test-hooks suites
-        if: needs.changes.outputs.rust == 'true'
-        run: |
-          xqua test -p xqua-cli --features test-hooks --read-patch off --test scheduler --test journal_wal --test capacity_bench --test native_test
-          xqua test -p xqua-daemon --features test-hooks
       - name: Simulation smoke
         if: needs.changes.outputs.rust == 'true'
         run: xqua exec -p xqua-cli --bin xqua -- sim --suite all
       - name: Third-party notices are current
         if: needs.changes.outputs.rust == 'true'
         run: python3 scripts/notices.py --check
-      - name: Script unit tests
-        if: needs.changes.outputs.rust == 'true'
-        run: python3 -I -m unittest discover -s scripts -p 'test_*.py' -v
       - name: Seed remote CAS (main only)
         if: success() && needs.changes.outputs.rust == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.XQUA_SEED_URL != ''
         timeout-minutes: 15
@@ -236,29 +229,60 @@ jobs:
           path: ${{ runner.workspace }}/.xqua-ci
           key: ${{ steps.home-cache.outputs.cache-primary-key }}
 
-  linux-cli:
-    # The `xqua-cli` integration suites, split from the full gate so both run
-    # in parallel. This job restores the full gate's home cache and never
-    # saves it: one key has one writer.
-    name: ubuntu-24.04 (cli integration)
+  linux-cli-part:
+    # The `xqua-cli` integration suites in parallel parts. Each part restores
+    # the full gate's home cache and never saves it: one key has one writer.
+    # Every file in `crates/xqua-cli/tests/` is in exactly one part, which
+    # `scripts/test_ci_suites.py` checks.
+    name: cli part ${{ matrix.part }}
     needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        # default: suites that run with the default read-patch.
+        # untraced: suites that need `--read-patch off`: nested PTRACE_TRACEME,
+        #   `--read-patch require`, or replay that needs a live inner tracer.
+        #   readpatch.rs panics with "seccomp probe failed pre-attach (code=11)"
+        #   when it is traced. untrusted_repo covers traced build scripts only
+        #   when it is untraced itself.
+        # hooks: suites that run (again) with the `test-hooks` feature.
+        include:
+          - part: 1
+            default: >-
+              exec scheduler engine_cross_flags intel session_snapshots
+              progress target_dir signing_proof fmt cargoless_toolchain
+              bridge_wsl lock_update cli session_leases
+            untraced: >-
+              readpatch shared_cache js_tsgo_flow
+            hooks: ""
+          - part: 2
+            default: >-
+              engine native_test session_queue mcp diag_and_fix clean
+              capacity_bench journal_wal engine_portable daemon_autostart
+              metadata ergonomics go_ecosystem fetch_lock
+            untraced: >-
+              test_cache prove crate_keys
+            hooks: ""
+          - part: 3
+            default: >-
+              sandbox cargo_bridge gate_settings native_clippy perf_budget
+              task shim warm_intel_daemon scope_gate js_ecosystem
+              python_ecosystem init loops
+            untraced: >-
+              untrusted_repo external_path_deps remote_cas remote_exec
+            hooks: >-
+              scheduler journal_wal capacity_bench native_test
     runs-on: ubuntu-24.04
     steps:
       - name: Check out
-        if: needs.changes.outputs.rust == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Docs/website-only fast path
-        if: needs.changes.outputs.rust != 'true'
-        run: |
-          echo "Docs/website-only PR: skipping xqua-cli integration suites."
       - name: Setup xqua (released binary)
         id: setup-xqua
-        if: needs.changes.outputs.rust == 'true'
         uses: ./
         with:
           version: latest
       - name: Verify action-installed xqua
-        if: needs.changes.outputs.rust == 'true'
         env:
           EXPECTED_VERSION: ${{ steps.setup-xqua.outputs.version }}
         run: |
@@ -269,13 +293,11 @@ jobs:
             exit 1
           fi
       - name: Install the pinned toolchains
-        if: needs.changes.outputs.rust == 'true'
         run: |
           rustup toolchain install stable --profile minimal --component clippy
           rustup toolchain install "$RUST_ENGINE" --profile minimal --component clippy --component rustfmt --target wasm32-unknown-unknown
           rustup toolchain install "$RUST_NIGHTLY" --profile minimal --component rustfmt
       - name: Restore xqua home cache
-        if: needs.changes.outputs.rust == 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.workspace }}/.xqua-ci
@@ -283,7 +305,6 @@ jobs:
           restore-keys: |
             xqua-ci-v2-linux-${{ runner.arch }}-${{ env.RUST_STABLE }}-${{ env.RUST_ENGINE }}-
       - name: Prepare isolated xqua home
-        if: needs.changes.outputs.rust == 'true'
         run: |
           set -euo pipefail
           export XQUA_HOME="$RUNNER_WORKSPACE/.xqua-ci"
@@ -293,71 +314,59 @@ jobs:
       - name: Allow user namespaces
         # The sandbox suite makes bind mounts in one, and Ubuntu 24.04 restricts
         # them for programs without an AppArmor profile.
-        if: needs.changes.outputs.rust == 'true'
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Test xqua-cli integration suites
-        if: needs.changes.outputs.rust == 'true'
+        env:
+          DEFAULT: ${{ matrix.default }}
+          UNTRACED: ${{ matrix.untraced }}
+          HOOKS: ${{ matrix.hooks }}
+        run: |
+          set -uo pipefail
+          # Every command runs, also after a failed one; the step fails at the end.
+          failed=0
+          xqua test -p xqua-cli --no-fail-fast $(printf -- '--test %s ' $DEFAULT) || failed=1
+          xqua test -p xqua-cli --no-fail-fast --read-patch off $(printf -- '--test %s ' $UNTRACED) || failed=1
+          if [ -n "$HOOKS" ]; then
+            xqua test -p xqua-cli --no-fail-fast --features test-hooks --read-patch off $(printf -- '--test %s ' $HOOKS) || failed=1
+            xqua test -p xqua-daemon --no-fail-fast --features test-hooks || failed=1
+          fi
+          exit "$failed"
+
+  scripts:
+    # Also runs for documentation-only changes: some tests read the documents.
+    name: script tests
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Script unit tests
+        run: python3 -I -m unittest discover -s scripts -p 'test_*.py' -v
+
+  linux-cli:
+    # The required check for every job whose name is not in ruleset 28877774.
+    # `always()` matters: without it this job is skipped when a needed job
+    # fails, and a skipped required check counts as passed.
+    name: ubuntu-24.04 (cli integration)
+    needs: [changes, linux-cli-part, scripts]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check the needed jobs
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          RUST: ${{ needs.changes.outputs.rust }}
+          PARTS: ${{ needs.linux-cli-part.result }}
+          SCRIPTS: ${{ needs.scripts.result }}
         run: |
           set -euo pipefail
-          # Integration suites that spawn xqua with read-patch auto or off.
-          # `--test engine` passed 41/41 on Linux with default read-patch.
-          xqua test -p xqua-cli \
-            --test bridge_wsl \
-            --test cargo_bridge \
-            --test cargoless_toolchain \
-            --test capacity_bench \
-            --test clean \
-            --test cli \
-            --test daemon_autostart \
-            --test diag_and_fix \
-            --test engine \
-            --test engine_cross_flags \
-            --test engine_portable \
-            --test ergonomics \
-            --test exec \
-            --test fetch_lock \
-            --test fmt \
-            --test gate_settings \
-            --test go_ecosystem \
-            --test init \
-            --test intel \
-            --test journal_wal \
-            --test js_ecosystem \
-            --test lock_update \
-            --test loops \
-            --test mcp \
-            --test metadata \
-            --test native_clippy \
-            --test native_test \
-            --test perf_budget \
-            --test progress \
-            --test python_ecosystem \
-            --test sandbox \
-            --test scheduler \
-            --test scope_gate \
-            --test session_leases \
-            --test session_queue \
-            --test session_snapshots \
-            --test shim \
-            --test signing_proof \
-            --test target_dir \
-            --test task \
-            --test warm_intel_daemon
-          # Nested PTRACE_TRACEME, `--read-patch require`, or replay that needs
-          # a live inner tracer. readpatch.rs panics with
-          # "seccomp probe failed pre-attach (code=11)" when this step is traced.
-          # untrusted_repo covers traced build scripts only when it is untraced itself.
-          xqua test -p xqua-cli --read-patch off \
-            --test crate_keys \
-            --test external_path_deps \
-            --test js_tsgo_flow \
-            --test prove \
-            --test readpatch \
-            --test remote_cas \
-            --test remote_exec \
-            --test shared_cache \
-            --test test_cache \
-            --test untrusted_repo
+          echo "changes=$CHANGES rust=$RUST parts=$PARTS scripts=$SCRIPTS"
+          [ "$CHANGES" = success ]
+          [ "$SCRIPTS" = success ]
+          # The parts are skipped only for documentation-only changes.
+          case "$RUST:$PARTS" in
+            true:success | false:skipped) ;;
+            *) exit 1 ;;
+          esac
 
   portable:
     # The portable matrix verifies the CLI, simulation crates, core engine
