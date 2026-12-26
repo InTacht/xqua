@@ -25,6 +25,7 @@ REQUIRED = {
 }
 CHECK_JOB = "linux-cli"
 PART_JOB = "linux-cli-part"
+HOOK = 'feature = "test-hooks"'
 CLI = "test -p xqua-cli --no-fail-fast"
 # Command without its `--test` arguments, by matrix key.
 COMMANDS = {
@@ -81,12 +82,32 @@ def names(job):
 
 
 def parts(job):
-    """Matrix entries of the part job."""
-    start = next(i for i, line in enumerate(job) if line.strip() == "include:")
-    lines = block(job, start)
+    """Matrix entries of the part job, with each list on one line."""
+    lines = block(job, job.index("        include:"))
     starts = [i for i, line in enumerate(lines) if line.lstrip().startswith("- part:")]
     for index, end in zip(starts, starts[1:] + [len(lines)]):
-        yield {key: field(lines[index:end], key) for key in ("part", *COMMANDS)}
+        entry = lines[index:end]
+        keys = re.findall(r"^ {10}(?:- |  )([\w-]+):", "\n".join(entry), re.M)
+        yield {key: " ".join((field(entry, key) or "").split()) for key in keys}
+
+
+def source(path):
+    """Text of a test file and of the modules it includes."""
+    text = path.read_text(encoding="utf-8")
+    pattern = r'^\s*(?:#\[path = "([^"]+)"\]\s*)?(?:pub(?:\([^)]*\))? )?mod (\w+);'
+    for given, name in re.findall(pattern, text, re.M):
+        options = [given] if given else [f"{name}.rs", f"{name}/mod.rs"]
+        module = next((path.parent / o for o in options if (path.parent / o).is_file()), None)
+        if module is None:
+            raise AssertionError(f"cannot find module `{name}` of {path}")
+        text += source(module)
+    return text
+
+
+def suites_in(tests):
+    """Cargo finds `tests/<name>.rs` and `tests/<name>/main.rs`."""
+    found = {path.stem: source(path) for path in tests.glob("*.rs")}
+    return found | {path.parent.name: source(path) for path in tests.glob("*/main.rs")}
 
 
 def bash(script, env):
@@ -102,7 +123,7 @@ def bash(script, env):
 def run_part(step, part, failing=0):
     """Exit code and `xqua` commands of the part step; command `failing` fails."""
     env = {
-        key: re.sub(r"\$\{\{ matrix\.(\w+) \}\}", lambda m: part.get(m.group(1)) or "", value)
+        key: re.sub(r"\$\{\{ matrix\.(\w+) \}\}", lambda m: part.get(m.group(1), ""), value)
         for key, value in step_env(step).items()
     }
     with tempfile.TemporaryDirectory() as tmp:
@@ -123,7 +144,12 @@ def suite_problems(job, files):
     daemon = 0
     start = next(i for i, line in enumerate(job) if "- name: Test xqua-cli" in line)
     step = [job[start], *block(job, start)]
+    for line in block(job, job.index("      matrix:")):
+        if (key := re.match(r"^ {8}([\w-]+):", line)) and key.group(1) != "include":
+            found.append(f"the matrix has a key besides include: {key.group(1)}")
     for part in parts(job):
+        for key in sorted(part.keys() - {"part", *COMMANDS}):
+            found.append(f"no command uses matrix.{key}")
         code, commands = run_part(step, part)
         if code != 0:
             found.append(f"part {part['part']}: the step fails although every command passed")
@@ -144,7 +170,7 @@ def suite_problems(job, files):
             else:
                 found.append(f"unexpected command: xqua {command}")
         for key in COMMANDS:
-            for suite in (part[key] or "").split():
+            for suite in part.get(key, "").split():
                 if suite not in ran[key]:
                     found.append(f"matrix.{key} is not used: {suite}")
 
@@ -154,7 +180,7 @@ def suite_problems(job, files):
             found.append(f"in no part: {suite}")
         if once[suite] > 1:
             found.append(f"in two parts: {suite}")
-        if 'feature = "test-hooks"' in files[suite] and ran["hooks"][suite] != 1:
+        if HOOK in files[suite] and ran["hooks"][suite] != 1:
             found.append(f"not once in hooks: {suite}")
     for suite in sorted((once + ran["hooks"]).keys() - files.keys()):
         found.append(f"no such file: {suite}")
@@ -206,6 +232,9 @@ def check_problems(all_jobs):
 def problems(text, files):
     all_jobs = jobs(text)
     found = suite_problems(all_jobs[PART_JOB], files) + check_problems(all_jobs)
+    for name in (PART_JOB, CHECK_JOB):
+        if any(re.match(r"^ {6,8}(?:- )?if:", line) for line in all_jobs[name]):
+            found.append(f"a step of {name} has an if")
     if "continue-on-error" in text:
         found.append("continue-on-error hides a failure from the check job")
     return found
@@ -215,10 +244,29 @@ class CiSuitesTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.text = CI.read_text(encoding="utf-8")
-        # Cargo finds `tests/<name>.rs` and `tests/<name>/main.rs`.
-        cls.files = {path.stem: path.read_text(encoding="utf-8") for path in TESTS.glob("*.rs")}
-        for path in TESTS.glob("*/main.rs"):
-            cls.files[path.parent.name] = path.read_text(encoding="utf-8")
+        cls.files = suites_in(TESTS)
+        cls.entries = list(parts(jobs(cls.text)[PART_JOB]))
+        # Any suites will do; the fixtures must not depend on the current split.
+        cls.suite = next(
+            suite
+            for suite in cls.entries[0]["default"].split()
+            if HOOK not in cls.files.get(suite, "")
+        )
+        cls.untraced = cls.entries[0]["untraced"].split()[0]
+        cls.hook = " ".join(entry["hooks"] for entry in cls.entries).split()[0]
+
+    def with_lists(self, change):
+        """The workflow after `change` edited the matrix entries."""
+        entries = [dict(entry) for entry in self.entries]
+        change(entries)
+        lines = self.text.splitlines()
+        start = lines.index("        include:", lines.index(f"  {PART_JOB}:")) + 1
+        lines[start : start + len(block(lines, start - 1))] = [
+            f'          {"- " if key == "part" else "  "}{key}: "{value}"'
+            for entry in entries
+            for key, value in entry.items()
+        ]
+        return "\n".join(lines) + "\n"
 
     def test_real_workflow(self):
         self.assertGreater(len(self.files), 0)
@@ -226,26 +274,57 @@ class CiSuitesTests(unittest.TestCase):
 
     def test_fixture_files(self):
         plain = "#[test]\nfn t() {}\n"
-        hook = '#[cfg(feature = "test-hooks")]\n' + plain
+        without = {name: text for name, text in self.files.items() if name != self.suite}
         for expected, files in (
             ("in no part: brand_new", {**self.files, "brand_new": plain}),
-            ("not once in hooks: engine", {**self.files, "engine": hook}),
-            ("no such file: cli", {k: v for k, v in self.files.items() if k != "cli"}),
+            (f"not once in hooks: {self.suite}", {**self.files, self.suite: f"#[cfg({HOOK})]\n{plain}"}),
+            (f"no such file: {self.suite}", without),
         ):
             with self.subTest(expected):
                 self.assertEqual(problems(self.text, files), [expected])
 
+    def test_fixture_module(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tests = Path(tmp)
+            (tests / "native").mkdir()
+            (tests / "native" / "a.rs").write_text(f"#[cfg({HOOK})]\n", encoding="utf-8")
+            (tests / "a.rs").write_text('#[path = "native/a.rs"]\nmod native;\n', encoding="utf-8")
+            self.assertIn(HOOK, suites_in(tests)["a"])
+            (tests / "a.rs").write_text("mod gone;\n", encoding="utf-8")
+            with self.assertRaisesRegex(AssertionError, "cannot find module `gone`"):
+                suites_in(tests)
+
+    def test_fixture_lists(self):
+        def drop(key, suite):
+            def change(entries):
+                for entry in entries:
+                    entry[key] = " ".join(s for s in entry[key].split() if s != suite)
+
+            return change
+
+        def add(key, suite):
+            return lambda entries: entries[-1].update({key: f"{entries[-1].get(key, '')} {suite}"})
+
+        self.assertEqual(problems(self.with_lists(lambda entries: None), self.files), [])
+        for expected, change in (
+            (f"in no part: {self.suite}", drop("default", self.suite)),
+            (f"in two parts: {self.suite}", add("untraced", self.suite)),
+            ("no such file: gone", add("untraced", "gone")),
+            (f"not once in hooks: {self.hook}", drop("hooks", self.hook)),
+            ("no command uses matrix.extra", add("extra", self.suite)),
+        ):
+            with self.subTest(expected):
+                self.assertEqual(problems(self.with_lists(change), self.files), [expected])
+
     def test_fixture_workflows(self):
         needs = "needs: [changes, linux-cli-part, scripts]"
+        part_step = "      - name: Test xqua-cli integration suites\n"
+        check_step = "      - name: Check the needed jobs\n"
         new_job = "  extra:\n    name: extra\n    runs-on: ubuntu-24.04\n\n  portable:\n"
         for expected, old, new in (
-            ("in no part: cli", "lock_update cli ", "lock_update "),
-            ("in two parts: cli", "test_cache prove", "test_cache cli prove"),
-            ("no such file: gone", "test_cache prove", "test_cache gone prove"),
-            ("not once in hooks: native_test", "capacity_bench native_test\n", "capacity_bench\n"),
-            ("matrix.default is not used: cli", "' $DEFAULT)", "' exec)"),
-            ("matrix.untraced is not used: prove", "${{ matrix.untraced }}", "readpatch"),
-            ("matrix.hooks is not used: scheduler", "HOOKS: ${{ matrix.hooks }}", 'HOOKS: ""'),
+            (f"matrix.default is not used: {self.suite}", "' $DEFAULT)", "' gone)"),
+            (f"matrix.untraced is not used: {self.untraced}", "${{ matrix.untraced }}", "gone"),
+            (f"matrix.hooks is not used: {self.hook}", "HOOKS: ${{ matrix.hooks }}", 'HOOKS: ""'),
             ("unexpected command", "--read-patch off $(printf -- '--test %s ' $UNTRACED", "--read-patch auto $(printf -- '--test %s ' $UNTRACED"),
             ("xqua-daemon hook command runs 0 times", f"xqua {DAEMON} || failed=1", "true"),
             ("failed command 1 stops the next one", "$DEFAULT) || failed=1", "$DEFAULT) || exit 1"),
@@ -258,6 +337,9 @@ class CiSuitesTests(unittest.TestCase):
             ("the check passes for documentation with changes=cancelled", '[ "$CHANGES" = success ]\n', '[ "$CHANGES" = success ] && true\n'),
             ("the check passes with linux-cli-part=skipped", "true:success |", "true:success | true:skipped |"),
             ("the check fails for documentation-only changes", " | false:skipped)", ")"),
+            ("besides include: exclude", "        include:\n", "        exclude:\n          - part: 1\n        include:\n"),
+            ("a step of linux-cli-part has an if", part_step, part_step + "        if: false\n"),
+            ("a step of linux-cli has an if", check_step, check_step + "        if: false\n"),
             ("continue-on-error", "    name: script tests\n", "    name: script tests\n    continue-on-error: true\n"),
         ):
             with self.subTest(expected):
