@@ -3111,6 +3111,7 @@ mod tests {
             suites_replayed_confined,
             suites_pruned: 0,
             suites_quarantined: 0,
+            suites_cancelled: 0,
             quarantined_failed: 0,
             flaky_suites: 0,
             doctests_executed: 0,

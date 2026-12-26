@@ -18,6 +18,12 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 - `xqua-build`: after a compile whose reads are recorded, xqua looks each folder up once instead of once per path in it. This saves time where lookups are slow, as in the Windows folders that WSL adds to `PATH`.
 - `xqua-cas` and `xqua-engine`: outputs are hashed while they are copied to or from the shared store, instead of reading the copy again, where the file system cannot clone files. This saves time on large binaries.
 
+### Fixed
+
+- `xqua test`: when a failing suite stops the others (the default, without `--no-fail-fast`), the output now says which results are missing. Before, suites that were stopped or never started left no trace, so a summary like `tests: suites=1 passed=2 failed=1` looked complete.
+  - Each such suite or doctest gets one line on stderr: `note: suite <id> stopped after a failure in another suite; run with --no-fail-fast to see all results`, or `not started` in place of `stopped`.
+  - The summary line ends with `cancelled=N`, `--json` has the new field `tests.suites_cancelled`, and the evidence lists `tests:cancelled=N` under `unverified`. All three appear only as additions. Exit codes, and which suites are stopped, are unchanged.
+
 ## [0.11.0] - 2026-12-25
 
 ### Breaking Changes

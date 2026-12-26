@@ -120,6 +120,10 @@ pub struct TestSummary {
     pub suites_pruned: usize,
     #[serde(default)]
     pub suites_quarantined: usize,
+    /// Suites and doctests with no result, because fail-fast or a cancel
+    /// stopped them or kept them from starting. They are in no other count.
+    #[serde(default)]
+    pub suites_cancelled: usize,
     #[serde(default)]
     pub quarantined_failed: usize,
     #[serde(default)]
@@ -2725,6 +2729,8 @@ pub(crate) fn run(
             .any(Option::is_some);
     let mut failure: Option<(i32, &'static str)> = None;
     let mut stopped = false;
+    // Suites and doctests that end without a result, and how.
+    let mut no_result: Vec<(&str, &str)> = Vec::new();
     let mut diagnostics = Vec::new();
     let mut fallback_stderr = String::new();
     let mut notes = Vec::new();
@@ -2897,10 +2903,12 @@ pub(crate) fn run(
         let mut saw_cancelled = false;
         for (suite_idx, spec) in suites.iter().enumerate() {
             let Some(slot_res) = slot_results[suite_idx].take() else {
+                no_result.push((&spec.suite_id, "not started"));
                 continue;
             };
             match slot_res {
                 SuiteSlotResult::Cancelled => {
+                    no_result.push((&spec.suite_id, "stopped"));
                     saw_cancelled = true;
                     stopped = true;
                 }
@@ -3270,6 +3278,7 @@ pub(crate) fn run(
         }
     }
 
+    let mut doctests_started = 0;
     if !stopped && !doctests.is_empty() {
         let _bridge = SignalBridge::new(cancel);
         for spec in &doctests {
@@ -3279,6 +3288,7 @@ pub(crate) fn run(
                 }
                 break;
             }
+            doctests_started += 1;
             let lookup = if spec.cache_eligible {
                 test_cache::lookup_cached_suite(
                     cas,
@@ -3436,6 +3446,7 @@ pub(crate) fn run(
                     )?;
                     cap.stale_reason = stale_reason;
                     if cap.outcome.outcome == ProcessOutcome::Cancelled {
+                        no_result.push((&spec.suite_id, "stopped"));
                         if failure.is_none() {
                             failure = Some((130, "cancelled"));
                         }
@@ -3692,6 +3703,20 @@ pub(crate) fn run(
             let _ = spec.dt_idx;
         }
     }
+    no_result.extend(
+        doctests[doctests_started..]
+            .iter()
+            .map(|spec| (spec.suite_id.as_str(), "not started")),
+    );
+    // Without these lines the summary looks complete while results are missing.
+    let why = match failure {
+        Some((130, _)) | None => "because the run was cancelled",
+        Some(_) => "after a failure in another suite; run with --no-fail-fast to see all results",
+    };
+    for (suite_id, how) in &no_result {
+        eprintln!("note: suite {suite_id} {how} {why}");
+    }
+    summary.suites_cancelled = no_result.len();
 
     if ledger_dirty {
         quarantine::update_ledger(host, home, &ws_key, |l| {
@@ -4473,6 +4498,7 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
             suites_replayed_confined: 0,
             suites_pruned: 1,
             suites_quarantined: 0,
+            suites_cancelled: 0,
             quarantined_failed: 0,
             flaky_suites: 0,
             doctests_executed: 0,
@@ -4597,6 +4623,7 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
             suites_replayed_confined: 2,
             suites_pruned: 0,
             suites_quarantined: 0,
+            suites_cancelled: 0,
             quarantined_failed: 0,
             flaky_suites: 0,
             doctests_executed: 0,
