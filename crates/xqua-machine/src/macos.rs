@@ -466,12 +466,17 @@ impl Mac<'_> {
 
     /// Remove the entries for `cron` and `at`.
     fn remove_timers(&self, name: &str, id: JobId) -> Result<()> {
-        // Both programs fail for a user who has no entries or may have none.
-        if self.root(CRONTAB, &["-u", name, "-l"])?.code == Some(0) {
+        // Both programs end with 1 for a user who has no entries or may have none.
+        let table = self.root(CRONTAB, &["-u", name, "-l"])?;
+        if table.code != Some(1) {
+            done(CRONTAB, table)?;
             done(CRONTAB, self.root(CRONTAB, &["-u", name, "-r"])?)?;
         }
         let jobs = self.user(id, ATQ, &[])?;
-        for line in jobs.stdout.lines() {
+        if jobs.code == Some(1) {
+            return Ok(());
+        }
+        for line in done(ATQ, jobs)?.stdout.lines() {
             let number = line.split_whitespace().next().unwrap_or("");
             if !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()) {
                 done(ATRM, self.user(id, ATRM, &[number])?)?;

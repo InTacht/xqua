@@ -179,7 +179,7 @@ fn a_list_that_failed_does_not_count_as_empty() {
         system: &system,
         places: &places,
     };
-    for program in [PS, LAUNCHCTL] {
+    for program in [PS, LAUNCHCTL, CRONTAB, ATQ] {
         system.state().broken = vec![program];
         mac.stop("xq7bcf0a0978227a03", id(61001))
             .expect_err(program);
