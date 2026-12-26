@@ -3168,7 +3168,8 @@ pub fn execute_engine_with_opts(
             ));
         }
     };
-    let mut scheduler = Scheduler::new(home, host, Budget::from_config(&config));
+    let budget = Budget::for_jobs(&config, Some(prepared.plan().jobs));
+    let mut scheduler = Scheduler::new(home, host, budget);
     if let Ok(exe) = std::env::current_exe() {
         scheduler = scheduler.with_supervisor(exe);
     }

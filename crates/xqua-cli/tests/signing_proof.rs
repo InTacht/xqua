@@ -1304,6 +1304,7 @@ fn test_sim_evidence_sealing_and_r5_home_semantics() {
         .current_dir(&root)
         .env_remove("XQUA_HOME")
         .env("HOME", &fake_user_home)
+        .env_remove("XQUA_IN_SUITE")
         .env_remove("XQUA_IN_ACTION")
         .args([
             "sim",
@@ -1327,6 +1328,7 @@ fn test_sim_evidence_sealing_and_r5_home_semantics() {
     let bad_out = Command::new(BIN)
         .current_dir(&root)
         .env("XQUA_HOME", &bad_home)
+        .env_remove("XQUA_IN_SUITE")
         .env_remove("XQUA_IN_ACTION")
         .args([
             "sim",

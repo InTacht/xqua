@@ -1285,6 +1285,37 @@ pub fn total_bytes(path: &Path) -> io::Result<u64> {
     Ok((stat.f_blocks as u64).saturating_mul(stat.f_frsize as u64))
 }
 
+/// Bytes of physical memory. A system call and not `/proc/meminfo`, whose reads
+/// keep the result of a test from being stored.
+#[cfg(target_os = "linux")]
+#[allow(clippy::unnecessary_cast)]
+pub(crate) fn physical_memory() -> Option<u64> {
+    let mut info: libc::sysinfo = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::sysinfo(&mut info) };
+    (rc == 0).then(|| (info.totalram as u64).saturating_mul(u64::from(info.mem_unit)))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn physical_memory() -> Option<u64> {
+    let mut bytes: u64 = 0;
+    let mut len = std::mem::size_of::<u64>();
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"hw.memsize".as_ptr(),
+            (&raw mut bytes).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (rc == 0 && len == std::mem::size_of::<u64>()).then_some(bytes)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn physical_memory() -> Option<u64> {
+    None
+}
+
 fn statvfs(path: &Path) -> io::Result<libc::statvfs> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
     let c_path = CString::new(path.as_os_str().as_bytes())

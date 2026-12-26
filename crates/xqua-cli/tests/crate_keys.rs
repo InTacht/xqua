@@ -1141,6 +1141,73 @@ fn test_crate_home_is_named_to_tests() {
     assert_eq!(second["executed"], 0, "{second}");
 }
 
+/// A test that runs the `xqua` beside a project in `target/tmp` on it, with a
+/// home of its own there. Nothing of that is a read or a write of the suite.
+const RUNS_XQUA: &str = r#"#[test]
+fn inner() {
+    let tmp = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let dir = tmp.join("inner");
+    for (name, text) in [
+        ("Cargo.toml", include_str!("../fixture/Cargo.toml")),
+        ("Cargo.lock", include_str!("../fixture/Cargo.lock")),
+        ("rust-toolchain.toml", include_str!("../fixture/rust-toolchain.toml")),
+        ("src/main.rs", include_str!("../fixture/main.rs")),
+        ("home/config.toml", "[daemon]\nenabled = false\n"),
+    ] {
+        let path = dir.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let out = std::process::Command::new(tmp.join("xqua"))
+        .args(["check", "--json"])
+        .current_dir(&dir)
+        .env("XQUA_HOME", dir.join("home"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+}
+"#;
+
+/// What an `xqua` that a test starts asks the machine, such as the boot it runs
+/// in or its memory limit, is no read of the suite.
+///
+/// `ceiling: such a suite is still not reused, because the inner run looks for
+/// .cargo/config.toml and Cargo.toml above the workspace, and in a sandbox its
+/// rustc reads the huge page setting, revisit: when those reads are recorded`.
+#[test]
+fn test_suite_that_runs_xqua_probes_no_host_state() {
+    for mode in ["trace", "auto"] {
+        let world = World::new(&format!("ck-inner-{mode}"), Vec::new());
+        common::append_config(&world.home, &format!("[test]\nsandbox = \"{mode}\"\n"));
+        let ws = world.checkout("ws", &[], &["1"]);
+        let inner = world.checkout("inner", &[], &["2"]);
+        fs::create_dir_all(ws.join("fixture")).expect("fixture");
+        for name in ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml"] {
+            fs::copy(inner.join(name), ws.join("fixture").join(name)).expect("copy");
+        }
+        fs::copy(inner.join("src/main.rs"), ws.join("fixture/main.rs")).expect("copy");
+        write(&ws.join("tests/inner.rs"), RUNS_XQUA);
+        let bin = ws.join("target/tmp/xqua");
+        fs::create_dir_all(bin.parent().expect("parent")).expect("target/tmp");
+        if fs::hard_link(common::BIN, &bin).is_err() {
+            fs::copy(common::BIN, &bin).expect("copy xqua");
+        }
+        let out = common::command(&world.home, &ws)
+            .args(["test", "--test", "inner", "--json"])
+            .env_remove("LD_LIBRARY_PATH")
+            .output()
+            .expect("xqua test");
+        ok(&out, "xqua test");
+        let report = json_out(&out)["data"]["tests"]["suite_reports"][0].clone();
+        assert_eq!(report["read_patch_status"], "verified", "{mode}: {report}");
+        let asked = report["impure_samples"].to_string();
+        assert!(
+            !asked.contains("boot_id") && !asked.contains("/memory."),
+            "{mode}: {report}"
+        );
+    }
+}
+
 /// A build of another project that stays in its build script, so that the
 /// store is in use, until this is dropped.
 struct Busy {

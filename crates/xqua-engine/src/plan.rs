@@ -154,7 +154,7 @@ pub struct EnginePlan {
     /// (`RUSTC_*`, `SOURCE_DATE_EPOCH`), folded into every `rustc_pre` and
     /// recorded in the receipt.
     pub(crate) rustc_reads: BTreeMap<String, String>,
-    pub(crate) jobs: u32,
+    pub jobs: u32,
     pub(crate) rustdoc: PathBuf,
     /// The `rustfmt` beside the resolved `rustc`, when that component is
     /// installed. Build scripts get it as `RUSTFMT`.
@@ -562,8 +562,9 @@ pub fn plan_with_cwd(
         Purpose::Gate => BTreeMap::new(),
         Purpose::Dev => process_env,
     };
-    // A parent xqua sets this for its tests. It is no input of anything.
+    // A parent xqua sets these for its tests. They are no input of anything.
     xqua_os::env_remove(&mut caller_env, xqua_bridge::CRATES_HELD_ENV);
+    xqua_os::env_remove(&mut caller_env, xqua_os::IN_SUITE_ENV);
     check_env(&caller_env, args.mode)?;
     if inputs.toolchain.cargo.is_none() {
         xqua_os::env_remove(&mut caller_env, "CARGO");
@@ -755,7 +756,7 @@ pub fn plan_with_cwd(
         }
         None => (None, ctx.purpose == Purpose::Dev),
     };
-    let budget = Budget::from_config(config).max_jobs();
+    let budget = Budget::for_jobs(config, args.jobs).max_jobs();
     let jobs = args.jobs.unwrap_or(budget).min(budget).max(1);
     let rustdoc = inputs
         .toolchain

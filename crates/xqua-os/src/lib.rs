@@ -22,6 +22,7 @@ mod ipc;
 mod jobserver;
 mod link;
 mod lock;
+mod memory;
 mod probe;
 mod process;
 mod readpatch;
@@ -58,6 +59,7 @@ pub use lock::{
     DEFAULT_LOCK_TIMEOUT_NS, RankFloor, RankedFile, flock_excludes, held_ranks, lock, lock_file,
     lock_with, rank_floor, try_lock, try_lock_file, try_lock_with,
 };
+pub use memory::usable_memory;
 pub use probe::{
     TRUSTED_TOOLCHAINS_ENV, XQUA_SHIM_MARKER_PREFIX, XQUA_SHIM_MARKER_SUFFIX, exec_passthrough,
     is_xqua_shim_binary, spawn_probe, trusted_toolchain_dir,
@@ -143,6 +145,16 @@ pub fn total_bytes(path: &Path) -> io::Result<u64> {
 /// Classify the real filesystem holding `path`.
 pub fn fs_kind(path: &Path) -> io::Result<FsKind> {
     crate::sys::fs_kind_real(path)
+}
+
+/// Set by `xqua test` for the suites it runs. An `xqua` that a test starts does
+/// not ask the machine what would count as a read of the suite. Never part of
+/// a key.
+pub const IN_SUITE_ENV: &str = "XQUA_IN_SUITE";
+
+/// Whether a test suite of an `xqua test` started this process.
+pub fn in_suite() -> bool {
+    std::env::var_os(IN_SUITE_ENV).is_some()
 }
 
 /// Insert or replace `key` in `env`. On Windows, any existing keys matching

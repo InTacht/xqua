@@ -15,7 +15,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use xqua_cas::hash::{hash, hash_stream, hex_encode, path_digest};
-use xqua_home::Config;
+use xqua_home::{Config, JobMemorySource};
 use xqua_os::{Error, Result};
 
 /// The tool behind an action: what was invoked, the real path it resolved to,
@@ -230,8 +230,23 @@ impl Budget {
         }
     }
 
+    /// The budget of a run that was asked for `requested` jobs. More than the
+    /// default number raises it, up to the CPU count. A memory limit that the
+    /// user wrote stays a hard cap.
+    pub fn for_jobs(config: &Config, requested: Option<u32>) -> Self {
+        let mut budget = Self::from_config(config);
+        if let Some(jobs) = requested
+            && config.job_memory_source != JobMemorySource::User
+        {
+            let wanted = u64::from(jobs.min(budget.cpu)).saturating_mul(budget.mem_per_job);
+            budget.mem_bytes = budget.mem_bytes.max(wanted);
+        }
+        budget
+    }
+
     /// The number of concurrent jobs: `min(cpu, mem_bytes / mem_per_job)`,
-    /// never less than one. Memory is a fixed reservation, not measurement.
+    /// never less than one. Memory is a fixed reservation per job, not
+    /// what the job uses.
     pub fn max_jobs(&self) -> u32 {
         let by_memory = self
             .mem_bytes

@@ -1044,7 +1044,7 @@ pub fn run_task_in(
             }
         }
     }
-    let budget = Budget::from_config(&config);
+    let budget = Budget::for_jobs(&config, req.jobs);
     let jobs = validate_jobs(req.jobs, budget.max_jobs())?;
 
     if req.dry_run {

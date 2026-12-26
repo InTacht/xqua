@@ -40,6 +40,7 @@ fn command(bin: &Path, home: &Path, cwd: &Path) -> Command {
         .env_remove("XQUA_NO_DAEMON")
         .env_remove("XQUA_DAEMON")
         .env_remove("XQUA_XQUAD")
+        .env_remove("XQUA_IN_SUITE")
         .env_remove("XQUA_IN_ACTION")
         .env_remove("XQUA_ACTION_KEY")
         .env_remove("RUSTC_WRAPPER")

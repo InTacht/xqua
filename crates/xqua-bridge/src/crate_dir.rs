@@ -527,13 +527,20 @@ pub fn hold_crates(
     notes: &mut Vec<Note>,
     on_progress: Option<VendorProgressCb<'_>>,
 ) -> Result<HoldOutcome> {
+    // The boot id differs from one boot to the next, so inside a test suite it
+    // is not read. Every crate is then synced and compared, as without one.
+    let boot = if xqua_os::in_suite() {
+        None
+    } else {
+        xqua_os::boot_id()
+    };
     hold_set(
         guard,
         host,
         home,
         cas,
         (&inputs.vendor_id, &inputs.trees, &inputs.crates),
-        (purpose, Validity::in_boot(xqua_os::boot_id())),
+        (purpose, Validity::in_boot(boot)),
         notes,
         on_progress,
     )
