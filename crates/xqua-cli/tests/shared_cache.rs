@@ -954,14 +954,14 @@ fn test_shared_window_rule() {
     // fresh ctime alone is inside it only for about 1 s).
     let bytes = std::fs::read(&lib).unwrap();
     std::fs::write(&lib, &bytes).unwrap();
-    std::fs::File::options()
-        .write(true)
-        .open(&lib)
-        .unwrap()
+    // Nobody can tell what a program does that has the file open for writing.
+    let writer = std::fs::File::options().write(true).open(&lib).unwrap();
+    writer
         .set_modified(std::time::SystemTime::now() + Duration::from_secs(3600))
         .unwrap();
     std::fs::set_permissions(&lib, mode).unwrap();
     let data = fx.engine_ok(&two, &["build"]);
+    drop(writer);
     assert_eq!(unit(&data, PM_LIB)["shared"], "withheld:racy_vendor");
     assert_eq!(unit(&data, GEN_RUN)["shared"], "published");
     let warm = fx.engine_ok(&two, &["build"]);

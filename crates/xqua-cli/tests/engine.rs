@@ -1648,8 +1648,9 @@ fn test_engine_noop_skips_probe_and_rehash() {
     let first = engine_ok(&fx, &["build"]);
     assert!(first["receipt"]["vendor_id"].is_string());
     settle();
-    // Materialization recorded the vendor stat tuples on `first`, so the
-    // second run already hits the stat cache without rehashing.
+    // The crates were too young for a record in the first run, which does not wait
+    // for them on ext4. The next one checks them again and records them.
+    assert_eq!(engine_ok(&fx, &["build"])["executed"], 0);
     let second = engine_ok(&fx, &["build"]);
     assert_eq!(second["executed"], 0, "{second}");
     assert_eq!(second["receipt"]["vendor_verify"], "stat", "{second}");

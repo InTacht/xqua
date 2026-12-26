@@ -12,6 +12,9 @@
 //! - Nothing on its path was moved ([`Looks::path_moved`]), which would leave the
 //!   input itself untouched.
 //!
+//! The crates of a `Cargo.lock` get their look when they are compared with the content
+//! store, for all units at once: [`CrateLooks`].
+//!
 //! Not noticed, when the change is also undone before the end: a file system that is
 //! mounted over the path, and a write through an NFS server that exports the folder
 //! and gave its client a write delegation. A link or folder on the path that is not
@@ -22,7 +25,8 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs::File,
     io,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 
 use xqua_cas::hash::{DOMAIN_BLOB, hash_stream, hex_encode};
@@ -71,6 +75,71 @@ pub struct Looks {
     before: BTreeMap<PathBuf, Before>,
     /// Every link and folder on the way to the inputs in `before`.
     parts: BTreeMap<PathBuf, Part>,
+    crates: Arc<CrateLooks>,
+}
+
+/// A file or folder of a registry crate as it was while nobody could write to it.
+#[derive(Debug)]
+pub struct CrateLook {
+    /// Taken before the bytes were read.
+    pub stat: FileStat,
+    /// The blob of a file.
+    pub blob: Option<String>,
+}
+
+/// The crates that stood still while every byte was compared with the content store.
+/// It rests on two things alone: a read lease on each young file, and a `ctime` of
+/// every file and folder that is older than a clock file written before.
+#[derive(Debug, Default)]
+pub struct CrateLooks {
+    /// The folder of all crates, as it is named and without links.
+    roots: Vec<PathBuf>,
+    /// By the path below the folder of all crates, which starts with the crate id.
+    seen: BTreeMap<PathBuf, CrateLook>,
+}
+
+impl CrateLooks {
+    /// `seen` has every file and folder of each crate, and the folder with its id, by
+    /// the path below `root`.
+    pub fn new(root: &Path, seen: impl IntoIterator<Item = (PathBuf, CrateLook)>) -> Self {
+        let mut roots = vec![root.to_path_buf()];
+        roots.extend(std::fs::canonicalize(root).map(xqua_os::simplify_windows_verbatim));
+        Self {
+            roots,
+            seen: seen.into_iter().collect(),
+        }
+    }
+
+    /// Whether the file or folder at `path`, and every folder of its crate above it,
+    /// is still as it was in the look, and `digest` is that of the file. `None` for
+    /// everything else than an entry of these crates.
+    pub fn stood_still(&self, path: &Path, digest: Option<&str>) -> Option<bool> {
+        let below = self.below_root(path)?;
+        let look = self.seen.get(&below)?;
+        let same_blob = match (&look.blob, digest) {
+            (Some(blob), Some(digest)) => blob == digest,
+            _ => true,
+        };
+        let root = self.roots.first()?;
+        let unchanged = |at: &Path| {
+            let now = file_stat(&root.join(at)).ok().flatten();
+            now.is_some() && now == self.seen.get(at).map(|look| look.stat)
+        };
+        let mut parts = below.ancestors().filter(|at| !at.as_os_str().is_empty());
+        Some(same_blob && parts.all(unchanged))
+    }
+
+    fn below_root(&self, path: &Path) -> Option<PathBuf> {
+        let below = |path: &Path| {
+            let mut found = self.roots.iter().filter_map(|r| path.strip_prefix(r).ok());
+            found.next().map(Path::to_path_buf)
+        };
+        let found = below(path)?;
+        if !found.components().any(|part| part == Component::ParentDir) {
+            return Some(found);
+        }
+        below(&std::fs::canonicalize(path).ok()?)
+    }
 }
 
 impl Looks {
@@ -85,6 +154,12 @@ impl Looks {
             looks.look(path);
         }
         looks
+    }
+
+    /// Also use the looks at the crates of the lock.
+    pub fn with_crates(mut self, crates: Arc<CrateLooks>) -> Self {
+        self.crates = crates;
+        self
     }
 
     fn look(&mut self, path: PathBuf) -> Option<()> {
@@ -121,7 +196,9 @@ impl Looks {
     /// was in the look, and `digest`, what is recorded about it, is that of the look.
     /// `None` without a look: then its times decide.
     pub fn stood_still(&self, path: &Path, digest: Option<&str>) -> Option<bool> {
-        let before = self.before.get(path)?;
+        let Some(before) = self.before.get(path) else {
+            return self.crates.stood_still(path, digest);
+        };
         let now = if before.stat.is_dir {
             listing(path)
         } else {
@@ -376,6 +453,62 @@ mod tests {
         assert!(!looks.path_moved([&fx.a, &fx.b, &src]));
         // Nothing was known about it before the start.
         assert_eq!(looks.stood_still(&fx.b, Some(&digest(&fx.b))), None);
+    }
+
+    /// A crate with the id `c1` in the folder of all crates, which has a link to it.
+    #[test]
+    fn test_crate_looks_know_only_unchanged_entries() {
+        let dir = fs::canonicalize(xqua_test_support::scratch("looks-crate")).expect("dir");
+        let (root, link) = (dir.join("c"), dir.join("link"));
+        fs::create_dir_all(root.join("c1/a-1/src")).expect("crate");
+        symlink("c", &link).expect("link");
+        for file in ["c1/a-1/x.rs", "c1/a-1/src/lib.rs"] {
+            fs::write(root.join(file), file).expect("file");
+        }
+        let take = |root: &Path| {
+            let names = [
+                "c1",
+                "c1/a-1",
+                "c1/a-1/x.rs",
+                "c1/a-1/src",
+                "c1/a-1/src/lib.rs",
+            ];
+            let looks = names.map(|name| {
+                let path = root.join(name);
+                let stat = file_stat(&path).expect("stat").expect("entry");
+                let blob = (!stat.is_dir).then(|| digest(&path));
+                (PathBuf::from(name), CrateLook { stat, blob })
+            });
+            Looks::default().with_crates(Arc::new(CrateLooks::new(root, looks)))
+        };
+        for looks in [take(&root), take(&link)] {
+            let still = |path: &str| looks.stood_still(&root.join(path), None);
+            assert_eq!(still("c1/a-1/x.rs"), Some(true));
+            assert_eq!(still("c1/a-1/src/../x.rs"), Some(true));
+            assert_eq!(still("c1/a-1/src/."), Some(true));
+            assert_eq!(still("c1/a-1/none.rs"), None);
+            assert_eq!(still("c2/a-1/x.rs"), None);
+            assert_eq!(still("."), None);
+            assert_eq!(looks.stood_still(&dir.join("c1/a-1/x.rs"), None), None);
+        }
+        let x = root.join("c1/a-1/x.rs");
+        let looks = take(&link);
+        assert_eq!(
+            looks.stood_still(&link.join("c1/a-1/x.rs"), None),
+            Some(true)
+        );
+        assert_eq!(looks.stood_still(&x, Some(&digest(&x))), Some(true));
+        let other = digest(&root.join("c1/a-1/src/lib.rs"));
+        assert_eq!(looks.stood_still(&x, Some(&other)), Some(false));
+        // A folder above changed: the file itself does not show it.
+        let lib = root.join("c1/a-1/src/lib.rs");
+        fs::write(root.join("c1/new"), "").expect("new");
+        fs::remove_file(root.join("c1/new")).expect("gone");
+        assert_eq!(looks.stood_still(&lib, None), Some(false));
+        let looks = take(&root);
+        fs::remove_file(&x).expect("remove");
+        assert_eq!(looks.stood_still(&x, None), Some(false));
+        assert_eq!(looks.stood_still(&lib, None), Some(false));
     }
 
     /// What a cache says about the input is not believed: it has to be the digest of
