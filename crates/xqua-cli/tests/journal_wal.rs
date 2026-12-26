@@ -485,8 +485,8 @@ fn test_write_ahead_single_owner() {
                         .map(|e| e.path()),
                 );
             } else if path.extension().is_some_and(|x| x == "rs")
-                // Unit tests in files of their own are not product code.
-                && !path.to_string_lossy().ends_with("tests.rs")
+                // Unit tests that make a barrier of their own.
+                && !path.ends_with("xqua-bridge/src/crate_boot_tests.rs")
             {
                 let text = std::fs::read_to_string(&path).expect("src");
                 for (idx, line) in text.lines().enumerate() {

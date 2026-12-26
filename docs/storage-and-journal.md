@@ -46,7 +46,7 @@
 
 Registry sources are unpacked below `build/vendor/`:
 
-- `c/<crate_id>/<name>-<version>/`: one directory per crate for the native engine, shared by every `Cargo.lock` that contains the crate. `.xqua-crate.json` beside it names the crate. 0.10.3 and earlier ignore `c/`. Except on Windows, these files are not synced, because their content is in `cas/`; see [Registry Crates](build-engine.md#registry-crates) for the check after a restart.
+- `c/<crate_id>/<name>-<version>/`: one directory per crate for the native engine, shared by every `Cargo.lock` that contains the crate. `.xqua-crate.json` beside it names the crate. 0.10.3 and earlier ignore `c/`. On Linux and macOS these files are normally not synced, because their content is in `cas/`; see [Registry Crates](build-engine.md#registry-crates) for the check after a restart.
 - `dirs/<vendor_id>/`: one directory per `Cargo.lock`, only for `--via cargo`.
 - `used/`, `locks/`, `statcache/`: last use, lock, and check records per `Cargo.lock`. `crates.lock` guards all of `c/`; `crates.measured` holds its last measured size.
 - `staging/`: directories that are being written. Leftovers of a killed run are removed later.
