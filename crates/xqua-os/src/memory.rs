@@ -61,6 +61,13 @@ mod cgroup {
         if !top.join(always_there).exists() {
             return None;
         }
+        // A group outside of what is mounted here.
+        if Path::new(group)
+            .components()
+            .any(|part| part == Component::ParentDir)
+        {
+            return None;
+        }
         // In a container the group can be named as the host sees it. Then only
         // the top is found here, which is the group of the container.
         let mut dir = top.clone();
@@ -120,7 +127,6 @@ mod cgroup {
                 ("above", "0::/a/b/c\n", 3 * GIB),
                 ("none", "0::/d\n", u64::MAX),
                 ("top", "0::/\n", u64::MAX),
-                ("relative", "0::/../a\n", 3 * GIB),
             ] {
                 assert_eq!(limit_of(tag, own, &files).1, Some(want), "{own}");
             }
@@ -160,6 +166,12 @@ mod cgroup {
                 ("no-v1-mount", "4:memory:/a\n0::/\n", &[v2][..]),
                 ("no-number", "0::/a\n", &[v2, ("a/memory.max", "?\n")][..]),
                 ("empty", "", &[v2][..]),
+                ("outside", "0::/../a\n", &[v2, ("a/memory.max", "1\n")][..]),
+                (
+                    "outside-v1",
+                    "4:memory:/a/../..\n",
+                    &[("memory/memory.limit_in_bytes", "1\n")][..],
+                ),
             ] {
                 assert_eq!(limit_of(tag, own, files).1, None, "{tag}");
             }
