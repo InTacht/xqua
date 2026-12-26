@@ -273,6 +273,10 @@ fn named<'a>(data: &'a Value, name: &str) -> &'a Value {
 /// Write a file that stays young by its times, however long the start of xqua takes.
 fn write_ahead(path: &Path, text: &str) {
     write(path, text);
+    set_ahead(path);
+}
+
+fn set_ahead(path: &Path) {
     let file = std::fs::File::options().write(true).open(path);
     let ahead = SystemTime::now() + Duration::from_secs(3600);
     file.expect("open").set_modified(ahead).expect("touch");
@@ -334,6 +338,7 @@ fn test_mapped_a_b_a_is_refused() {
         return;
     };
     mapped.store(2);
+    set_ahead(&fx.part());
     let stamp = ctime(&fx.part());
     let mapped = std::cell::RefCell::new(mapped);
     let store = |value| mapped.borrow_mut().store(value);
@@ -346,7 +351,7 @@ fn test_mapped_a_b_a_is_refused() {
 #[test]
 fn test_written_a_b_a_is_refused() {
     let Some(fx) = Fx::new("written") else { return };
-    write(&fx.part(), &part(2));
+    write_ahead(&fx.part(), &part(2));
     let mtime = std::fs::metadata(fx.part()).expect("stat").modified();
     let data = fx.build_with(
         || write(&fx.part(), &part(3)),
@@ -372,6 +377,7 @@ fn test_late_bytes_of_an_open_writer_are_refused() {
         return;
     };
     mapped.store(2);
+    set_ahead(&fx.part());
     let data = fx.build_with(|| (), || mapped.store(3));
     assert_eq!(fx.app(), 2);
     fx.assert_refused(&data, 3);
@@ -394,14 +400,26 @@ fn test_late_change_is_not_trusted_by_next_build() {
     let Some(mut mapped) = Mapped::new(&fx.part()) else {
         return;
     };
-    mapped.store(2);
-    fx.build();
-    let stamp = ctime(&fx.part());
-    mapped.store(3);
-    assert_eq!(ctime(&fx.part()), stamp, "the store did not move the time");
-    for _ in 0..2 {
+    // With the usual times a slow build finds an old file, whose mapped stores go
+    // unnoticed. The second round keeps the file young.
+    for (value, ahead) in [(100, false), (102, true)] {
+        let start = Instant::now();
+        mapped.store(value);
+        if ahead {
+            set_ahead(&fx.part());
+        }
         fx.build();
-        assert_eq!(fx.app(), 3);
+        let stamp = ctime(&fx.part());
+        mapped.store(value + 1);
+        assert_eq!(ctime(&fx.part()), stamp, "the store did not move the time");
+        if !ahead && start.elapsed() >= Duration::from_secs(1) {
+            eprintln!("the build with the usual times was too slow");
+            continue;
+        }
+        for _ in 0..2 {
+            fx.build();
+            assert_eq!(fx.app(), value + 1, "ahead: {ahead}");
+        }
     }
 }
 
@@ -601,11 +619,11 @@ fn test_tasks_and_tests_keep_one_second() {
     }
 }
 
-/// What the last result does not name is young without a look.
+/// What the last result does not name is young without a look. The other file is known.
 #[test]
 fn test_unnamed_young_input_is_racy() {
     let Some(fx) = Fx::new("unnamed") else { return };
-    write(&fx.ws.join("src/new.rs"), "pub const NEW: u32 = 7;\n");
+    write_ahead(&fx.ws.join("src/new.rs"), "pub const NEW: u32 = 7;\n");
     write(
         &fx.ws.join("src/part.rs"),
         "#[path = \"new.rs\"]\nmod new;\npub const VALUE: u32 = new::NEW;\n",
