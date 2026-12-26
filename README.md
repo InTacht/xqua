@@ -163,7 +163,7 @@ xqua build --release -p xqua-cli   # build release binary (includes xqua sim)
 
 Building with `--no-default-features` omits the `sim` subcommand (`xqua check -p xqua-cli --no-default-features`).
 
-## Workspace Layout (27 Crates)
+## Workspace Layout (28 Crates)
 
 | Crate | Purpose |
 | --- | --- |
@@ -190,6 +190,7 @@ Building with `--no-default-features` omits the `sim` subcommand (`xqua check -p
 | `crates/xqua-engine` | Native Rust engine plus JS/TS virtual `node_modules`, Python virtual `site-packages`, and Go read-only `GOMODCACHE`: unit graph, content keys, capacity/FIFO jobserver, stat caches, shared store. |
 | `crates/xqua-intel` | Offline per-commit Rust, JS/TS, Python, and Go symbol index (`INDEX_SCHEMA = 5`), in-memory worktree overlay, and conservative affected-test analysis (`xqua intel`, `--affected`). |
 | `crates/xqua-loops` | Content-addressed loop pack store, byte-budget enforcement, and deterministic workspace agent projections (`xqua loops`, `xqua agents sync`). |
+| `crates/xqua-machine` | Library for running GitHub Actions jobs of several organizations, each as its own temporary operating system user. In development, no command uses it yet. |
 | `crates/xqua-mcp` | Pure deterministic stdio MCP protocol, 7-tool catalog, `xqua_discover`, and byte-budget truncation (`xqua mcp`). |
 | `crates/xqua-prove` | Coverage/property fuzzing + `ddmin` shrinker + `promote`, unified DST runner, and pinned Lean 4 / Rust formal verification (`xqua prove`). |
 | `crates/xqua-remote` | Four-transport zero-trust `RemoteCas` (`file://`, `https://`, SigV4 `s3://`, `ssh://`), `xqua server` (`--exec` offload), and lock-free `ObjectStore` with `StorageIndex` LRU eviction. |

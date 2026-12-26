@@ -1,6 +1,6 @@
 # Architecture
 
-`xqua` is organized as a 27-crate Rust workspace (edition 2024, MSRV 1.97) backing a single-binary CLI (`xqua`) that also serves as an auto-started, idle-reaped local scheduler daemon (`xqua --xqua-internal-daemon` / `xquad`). Every production subsystem separates pure domain logic from operating-system side effects behind a single injected seam (`xqua_os::Host`), uses one framed BLAKE3 content-ID scheme, and enforces a strict global file-lock rank order at runtime.
+`xqua` is organized as a 28-crate Rust workspace (edition 2024, MSRV 1.97) backing a single-binary CLI (`xqua`) that also serves as an auto-started, idle-reaped local scheduler daemon (`xqua --xqua-internal-daemon` / `xquad`). Every production subsystem separates pure domain logic from operating-system side effects behind a single injected seam (`xqua_os::Host`), uses one framed BLAKE3 content-ID scheme, and enforces a strict global file-lock rank order at runtime.
 
 ## Workspace Layout and Dependency DAG
 
@@ -28,6 +28,7 @@
 | `xqua-engine` | Library | `#![forbid(unsafe_code)]` | Native content-keyed build, test, and fix engine (`xqua build`, `check`, `test`, `clippy`, `fix`): unit graph, keys, capacity grants, jobserver FIFO, stat caches, shared output store, doctests, diagnostic parsing, transactional auto-fixes, and binary uplift. |
 | `xqua-intel` | Library | `#![forbid(unsafe_code)]` | Offline per-commit Rust, JS/TS, Python, and Go symbol index (`<home>/intel/commits/`), pure `GitTreeFs` commit indexing, in-memory worktree overlay, byte-budgeted context cones (`xqua intel context`), conservative affected-target impact analysis, and the bounded `WarmIntelEngine` hosted by `xquad`. |
 | `xqua-loops` | Library | `#![forbid(unsafe_code)]` | Content-addressed loop pack store (`<home>/loops/`), canonical SHA-256 hashing (`xqua/loop-pack/v1`), byte-budget enforcement, and deterministic workspace agent projections (`xqua loops`, `xqua agents sync`). |
+| `xqua-machine` | Library | `#![forbid(unsafe_code)]` | Machine configuration (`<home>/machine/machine.toml`), names of temporary job users, and the fair choice of the next GitHub Actions job across organizations. In development: no command uses it yet. |
 | `xqua-mcp` | Library | `#![forbid(unsafe_code)]` | Pure deterministic stdio MCP protocol, JSON-RPC 2.0 lifecycle, static 7-tool catalog, `xqua_discover` progressive loader, and byte-budget truncation with zero workspace dependencies (`xqua mcp`). |
 | `xqua-prove` | Library | `#![forbid(unsafe_code)]` | Unified verification lanes (`xqua prove`): stable-Rust fuzzing, `ddmin` crash shrinking, CAS corpus store (`prove/corpus/`), `[scope].protected`-checked crash-to-test promotion, workspace & built-in DST orchestration, pinned Lean 4 `.olean`/certificate caching + whole-workspace axiom auditing, optional Rust formal backends (`kani`, `anneal`, `smt`), and Anneal-style proof summaries. |
 | `xqua-remote` | Library | `#![forbid(unsafe_code)]` | Four-transport zero-trust `RemoteCas` (`file://`, `https://`, `s3://` with pure-Rust SigV4, `ssh://` over `--stdio`), `XQR1` record framing, `SharedUnitEnvelope`, and pure-Rust HTTP/1.1 & `--stdio` `xqua server` over lock-free `ObjectStore` with `StorageIndex` LRU eviction. |
@@ -60,6 +61,7 @@ xqua-eco-rust, xqua-eco-js, xqua-eco-python, xqua-eco-go
 
 Dev-only:  xqua-os-sim -> xqua-os, xqua-rs
 Standalone: xqua-sim-packs -> xqua-rs (linked by no other crate)
+            xqua-machine -> xqua-home, xqua-os (no command uses it yet)
 Test-only: xqua-test-support (zero deps)
 ```
 

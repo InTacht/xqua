@@ -24,6 +24,7 @@ members = [
     "crates/xqua-engine",
     "crates/xqua-intel",
     "crates/xqua-loops",
+    "crates/xqua-machine",
     "crates/xqua-mcp",
     "crates/xqua-prove",
     "crates/xqua-remote",
@@ -62,6 +63,7 @@ xqua-bridge = { path = "crates/xqua-bridge" }
 xqua-engine = { path = "crates/xqua-engine" }
 xqua-intel = { path = "crates/xqua-intel" }
 xqua-loops = { path = "crates/xqua-loops" }
+xqua-machine = { path = "crates/xqua-machine" }
 xqua-mcp = { path = "crates/xqua-mcp" }
 xqua-prove = { path = "crates/xqua-prove", version = "0.11.0" }
 xqua-remote = { path = "crates/xqua-remote" }

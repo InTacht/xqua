@@ -1,0 +1,19 @@
+[package]
+name = "xqua-machine"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+publish = false
+description = "Runs GitHub Actions jobs of several organizations, each as its own temporary operating system user."
+
+[dependencies]
+blake3 = { workspace = true }
+toml_edit = { workspace = true }
+xqua-home = { workspace = true }
+xqua-os = { workspace = true }
+
+[dev-dependencies]
+xqua-test-support = { workspace = true }
