@@ -12,7 +12,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use xqua_os::{Error, Result};
 
-use super::{Call, FIRST_ID, IFCONFIG, JobId, LAST_ID, Mac, NC, PFCTL, SCUTIL, done};
+use super::{CALL_LIMIT, Call, FIRST_ID, IFCONFIG, JobId, LAST_ID, Mac, NC, PFCTL, SCUTIL, done};
 
 const ANCHOR: &str = "com.apple/xqua";
 /// Seconds after which the rules are loaded again also without a change.
@@ -57,6 +57,7 @@ impl Mac<'_> {
             args: &["-a", ANCHOR, "-f", "-"],
             user: None,
             input: rules,
+            limit: CALL_LIMIT,
         };
         done(PFCTL, self.run(load)?)?;
         let info = done(PFCTL, self.root(PFCTL, &["-s", "info"])?)?;

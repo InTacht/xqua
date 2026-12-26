@@ -2,13 +2,13 @@
 //! no secret. Unknown keys and versions are refused, because an ignored limit
 //! would be unsafe.
 
-use std::io;
+use std::{fs::File, io};
 
 use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, value};
 use xqua_home::Home;
 use xqua_os::{Error, FileMode, Host, Result, atomic_write};
 
-use crate::{Source, Trust, UserIdentity, WaitingJob, tools::XCODE};
+use crate::{Source, Trust, UserIdentity, WaitingJob, connect::not_joined, tools::XCODE};
 
 /// Added to the pool name in the label of runners for private repositories.
 const PRIVATE_SUFFIX: &str = "-private";
@@ -22,6 +22,8 @@ const GENERAL_LABELS: &[&str] = &[
     "arm",
     "x64",
 ];
+/// The group that every organization has.
+pub(crate) const DEFAULT_GROUP: &str = "Default";
 const VERSION: i64 = 1;
 const PATH: &str = "machine/machine.toml";
 const KEYS: &[&str] = &[
@@ -34,7 +36,15 @@ const KEYS: &[&str] = &[
     "tools",
     "github",
 ];
-const ORG_KEYS: &[&str] = &["org", "app_id", "installation_id", "group", "max_jobs"];
+const ORG_KEYS: &[&str] = &[
+    "org",
+    "app_id",
+    "installation_id",
+    "group",
+    "private_group",
+    "public_group",
+    "max_jobs",
+];
 
 /// The whole of `machine.toml`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,8 +69,12 @@ pub struct GithubOrg {
     pub org: String,
     pub app_id: u64,
     pub installation_id: u64,
-    /// Name of the runner group.
+    /// Name of the runner group of all runners without one of their own class.
     pub group: String,
+    /// The group of runners for private repositories.
+    pub private_group: Option<String>,
+    /// The group of runners for public repositories.
+    pub public_group: Option<String>,
     /// Jobs of this organization at the same time. `None`: no limit of its own.
     pub max_jobs: Option<usize>,
 }
@@ -189,6 +203,16 @@ impl GithubOrg {
         self.org.eq_ignore_ascii_case(org)
     }
 
+    /// Name of the runner group for the class `trust`.
+    pub fn group_of(&self, trust: Trust) -> &str {
+        let own = match trust {
+            Trust::Private => &self.private_group,
+            Trust::Public => &self.public_group,
+            Trust::Untrusted => &None,
+        };
+        own.as_ref().unwrap_or(&self.group)
+    }
+
     fn validate(&self) -> Result<()> {
         // The name becomes part of request paths.
         if !is_org_name(&self.org) {
@@ -197,11 +221,11 @@ impl GithubOrg {
                 self.org
             )));
         }
-        if self.group.is_empty() || self.group.chars().any(char::is_control) {
-            return Err(invalid(format!(
-                "{:?} is not a runner group name",
-                self.group
-            )));
+        let own = self.private_group.iter().chain(&self.public_group);
+        for group in own.chain([&self.group]) {
+            if group.is_empty() || group.chars().any(char::is_control) {
+                return Err(invalid(format!("{group:?} is not a runner group name")));
+            }
         }
         check_number("app_id", self.app_id)?;
         check_number("installation_id", self.installation_id)?;
@@ -272,6 +296,88 @@ pub fn upsert_org(config: &mut MachineConfig, org: GithubOrg) {
     }
 }
 
+/// What `machine join` can set. `None` keeps what is there.
+#[derive(Clone, Debug, Default)]
+pub struct JoinRequest {
+    pub pool: Option<String>,
+    pub jobs: Option<usize>,
+}
+
+/// Make this computer a machine that takes jobs, or change what it is. Its connections
+/// stay. `host_name` becomes its name the first time.
+pub fn join(
+    home: &Home,
+    host: &Host<'_>,
+    host_name: &str,
+    request: &JoinRequest,
+) -> Result<MachineConfig> {
+    let _one = lock(home, host)?;
+    let mut config = match load(home, host)? {
+        Some(config) => config,
+        None => {
+            let random = xqua_os::random_16_hex();
+            let random = random.map_err(|error| Error::from_io("machine.random", error))?;
+            MachineConfig {
+                id: random[..8].to_string(),
+                name: machine_name(host_name),
+                pool: "mac".to_string(),
+                jobs: 1,
+                job_minutes: 120,
+                tools: Vec::new(),
+                github: Vec::new(),
+            }
+        }
+    };
+    config.pool = request.pool.clone().unwrap_or(config.pool);
+    config.jobs = request.jobs.unwrap_or(config.jobs);
+    store(home, host, &config)?;
+    Ok(config)
+}
+
+/// Read `machine.toml`, let `change` change it, and write it. The commands and the
+/// supervisor do this one after the other.
+pub(crate) fn change(
+    home: &Home,
+    host: &Host<'_>,
+    change: impl FnOnce(&mut MachineConfig) -> Result<()>,
+) -> Result<MachineConfig> {
+    let _one = lock(home, host)?;
+    let mut config = load(home, host)?.ok_or_else(not_joined)?;
+    change(&mut config)?;
+    store(home, host, &config)?;
+    Ok(config)
+}
+
+/// Hold the lock of `machine.toml` until the file is dropped. It is held for one change
+/// only, and no other lock is taken meanwhile.
+fn lock(home: &Home, host: &Host<'_>) -> Result<File> {
+    let failed = |error| Error::from_io("machine.config_write", error);
+    host.fs
+        .create_dir_all(&home.path("machine"))
+        .map_err(failed)?;
+    let file = File::create(home.path("machine/config.lock")).map_err(failed)?;
+    file.lock().map_err(failed)?;
+    Ok(file)
+}
+
+/// A name for a machine, from the one of its computer.
+fn machine_name(host: &str) -> String {
+    let host = host.split('.').next().unwrap_or(host).to_ascii_lowercase();
+    let mut name = String::new();
+    for c in host.chars() {
+        if c.is_ascii_alphanumeric() {
+            name.push(c);
+        } else if !name.is_empty() && !name.ends_with('-') {
+            name.push('-');
+        }
+    }
+    name.truncate(32);
+    match name.trim_end_matches('-') {
+        "" => "mac".to_string(),
+        name => name.to_string(),
+    }
+}
+
 fn parse(text: &str) -> Result<MachineConfig> {
     let doc: DocumentMut = text
         .parse()
@@ -319,10 +425,9 @@ fn parse_org(table: &Table) -> Result<GithubOrg> {
         org: string(table, "org")?,
         app_id: required(number(table, "app_id")?, "app_id")?,
         installation_id: required(number(table, "installation_id")?, "installation_id")?,
-        group: match table.get("group") {
-            Some(_) => string(table, "group")?,
-            None => "Default".to_string(),
-        },
+        group: optional_string(table, "group")?.unwrap_or_else(|| DEFAULT_GROUP.to_string()),
+        private_group: optional_string(table, "private_group")?,
+        public_group: optional_string(table, "public_group")?,
         max_jobs: number(table, "max_jobs")?,
     })
 }
@@ -343,6 +448,14 @@ fn render(config: &MachineConfig) -> Result<String> {
         table["app_id"] = integer("app_id", org.app_id)?;
         table["installation_id"] = integer("installation_id", org.installation_id)?;
         table["group"] = value(&org.group);
+        for (key, group) in [
+            ("private_group", &org.private_group),
+            ("public_group", &org.public_group),
+        ] {
+            if let Some(group) = group {
+                table[key] = value(group);
+            }
+        }
         if let Some(max) = org.max_jobs {
             table["max_jobs"] = integer("max_jobs", max as u64)?;
         }
@@ -397,6 +510,10 @@ fn string(table: &Table, key: &str) -> Result<String> {
         .ok_or_else(|| invalid(format!("{key} must be a string")))
 }
 
+fn optional_string(table: &Table, key: &str) -> Result<Option<String>> {
+    table.get(key).map(|_| string(table, key)).transpose()
+}
+
 fn number<T: TryFrom<i64>>(table: &Table, key: &str) -> Result<Option<T>> {
     let Some(item) = table.get(key) else {
         return Ok(None);
@@ -425,6 +542,8 @@ mod tests {
             app_id,
             installation_id: 456,
             group: "Default".to_string(),
+            private_group: None,
+            public_group: None,
             max_jobs: None,
         }
     }
@@ -441,6 +560,7 @@ mod tests {
                 org("Example-Org", 123),
                 GithubOrg {
                     group: "Mac \"Minis\"".to_string(),
+                    private_group: Some("private".to_string()),
                     max_jobs: Some(1),
                     ..org("other", 7)
                 },
@@ -479,6 +599,62 @@ installation_id = 456
         assert_eq!((read.jobs, read.job_minutes), (1, 120));
         assert!(read.tools.is_empty());
         assert_eq!(read.github, [org("Example-Org", 123)]);
+    }
+
+    #[test]
+    fn join_makes_the_machine_and_keeps_its_connections() {
+        let home = home("mjoin");
+        let host = Host::real();
+        let request = JoinRequest::default();
+        let first = join(&home, &host, "Mac mini\u{2019}s.local", &request).expect("join");
+        assert_eq!(
+            (first.name.as_str(), first.pool.as_str()),
+            ("mac-mini-s", "mac")
+        );
+        assert_eq!((first.jobs, first.job_minutes), (1, 120));
+        assert_eq!(first.id.len(), 8);
+        assert_eq!(join(&home, &host, "", &request).expect("again"), first);
+
+        let mut config = first.clone();
+        config.github.push(org("Example-Org", 1));
+        store(&home, &host, &config).expect("store");
+        let request = JoinRequest {
+            pool: Some("mini".to_string()),
+            jobs: Some(3),
+        };
+        let second = join(&home, &host, "renamed", &request).expect("join");
+        config.pool = "mini".to_string();
+        config.jobs = 3;
+        assert_eq!(second, config);
+        let bad = JoinRequest {
+            pool: Some("x-private".to_string()),
+            jobs: None,
+        };
+        join(&home, &host, "m", &bad).expect_err("label of another class");
+        assert_eq!(load(&home, &host).expect("load"), Some(config));
+    }
+
+    #[test]
+    fn unusable_host_name_becomes_mac() {
+        for (name, wanted) in [
+            ("", "mac"),
+            ("---", "mac"),
+            ("\u{65e5}\u{672c}", "mac"),
+            ("-A.b", "a"),
+            (&"x".repeat(50), &"x".repeat(32)),
+        ] {
+            assert_eq!(machine_name(name), wanted, "{name}");
+        }
+    }
+
+    #[test]
+    fn each_class_has_its_group() {
+        let orgs = config().github;
+        let groups = |org: &GithubOrg| {
+            [Trust::Private, Trust::Public].map(|trust| org.group_of(trust).to_string())
+        };
+        assert_eq!(groups(&orgs[0]), ["Default", "Default"]);
+        assert_eq!(groups(&orgs[1]), ["private", "Mac \"Minis\""]);
     }
 
     #[test]

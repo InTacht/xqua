@@ -2,11 +2,12 @@
 //! first step.
 
 use std::{
+    borrow::Cow,
     io,
     path::{Path, PathBuf},
 };
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use xqua_home::Home;
 use xqua_os::{Error, Host, Result};
 
@@ -31,9 +32,9 @@ pub(crate) const UNTRUSTED: &str = "it comes from a fork, or GitHub does not say
      comes from; run it on GitHub's own runners, for example with `runs-on: macos-latest`";
 
 /// A reason why nothing new starts.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Finding {
-    pub code: &'static str,
+    pub code: Cow<'static, str>,
     pub message: String,
 }
 
@@ -41,7 +42,12 @@ pub struct Finding {
 /// measure counts as bad.
 pub fn findings(status: &HostStatus, program: Option<&Program>, now: u64) -> Vec<Finding> {
     let mut found = Vec::new();
-    let mut add = |code, message: String| found.push(Finding { code, message });
+    let mut add = |code: &'static str, message: String| {
+        found.push(Finding {
+            code: code.into(),
+            message,
+        });
+    };
     let own = env!("CARGO_PKG_VERSION");
     if status.version != own {
         add(
@@ -118,19 +124,21 @@ pub fn verdict(user: &UserIdentity, job: &TakenJob) -> std::result::Result<(), S
     }
 }
 
-/// Where the private key of the GitHub App of `org` is.
-pub(crate) fn key_path(home: &Home, org: &str) -> PathBuf {
-    let name = format!("{}.pem", org.to_ascii_lowercase());
+/// Where the private key of the GitHub App `app_id` of `org` is. Two Apps of one
+/// organization have two files, so a new connection never overwrites the key in use.
+pub(crate) fn key_path(home: &Home, org: &str, app_id: u64) -> PathBuf {
+    let name = format!("{}-{app_id}.pem", org.to_ascii_lowercase());
     home.path("machine/keys").join(name)
 }
 
-/// The private key of the GitHub App of `org`. A key that others can read is refused.
-pub fn read_key(home: &Home, host: &Host<'_>, org: &str) -> Result<Vec<u8>> {
-    let path = key_path(home, org);
+/// The private key of the GitHub App `app_id` of `org`. A key that others can read is
+/// refused.
+pub fn read_key(home: &Home, host: &Host<'_>, org: &str, app_id: u64) -> Result<Vec<u8>> {
+    let path = key_path(home, org, app_id);
     let failed = |error: io::Error| match error.kind() {
         io::ErrorKind::NotFound => Error::operational(
             "machine.no_key",
-            format!("there is no key for {org}; run `xqua connect github {org}`"),
+            format!("there is no key for {org}; run `sudo xqua connect github {org}`"),
         ),
         _ => Error::from_io("machine.key_read", error),
     };

@@ -14,9 +14,11 @@ use xqua_home::Home;
 use xqua_os::{Error, FileMode, Host, Result, atomic_write};
 
 use crate::{
-    Finding, Github, Group, HostStatus, Jit, JitRequest, JobHost, JobIdentity, JobUser, LiveJob,
-    MachineConfig, Phase, Poll, Removal, TakenJob, Token, Trust, Untaken, UserIdentity, WaitingJob,
+    Finding, Github, GithubOrg, Groups, HostStatus, Jit, JitRequest, JobHost, JobIdentity, JobUser,
+    LiveJob, MachineConfig, Phase, Poll, Removal, TakenJob, Token, Trust, Untaken, UserIdentity,
+    WaitingJob,
     check::{self, UNTRUSTED, VERDICT_SECS},
+    config::change,
     current_program, may_promote, missing_labels, next_job,
     tools::XCODE,
 };
@@ -24,7 +26,8 @@ use crate::{
 #[cfg(test)]
 mod tests;
 
-const JOBS: &str = "machine/jobs";
+/// Has the record of each job.
+pub(crate) const JOBS: &str = "machine/jobs";
 const DRAIN: &str = "machine/drain";
 const VERSION: u32 = 1;
 /// The longest wait between two rounds, in seconds.
@@ -99,7 +102,7 @@ struct Job {
 #[derive(Default)]
 struct Org {
     /// With the time when it was read.
-    group: Option<(Group, u64)>,
+    groups: Option<(Groups, u64)>,
     waiting: Vec<WaitingJob>,
     taken: Vec<TakenJob>,
     /// Unix seconds of the next round.
@@ -135,7 +138,7 @@ pub struct Supervisor<'a> {
 }
 
 /// What the machine does at the moment.
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Report {
     /// Seconds until the next round.
     pub wait: u64,
@@ -150,7 +153,7 @@ pub struct Report {
     pub notes: Vec<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct JobReport {
     /// The label of the slot.
     pub user: String,
@@ -166,7 +169,7 @@ pub struct JobReport {
     pub reason: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OrgReport {
     pub org: String,
     pub problem: Option<String>,
@@ -224,6 +227,7 @@ impl<'a> Supervisor<'a> {
             self.adopt(&status, now)?;
             self.adopted = true;
         }
+        self.note_tools(&status);
         let config = self.config.clone();
         if let Some(config) = &config {
             self.poll(config, now);
@@ -268,6 +272,24 @@ impl<'a> Supervisor<'a> {
             self.prepare_next(&users, &status, now);
         }
         Ok(blocked)
+    }
+
+    /// Write the tools that the host has into `machine.toml`, where they become labels.
+    fn note_tools(&mut self, status: &HostStatus) {
+        let Some(tools) = &status.facts.tools else {
+            return;
+        };
+        if self.config.as_ref().is_none_or(|own| own.tools == *tools) {
+            return;
+        }
+        let changed = change(self.home, self.host, |config| {
+            config.tools = tools.clone();
+            Ok(())
+        });
+        match changed {
+            Ok(config) => self.config = Some(config),
+            Err(error) => self.problems.push(error.to_string()),
+        }
     }
 
     /// Read the records of an earlier supervisor. Runners that still run are kept, all
@@ -321,7 +343,7 @@ impl<'a> Supervisor<'a> {
             let key = org.org.to_ascii_lowercase();
             let mut state = self.orgs.remove(&key).unwrap_or_default();
             if state.next <= now {
-                let result = self.ask(config, &org.org, &mut state, now);
+                let result = self.ask(config, org, &mut state, now);
                 let urgent = self.jobs.values().any(|job| {
                     org.is(&job.identity.user.org)
                         && matches!(job.state, State::Assigned | State::Checking)
@@ -340,7 +362,7 @@ impl<'a> Supervisor<'a> {
                         state.wait = (state.wait * 2).clamp(INTERVAL, MAX_ORG_WAIT);
                         state.waiting.clear();
                         state.taken.clear();
-                        state.group = None;
+                        state.groups = None;
                         state.problem = Some(error.to_string());
                     }
                 }
@@ -350,18 +372,20 @@ impl<'a> Supervisor<'a> {
         }
     }
 
-    fn ask(&self, config: &MachineConfig, org: &str, state: &mut Org, now: u64) -> Result<Poll> {
-        let token = self.token(org)?;
-        let known = state.group.take();
-        let (group, _) = state.group.insert(match known {
-            Some((group, at)) if now.saturating_sub(at) < GROUP_AGE => (group, at),
-            _ => {
-                let own = config.github.iter().find(|own| own.is(org));
-                let name = own.map_or("Default", |own| own.group.as_str());
-                (self.github.group(&token, org, name)?, now)
-            }
+    fn ask(
+        &self,
+        config: &MachineConfig,
+        org: &GithubOrg,
+        state: &mut Org,
+        now: u64,
+    ) -> Result<Poll> {
+        let token = self.token(&org.org)?;
+        let known = state.groups.take();
+        let (groups, _) = state.groups.insert(match known {
+            Some((groups, at)) if now.saturating_sub(at) < GROUP_AGE => (groups, at),
+            _ => (self.github.groups(&token, org)?, now),
         });
-        self.github.waiting_jobs(&token, org, group, config)
+        self.github.waiting_jobs(&token, &org.org, groups, config)
     }
 
     fn token(&self, org: &str) -> Result<Token> {
@@ -372,7 +396,7 @@ impl<'a> Supervisor<'a> {
                 format!("{org} is not connected to this machine any more"),
             ));
         };
-        let key = check::read_key(self.home, self.host, org)?;
+        let key = check::read_key(self.home, self.host, org, entry.app_id)?;
         self.github.installation_token(entry, &key)
     }
 
@@ -809,8 +833,8 @@ impl<'a> Supervisor<'a> {
         let org = &job.identity.user.org;
         let token = self.token(org)?;
         let state = self.orgs.get(&org.to_ascii_lowercase());
-        let group = state.and_then(|state| state.group.as_ref());
-        let Some((group, _)) = group else {
+        let groups = state.and_then(|state| state.groups.as_ref());
+        let Some((groups, _)) = groups else {
             return Err(Error::operational(
                 "machine.no_group",
                 format!("the runner group of {org} is not known"),
@@ -818,7 +842,7 @@ impl<'a> Supervisor<'a> {
         };
         let request = JitRequest {
             name: job.runner.clone(),
-            runner_group_id: group.id,
+            runner_group_id: groups.of(job.identity.user.trust).id,
             labels,
         };
         self.github.jit_config(&token, org, &request)

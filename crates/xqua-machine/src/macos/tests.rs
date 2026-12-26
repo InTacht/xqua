@@ -137,6 +137,7 @@ fn kill_as_user_is_never_run_as_root() {
         args: &["-c", "exit 0"],
         user: Some(id(61001)),
         input: "",
+        limit: Duration::from_secs(5),
     };
     // The tests are not root, so they cannot become another user either.
     RealSystem.run(&call).expect_err("another user");

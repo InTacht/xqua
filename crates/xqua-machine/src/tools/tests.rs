@@ -49,6 +49,8 @@ fn job_asking_for_a_missing_tool_is_not_taken_and_named() {
             app_id: 1,
             installation_id: 1,
             group: "Default".to_string(),
+            private_group: None,
+            public_group: None,
             max_jobs: None,
         }],
     };

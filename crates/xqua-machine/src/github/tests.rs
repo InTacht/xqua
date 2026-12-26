@@ -14,6 +14,14 @@ fn everything() -> Group {
     }
 }
 
+/// The same group for both classes.
+fn everywhere(group: &Group) -> Groups {
+    Groups {
+        private: group.clone(),
+        public: group.clone(),
+    }
+}
+
 fn config() -> MachineConfig {
     MachineConfig {
         id: "0a1b2c3d".to_string(),
@@ -173,7 +181,7 @@ fn tokens_of_two_orgs_are_never_mixed() {
         server.set("GET", first_page(path), page(&full_name));
         add_queued(&server, &full_name, 5);
         let poll = github
-            .waiting_jobs(token, name, &everything(), &config())
+            .waiting_jobs(token, name, &everywhere(&everything()), &config())
             .expect("poll");
         assert_eq!(poll.jobs[0].org, name);
         assert_eq!(poll.jobs[0].repo, full_name);
@@ -192,7 +200,7 @@ fn tokens_of_two_orgs_are_never_mixed() {
     let codes = [
         github.group(&tokens[0], "b", "Default").map(|_| ()),
         github
-            .waiting_jobs(&tokens[0], "b", &everything(), &config())
+            .waiting_jobs(&tokens[0], "b", &everywhere(&everything()), &config())
             .map(|_| ()),
         github.jit_config(&tokens[0], "b", &request).map(|_| ()),
         github.runners(&tokens[0], "b").map(|_| ()),
@@ -237,7 +245,7 @@ fn waiting_jobs_include_queued_jobs_of_running_runs() {
     server.list(&format!("{runs}/2/jobs?filter=latest"), "jobs", second);
 
     let poll = github
-        .waiting_jobs(&token("o"), "o", &everything(), &config())
+        .waiting_jobs(&token("o"), "o", &everywhere(&everything()), &config())
         .expect("poll");
     assert_eq!(ids(&poll), [10, 22, 25]);
     assert_eq!(
@@ -266,7 +274,7 @@ fn unchanged_answer_304_reuses_the_last_list() {
     }
     let poll = || {
         github
-            .waiting_jobs(&token("o"), "o", &everything(), &config())
+            .waiting_jobs(&token("o"), "o", &everywhere(&everything()), &config())
             .expect("poll")
     };
     let first = poll();
@@ -325,7 +333,7 @@ fn no_calls_left_waits_for_the_reset() {
     let repos = json!({"repositories": [repo("o/r", true)]});
     let poll = || {
         github
-            .waiting_jobs(&token("o"), "o", &everything(), &config())
+            .waiting_jobs(&token("o"), "o", &everywhere(&everything()), &config())
             .expect("poll")
     };
 
@@ -354,7 +362,7 @@ fn no_calls_left_waits_for_the_reset() {
 
     // A missing permission is not a used-up limit.
     server.set("GET", page, reply(403, json!({})).calls(4000, now + 900));
-    let error = github.waiting_jobs(&token("o"), "o", &everything(), &config());
+    let error = github.waiting_jobs(&token("o"), "o", &everywhere(&everything()), &config());
     assert_eq!(
         error.expect_err("forbidden").code,
         "machine.github_forbidden"
@@ -402,7 +410,7 @@ fn jobs_of_repos_outside_the_group_are_dropped() {
     add_queued(&server, "o/out", 2);
     server.take_log();
     let poll = |group: &Group| {
-        let poll = github.waiting_jobs(&token("o"), "o", group, &config());
+        let poll = github.waiting_jobs(&token("o"), "o", &everywhere(group), &config());
         ids(&poll.expect("poll"))
     };
     // The job is in the group's repository, but not in its workflow.
@@ -439,7 +447,7 @@ fn public_repo_is_dropped_when_the_group_forbids_it() {
             public_allowed,
             ..everything()
         };
-        let poll = github.waiting_jobs(&token("o"), "o", &group, &config());
+        let poll = github.waiting_jobs(&token("o"), "o", &everywhere(&group), &config());
         assert_eq!(ids(&poll.expect("poll")), expected);
     }
 }
@@ -459,7 +467,7 @@ fn trust_of(change: impl Fn(&mut Value)) -> Trust {
     let runs = "/repos/o/r/actions/runs?status=queued";
     server.list(runs, "workflow_runs", json!([run]));
     let github = server.github(&clock);
-    let poll = github.waiting_jobs(&token("o"), "o", &everything(), &config());
+    let poll = github.waiting_jobs(&token("o"), "o", &everywhere(&everything()), &config());
     poll.expect("poll").jobs[0].trust
 }
 
@@ -518,7 +526,7 @@ fn private_and_public_labels_match_only_their_class() {
         let path = format!("/repos/o/{name}/actions/runs/{run}/jobs?filter=latest");
         server.list(&path, "jobs", jobs);
     }
-    let poll = github.waiting_jobs(&token("o"), "o", &everything(), &config());
+    let poll = github.waiting_jobs(&token("o"), "o", &everywhere(&everything()), &config());
     assert_eq!(ids(&poll.expect("poll")), [11, 20]);
 }
 
@@ -742,7 +750,7 @@ fn taken_jobs_name_their_runner_and_origin() {
         let jobs = json!([taken, ended]);
         server.list(&format!("{runs}/{id}/jobs?filter=latest"), "jobs", jobs);
     }
-    let poll = github.waiting_jobs(&token("o"), "o", &everything(), &config());
+    let poll = github.waiting_jobs(&token("o"), "o", &everywhere(&everything()), &config());
     let taken = poll.expect("poll").taken;
     let first = TakenJob {
         runner: "xq1".to_string(),
@@ -780,4 +788,47 @@ fn job_result_is_none_until_the_job_has_ended() {
         let result = github.job_result(&token("o"), "o", "o/r", 7).expect(status);
         assert_eq!(result.as_deref(), expected);
     }
+}
+
+#[test]
+fn jobs_count_only_in_the_group_of_their_class() {
+    let server = Server::start();
+    let repos = json!([repo("o/private", true), repo("o/public", false)]);
+    server.list("/installation/repositories", "repositories", repos);
+    add_queued(&server, "o/private", 1);
+    add_queued(&server, "o/public", 2);
+    let clock = SimClock::new();
+    let github = server.github(&clock);
+    let closed = Group {
+        repos: Some(Vec::new()),
+        ..everything()
+    };
+    let found = |private: &Group, public: &Group| {
+        let groups = Groups {
+            private: private.clone(),
+            public: public.clone(),
+        };
+        let poll = github.waiting_jobs(&token("o"), "o", &groups, &config());
+        ids(&poll.expect("poll"))
+    };
+    let open = everything();
+    assert_eq!(found(&open, &open), [1, 2]);
+    assert_eq!(found(&open, &closed), [1]);
+    assert_eq!(found(&closed, &open), [2]);
+
+    let groups = |name: &str| {
+        json!([{"id": 1, "name": "Default", "visibility": "all", "allows_public_repositories": true},
+               {"id": 2, "name": name, "visibility": "all", "allows_public_repositories": true}])
+    };
+    server.list(
+        "/orgs/o/actions/runner-groups",
+        "runner_groups",
+        groups("macs"),
+    );
+    let org = GithubOrg {
+        private_group: Some("macs".to_string()),
+        ..fake::org("o", 1)
+    };
+    let groups = github.groups(&token("o"), &org).expect("groups");
+    assert_eq!((groups.private.id, groups.public.id), (2, 1));
 }

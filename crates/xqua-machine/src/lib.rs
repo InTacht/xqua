@@ -7,6 +7,7 @@
 mod cache;
 mod check;
 mod config;
+mod connect;
 mod github;
 #[cfg(unix)]
 mod helper;
@@ -21,10 +22,11 @@ mod tools;
 
 pub use cache::{Caches, clone_tree, may_promote};
 pub use check::{Finding, findings, hook_script, read_key, verdict};
-pub use config::{GithubOrg, MachineConfig, load, store, upsert_org};
+pub use config::{GithubOrg, JoinRequest, MachineConfig, join, load, store, upsert_org};
+pub use connect::{ConnectRequest, Connected, connect, leave};
 pub use github::{
-    Github, Group, Jit, JitRequest, Poll, Release, RemoteRunner, Removal, Secret, TakenJob, Token,
-    app_jwt,
+    Github, Group, Groups, Jit, JitRequest, Poll, Release, RemoteRunner, Removal, Secret, TakenJob,
+    Token, app_jwt,
 };
 #[cfg(unix)]
 pub use helper::{Helper, HelperClient, run_job};

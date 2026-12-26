@@ -61,7 +61,7 @@ impl World {
         let text = format!(r#"{{"v":1,"version":"2.1.0","sha256":"{sha256}","checked_at":1}}"#);
         fs::write(program.join("program.json"), text).expect("record");
         let mac = FakeMac::new(owner);
-        let system = Box::new(mac.clone());
+        let system = Arc::new(mac.clone());
         let helper =
             Helper::install_with(system, places(&dir), owner.0, &program).expect("install");
         write(&dir.join("state/prepared/.cargo/bin/rustup"), "rustup");
@@ -85,7 +85,7 @@ impl World {
             owner,
         } = self;
         drop(helper);
-        let system = Box::new(mac.clone());
+        let system = Arc::new(mac.clone());
         let helper = Helper::open_with(system, places(&dir)).expect("open");
         helper.keep_firewall();
         Self {
@@ -479,7 +479,7 @@ fn job_runs_on_when_the_helper_restarts() {
 #[test]
 fn only_one_helper_runs() {
     let world = World::new("mh-one", &[]);
-    let system = Box::new(world.mac.clone());
+    let system = Arc::new(world.mac.clone());
     let error = Helper::open_with(system, places(&world.dir)).err();
     assert_eq!(error.expect("second").code, "machine.helper_running");
 }

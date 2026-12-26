@@ -2,8 +2,9 @@
 
 use std::{
     collections::BTreeMap,
+    ffi::OsString,
     io::{self, Read, Write},
-    os::unix::process::CommandExt as _,
+    os::{fd::OwnedFd, unix::process::CommandExt as _},
     path::Path,
     process::{Command, Stdio},
     sync::mpsc,
@@ -91,18 +92,39 @@ pub fn run_tool(tool: &Tool<'_>) -> io::Result<ToolOutput> {
     })
 }
 
-/// Replace this process with `program`, run as the user and group `user`. Returns only
-/// after an error.
-pub fn exec_as(
-    program: &Path,
-    env: &BTreeMap<String, String>,
-    dir: &Path,
-    user: (u32, u32),
-) -> io::Error {
-    match command(program, Some(user)) {
-        Ok(mut command) => command.envs(env).current_dir(dir).exec(),
-        Err(error) => error,
+/// A program that takes the place of this process, and everything that it gets.
+pub struct Exec<'a> {
+    /// Absolute.
+    pub program: &'a Path,
+    pub args: &'a [OsString],
+    /// The whole environment.
+    pub env: &'a BTreeMap<String, String>,
+    pub dir: &'a Path,
+    /// The ids of the user and the group to run as, without any other group.
+    pub user: (u32, u32),
+    /// Its standard input. `None`: that of this process.
+    pub input: Option<OwnedFd>,
+}
+
+/// Replace this process with `exec`. Returns only after an error.
+pub fn exec_as(exec: Exec<'_>) -> io::Error {
+    let mut command = match command(exec.program, Some(exec.user)) {
+        Ok(command) => command,
+        Err(error) => return error,
+    };
+    if let Some(input) = exec.input {
+        command.stdin(input);
     }
+    command
+        .args(exec.args)
+        .envs(exec.env)
+        .current_dir(exec.dir)
+        .exec()
+}
+
+/// The id of the user that this process runs as.
+pub fn user_id() -> u32 {
+    crate::sys::own_euid()
 }
 
 fn command(program: &Path, user: Option<(u32, u32)>) -> io::Result<Command> {
@@ -182,7 +204,14 @@ mod tests {
             };
             let error = run_tool(&tool).expect_err("root");
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-            let error = exec_as(tool.program, &BTreeMap::new(), Path::new("/"), user);
+            let error = exec_as(Exec {
+                program: tool.program,
+                args: &[],
+                env: &BTreeMap::new(),
+                dir: Path::new("/"),
+                user,
+                input: None,
+            });
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         }
         let tool = Tool {

@@ -9,7 +9,7 @@ use xqua_os_sim::SimClock;
 
 use super::*;
 use crate::{
-    GithubOrg, MachineConfig, Phase, Trust,
+    Phase, Trust,
     check::key_path,
     github::{
         fake::{Server, reply, token_reply},
@@ -69,6 +69,8 @@ fn config(orgs: &[&str], jobs: usize) -> MachineConfig {
                 app_id: id,
                 installation_id: id,
                 group: "Default".to_string(),
+                private_group: None,
+                public_group: None,
                 max_jobs: None,
             })
             .collect(),
@@ -84,8 +86,8 @@ impl World {
         let home = Home::resolve(&env, &real).expect("resolve");
         let config = config(orgs, jobs);
         crate::store(&home, &real, &config).expect("config");
-        for org in orgs {
-            let key = key_path(&home, org);
+        for (org, id) in orgs.iter().zip(1..) {
+            let key = key_path(&home, org, id);
             real.fs
                 .create_dir_all(key.parent().expect("parent"))
                 .expect("dir");
@@ -910,4 +912,23 @@ fn secrets_are_in_no_record_and_no_report() {
             "{text}"
         );
     }
+}
+
+#[test]
+fn installed_tools_become_the_labels_of_the_machine() {
+    let world = World::new("sv-tools", &["a"], 1);
+    let mut supervisor = world.supervisor();
+    let tools = || {
+        crate::load(&world.home, &Host::real())
+            .expect("load")
+            .expect("config")
+            .tools
+    };
+    world.machine.state().facts.tools = Some(vec!["rust".to_string(), "xcode-28".to_string()]);
+    supervisor.tick();
+    assert_eq!(tools(), ["rust", "xcode-28"]);
+    // A host that cannot say it changes nothing.
+    world.machine.state().facts.tools = None;
+    supervisor.tick();
+    assert_eq!(tools(), ["rust", "xcode-28"]);
 }

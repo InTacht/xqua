@@ -96,4 +96,7 @@ pub struct HostFacts {
     /// Whether no job user can change the tools of the machine, see
     /// [`crate::check_read_only`].
     pub tools_read_only: Option<bool>,
+    /// The labels of the installed tools. `None`: they could not be read, which changes
+    /// nothing.
+    pub tools: Option<Vec<String>>,
 }

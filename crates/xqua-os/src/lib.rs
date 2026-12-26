@@ -103,7 +103,7 @@ pub use sys::{
     take_env, terminate_pid, termination_flag_installed, termination_requested,
 };
 #[cfg(unix)]
-pub use tool::{Tool, ToolOutput, exec_as, run_tool};
+pub use tool::{Exec, Tool, ToolOutput, exec_as, run_tool, user_id};
 pub use trash::trash;
 pub use vsock::{
     HvVmId, PipedChild, VMADDR_CID_ANY, VMADDR_CID_HOST, VMADDR_CID_LOCAL, VMADDR_PORT_ANY,

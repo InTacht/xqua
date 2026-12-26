@@ -61,6 +61,7 @@ impl FakeHost {
                     free_bytes: Some(100 << 30),
                     network_checked_at: Some(now),
                     tools_read_only: Some(true),
+                    tools: Some(vec!["rust".to_string(), "xcode-27".to_string()]),
                 },
                 version: env!("CARGO_PKG_VERSION").to_string(),
                 jobs,

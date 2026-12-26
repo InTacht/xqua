@@ -148,7 +148,7 @@ struct State {
 
 /// The helper. Only one exists at a time.
 pub struct Helper {
-    system: Box<dyn System>,
+    system: Arc<dyn System>,
     places: Places,
     state: Mutex<State>,
     network: Mutex<Network>,
@@ -174,7 +174,7 @@ impl Helper {
     /// The caller installs this program at [`Helper::program`].
     pub fn install(supervisor: u32, program: &Path) -> Result<Self> {
         check_system()?;
-        Self::install_with(Box::new(RealSystem), Places::real(), supervisor, program)
+        Self::install_with(Arc::new(RealSystem), Places::real(), supervisor, program)
     }
 
     /// The helper that [`Helper::install`] made.
@@ -184,7 +184,7 @@ impl Helper {
         for path in [places.state.as_path(), &places.users, &places.program()] {
             check_closed(path)?;
         }
-        Self::open_with(Box::new(RealSystem), places)
+        Self::open_with(Arc::new(RealSystem), places)
     }
 
     /// Where launchd finds the program of the helper. It belongs to root.
@@ -193,7 +193,7 @@ impl Helper {
     }
 
     fn install_with(
-        system: Box<dyn System>,
+        system: Arc<dyn System>,
         places: Places,
         supervisor: u32,
         program: &Path,
@@ -232,12 +232,12 @@ impl Helper {
         Ok(helper)
     }
 
-    fn open_with(system: Box<dyn System>, places: Places) -> Result<Self> {
+    fn open_with(system: Arc<dyn System>, places: Places) -> Result<Self> {
         let only = only_helper(&places)?;
         Self::open_locked(system, places, only)
     }
 
-    fn open_locked(system: Box<dyn System>, places: Places, only: File) -> Result<Self> {
+    fn open_locked(system: Arc<dyn System>, places: Places, only: File) -> Result<Self> {
         let mut record = read_record(&places)?.ok_or_else(|| {
             let message = "this machine is not set up; run `sudo xqua machine setup`";
             Error::operational("machine.not_set_up", message)
@@ -833,6 +833,7 @@ impl Helper {
                 free_bytes: xqua_os::free_bytes(&self.places.users).ok().flatten(),
                 network_checked_at: lock(&self.network).good_at,
                 tools_read_only: self.tools_read_only(),
+                tools: self.tools().ok().map(|tools| tools.labels()),
             },
         })
     }
@@ -969,7 +970,14 @@ pub fn run_job(name: &str) -> Error {
     match start {
         Ok(start) => {
             let user = RealSystem.owner(start.id);
-            let error = xqua_os::exec_as(&start.program, &start.env, &start.dir, user);
+            let error = xqua_os::exec_as(xqua_os::Exec {
+                program: &start.program,
+                args: &[],
+                env: &start.env,
+                dir: &start.dir,
+                user,
+                input: None,
+            });
             Error::from_io("machine.start", error)
         }
         Err(error) => error,

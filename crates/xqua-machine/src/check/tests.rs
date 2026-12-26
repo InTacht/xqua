@@ -13,6 +13,7 @@ fn each_fact_must_be_known_and_good() {
         facts: HostFacts {
             free_bytes: Some(20 << 30),
             network_checked_at: Some(NOW - 3600),
+            tools: None,
             tools_read_only: Some(true),
         },
     };
@@ -28,7 +29,7 @@ fn each_fact_must_be_known_and_good() {
         let mut status = good.clone();
         change(&mut status);
         let found = findings(&status, Some(&program), NOW);
-        found.iter().map(|f| f.code).collect::<Vec<_>>()
+        found.into_iter().map(|f| f.code).collect::<Vec<_>>()
     };
     let disk = ["machine.low_disk"];
     assert_eq!(codes(&|s| s.facts.free_bytes = Some((20 << 30) - 1)), disk);
@@ -46,7 +47,7 @@ fn each_fact_must_be_known_and_good() {
 
     let codes = |program| {
         let found = findings(&good, program, NOW);
-        found.iter().map(|f| f.code).collect::<Vec<_>>()
+        found.into_iter().map(|f| f.code).collect::<Vec<_>>()
     };
     assert_eq!(codes(None), ["machine.no_program"]);
     let old = Program {
@@ -93,17 +94,17 @@ fn key_must_be_readable_by_the_supervisor_only() {
     let env = MapEnv::new().with_var("XQUA_HOME", root.to_string_lossy().into_owned());
     let host = Host::real();
     let home = Home::resolve(&env, &host).expect("resolve");
-    let error = read_key(&home, &host, "Org").expect_err("missing");
+    let error = read_key(&home, &host, "Org", 7).expect_err("missing");
     assert_eq!(error.code, "machine.no_key");
-    let path = key_path(&home, "ORG");
+    let path = key_path(&home, "ORG", 7);
     std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
     let private = xqua_os::FileMode::Private;
     host.fs.write_new(&path, b"key", private).expect("write");
-    assert_eq!(read_key(&home, &host, "Org").expect("key"), b"key");
+    assert_eq!(read_key(&home, &host, "Org", 7).expect("key"), b"key");
     #[cfg(unix)]
     for mode in [0o640, 0o604] {
         host.fs.set_file_mode(&path, mode).expect("mode");
-        let error = read_key(&home, &host, "Org").expect_err("open");
+        let error = read_key(&home, &host, "Org", 7).expect_err("open");
         assert_eq!(error.code, "machine.key_exposed");
         assert!(!error.message.contains("key\n"));
     }

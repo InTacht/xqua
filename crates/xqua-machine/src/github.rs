@@ -83,6 +83,23 @@ pub struct Group {
     pub workflows: Option<Vec<String>>,
 }
 
+/// The runner group of each class. Often it is the same one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Groups {
+    pub private: Group,
+    pub public: Group,
+}
+
+impl Groups {
+    /// The group for `trust`. No runner is registered for untrusted jobs.
+    pub(crate) fn of(&self, trust: Trust) -> &Group {
+        match trust {
+            Trust::Private => &self.private,
+            Trust::Public | Trust::Untrusted => &self.public,
+        }
+    }
+}
+
 /// A job that a runner has taken.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TakenJob {
@@ -163,6 +180,17 @@ pub struct Release {
     pub url: String,
     /// 64 lowercase hex digits.
     pub sha256: String,
+}
+
+/// A GitHub App right after it was made.
+#[derive(Clone, Debug)]
+pub(crate) struct NewApp {
+    pub(crate) id: u64,
+    /// Its name in addresses.
+    pub(crate) slug: String,
+    pub(crate) owner: String,
+    /// Its private key.
+    pub(crate) key: Secret,
 }
 
 /// A runner that is registered at GitHub.
@@ -280,6 +308,26 @@ struct TokenAnswer {
     expires_at: String,
 }
 
+/// It has no `Debug`, because it holds a key.
+#[derive(Deserialize)]
+struct AppAnswer {
+    id: u64,
+    slug: String,
+    owner: OwnerItem,
+    pem: String,
+}
+
+#[derive(Deserialize)]
+struct OwnerItem {
+    login: String,
+}
+
+#[derive(Deserialize)]
+struct InstallationItem {
+    id: u64,
+    app_id: u64,
+}
+
 #[derive(Deserialize)]
 struct JitAnswer {
     runner: IdItem,
@@ -355,7 +403,7 @@ impl<'a> Github<'a> {
         }
         let jwt = Secret(app_jwt(org.app_id, pem, now)?);
         let path = format!("/app/installations/{}/access_tokens", org.installation_id);
-        let answer = self.send("POST", &path, &org.org, &jwt, None, None)?;
+        let answer = self.send("POST", &path, &org.org, Some(&jwt), None, None)?;
         let answer: TokenAnswer = read(&check(answer, 201, &org.org, &path)?, &path)?;
         // An unusable header would be repeated in the error of the HTTP client.
         if answer.token.is_empty() || !answer.token.bytes().all(|b| b.is_ascii_graphic()) {
@@ -368,6 +416,50 @@ impl<'a> Github<'a> {
         };
         lock(&self.tokens).insert(key, token.clone());
         Ok(token)
+    }
+
+    /// Exchange the `code` of a browser for the App that was made there. It works once.
+    pub(crate) fn create_app(&self, org: &str, code: &str) -> Result<NewApp> {
+        // The code is as good as the key, so it is in no error.
+        let shown = "/app-manifests/CODE/conversions";
+        let path = shown.replace("CODE", code);
+        let answer = self.send("POST", &path, org, None, None, None)?;
+        let app: AppAnswer = read(&check(answer, 201, org, shown)?, shown)?;
+        let word = |b: u8| b.is_ascii_alphanumeric() || b == b'-';
+        if app.id == 0 || app.slug.is_empty() || !app.slug.bytes().all(word) {
+            return Err(unexpected(shown));
+        }
+        Ok(NewApp {
+            id: app.id,
+            slug: app.slug,
+            owner: app.owner.login,
+            key: Secret(app.pem),
+        })
+    }
+
+    /// Whether the App `app_id` still exists.
+    pub(crate) fn has_app(&self, org: &str, app_id: u64, pem: &[u8]) -> Result<bool> {
+        let answer = self.ask_as_app("/app", org, app_id, pem)?;
+        match answer.status {
+            401 | 404 => Ok(false),
+            _ => check(answer, 200, org, "/app").map(|_| true),
+        }
+    }
+
+    /// The installation of the App `app_id` in `org`, if there is one.
+    pub(crate) fn installation(&self, org: &str, app_id: u64, pem: &[u8]) -> Result<Option<u64>> {
+        let path = format!("/orgs/{org}/installation");
+        let answer = self.ask_as_app(&path, org, app_id, pem)?;
+        if answer.status == 404 {
+            return Ok(None);
+        }
+        let found: InstallationItem = read(&check(answer, 200, org, &path)?, &path)?;
+        Ok(Some(found.id).filter(|_| found.app_id == app_id))
+    }
+
+    fn ask_as_app(&self, path: &str, org: &str, app_id: u64, pem: &[u8]) -> Result<Answer> {
+        let jwt = Secret(app_jwt(app_id, pem, self.now())?);
+        self.send("GET", path, org, Some(&jwt), None, None)
     }
 
     /// The runner group `name` of `org`.
@@ -402,7 +494,23 @@ impl<'a> Github<'a> {
         })
     }
 
-    /// The queued jobs of `org` that ask for a runner of this machine in `group`.
+    /// The runner groups that `org` names.
+    pub fn groups(&self, token: &Token, org: &GithubOrg) -> Result<Groups> {
+        let [private, public] = [Trust::Private, Trust::Public].map(|trust| org.group_of(trust));
+        let first = self.group(token, &org.org, private)?;
+        let second = if private == public {
+            first.clone()
+        } else {
+            self.group(token, &org.org, public)?
+        };
+        Ok(Groups {
+            private: first,
+            public: second,
+        })
+    }
+
+    /// The queued jobs of `org` that ask for a runner of this machine in the group of
+    /// their class.
     ///
     /// Two kinds of jobs are included that must not be taken, so that the caller can
     /// say why: jobs of forks or of unknown origin are [`Trust::Untrusted`], and jobs
@@ -411,14 +519,14 @@ impl<'a> Github<'a> {
         &self,
         token: &Token,
         org: &str,
-        group: &Group,
+        groups: &Groups,
         config: &MachineConfig,
     ) -> Result<Poll> {
         let key = org.to_ascii_lowercase();
         let known = lock(&self.pages).remove(&key).unwrap_or_default();
         let mut round = Round::new(self, token, org, known)?;
         let (mut jobs, mut taken) = (Vec::new(), Vec::new());
-        let result = round.waiting_jobs(group, config, &mut jobs, &mut taken);
+        let result = round.waiting_jobs(groups, config, &mut jobs, &mut taken);
         let Round {
             known: mut pages,
             seen,
@@ -614,7 +722,7 @@ impl<'a> Github<'a> {
         body: Option<&Value>,
     ) -> Result<Answer> {
         own_token(token, org)?;
-        self.send(method, path, org, &token.secret, None, body)
+        self.send(method, path, org, Some(&token.secret), None, body)
     }
 
     fn send(
@@ -622,7 +730,7 @@ impl<'a> Github<'a> {
         method: &str,
         path: &str,
         org: &str,
-        auth: &Secret,
+        auth: Option<&Secret>,
         etag: Option<&str>,
         body: Option<&Value>,
     ) -> Result<Answer> {
@@ -630,8 +738,10 @@ impl<'a> Github<'a> {
             .agent
             .request(method, &format!("{}{path}", self.api))
             .set("Accept", "application/vnd.github+json")
-            .set("X-GitHub-Api-Version", "2022-11-28")
-            .set("Authorization", &format!("Bearer {}", auth.expose()));
+            .set("X-GitHub-Api-Version", "2022-11-28");
+        if let Some(auth) = auth {
+            request = request.set("Authorization", &format!("Bearer {}", auth.expose()));
+        }
         if let Some(etag) = etag {
             request = request.set("If-None-Match", etag);
         }
@@ -702,21 +812,22 @@ impl<'r, 'a> Round<'r, 'a> {
 
     fn waiting_jobs(
         &mut self,
-        group: &Group,
+        groups: &Groups,
         config: &MachineConfig,
         found: &mut Vec<WaitingJob>,
         taken: &mut Vec<TakenJob>,
     ) -> Result<()> {
         let repos: Vec<RepoItem> = self.list("/installation/repositories", "repositories")?;
         for repo in repos {
-            if repo.archived || repo.disabled || !group.allows_repo(&repo) {
-                continue;
-            }
             let class = if repo.private {
                 Trust::Private
             } else {
                 Trust::Public
             };
+            let group = groups.of(class);
+            if repo.archived || repo.disabled || !group.allows_repo(&repo) {
+                continue;
+            }
             let (repo, default_branch) = (repo.full_name, repo.default_branch);
             // In this order a run that starts in between is still seen.
             let mut runs = BTreeMap::new();
@@ -817,7 +928,9 @@ impl<'r, 'a> Round<'r, 'a> {
         let known = self.known.remove(url);
         let etag = known.as_ref().map(|page| page.etag.as_str());
         let secret = &self.token.secret;
-        let answer = self.github.send("GET", url, self.org, secret, etag, None)?;
+        let answer = self
+            .github
+            .send("GET", url, self.org, Some(secret), etag, None)?;
         if let Some(rate) = answer.rate {
             self.rate = rate;
         }

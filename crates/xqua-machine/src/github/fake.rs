@@ -210,6 +210,8 @@ pub(crate) fn org(name: &str, id: u64) -> GithubOrg {
         app_id: id,
         installation_id: id,
         group: "Default".to_string(),
+        private_group: None,
+        public_group: None,
         max_jobs: None,
     }
 }

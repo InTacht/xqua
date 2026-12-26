@@ -97,6 +97,8 @@ pub(crate) struct Call<'a> {
     /// `None`: as root.
     pub(crate) user: Option<JobId>,
     pub(crate) input: &'a str,
+    /// Longest time for it.
+    pub(crate) limit: Duration,
 }
 
 /// The small operations that need a Mac or root.
@@ -133,7 +135,7 @@ impl System for RealSystem {
             env: &ENVIRONMENT,
             user: call.user.map(|id| (id.0, GROUP_ID)),
             input: call.input,
-            limit: CALL_LIMIT,
+            limit: call.limit,
         })
     }
 
@@ -259,6 +261,7 @@ impl Mac<'_> {
             args,
             user: None,
             input: "",
+            limit: CALL_LIMIT,
         })
     }
 
@@ -268,6 +271,7 @@ impl Mac<'_> {
             args,
             user: Some(id),
             input: "",
+            limit: CALL_LIMIT,
         })
     }
 

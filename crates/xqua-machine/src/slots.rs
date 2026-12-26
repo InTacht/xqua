@@ -108,6 +108,8 @@ mod tests {
                     app_id: 1,
                     installation_id: 1,
                     group: "Default".to_string(),
+                    private_group: None,
+                    public_group: None,
                     max_jobs: None,
                 })
                 .to_vec(),

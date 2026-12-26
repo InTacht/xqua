@@ -1985,7 +1985,7 @@ fn verify_peer_euid(stream: &std::os::unix::net::UnixStream, expected: u32) -> i
     ))
 }
 
-fn own_euid() -> u32 {
+pub(crate) fn own_euid() -> u32 {
     // SAFETY: `geteuid` has no preconditions.
     unsafe { libc::geteuid() }
 }
