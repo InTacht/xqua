@@ -68,8 +68,8 @@ impl Fx {
             &format!("{text}\n[[package]]\nname = \"slow\"\nversion = \"0.1.0\"\n"),
         );
         fx.first_build();
-        let traced = fx.build()["receipt"]["read_patch_verified"].clone();
-        eprintln!("traced units: {traced}");
+        let data = fx.build();
+        assert_eq!(data["receipt"]["read_patch_verified"], 1, "{data}");
         fx
     }
 
@@ -183,6 +183,30 @@ impl Fx {
         flag("end");
         let out = child.wait_with_output().expect("wait");
         std::fs::remove_file(self.ctl.join("hold")).expect("release");
+        ok_json(&out, "build")["data"].clone()
+    }
+
+    /// Build a traced unit, calling `during` while its macro sleeps.
+    fn build_with_macro(&self, during: impl FnOnce()) -> Value {
+        let start = SystemTime::now();
+        let child = self.command().spawn().expect("spawn xqua");
+        let clocks = self.ws.join("target/.xqua-engine/clock");
+        let started = || {
+            let mut files = std::fs::read_dir(&clocks).expect("clocks").flatten();
+            files.any(|file| {
+                let written = file.metadata().and_then(|meta| meta.modified());
+                let worker = file.file_name().to_string_lossy().contains("-w");
+                worker && written.is_ok_and(|time| time > start)
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !started() {
+            assert!(Instant::now() < deadline, "no unit started");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        during();
+        let out = child.wait_with_output().expect("wait");
         ok_json(&out, "build")["data"].clone()
     }
 
@@ -422,7 +446,8 @@ fn test_link_change_is_refused() {
 }
 
 /// The same for a traced unit. Nobody can hold its compiler without being an input, so
-/// the macro sleeps.
+/// the macro sleeps. The trace names `src`, whose own times show the swap, but no folder
+/// above the project.
 #[test]
 fn test_folder_swap_in_a_traced_unit_is_refused() {
     let Some(probe) = Fx::new("swap-probe") else {
@@ -430,29 +455,24 @@ fn test_folder_swap_in_a_traced_unit_is_refused() {
     };
     drop(probe);
     let fx = Fx::traced("swap-traced");
-    write(&fx.part(), &part(2));
-    let start = SystemTime::now();
-    let child = fx.command().spawn().expect("spawn xqua");
-    let clocks = fx.ws.join("target/.xqua-engine/clock");
-    let started = || {
-        let mut files = std::fs::read_dir(&clocks).expect("clocks").flatten();
-        files.any(|file| {
-            let written = file.metadata().and_then(|meta| meta.modified());
-            let worker = file.file_name().to_string_lossy().contains("-w");
-            worker && written.is_ok_and(|time| time > start)
-        })
-    };
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while !started() {
-        assert!(Instant::now() < deadline, "no unit started");
-        std::thread::sleep(Duration::from_millis(5));
+    let dir = fx.home.parent().expect("dir");
+    let swaps: [(u32, &dyn Fn()); 2] = [
+        (2, &|| {
+            fx.other_folder(5);
+            fx.swap("src", "other");
+            fx.swap("src", "other");
+        }),
+        (3, &|| {
+            std::fs::rename(dir.join("in"), dir.join("away")).expect("away");
+            std::fs::rename(dir.join("away"), dir.join("in")).expect("back");
+        }),
+    ];
+    for (value, swap) in swaps {
+        write(&fx.part(), &part(value));
+        let data = fx.build_with_macro(swap);
+        fx.assert_refused(&data, value);
+        std::thread::sleep(Duration::from_millis(1100));
     }
-    std::thread::sleep(Duration::from_millis(300));
-    fx.other_folder(5);
-    fx.swap("src", "other");
-    fx.swap("src", "other");
-    let out = child.wait_with_output().expect("wait");
-    fx.assert_refused(&ok_json(&out, "build")["data"], 2);
 }
 
 /// What the last result does not name is young without a look.
