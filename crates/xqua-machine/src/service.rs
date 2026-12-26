@@ -663,13 +663,9 @@ pub fn unblock(home: &Home, host: &Host<'_>, machine: &dyn JobHost, slot: &str) 
     Ok(name)
 }
 
-/// The supervisor, until this process is asked to end. launchd starts it as its own
-/// user. `log` gets one line at a time.
+/// The supervisor, until this process is asked to end. Its own user must run it, see
+/// [`caller`]. `log` gets one line at a time.
 pub fn run_supervisor(home: &Home, log: &dyn Fn(&str)) -> Result<()> {
-    if caller()? != Caller::Supervisor {
-        let message = "only launchd starts the supervisor";
-        return Err(Error::operational("machine.supervisor", message));
-    }
     let _only = only_supervisor(home)?;
     let host = Host::real();
     let github = Github::new(&RealEnv, host.clock)?;

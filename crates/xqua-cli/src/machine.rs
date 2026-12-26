@@ -354,6 +354,11 @@ mod imp {
                 ToolsCmd::Add { tool } => add_tool(tool),
             },
             MachineCmd::Run => {
+                // Before the home of anybody else is opened.
+                if caller()? != Caller::Supervisor {
+                    let message = "only launchd starts the supervisor";
+                    return Err(Error::operational("machine.supervisor", message));
+                }
                 install_termination_flag();
                 let home = open_home(&Host::real(), timeout_ns)?;
                 run_supervisor(&home, &log).map(|()| Output::new(json!({}), ""))
