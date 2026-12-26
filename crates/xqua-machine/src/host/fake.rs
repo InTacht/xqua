@@ -1,7 +1,10 @@
 //! A host without users, for tests. It is strict: what a real host would refuse or
 //! what must never happen is an error or a panic here.
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::{
+    path::PathBuf,
+    sync::{Mutex, MutexGuard, PoisonError},
+};
 
 use xqua_os::Error;
 
@@ -23,6 +26,8 @@ pub(crate) struct State {
     pub(crate) broken: Vec<&'static str>,
     /// Makes every clean-up fail at this step.
     pub(crate) stuck: Option<String>,
+    /// Where the caller keeps its records.
+    pub(crate) records: Option<PathBuf>,
     /// More runners than this at once are a bug of the caller.
     pub(crate) jobs: usize,
 }
@@ -64,8 +69,46 @@ impl FakeHost {
         }
     }
 
+    /// Expect a record in `dir` that is written before each step.
+    pub(crate) fn with_records(self, dir: PathBuf) -> Self {
+        self.state().records = Some(dir);
+        self
+    }
+
+    /// Fail unless the record of `name` has `text`.
+    fn expect_record(&self, name: &str, text: &str) {
+        let dir = self.state().records.clone();
+        if let Some(dir) = dir {
+            let path = dir.join(format!("{name}.json"));
+            let record = std::fs::read_to_string(path).expect("a record");
+            assert!(record.contains(text), "{record}");
+        }
+    }
+
     pub(crate) fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The names of the users in the phase of `like`.
+    pub(crate) fn named(&self, like: &Phase) -> Vec<String> {
+        let same = |user: &FakeUser| {
+            std::mem::discriminant(&user.user.phase) == std::mem::discriminant(like)
+        };
+        let state = self.state();
+        let users = state.users.iter().filter(|(_, user)| same(user));
+        users.map(|(name, _)| name.clone()).collect()
+    }
+
+    pub(crate) fn set_phase(&self, name: &str, phase: Phase) {
+        let mut state = self.state();
+        state.users.get_mut(name).expect("user").user.phase = phase;
+    }
+
+    /// How often `request` was made.
+    pub(crate) fn count(&self, request: &str) -> usize {
+        let start = format!("{request} ");
+        let state = self.state();
+        state.calls.iter().filter(|c| c.starts_with(&start)).count()
     }
 
     /// Note the request and give its user to `act`.
@@ -105,6 +148,7 @@ impl JobHost for FakeHost {
 
     fn start(&self, name: &str, registration: &Secret, xcode: Option<&str>) -> Result<()> {
         assert!(!registration.expose().is_empty());
+        self.expect_record(name, "\"state\":\"assigned\"");
         self.call("start", name, |user, _| {
             let phase = &user.user.phase;
             assert!(
@@ -117,10 +161,12 @@ impl JobHost for FakeHost {
     }
 
     fn allow(&self, name: &str) -> Result<()> {
+        self.expect_record(name, "\"job_id\"");
         self.call("allow", name, |user, _| user.user.allowed = true)
     }
 
     fn promote(&self, name: &str) -> Result<()> {
+        self.expect_record(name, "\"promoted\":true");
         self.call("promote", name, |user, _| {
             assert_eq!(user.user.phase, Phase::Ended, "the job must have ended");
             user.user.phase = Phase::Promoting;

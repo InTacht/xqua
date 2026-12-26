@@ -91,11 +91,11 @@ impl Server {
                 }
                 let mut stream = stream.expect("connection");
                 let request = read_request(&stream);
-                let key = (request.method.as_str(), request.path.clone());
-                let found = lock(&served)
-                    .iter()
-                    .find(|((method, path), _)| (*method, path) == (key.0, &key.1))
-                    .map(|(_, reply)| reply.clone());
+                let secret = request.auth.trim_start_matches("Bearer ");
+                let own = format!("{secret}|{}", request.path);
+                let found = [&own, &request.path]
+                    .into_iter()
+                    .find_map(|path| find(&lock(&served), &request.method, path));
                 let mut reply = found.unwrap_or_else(|| reply(404, json!({})));
                 let unchanged = |(name, value): &(&str, String)| {
                     *name == "ETag" && Some(value) == request.etag.as_ref()
@@ -132,6 +132,11 @@ impl Server {
         lock(&self.routes).insert((method, path.into()), reply);
     }
 
+    /// Serve `reply` for the token `secret` only.
+    pub(crate) fn set_for(&self, secret: &str, path: &str, reply: Reply) {
+        self.set("GET", format!("{secret}|{path}"), reply);
+    }
+
     /// Serve one full page of a list.
     pub(crate) fn list(&self, path: &str, key: &str, items: Value) {
         self.set("GET", first_page(path), reply(200, json!({ key: items })));
@@ -157,7 +162,14 @@ impl Drop for Server {
     }
 }
 
-pub(crate) fn read_request(stream: &TcpStream) -> Request {
+fn find(routes: &Routes, method: &str, path: &str) -> Option<Reply> {
+    let mut routes = routes.iter();
+    routes
+        .find(|((m, p), _)| *m == method && p == path)
+        .map(|(_, reply)| reply.clone())
+}
+
+fn read_request(stream: &TcpStream) -> Request {
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader.read_line(&mut line).expect("request line");
