@@ -176,6 +176,10 @@ fn only_users_in_the_helper_record_are_touched() {
                 xcode: None,
             },
             Request::Allow { name: name.clone() },
+            Request::Refuse {
+                name: name.clone(),
+                reason: "why".to_string(),
+            },
             Request::Promote { name: name.clone() },
             Request::Clean { name: name.clone() },
         ] {
@@ -269,6 +273,22 @@ fn next_job_sees_nothing_of_the_last_home() {
     assert!(!world.user(&user).allowed);
     world.allow(&user).expect("allow");
     world.allow(&user).expect("again");
+    let name = user.system_name();
+    let refusal = |reason: &str| {
+        world
+            .ask(Request::Refuse {
+                name: name.clone(),
+                reason: reason.to_string(),
+            })
+            .map(|()| fs::read_to_string(world.helper.job_dir(&name).join(REFUSAL)).expect("text"))
+    };
+    let text = refusal("no 50%\r\n::set-env::x\u{fc}").expect("refuse");
+    assert_eq!(text.lines().count(), 1, "one order for the runner: {text}");
+    assert!(
+        text.starts_with("::error::") && text.contains("50%25  ::set"),
+        "{text}"
+    );
+    assert!(refusal(&"x".repeat(9000)).expect("refuse").len() < 1000);
     assert!(world.user(&user).allowed);
 
     // What a job can leave.

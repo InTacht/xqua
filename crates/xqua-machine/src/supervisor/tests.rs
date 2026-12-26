@@ -1,6 +1,9 @@
 use std::{
     collections::BTreeMap,
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{
+        Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicI64, Ordering},
+    },
 };
 
 use serde_json::{Value, json};
@@ -12,7 +15,7 @@ use crate::{
     Phase, Trust,
     check::key_path,
     github::{
-        fake::{Server, reply, token_reply},
+        fake::{Server, iso, reply, token_reply},
         test_key,
     },
     host::fake::FakeHost,
@@ -35,10 +38,42 @@ struct TestJob {
     labels: Vec<&'static str>,
 }
 
+/// The clock of the machine. Its time of day can be wrong, GitHub's is right.
+struct MacClock {
+    right: SimClock,
+    /// Milliseconds that the time of day is ahead.
+    ahead: AtomicI64,
+}
+
+impl MacClock {
+    fn advance_ms(&self, ms: u64) {
+        self.right.advance_ms(ms);
+    }
+
+    fn set_ahead(&self, seconds: i64) {
+        self.ahead.store(seconds * 1000, Ordering::SeqCst);
+    }
+
+    fn github(&self) -> u64 {
+        xqua_os::Clock::wall_ms(&self.right) / 1000
+    }
+}
+
+impl xqua_os::Clock for MacClock {
+    fn mono_ns(&self) -> u64 {
+        self.right.mono_ns()
+    }
+
+    fn wall_ms(&self) -> u64 {
+        let right = self.right.wall_ms();
+        right.saturating_add_signed(self.ahead.load(Ordering::SeqCst))
+    }
+}
+
 /// A machine, its GitHub and its clock. It lives until the test process ends.
 struct World {
     server: Server,
-    clock: SimClock,
+    clock: MacClock,
     home: Home,
     machine: FakeHost,
     /// By job id, which is also the id of its run.
@@ -47,6 +82,8 @@ struct World {
     refused: Mutex<Vec<&'static str>>,
     /// The names of all registered runners.
     runners: Mutex<Vec<String>>,
+    /// The paths of all requests to remove a runner.
+    removed: Mutex<Vec<String>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -95,8 +132,11 @@ impl World {
                 .write_new(&key, test_key::pem().as_bytes(), xqua_os::FileMode::Private)
                 .expect("key");
         }
-        let clock = SimClock::new();
-        let now = xqua_os::Clock::wall_ms(&clock) / 1000;
+        let clock = MacClock {
+            right: SimClock::new(),
+            ahead: AtomicI64::new(0),
+        };
+        let now = clock.github();
         let program = home.path("machine/program");
         std::fs::create_dir_all(&program).expect("dir");
         let record = json!({"v": 1, "version": "2.1.0", "sha256": "00", "checked_at": now});
@@ -110,7 +150,9 @@ impl World {
             jobs: Mutex::default(),
             refused: Mutex::default(),
             runners: Mutex::default(),
+            removed: Mutex::default(),
         }));
+        world.slow("", 0);
         for (org, id) in orgs.iter().zip(1..) {
             world.connect(org, id);
         }
@@ -130,6 +172,16 @@ impl World {
         let path = format!("/orgs/{org}/actions/runners/generate-jitconfig");
         self.server.set("POST", path, reply(201, runner));
         self.removal(org, id, 204, false);
+    }
+
+    /// Let `seconds` pass whenever GitHub is asked for a path with `part`.
+    fn slow(&'static self, part: &'static str, seconds: u64) {
+        self.server.hook(Box::new(move |path| {
+            if seconds > 0 && path.contains(part) {
+                self.clock.advance_ms(seconds * 1000);
+            }
+            self.clock.github()
+        }));
     }
 
     /// How GitHub answers the request to remove a runner of `org`.
@@ -183,7 +235,7 @@ impl World {
                 }
                 for (id, job) in own() {
                     let value = json!({"id": id, "status": job.status, "labels": job.labels,
-                        "created_at": iso(self.now()), "conclusion": job.result,
+                        "created_at": iso(self.clock.github()), "conclusion": job.result,
                         "runner_name": job.runner, "started_at": iso(job.started_at)});
                     let list = format!("{path}/{id}/jobs?filter=latest");
                     self.server.list(&list, "jobs", json!([value.clone()]));
@@ -223,7 +275,7 @@ impl World {
 
     /// The runner `runner` takes the job.
     fn take(&self, id: u64, runner: &str) {
-        let now = self.now();
+        let now = self.clock.github();
         self.change(id, |job| {
             job.status = "in_progress";
             job.runner = Some(runner.to_string());
@@ -248,6 +300,9 @@ impl World {
             if request.path.ends_with("generate-jitconfig") {
                 let name = request.body["name"].as_str().expect("name");
                 lock(&self.runners).push(name.to_string());
+            }
+            if request.method == "DELETE" {
+                lock(&self.removed).push(request.path);
             }
         }
         report
@@ -311,20 +366,6 @@ fn run(id: u64, job: &TestJob) -> Value {
     json!({"id": id, "path": ".github/workflows/ci.yml", "event": job.event,
            "head_branch": "main", "repository": {"id": 1},
            "head_repository": {"id": if job.fork { 9 } else { 1 }}})
-}
-
-/// A time near the start of [`SimClock`], 2023-11-14T22:13:20Z.
-fn iso(seconds: u64) -> String {
-    let day = 1_699_920_000; // 2023-11-14
-    let rest = seconds.max(day) - day;
-    let (hour, minute) = (rest / 3600, rest / 60);
-    format!(
-        "2023-11-{:02}T{:02}:{:02}:{:02}Z",
-        14 + hour / 24,
-        hour % 24,
-        minute % 60,
-        rest % 60
-    )
 }
 
 fn states(report: &Report) -> Vec<State> {
@@ -829,6 +870,11 @@ fn wrong_class_fork_and_unknown_origin_get_no_verdict() {
         world.queue(2, "a", private);
         world.take(2, &runner);
         world.change(2, change);
+        world.pass(&mut supervisor, 10);
+        let refused = usize::from(what != "too late");
+        assert_eq!(world.machine.count("refuse"), refused, "{what}");
+        assert_eq!(world.machine.count("clean"), 1 - refused, "{what}");
+        // The runner had some time to show the reason.
         let report = world.pass(&mut supervisor, 10);
         assert_eq!(world.machine.count("allow"), 0, "{what}");
         assert_eq!(world.machine.count("clean"), 1, "{what}");
@@ -931,4 +977,225 @@ fn installed_tools_become_the_labels_of_the_machine() {
     world.machine.state().facts.tools = None;
     supervisor.tick();
     assert_eq!(tools(), ["rust", "xcode-28"]);
+}
+
+/// Queue the job 1 of `a`, and let a runner take it. Returns the name of its user.
+fn taken(world: &World, supervisor: &mut Supervisor<'_>) -> String {
+    world.warm(supervisor);
+    world.queue(1, "a", true);
+    world.pass(supervisor, 10);
+    world.take(1, &world.runner());
+    world.alive().remove(0)
+}
+
+#[test]
+fn slow_round_gives_no_late_verdict() {
+    let world = World::new("ms-late", &["a", "b"], 1);
+    let mut supervisor = world.supervisor();
+    taken(world, &mut supervisor);
+    // GitHub names the job, and then its answer about the next organization takes long.
+    world.slow("/repos/b/private/actions/runs?status=queued", 110);
+    let report = world.pass(&mut supervisor, 10);
+    assert_eq!(world.machine.count("allow"), 0);
+    assert_eq!(world.machine.count("clean"), 1);
+    assert_eq!(report.refusals.len(), 1);
+    assert!(report.refusals[0].reason.contains("late"), "{report:?}");
+}
+
+/// A helper that lets `seconds` pass before it answers [`JobHost::allow`].
+struct SlowHelper {
+    world: &'static World,
+    seconds: u64,
+}
+
+impl JobHost for SlowHelper {
+    fn prepare(&self, user: &UserIdentity) -> Result<()> {
+        self.world.machine.prepare(user)
+    }
+
+    fn start(&self, name: &str, secret: &crate::Secret, xcode: Option<&str>) -> Result<()> {
+        self.world.machine.start(name, secret, xcode)
+    }
+
+    fn allow(&self, name: &str) -> Result<()> {
+        self.world.clock.advance_ms(self.seconds * 1000);
+        self.world.machine.allow(name)
+    }
+
+    fn refuse(&self, name: &str, reason: &str) -> Result<()> {
+        self.world.machine.refuse(name, reason)
+    }
+
+    fn promote(&self, name: &str) -> Result<()> {
+        self.world.machine.promote(name)
+    }
+
+    fn clean(&self, name: &str) -> Result<()> {
+        self.world.machine.clean(name)
+    }
+
+    fn status(&self) -> Result<HostStatus> {
+        self.world.machine.status()
+    }
+}
+
+#[test]
+fn verdict_that_arrives_late_ends_the_slot() {
+    for (seconds, cleaned) in [(5, 0), (115, 1)] {
+        let world = World::new("ms-late2", &["a"], 1);
+        let mut supervisor = world.supervisor();
+        supervisor.machine = Box::leak(Box::new(SlowHelper { world, seconds }));
+        taken(world, &mut supervisor);
+        world.pass(&mut supervisor, 10);
+        assert_eq!(world.machine.count("allow"), 1);
+        assert_eq!(world.machine.count("clean"), cleaned, "after {seconds} s");
+    }
+}
+
+#[test]
+fn wrong_clock_changes_no_verdict() {
+    // Ten minutes ahead, and ten minutes behind.
+    for ahead in [600, -600] {
+        for (age, allowed) in [(5, 1), (110, 0)] {
+            let world = World::new("ms-clock", &["a"], 1);
+            world.clock.set_ahead(ahead);
+            let mut supervisor = world.supervisor();
+            taken(world, &mut supervisor);
+            // GitHub's list shows the job this many seconds after its start.
+            world.change(1, |job| job.started_at -= age);
+            world.pass(&mut supervisor, 10);
+            let what = format!("{ahead} s ahead, {age} s old");
+            assert_eq!(world.machine.count("allow"), allowed, "{what}");
+            assert_eq!(world.machine.count("clean"), 1 - allowed, "{what}");
+        }
+    }
+}
+
+#[test]
+fn clock_that_is_set_back_stops_no_limit() {
+    let world = World::new("ms-back", &["a"], 1);
+    let mut supervisor = world.supervisor();
+    world.warm(&mut supervisor);
+    world.queue(1, "a", true);
+    world.pass(&mut supervisor, 10);
+    world.take(1, "elsewhere");
+    world.removal("a", 1, 422, true);
+    let report = world.pass(&mut supervisor, 5 * MINUTE);
+    assert_eq!(states(&report), [State::Checking]);
+    world.clock.set_ahead(-3600);
+    world.pass(&mut supervisor, 2 * MINUTE);
+    assert_eq!(world.machine.count("clean"), 1);
+    // The next job is seen without a delay.
+    world.warm(&mut supervisor);
+    world.run(&mut supervisor, 2, "a");
+}
+
+#[test]
+fn verdict_after_a_restart_needs_a_young_job() {
+    for (age, allowed) in [(5, 1), (110, 0)] {
+        let world = World::new("ms-again", &["a"], 1);
+        let mut supervisor = world.supervisor();
+        taken(world, &mut supervisor);
+        drop(supervisor);
+        world.change(1, |job| job.started_at -= age);
+        let mut supervisor = world.supervisor();
+        world.pass(&mut supervisor, 10);
+        assert_eq!(world.machine.count("allow"), allowed, "{age} s old");
+        assert_eq!(world.machine.count("clean"), 1 - allowed, "{age} s old");
+    }
+}
+
+#[test]
+fn job_whose_record_cannot_be_written_reaches_the_limit() {
+    let world = World::new("ms-full", &["a"], 1);
+    let mut supervisor = world.supervisor();
+    let user = taken(world, &mut supervisor);
+    // Something that no file can replace, like a full disk.
+    let record = world.home.path("machine/jobs").join(format!("{user}.json"));
+    std::fs::remove_file(&record).expect("remove");
+    std::fs::create_dir(&record).expect("dir");
+    let report = world.pass(&mut supervisor, 10);
+    assert_eq!(states(&report), [State::Checking]);
+    assert!(!report.problems.is_empty());
+    world.pass(&mut supervisor, 2 * MINUTE);
+    assert_eq!(world.machine.count("allow"), 0);
+    assert_eq!(world.machine.count("clean"), 1);
+}
+
+#[test]
+fn refusals_stay_readable_after_the_cleanup() {
+    let world = World::new("ms-refusal", &["a"], 1);
+    let mut supervisor = world.supervisor();
+    for id in 1..=22 {
+        world.warm(&mut supervisor);
+        world.queue(id, "a", true);
+        world.pass(&mut supervisor, 10);
+        world.take(id, &world.runner());
+        world.change(id, |job| job.fork = true);
+        world.pass(&mut supervisor, 20);
+        lock(&world.jobs).clear();
+        world.publish();
+    }
+    let report = world.pass(&mut supervisor, 10);
+    assert_eq!(states(&report), []);
+    let ids: Vec<_> = report.refusals.iter().filter_map(|r| r.job_id).collect();
+    assert_eq!(ids, (3..=22).collect::<Vec<_>>(), "the last 20");
+    let last = report.refusals.last().expect("refusal");
+    assert_eq!(
+        (last.org.as_str(), last.repo.as_deref()),
+        ("a", Some("a/private"))
+    );
+    assert!(last.reason.contains("fork"), "{last:?}");
+    assert!(world.now() - last.at <= 40, "{last:?}");
+}
+
+#[test]
+fn repositories_outside_the_group_are_named() {
+    let world = World::new("ms-group", &["a"], 1);
+    let group = json!({"id": 1, "name": "Default", "visibility": "all",
+                       "allows_public_repositories": false});
+    let groups = "/orgs/a/actions/runner-groups";
+    world.server.list(groups, "runner_groups", json!([group]));
+    let report = world.tick(&mut world.supervisor());
+    let excluded = &report.orgs[0].excluded;
+    let repos: Vec<_> = excluded.values().flatten().collect();
+    assert_eq!(repos, ["a/public"]);
+}
+
+#[test]
+fn left_over_runners_are_removed_at_start_and_every_hour() {
+    let world = World::new("ms-left", &["a"], 1);
+    let mut supervisor = world.supervisor();
+    taken(world, &mut supervisor);
+    drop(supervisor);
+    let own = |run: &str| format!("m-0a1b2c3d-{run}");
+    let hex = "0123456789abcdef";
+    let runners = [
+        (11, own(hex), "offline", false),
+        (12, own(&hex.replace('0', "1")), "online", false),
+        (13, own(&hex.replace('0', "2")), "offline", true),
+        // It has a record.
+        (14, world.runner(), "offline", false),
+        // Other machines, one with the same name.
+        (15, format!("m-2-0a1b2c3d-{hex}"), "offline", false),
+        (16, format!("m-ffffffff-{hex}"), "offline", false),
+        (17, format!("m-{hex}"), "offline", false),
+        (18, own("0123"), "offline", false),
+        (19, own(&format!("{hex}0")), "offline", false),
+    ];
+    let runners = runners.map(|(id, name, status, busy)| {
+        world.removal("a", id, 204, false);
+        json!({"id": id, "name": name, "status": status, "busy": busy, "labels": []})
+    });
+    let path = "/orgs/a/actions/runners";
+    world.server.list(path, "runners", json!(runners));
+    lock(&world.removed).clear();
+    let mut supervisor = world.supervisor();
+    world.pass(&mut supervisor, 10);
+    let expected = format!("{path}/11");
+    assert_eq!(*lock(&world.removed), [expected.as_str()]);
+    world.pass(&mut supervisor, 50 * MINUTE);
+    assert_eq!(lock(&world.removed).len(), 1);
+    world.pass(&mut supervisor, 15 * MINUTE);
+    assert_eq!(*lock(&world.removed), [expected.as_str(); 2]);
 }

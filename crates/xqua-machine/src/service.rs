@@ -7,7 +7,7 @@
 //! [`become_supervisor`].
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     fs::File,
     io,
@@ -639,6 +639,23 @@ pub fn attention(status: &Status, now: u64) -> Vec<Finding> {
             message: format!("{}: {}", org.org, org.problem.as_ref()?),
         })
     }));
+    found.extend(
+        report
+            .orgs
+            .iter()
+            .filter(|org| !org.excluded.is_empty())
+            .map(|org| {
+                let of = |(what, repos): (&String, &BTreeSet<String>)| {
+                    let repos: Vec<_> = repos.iter().map(String::as_str).collect();
+                    format!("{}: {what}", repos.join(", "))
+                };
+                let all: Vec<_> = org.excluded.iter().map(of).collect();
+                Finding {
+                    code: "machine.repo_excluded".into(),
+                    message: all.join("; "),
+                }
+            }),
+    );
     found
 }
 

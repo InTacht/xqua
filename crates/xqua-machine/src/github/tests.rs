@@ -8,6 +8,7 @@ use super::{fake::*, *};
 fn everything() -> Group {
     Group {
         id: 1,
+        name: "Default".to_string(),
         repos: None,
         public_allowed: true,
         workflows: None,
@@ -308,6 +309,7 @@ fn low_rate_limit_doubles_the_interval() {
     let poll = |calls_left| Poll {
         jobs: Vec::new(),
         taken: Vec::new(),
+        excluded: BTreeMap::new(),
         calls_left,
         calls_limit: 5000,
         reset_at: 1_300,
@@ -420,6 +422,11 @@ fn jobs_of_repos_outside_the_group_are_dropped() {
         log.iter().all(|request| !request.path.contains("o/out")),
         "no call is wasted"
     );
+    let found = github.waiting_jobs(&token("o"), "o", &everywhere(&group), &config());
+    let excluded = found.expect("poll").excluded;
+    let (what, repos) = excluded.first_key_value().expect("excluded");
+    assert!(what.contains("\"Minis\""), "{what}");
+    assert_eq!(repos.iter().collect::<Vec<_>>(), ["o/out"]);
     let any_workflow = Group {
         workflows: None,
         ..group.clone()
@@ -448,7 +455,16 @@ fn public_repo_is_dropped_when_the_group_forbids_it() {
             ..everything()
         };
         let poll = github.waiting_jobs(&token("o"), "o", &everywhere(&group), &config());
-        assert_eq!(ids(&poll.expect("poll")), expected);
+        let poll = poll.expect("poll");
+        assert_eq!(ids(&poll), expected);
+        // It says what to change at GitHub.
+        let (what, repos) = poll.excluded.first_key_value().unzip();
+        assert_eq!(what.is_none(), public_allowed);
+        if let (Some(what), Some(repos)) = (what, repos) {
+            assert!(what.contains("\"Default\""), "{what}");
+            assert!(what.contains("public repositories"), "{what}");
+            assert_eq!(repos.iter().collect::<Vec<_>>(), ["o/public"]);
+        }
     }
 }
 
@@ -492,6 +508,37 @@ fn workflow_run_from_a_fork_is_untrusted() {
     // Such a run has the repository's own code. Nothing in it names the fork.
     let trust = trust_of(|run| run["event"] = json!("workflow_run"));
     assert_eq!(trust, Trust::Untrusted);
+}
+
+#[test]
+fn only_listed_events_are_trusted() {
+    let of = |event: &str| trust_of(|run| run["event"] = json!(event));
+    for event in [
+        "push",
+        "pull_request",
+        "schedule",
+        "workflow_dispatch",
+        "repository_dispatch",
+        "release",
+    ] {
+        assert_eq!(of(event), Trust::Public, "{event}");
+    }
+    // All of them can work with content from outside, and an unknown one may.
+    for event in [
+        "pull_request_target",
+        "issue_comment",
+        "issues",
+        "check_run",
+        "check_suite",
+        "status",
+        "merge_group",
+        "workflow_run",
+        "invented",
+        "PUSH",
+        "",
+    ] {
+        assert_eq!(of(event), Trust::Untrusted, "{event}");
+    }
 }
 
 #[test]
@@ -744,12 +791,14 @@ fn taken_jobs_name_their_runner_and_origin() {
         // The labels do not matter: a job that should not be here must be seen.
         let mut taken = job(id * 10, "in_progress", &["other"]);
         taken["runner_name"] = json!(format!("xq{id}"));
-        taken["started_at"] = json!("2026-12-26T10:00:00Z");
+        // It ran for 90 seconds when GitHub answered.
+        taken["started_at"] = json!(iso(1_700_000_010));
         let mut ended = job(id * 10 + 1, "completed", &["other"]);
         ended["runner_name"] = json!("old");
         let jobs = json!([taken, ended]);
         server.list(&format!("{runs}/{id}/jobs?filter=latest"), "jobs", jobs);
     }
+    server.hook(Box::new(|_| 1_700_000_100));
     let poll = github.waiting_jobs(&token("o"), "o", &everywhere(&everything()), &config());
     let taken = poll.expect("poll").taken;
     let first = TakenJob {
@@ -760,7 +809,7 @@ fn taken_jobs_name_their_runner_and_origin() {
         event: Some("push".to_string()),
         branch: Some("main".to_string()),
         default_branch: Some("main".to_string()),
-        started_at: 1_798_279_200,
+        started: Some(-90),
     };
     let second = TakenJob {
         runner: "xq2".to_string(),

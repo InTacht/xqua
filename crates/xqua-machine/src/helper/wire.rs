@@ -30,6 +30,10 @@ pub(crate) enum Request {
     Allow {
         name: String,
     },
+    Refuse {
+        name: String,
+        reason: String,
+    },
     Promote {
         name: String,
     },
@@ -148,6 +152,11 @@ impl JobHost for HelperClient {
     fn allow(&self, name: &str) -> Result<()> {
         let name = name.to_string();
         self.done(&Request::Allow { name })
+    }
+
+    fn refuse(&self, name: &str, reason: &str) -> Result<()> {
+        let (name, reason) = (name.to_string(), reason.to_string());
+        self.done(&Request::Refuse { name, reason })
     }
 
     fn promote(&self, name: &str) -> Result<()> {

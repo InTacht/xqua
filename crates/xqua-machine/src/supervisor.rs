@@ -19,7 +19,9 @@ use crate::{
     WaitingJob,
     check::{self, UNTRUSTED, VERDICT_SECS},
     config::change,
-    current_program, may_promote, missing_labels, next_job,
+    current_program,
+    github::mono_seconds,
+    may_promote, missing_labels, next_job,
     tools::XCODE,
 };
 
@@ -40,6 +42,16 @@ const REMOVAL_LIMIT: u64 = 2 * 60;
 /// Seconds after the start of a job in which it can be allowed. Its script gives up a
 /// little later, and a verdict after that would leave it waiting.
 const VERDICT_LIMIT: u64 = VERDICT_SECS - 20;
+/// The same two limits for [`Supervisor::waited`].
+const LAST_VERDICT: i64 = VERDICT_LIMIT as i64;
+const GIVEN_UP: i64 = VERDICT_SECS as i64;
+/// Seconds in which the runner can send the reason of a refusal to GitHub, before it is
+/// stopped.
+const REFUSAL_SHOWN: i64 = 10;
+/// How many refusals are kept for `xqua machine ls`.
+const REFUSALS: usize = 20;
+/// Seconds between two searches for left over runners at GitHub.
+const SWEEP_AGE: u64 = 60 * 60;
 /// Seconds in which GitHub must report the result of an ended job, for its caches.
 const RESULT_LIMIT: u64 = 2 * 60;
 const PROMOTION_LIMIT: u64 = 30 * 60;
@@ -89,8 +101,18 @@ struct Job {
     /// The waiting job for which the runner was started. It can get another one.
     wanted: u64,
     state: State,
-    /// Unix seconds when `state` began.
+    /// Unix seconds when `state` began, for people and the next supervisor.
     since: u64,
+    /// The same as [`mono_seconds`], for all limits. The time of day can jump.
+    #[serde(skip)]
+    entered: i64,
+    /// The start of the last look at GitHub at which the runner had no job. Its job is not
+    /// older. `None` after a restart.
+    #[serde(skip)]
+    idle_at: Option<i64>,
+    /// When its script was told that the job is refused.
+    #[serde(skip)]
+    refused_at: Option<i64>,
     taken: Option<TakenJob>,
     /// Whether the host was asked to keep the caches.
     promoted: bool,
@@ -98,14 +120,15 @@ struct Job {
     reason: Option<String>,
 }
 
-/// What is known about a connected organization.
+/// What is known about a connected organization. All times are [`mono_seconds`].
 #[derive(Default)]
 struct Org {
     /// With the time when it was read.
     groups: Option<(Groups, u64)>,
     waiting: Vec<WaitingJob>,
     taken: Vec<TakenJob>,
-    /// Unix seconds of the next round.
+    excluded: BTreeMap<String, BTreeSet<String>>,
+    /// The time of the next round.
     next: u64,
     /// Seconds between the last two rounds.
     wait: u64,
@@ -115,6 +138,8 @@ struct Org {
     failures: u32,
     failure: Option<String>,
     held_until: u64,
+    /// When left over runners were last looked for.
+    swept: Option<u64>,
 }
 
 pub struct Supervisor<'a> {
@@ -133,6 +158,7 @@ pub struct Supervisor<'a> {
     prepared: BTreeMap<String, u64>,
     /// Whether the records of an earlier supervisor were read.
     adopted: bool,
+    refusals: Vec<Refusal>,
     problems: Vec<String>,
     notes: Vec<String>,
 }
@@ -149,8 +175,22 @@ pub struct Report {
     pub problems: Vec<String>,
     pub jobs: Vec<JobReport>,
     pub orgs: Vec<OrgReport>,
+    /// The last jobs that a runner of this machine got and must not run, the newest last.
+    pub refusals: Vec<Refusal>,
     /// What happened in this round, for the log.
     pub notes: Vec<String>,
+}
+
+/// A job that was ended before its first step.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Refusal {
+    pub org: String,
+    /// Both are unknown if GitHub did not name the job.
+    pub repo: Option<String>,
+    pub job_id: Option<u64>,
+    pub reason: String,
+    /// Unix seconds.
+    pub at: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -177,6 +217,8 @@ pub struct OrgReport {
     pub refused: Vec<String>,
     /// Labels that this machine lacks, with the repositories that ask for them.
     pub missing: BTreeMap<String, BTreeSet<String>>,
+    /// Repositories of the App that the runner group keeps out, by what to change.
+    pub excluded: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl<'a> Supervisor<'a> {
@@ -198,6 +240,7 @@ impl<'a> Supervisor<'a> {
             untaken: Vec::new(),
             prepared: BTreeMap::new(),
             adopted: false,
+            refusals: Vec::new(),
             problems: Vec::new(),
             notes: Vec::new(),
         }
@@ -214,29 +257,44 @@ impl<'a> Supervisor<'a> {
     pub fn tick(&mut self) -> Report {
         self.problems.clear();
         self.notes.clear();
-        let now = self.host.clock.wall_ms() / 1000;
         let draining = self.host.fs.metadata(&self.home.path(DRAIN)).is_ok();
-        let blocked = self.round(draining, now).unwrap_or_else(|error| {
+        let blocked = self.round(draining).unwrap_or_else(|error| {
             self.problems.push(error.to_string());
             Vec::new()
         });
-        self.report(draining, blocked, now)
+        self.report(draining, blocked)
     }
 
-    fn round(&mut self, draining: bool, now: u64) -> Result<Vec<Finding>> {
+    /// Seconds since a fixed moment, for limits. It is read anew in every step, because
+    /// GitHub and the host can take long to answer.
+    fn mono(&self) -> i64 {
+        mono_seconds(self.host.clock)
+    }
+
+    /// The same for everything that is no part of a [`Job`].
+    fn now(&self) -> u64 {
+        self.mono().unsigned_abs()
+    }
+
+    /// Unix seconds, for people and for times that somebody else noted.
+    fn wall(&self) -> u64 {
+        self.host.clock.wall_ms() / 1000
+    }
+
+    fn round(&mut self, draining: bool) -> Result<Vec<Finding>> {
         match crate::load(self.home, self.host) {
             Ok(config) => self.config = config,
             Err(error) => self.problems.push(error.to_string()),
         }
         let status = self.machine.status()?;
         if !self.adopted {
-            self.adopt(&status, now)?;
+            self.adopt(&status)?;
             self.adopted = true;
         }
         self.note_tools(&status);
         let config = self.config.clone();
         if let Some(config) = &config {
-            self.poll(config, now);
+            self.poll(config);
         }
         let minutes = config.as_ref().map_or(JOB_MINUTES, |c| c.job_minutes);
         let names: Vec<_> = self.jobs.keys().cloned().collect();
@@ -244,7 +302,7 @@ impl<'a> Supervisor<'a> {
             let user = status.users.get(&name);
             // A few steps can follow each other at once.
             loop {
-                match self.step(&name, user, draining, minutes, now) {
+                match self.step(&name, user, draining, minutes) {
                     Ok(true) => {}
                     Ok(false) => break,
                     Err(error) => {
@@ -269,13 +327,13 @@ impl<'a> Supervisor<'a> {
             ));
         }
         let program = current_program(self.home, self.host)?;
-        let blocked = check::findings(&status, program.as_ref(), now);
+        let blocked = check::findings(&status, program.as_ref(), self.wall());
         if let Some(config) = config
             && blocked.is_empty()
             && !draining
         {
-            while self.start_next(&config, &users, &status, busy, now) {}
-            self.prepare_next(&users, &status, now);
+            while self.start_next(&config, &users, &status, busy) {}
+            self.prepare_next(&users, &status);
         }
         Ok(blocked)
     }
@@ -300,7 +358,7 @@ impl<'a> Supervisor<'a> {
 
     /// Read the records of an earlier supervisor. Runners that still run are kept, all
     /// others are cleaned.
-    fn adopt(&mut self, status: &HostStatus, now: u64) -> Result<()> {
+    fn adopt(&mut self, status: &HostStatus) -> Result<()> {
         let dir = self.home.path(JOBS);
         let entries = match self.host.fs.read_dir(&dir) {
             Ok(entries) => entries,
@@ -330,9 +388,11 @@ impl<'a> Supervisor<'a> {
                 State::Blocked => true,
                 State::Creating | State::Cleaning => false,
             };
+            let age = self.wall().saturating_sub(job.since);
+            job.entered = self.mono().saturating_sub_unsigned(age);
             if !keep {
                 job.state = State::Cleaning;
-                job.since = now;
+                job.since = self.wall();
                 job.reason
                     .get_or_insert_with(|| "xqua was started again".to_string());
             }
@@ -342,49 +402,89 @@ impl<'a> Supervisor<'a> {
     }
 
     /// Ask GitHub about every organization that is due.
-    fn poll(&mut self, config: &MachineConfig, now: u64) {
+    fn poll(&mut self, config: &MachineConfig) {
         let known = |key: &String| config.github.iter().any(|org| org.is(key));
         self.orgs.retain(|key, _| known(key));
         for org in &config.github {
             let key = org.org.to_ascii_lowercase();
             let mut state = self.orgs.remove(&key).unwrap_or_default();
-            if state.next <= now {
-                let result = self.ask(config, org, &mut state, now);
+            if state.next <= self.now() {
+                let asked = self.mono();
+                let result = self.ask(config, org, &mut state);
                 let urgent = self.jobs.values().any(|job| {
                     org.is(&job.identity.user.org)
                         && matches!(job.state, State::Assigned | State::Checking)
                 });
                 match result {
                     Ok(poll) => {
-                        state.wait = poll.wait(state.wait, now);
+                        state.wait = poll.wait(state.wait, self.wall());
                         if urgent && poll.calls_left > 0 {
                             state.wait = state.wait.min(URGENT);
                         }
+                        if poll.calls_left > 0 {
+                            self.note_idle(org, &poll.taken, asked);
+                            self.sweep(config, org, &mut state);
+                        }
                         state.waiting = poll.jobs;
                         state.taken = poll.taken;
+                        state.excluded = poll.excluded;
                         state.problem = None;
                     }
                     Err(error) => {
-                        state.wait = (state.wait * 2).clamp(INTERVAL, MAX_ORG_WAIT);
+                        let longest = if urgent { URGENT } else { MAX_ORG_WAIT };
+                        state.wait = (state.wait * 2).clamp(INTERVAL, longest);
                         state.waiting.clear();
                         state.taken.clear();
                         state.groups = None;
                         state.problem = Some(error.to_string());
                     }
                 }
-                state.next = now + state.wait;
+                state.next = self.now() + state.wait;
             }
             self.orgs.insert(key, state);
         }
     }
 
-    fn ask(
-        &self,
-        config: &MachineConfig,
-        org: &GithubOrg,
-        state: &mut Org,
-        now: u64,
-    ) -> Result<Poll> {
+    /// Note which runners of `org` had no job yet when GitHub was asked at `asked`.
+    fn note_idle(&mut self, org: &GithubOrg, taken: &[TakenJob], asked: i64) {
+        for job in self.jobs.values_mut() {
+            if job.state == State::Assigned
+                && org.is(&job.identity.user.org)
+                && !taken.iter().any(|taken| taken.runner == job.runner)
+            {
+                job.idle_at = Some(asked);
+            }
+        }
+    }
+
+    /// Remove runners of this machine at GitHub that have ended and that no record
+    /// knows. They are left when GitHub could not be reached at the end of a job.
+    fn sweep(&mut self, config: &MachineConfig, org: &GithubOrg, state: &mut Org) {
+        let now = self.now();
+        if state.swept.is_some_and(|at| now - at < SWEEP_AGE) {
+            return;
+        }
+        state.swept = Some(now);
+        let known = |name: &String| self.jobs.values().any(|job| job.runner == *name);
+        let result = self.token(&org.org).and_then(|token| {
+            for runner in self.github.runners(&token, &org.org)? {
+                if runner.status == "offline"
+                    && !runner.busy
+                    && config.is_own_runner(&runner.name)
+                    && !known(&runner.name)
+                {
+                    self.github.delete_runner(&token, &org.org, runner.id)?;
+                }
+            }
+            Ok(())
+        });
+        if let Err(error) = result {
+            self.notes.push(format!("left over runners: {error}"));
+        }
+    }
+
+    fn ask(&self, config: &MachineConfig, org: &GithubOrg, state: &mut Org) -> Result<Poll> {
+        let now = self.now();
         let token = self.token(&org.org)?;
         let known = state.groups.take();
         let (groups, _) = state.groups.insert(match known {
@@ -413,12 +513,11 @@ impl<'a> Supervisor<'a> {
         user: Option<&JobUser>,
         draining: bool,
         minutes: u32,
-        now: u64,
     ) -> Result<bool> {
         let Some(mut job) = self.jobs.get(name).cloned() else {
             return Ok(false);
         };
-        let age = now.saturating_sub(job.since);
+        let age = u64::try_from(self.mono() - job.entered).unwrap_or(0);
         let phase = match user {
             None => &Phase::Empty,
             Some(user) => &user.phase,
@@ -430,22 +529,22 @@ impl<'a> Supervisor<'a> {
             }
             Phase::Blocked(step) if job.state != State::Blocked => {
                 job.reason = Some(format!("clean-up failed: {step}"));
-                self.force(name, job, State::Blocked, now);
+                self.force(name, job, State::Blocked);
                 return Ok(false);
             }
             _ => {}
         }
         let alive = *phase == Phase::Alive;
         match job.state {
-            State::Creating => self.clean(name, job, "it was interrupted", now),
+            State::Creating => self.clean(name, job, "it was interrupted"),
             State::Assigned if !alive => {
-                self.not_taken(&job, now);
-                self.clean(name, job, "its runner ended without a job", now);
+                self.not_taken(&job);
+                self.clean(name, job, "its runner ended without a job");
             }
             State::Assigned => {
                 if let Some(taken) = self.taken(&job) {
                     job.taken = Some(taken);
-                    self.enter(name, job, State::Checking, now)?;
+                    self.force(name, job, State::Checking);
                     return Ok(true);
                 }
                 if age < IDLE_LIMIT && !draining {
@@ -454,54 +553,97 @@ impl<'a> Supervisor<'a> {
                 match self.unregister(&job) {
                     Ok(Removal::Removed) => {
                         if !draining {
-                            self.not_taken(&job, now);
+                            self.not_taken(&job);
                         }
-                        self.clean(name, job, "no job came", now);
+                        self.clean(name, job, "no job came");
                     }
                     Ok(Removal::Busy) => {
                         // The lists are older than this answer.
                         let key = job.identity.user.org.to_ascii_lowercase();
                         if let Some(org) = self.orgs.get_mut(&key) {
                             org.waiting.clear();
-                            org.next = now;
+                            org.next = 0;
                         }
-                        self.enter(name, job, State::Checking, now)?;
+                        self.force(name, job, State::Checking);
                         return Ok(false);
                     }
                     _ if age >= IDLE_LIMIT + REMOVAL_LIMIT => {
-                        self.not_taken(&job, now);
-                        self.clean(name, job, "GitHub did not remove its runner", now);
+                        self.not_taken(&job);
+                        self.clean(name, job, "GitHub did not remove its runner");
                     }
                     other => return other.map(|_| false),
                 }
             }
             State::Checking if !alive => {
-                self.clean(name, job, "it ended before its check", now);
+                if job.refused_at.is_none() {
+                    self.note_refusal(&job, "it ended before its check");
+                }
+                let reason = job.reason.clone();
+                let reason = reason.unwrap_or("it ended before its check".to_string());
+                self.clean(name, job, &reason);
             }
             State::Checking if user.is_some_and(|user| user.allowed) => {
-                self.enter(name, job, State::Running, now)?;
+                // An earlier supervisor could have allowed it, and its job is running.
+                // But if this one did it too late, the script does not go on.
+                if job.idle_at.is_some_and(|at| self.mono() - at >= GIVEN_UP) {
+                    self.refuse_late(name, job);
+                    return Ok(true);
+                }
+                self.force(name, job, State::Running);
+            }
+            State::Checking if job.refused_at.is_some() => {
+                if job
+                    .refused_at
+                    .is_some_and(|at| self.mono() - at < REFUSAL_SHOWN)
+                {
+                    return Ok(false);
+                }
+                let reason = job.reason.clone().unwrap_or_default();
+                self.clean(name, job, &reason);
             }
             State::Checking => {
-                let Some(taken) = job.taken.clone().or_else(|| self.taken(&job)) else {
+                let taken = self.taken(&job).or_else(|| job.taken.clone());
+                if let Some(taken) = &taken
+                    && let Err(why) = check::verdict(&job.identity.user, taken)
+                {
+                    job.taken = Some(taken.clone());
+                    self.note_refusal(&job, &why);
+                    let reason = format!("refused {} job {}: {why}", taken.repo, taken.job_id);
+                    // The reason in the log of the job is only a help.
+                    match self.machine.refuse(name, &why) {
+                        Ok(()) => {
+                            job.reason = Some(reason);
+                            job.refused_at = Some(self.mono());
+                            self.jobs.insert(name.to_string(), job);
+                            return Ok(false);
+                        }
+                        Err(error) => self.notes.push(format!("{}: {error}", job.runner)),
+                    }
+                    self.clean(name, job, &reason);
+                    return Ok(true);
+                }
+                job.taken = taken;
+                let Some(waited) = self.waited(&job) else {
                     if age < VERDICT_LIMIT {
                         return Ok(false);
                     }
-                    self.clean(name, job, "GitHub did not say which job it has", now);
+                    let reason = "GitHub did not say which job it has and since when";
+                    self.note_refusal(&job, reason);
+                    self.clean(name, job, reason);
                     return Ok(true);
                 };
-                job.taken = Some(taken.clone());
-                if let Err(reason) = check::verdict(&job.identity.user, &taken) {
-                    let reason = format!("refused {} job {}: {reason}", taken.repo, taken.job_id);
-                    self.clean(name, job, &reason, now);
-                    return Ok(true);
-                }
-                if now.saturating_sub(taken.started_at.min(job.since)) >= VERDICT_LIMIT {
-                    self.clean(name, job, "the check came too late", now);
+                if waited >= LAST_VERDICT {
+                    self.refuse_late(name, job);
                     return Ok(true);
                 }
                 self.put(name, job.clone())?;
                 self.machine.allow(name)?;
-                self.enter(name, job, State::Running, now)?;
+                // The answer of the host can have taken long.
+                if self.waited(&job).is_none_or(|waited| waited >= GIVEN_UP) {
+                    self.refuse_late(name, job);
+                    return Ok(true);
+                }
+                self.force(name, job, State::Running);
                 return Ok(false);
             }
             State::Running if alive => {
@@ -509,7 +651,7 @@ impl<'a> Supervisor<'a> {
                     return Ok(false);
                 }
                 let reason = format!("it ran longer than {minutes} minutes");
-                self.clean(name, job, &reason, now);
+                self.clean(name, job, &reason);
             }
             State::Running => {
                 // If this could never be kept, GitHub need not be asked.
@@ -518,9 +660,9 @@ impl<'a> Supervisor<'a> {
                     .as_ref()
                     .is_some_and(|t| may_promote(t, "success"))
                 {
-                    self.enter(name, job, State::Promoting, now)?;
+                    self.force(name, job, State::Promoting);
                 } else {
-                    self.clean(name, job, "it has ended", now);
+                    self.clean(name, job, "it has ended");
                 }
             }
             State::Promoting if job.promoted => {
@@ -531,7 +673,7 @@ impl<'a> Supervisor<'a> {
                     self.notes
                         .push(format!("{}: caches are not kept: {problem}", job.runner));
                 }
-                self.clean(name, job, "it has ended", now);
+                self.clean(name, job, "it has ended");
             }
             State::Promoting => match self.result(&job) {
                 Ok(Some((taken, result))) if may_promote(&taken, &result) => {
@@ -540,9 +682,9 @@ impl<'a> Supervisor<'a> {
                     self.machine.promote(name)?;
                     return Ok(false);
                 }
-                Ok(Some(_)) => self.clean(name, job, "it has ended", now),
+                Ok(Some(_)) => self.clean(name, job, "it has ended"),
                 _ if age >= RESULT_LIMIT => {
-                    self.clean(name, job, "GitHub did not report its result", now);
+                    self.clean(name, job, "GitHub did not report its result");
                 }
                 other => return other.map(|_| false),
             },
@@ -557,10 +699,40 @@ impl<'a> Supervisor<'a> {
                 if matches!(phase, Phase::Blocked(_) | Phase::Cleaning) {
                     return Ok(false);
                 }
-                self.clean(name, job, "its slot is free again", now);
+                self.clean(name, job, "its slot is free again");
             }
         }
         Ok(true)
+    }
+
+    /// Seconds that the job of `job` has waited for its verdict, the longest that is
+    /// possible. `None` if GitHub did not say when it began.
+    ///
+    /// `ceiling: after GitHub could not be reached for longer than LAST_VERDICT, a job that
+    /// began at the very end of that time is refused too, revisit: when that is seen`.
+    fn waited(&self, job: &Job) -> Option<i64> {
+        let by_github = job.taken.as_ref()?.started?;
+        let since = job.idle_at.map_or(by_github, |at| at.min(by_github));
+        Some(self.mono() - since)
+    }
+
+    fn refuse_late(&mut self, name: &str, job: Job) {
+        let reason = "the check came too late";
+        self.note_refusal(&job, reason);
+        self.clean(name, job, reason);
+    }
+
+    fn note_refusal(&mut self, job: &Job, reason: &str) {
+        if self.refusals.len() == REFUSALS {
+            self.refusals.remove(0);
+        }
+        self.refusals.push(Refusal {
+            org: job.identity.user.org.clone(),
+            repo: job.taken.as_ref().map(|taken| taken.repo.clone()),
+            job_id: job.taken.as_ref().map(|taken| taken.job_id),
+            reason: reason.to_string(),
+            at: self.wall(),
+        });
     }
 
     /// The job that GitHub shows for the runner of `job`.
@@ -602,7 +774,8 @@ impl<'a> Supervisor<'a> {
     }
 
     /// Let the job that `job` was started for wait before it counts again.
-    fn not_taken(&mut self, job: &Job, now: u64) {
+    fn not_taken(&mut self, job: &Job) {
+        let now = self.now();
         match self.untaken.iter_mut().find(|u| u.job_id == job.wanted) {
             Some(untaken) => {
                 untaken.times = untaken.times.saturating_add(1);
@@ -656,30 +829,25 @@ impl<'a> Supervisor<'a> {
         Ok(())
     }
 
-    fn enter(&mut self, name: &str, mut job: Job, state: State, now: u64) -> Result<()> {
-        self.notes.push(format!("{}: {state:?}", job.runner));
+    /// Begin a state also when the record cannot be written. A full disk must not keep a
+    /// job from reaching its limits and from being cleaned.
+    fn force(&mut self, name: &str, mut job: Job, state: State) {
         job.state = state;
-        job.since = now;
-        self.put(name, job)
-    }
-
-    /// Like [`Supervisor::enter`], also when the record cannot be written. A full disk
-    /// must not keep a job from being cleaned.
-    fn force(&mut self, name: &str, mut job: Job, state: State, now: u64) {
-        job.state = state;
-        job.since = now;
-        let reason = job.reason.clone().unwrap_or_default();
+        job.since = self.wall();
+        job.entered = self.mono();
+        let reason = job.reason.iter().map(|reason| format!(": {reason}"));
+        let reason: String = reason.collect();
         self.notes
-            .push(format!("{}: {state:?}: {reason}", job.runner));
+            .push(format!("{}: {state:?}{reason}", job.runner));
         if let Err(error) = self.put(name, job.clone()) {
             self.problems.push(format!("{name}: {error}"));
             self.jobs.insert(name.to_string(), job);
         }
     }
 
-    fn clean(&mut self, name: &str, mut job: Job, reason: &str, now: u64) {
+    fn clean(&mut self, name: &str, mut job: Job, reason: &str) {
         job.reason = Some(reason.to_string());
-        self.force(name, job, State::Cleaning, now);
+        self.force(name, job, State::Cleaning);
     }
 
     /// Clean users that are in use without a record, and new homes that no job of this
@@ -724,8 +892,8 @@ impl<'a> Supervisor<'a> {
         users: &[UserIdentity],
         status: &HostStatus,
         busy: usize,
-        now: u64,
     ) -> bool {
+        let now = self.now();
         // The newest home of an organization and class, because it has the newest caches.
         let ready = |org: &str, trust: Trust| {
             let own = users.iter().filter(|user| {
@@ -768,11 +936,10 @@ impl<'a> Supervisor<'a> {
         let Some(user) = ready(&wanted.org, wanted.trust) else {
             return false;
         };
-        self.start(config, user, wanted, now)
-            .unwrap_or_else(|error| {
-                self.problems.push(error.to_string());
-                false
-            })
+        self.start(config, user, wanted).unwrap_or_else(|error| {
+            self.problems.push(error.to_string());
+            false
+        })
     }
 
     fn start(
@@ -780,7 +947,6 @@ impl<'a> Supervisor<'a> {
         config: &MachineConfig,
         user: UserIdentity,
         wanted: &WaitingJob,
-        now: u64,
     ) -> Result<bool> {
         let random = xqua_os::random_16_hex();
         let random = random.map_err(|error| Error::from_io("machine.random", error))?;
@@ -789,12 +955,15 @@ impl<'a> Supervisor<'a> {
         let key = user.org.to_ascii_lowercase();
         let mut job = Job {
             v: VERSION,
-            runner: format!("{}-{run}", config.name),
+            runner: config.runner_name(&run),
             identity: JobIdentity { user, run },
             runner_id: None,
             wanted: wanted.job_id,
             state: State::Creating,
-            since: now,
+            since: self.wall(),
+            entered: self.mono(),
+            idle_at: None,
+            refused_at: None,
             taken: None,
             promoted: false,
             reason: None,
@@ -807,6 +976,7 @@ impl<'a> Supervisor<'a> {
             .find(|label| label.starts_with(XCODE))
             .cloned();
         let registered = self.register(&job, labels);
+        let now = self.now();
         let org = self.orgs.entry(key).or_default();
         let jit = match registered {
             Ok(jit) => jit,
@@ -824,12 +994,17 @@ impl<'a> Supervisor<'a> {
         org.next = org.next.min(now + URGENT);
         self.prepared.remove(&name);
         job.runner_id = Some(jit.runner_id);
+        job.state = State::Assigned;
+        job.since = self.wall();
+        job.entered = self.mono();
+        job.idle_at = Some(self.mono());
+        self.notes.push(format!("{}: {:?}", job.runner, job.state));
         let started = self
-            .enter(&name, job.clone(), State::Assigned, now)
+            .put(&name, job.clone())
             .and_then(|()| self.machine.start(&name, &jit.encoded, xcode.as_deref()));
         if let Err(error) = started {
-            self.not_taken(&job, now);
-            self.clean(&name, job, "its runner did not start", now);
+            self.not_taken(&job);
+            self.clean(&name, job, "its runner did not start");
             return Err(error);
         }
         Ok(true)
@@ -856,7 +1031,8 @@ impl<'a> Supervisor<'a> {
 
     /// Have the next home made, one at a time, so that it is ready before a job waits.
     /// Classes without one come first, and among them those with a waiting job.
-    fn prepare_next(&mut self, users: &[UserIdentity], status: &HostStatus, now: u64) {
+    fn prepare_next(&mut self, users: &[UserIdentity], status: &HostStatus) {
+        let (now, wall) = (self.now(), self.wall());
         let phase = |user: &UserIdentity| {
             let name = user.system_name();
             let free = !self.jobs.contains_key(&name);
@@ -879,7 +1055,7 @@ impl<'a> Supervisor<'a> {
             let asked = self.prepared.get(&user.system_name());
             let old = match phase(user) {
                 Some(Phase::Empty) => true,
-                Some(Phase::Ready(at)) => now.saturating_sub(*at) >= HOME_AGE,
+                Some(Phase::Ready(at)) => wall.saturating_sub(*at) >= HOME_AGE,
                 _ => false,
             };
             old && asked.is_none_or(|at| now.saturating_sub(*at) >= PREPARE_RETRY)
@@ -893,9 +1069,9 @@ impl<'a> Supervisor<'a> {
         }
     }
 
-    fn report(&mut self, draining: bool, blocked: Vec<Finding>, now: u64) -> Report {
+    fn report(&mut self, draining: bool, blocked: Vec<Finding>) -> Report {
         let next = self.orgs.values().map(|org| org.next).min();
-        let wait = next.map_or(INTERVAL, |next| next.saturating_sub(now));
+        let wait = next.map_or(INTERVAL, |next| next.saturating_sub(self.now()));
         let jobs = self.jobs.values().map(|job| JobReport {
             user: job.identity.user.label(),
             job: job.identity.label(),
@@ -920,6 +1096,7 @@ impl<'a> Supervisor<'a> {
                 .map(|job| format!("{} job {}: {UNTRUSTED}", job.repo, job.job_id))
                 .collect(),
             missing: missing_labels(config, &state.waiting),
+            excluded: state.excluded.clone(),
         });
         Report {
             wait: wait.clamp(1, INTERVAL),
@@ -928,6 +1105,7 @@ impl<'a> Supervisor<'a> {
             jobs: jobs.collect(),
             orgs: orgs.collect(),
             problems: std::mem::take(&mut self.problems),
+            refusals: self.refusals.clone(),
             notes: std::mem::take(&mut self.notes),
         }
     }

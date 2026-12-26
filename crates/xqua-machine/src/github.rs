@@ -76,6 +76,7 @@ pub struct Token {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Group {
     pub id: u64,
+    pub name: String,
     /// `owner/name` of the allowed repositories. `None`: all of them.
     pub repos: Option<Vec<String>>,
     pub public_allowed: bool,
@@ -113,8 +114,10 @@ pub struct TakenJob {
     /// The branch or tag of the run.
     pub branch: Option<String>,
     pub default_branch: Option<String>,
-    /// Unix seconds.
-    pub started_at: u64,
+    /// When it began, as [`mono_seconds`] of this machine: its age by GitHub's clock is
+    /// counted back from the answer. `None` in a record, and if GitHub did not say it.
+    #[serde(skip)]
+    pub started: Option<i64>,
 }
 
 /// The result of one round.
@@ -124,6 +127,8 @@ pub struct Poll {
     pub jobs: Vec<WaitingJob>,
     /// Jobs in progress, also those of other machines and of GitHub's own runners.
     pub taken: Vec<TakenJob>,
+    /// Repositories of the App that the runner group keeps out, by what to change.
+    pub excluded: BTreeMap<String, BTreeSet<String>>,
     pub calls_left: u32,
     /// Calls that GitHub allows per hour.
     pub calls_limit: u32,
@@ -227,13 +232,23 @@ struct RunItem {
     referenced_workflows: Option<Vec<WorkflowItem>>,
 }
 
+/// The events whose jobs a machine takes. Others can start code of the repository with
+/// content from outside, or do not say what triggered them. So an event that is not here
+/// is refused, also one that GitHub adds later.
+const EVENTS: [&str; 6] = [
+    "push",
+    "pull_request",
+    "schedule",
+    "workflow_dispatch",
+    "repository_dispatch",
+    "release",
+];
+
 impl RunItem {
-    /// Whether the run is known to come from the repository itself, not from a fork.
-    ///
-    /// `ceiling: every workflow_run is of unknown origin, because GitHub's API does
-    /// not say which run triggered it, revisit: when the API names that run`.
+    /// Whether the run has one of the [`EVENTS`] and is known to come from the
+    /// repository itself, not from a fork.
     fn is_own(&self) -> bool {
-        let known = |event: &String| event != "workflow_run";
+        let known = |event: &String| EVENTS.contains(&event.as_str());
         self.event.as_ref().is_some_and(known)
             && self.repository.is_some()
             && self.head_repository == self.repository
@@ -357,7 +372,30 @@ struct Answer {
     etag: Option<String>,
     more: bool,
     rate: Option<Rate>,
+    time: Option<Time>,
     body: Vec<u8>,
+}
+
+/// GitHub's clock next to the one of this machine.
+#[derive(Clone, Copy)]
+struct Time {
+    /// Unix seconds when GitHub answered.
+    github: u64,
+    /// [`mono_seconds`] right before the request, so that nothing looks too young.
+    here: i64,
+}
+
+impl Time {
+    fn here(self, github: u64) -> Option<i64> {
+        self.here
+            .checked_add_unsigned(github)?
+            .checked_sub_unsigned(self.github)
+    }
+}
+
+/// Seconds by the clock of this machine that nobody can set.
+pub(crate) fn mono_seconds(clock: &dyn Clock) -> i64 {
+    (clock.mono_ns() / 1_000_000_000) as i64
 }
 
 /// The client. It is shared by all organizations of a machine.
@@ -441,7 +479,7 @@ impl<'a> Github<'a> {
     pub(crate) fn has_app(&self, org: &str, app_id: u64, pem: &[u8]) -> Result<bool> {
         let answer = self.ask_as_app("/app", org, app_id, pem)?;
         match answer.status {
-            401 | 404 => Ok(false),
+            404 => Ok(false),
             _ => check(answer, 200, org, "/app").map(|_| true),
         }
     }
@@ -486,6 +524,7 @@ impl<'a> Github<'a> {
         };
         Ok(Group {
             id: group.id,
+            name: group.name.clone(),
             repos,
             public_allowed: group.allows_public_repositories && group.visibility != "private",
             workflows: group
@@ -525,8 +564,8 @@ impl<'a> Github<'a> {
         let key = org.to_ascii_lowercase();
         let known = lock(&self.pages).remove(&key).unwrap_or_default();
         let mut round = Round::new(self, token, org, known)?;
-        let (mut jobs, mut taken) = (Vec::new(), Vec::new());
-        let result = round.waiting_jobs(groups, config, &mut jobs, &mut taken);
+        let mut found = Found::default();
+        let result = round.waiting_jobs(groups, config, &mut found);
         let Round {
             known: mut pages,
             seen,
@@ -542,8 +581,9 @@ impl<'a> Github<'a> {
         match result {
             Err(error) if error.code != RATE_LIMITED => Err(error),
             _ => Ok(Poll {
-                jobs,
-                taken,
+                jobs: found.jobs,
+                taken: found.taken,
+                excluded: found.excluded,
                 calls_left: rate.left,
                 calls_limit: rate.limit,
                 reset_at: rate.reset_at,
@@ -734,6 +774,7 @@ impl<'a> Github<'a> {
         etag: Option<&str>,
         body: Option<&Value>,
     ) -> Result<Answer> {
+        let here = mono_seconds(self.clock);
         let mut request = self
             .agent
             .request(method, &format!("{}{path}", self.api))
@@ -767,6 +808,10 @@ impl<'a> Github<'a> {
                 .header("Link")
                 .is_some_and(|link| link.contains("rel=\"next\"")),
             rate: rate(&response, self.now()),
+            time: response
+                .header("Date")
+                .and_then(http_seconds)
+                .map(|github| Time { github, here }),
             body: Vec::new(),
         };
         response
@@ -781,6 +826,14 @@ impl<'a> Github<'a> {
     }
 }
 
+/// What a round has found so far.
+#[derive(Default)]
+struct Found {
+    jobs: Vec<WaitingJob>,
+    taken: Vec<TakenJob>,
+    excluded: BTreeMap<String, BTreeSet<String>>,
+}
+
 /// The calls for one list or one round of one organization.
 struct Round<'r, 'a> {
     github: &'r Github<'a>,
@@ -790,6 +843,8 @@ struct Round<'r, 'a> {
     known: Pages,
     seen: Pages,
     rate: Rate,
+    /// Of the last answer.
+    time: Option<Time>,
 }
 
 impl<'r, 'a> Round<'r, 'a> {
@@ -807,6 +862,7 @@ impl<'r, 'a> Round<'r, 'a> {
                 limit: 5000,
                 reset_at: 0,
             },
+            time: None,
         })
     }
 
@@ -814,8 +870,7 @@ impl<'r, 'a> Round<'r, 'a> {
         &mut self,
         groups: &Groups,
         config: &MachineConfig,
-        found: &mut Vec<WaitingJob>,
-        taken: &mut Vec<TakenJob>,
+        found: &mut Found,
     ) -> Result<()> {
         let repos: Vec<RepoItem> = self.list("/installation/repositories", "repositories")?;
         for repo in repos {
@@ -825,7 +880,12 @@ impl<'r, 'a> Round<'r, 'a> {
                 Trust::Public
             };
             let group = groups.of(class);
-            if repo.archived || repo.disabled || !group.allows_repo(&repo) {
+            if repo.archived || repo.disabled {
+                continue;
+            }
+            if let Some(what) = group.excludes(&repo, self.org) {
+                let repos = found.excluded.entry(what).or_default();
+                repos.insert(repo.full_name);
                 continue;
             }
             let (repo, default_branch) = (repo.full_name, repo.default_branch);
@@ -847,10 +907,12 @@ impl<'r, 'a> Round<'r, 'a> {
                 };
                 let path = format!("/repos/{repo}/actions/runs/{}/jobs?filter=latest", run.id);
                 let jobs: Vec<JobItem> = self.list_if_present(&path, "jobs")?;
+                let time = self.time;
                 for job in jobs {
                     if let ("in_progress", Some(runner)) = (job.status.as_str(), &job.runner_name) {
                         let started_at = job.started_at.as_deref().and_then(unix_seconds);
-                        taken.push(TakenJob {
+                        let started_at = started_at.ok_or_else(|| unexpected(&path))?;
+                        found.taken.push(TakenJob {
                             runner: runner.clone(),
                             repo: repo.clone(),
                             trust,
@@ -858,7 +920,7 @@ impl<'r, 'a> Round<'r, 'a> {
                             event: run.event.clone(),
                             branch: run.head_branch.clone(),
                             default_branch: default_branch.clone(),
-                            started_at: started_at.ok_or_else(|| unexpected(&path))?,
+                            started: time.and_then(|time| time.here(started_at)),
                         });
                     }
                     if job.status != "queued" {
@@ -878,7 +940,7 @@ impl<'r, 'a> Round<'r, 'a> {
                         .is_some_and(|pool| contains(&job.labels, &pool));
                     if names_pool || config.missing_labels(&job).is_empty() {
                         job.trust = trust;
-                        found.push(job);
+                        found.jobs.push(job);
                     }
                 }
             }
@@ -931,6 +993,7 @@ impl<'r, 'a> Round<'r, 'a> {
         let answer = self
             .github
             .send("GET", url, self.org, Some(secret), etag, None)?;
+        self.time = answer.time;
         if let Some(rate) = answer.rate {
             self.rate = rate;
         }
@@ -954,13 +1017,22 @@ impl<'r, 'a> Round<'r, 'a> {
 }
 
 impl Group {
-    fn allows_repo(&self, repo: &RepoItem) -> bool {
-        let listed = |repos: &Vec<String>| {
-            repos
-                .iter()
-                .any(|name| name.eq_ignore_ascii_case(&repo.full_name))
+    /// What to change at GitHub so that this group serves `repo`. `None` if it does.
+    fn excludes(&self, repo: &RepoItem, org: &str) -> Option<String> {
+        let listed = |repos: &Vec<String>| contains(repos, &repo.full_name);
+        let what = if !repo.private && !self.public_allowed {
+            "allow public repositories"
+        } else if !self.repos.as_ref().is_none_or(listed) {
+            "add the repositories"
+        } else {
+            return None;
         };
-        (repo.private || self.public_allowed) && self.repos.as_ref().is_none_or(listed)
+        Some(format!(
+            "the runner group {:?} keeps repositories out; {what} in the settings of {org} at \
+             GitHub under Actions, Runner groups, or take them out of the installation of the \
+             GitHub App",
+            self.name
+        ))
     }
 
     /// Whether the run uses an allowed workflow. The ref is not compared, because
@@ -1105,6 +1177,21 @@ fn unix_seconds(text: &str) -> Option<u64> {
     Some(((days * 24 + hour) * 60 + minute) * 60 + second)
 }
 
+/// Unix seconds of the `Date` header, like `Sat, 26 Dec 2026 10:00:00 GMT`.
+fn http_seconds(text: &str) -> Option<u64> {
+    const MONTHS: &str = "JanFebMarAprMayJunJulAugSepOctNovDec";
+    let words: Vec<_> = text.split(' ').collect();
+    let [_, day, month, year, time, "GMT"] = words[..] else {
+        return None;
+    };
+    let month = MONTHS
+        .find(month)
+        .filter(|at| month.len() == 3 && at % 3 == 0)?
+        / 3
+        + 1;
+    unix_seconds(&format!("{year}-{month}-{day}T{time}Z"))
+}
+
 /// Whether `url` is an https address, or http with a loopback IP address.
 fn allowed_url(url: &str) -> bool {
     let plain = |rest: &str| {
@@ -1178,7 +1265,11 @@ fn check(answer: Answer, wanted: u16, org: &str, path: &str) -> Result<Vec<u8>> 
     Err(match status {
         401 => Error::operational(
             "machine.unauthorized",
-            format!("GitHub refused the connection of {org}; connect {org} again"),
+            format!(
+                "GitHub refused the key of {org}; the clock of this Mac may be wrong, so let \
+                 macOS set it; if it is right, delete the GitHub App of {org} at GitHub and \
+                 connect {org} again"
+            ),
         ),
         403 => Error::operational(
             "machine.github_forbidden",

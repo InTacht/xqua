@@ -586,6 +586,7 @@ fn check_names_what_keeps_the_machine_from_working() {
         problem: Some("no key".to_string()),
         refused: vec!["x".to_string()],
         missing: Default::default(),
+        excluded: [("allow it".to_string(), ["o/r".to_string()].into())].into(),
     };
     let blocked = Finding {
         code: "machine.low_disk".into(),
@@ -598,7 +599,12 @@ fn check_names_what_keeps_the_machine_from_working() {
     };
     assert_eq!(
         codes(&all, 1010),
-        ["machine.low_disk", "machine.problem", "machine.org_problem"]
+        [
+            "machine.low_disk",
+            "machine.problem",
+            "machine.org_problem",
+            "machine.repo_excluded"
+        ]
     );
 }
 

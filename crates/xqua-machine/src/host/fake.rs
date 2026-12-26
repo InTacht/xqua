@@ -166,6 +166,11 @@ impl JobHost for FakeHost {
         self.call("allow", name, |user, _| user.user.allowed = true)
     }
 
+    fn refuse(&self, name: &str, reason: &str) -> Result<()> {
+        assert!(!reason.is_empty());
+        self.call("refuse", name, |user, _| assert!(!user.user.allowed))
+    }
+
     fn promote(&self, name: &str) -> Result<()> {
         self.expect_record(name, "\"promoted\":true");
         self.call("promote", name, |user, _| {
@@ -210,6 +215,7 @@ fn fake_host_acts_only_on_its_own_users() {
         host.prepare(&user(2)),
         host.start(&foreign, &secret, None),
         host.allow(&foreign),
+        host.refuse(&foreign, "why"),
         host.promote(&foreign),
         host.clean(&foreign),
     ];

@@ -119,6 +119,8 @@ impl World {
         let mut config = self.config();
         config.github.push(GithubOrg {
             max_jobs: Some(1),
+            group: "macs".to_string(),
+            public_group: Some("Default".to_string()),
             ..org(ORG, 1)
         });
         store(&self.home, &Host::real(), &config).expect("config");
@@ -127,6 +129,10 @@ impl World {
         let host = Host::real();
         let mode = xqua_os::FileMode::Private;
         host.fs.write_new(&key, b"old key", mode).expect("key");
+    }
+
+    fn keys(&self) -> usize {
+        std::fs::read_dir(self.home.path("machine/keys")).map_or(0, Iterator::count)
     }
 
     fn calls(&self, path: &str) -> usize {
@@ -290,6 +296,8 @@ fn failed_reconnect_leaves_the_old_connection_working() {
     assert_eq!(world.calls("/app-manifests/"), 0);
     let entry = &world.config().github[0];
     assert_eq!((entry.app_id, entry.max_jobs), (99, Some(1)));
+    assert_eq!(entry.group, "macs", "no option was given");
+    assert_eq!(entry.public_group.as_deref(), Some("Default"));
     read_key(&world.home, &host, ORG, 99).expect("new key");
     let error = read_key(&world.home, &host, ORG, 1).expect_err("old key");
     assert_eq!(error.code, "machine.no_key");
@@ -348,6 +356,89 @@ fn app_that_was_deleted_is_made_again() {
     let running = world.connect(1, |_| ());
     assert!(form(&running).0.contains("/settings/apps/new"));
     running.thread.join().expect("thread").expect_err("late");
+    assert_eq!(world.keys(), 0, "nothing uses the old key any more");
+}
+
+/// Make the App 99 without installing it.
+fn stop_half_way(world: &World) {
+    let running = world.connect(2, |_| ());
+    let created = format!("/created?code=c0de&state={}", state(&running));
+    get(running.address, &created, None);
+    let error = running.thread.join().expect("thread").expect_err("late");
+    assert_eq!(error.code, "machine.connect_timeout");
+    assert_eq!(world.keys(), 1);
+}
+
+#[test]
+fn refused_key_does_not_make_a_second_app() {
+    let world = World::new("cn-clock");
+    stop_half_way(&world);
+    // With a wrong clock, GitHub refuses a good key too.
+    world.server.set("GET", "/app", reply(401, json!({})));
+    let running = world.connect(2, |_| ());
+    let error = running.thread.join().expect("thread").expect_err("refused");
+    assert_eq!(error.code, "machine.unauthorized");
+    assert!(error.message.contains("clock"), "{error}");
+    let said = world.said.lock().expect("said").join("\n");
+    assert_eq!(said.matches("Open this page").count(), 1, "{said}");
+    // It goes on once the clock is right.
+    world
+        .server
+        .set("GET", "/app", reply(200, json!({"id": 99})));
+    world.install(99);
+    let running = world.connect(60, |_| ());
+    running.thread.join().expect("thread").expect("connect");
+    assert_eq!(world.keys(), 1);
+
+    // The same while it waits for the installation.
+    let world = World::new("cn-clock2");
+    let path = format!("/orgs/{ORG}/installation");
+    world.server.set("GET", path, reply(401, json!({})));
+    let running = world.connect(2, |_| ());
+    let created = format!("/created?code=c0de&state={}", state(&running));
+    get(running.address, &created, None);
+    let error = running.thread.join().expect("thread").expect_err("late");
+    assert_eq!(error.code, "machine.connect_timeout");
+    assert!(error.message.contains("clock"), "{error}");
+}
+
+#[test]
+fn key_without_a_connection_is_removed() {
+    let world = World::new("cn-orphan");
+    let host = Host::real();
+    // Its record could not be written.
+    let pending = world.home.path("machine/connecting");
+    std::fs::write(&pending, "").expect("a file in the way");
+    let running = world.connect(60, |_| ());
+    let created = format!("/created?code=c0de&state={}", state(&running));
+    assert_eq!(get(running.address, &created, None).0, 502);
+    running
+        .thread
+        .join()
+        .expect("thread")
+        .expect_err("no record");
+    assert_eq!(world.keys(), 0);
+    std::fs::remove_file(&pending).expect("remove");
+
+    // Of a run that was killed, next to one of another organization.
+    let private = xqua_os::FileMode::Private;
+    for (org, app) in [(ORG, 7), ("Example-Org-8", 9)] {
+        let key = key_path(&world.home, org, app);
+        host.fs.write_new(&key, b"key", private).expect("key");
+    }
+    let running = world.connect(2, |_| ());
+    let created = format!("/created?code=c0de&state={}", state(&running));
+    get(running.address, &created, None);
+    running.thread.join().expect("thread").expect_err("late");
+    assert!(!key_path(&world.home, ORG, 7).exists());
+    assert!(key_path(&world.home, "Example-Org-8", 9).exists());
+
+    // Somebody gives up before the App is installed.
+    let left = leave(&world.home, &host, Some(ORG)).expect("leave");
+    assert_eq!(left, [ORG], "its App still exists at GitHub");
+    assert!(!key_path(&world.home, ORG, 99).exists());
+    let error = leave(&world.home, &host, Some(ORG)).expect_err("gone");
+    assert_eq!(error.code, "machine.not_connected");
 }
 
 #[test]

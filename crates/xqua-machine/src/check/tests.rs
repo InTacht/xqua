@@ -74,7 +74,7 @@ fn only_jobs_of_the_class_and_organization_are_allowed() {
         event: None,
         branch: None,
         default_branch: None,
-        started_at: 0,
+        started: None,
     };
     for trust in [Trust::Private, Trust::Public] {
         verdict(&user(trust), &job(trust, "org/r")).expect("own class");

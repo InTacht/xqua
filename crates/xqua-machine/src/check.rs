@@ -28,8 +28,9 @@ const PROGRAM_AGE: u64 = 45 * DAY;
 pub(crate) const VERDICT_SECS: u64 = 120;
 
 /// Why this machine refuses jobs of [`Trust::Untrusted`].
-pub(crate) const UNTRUSTED: &str = "it comes from a fork, or GitHub does not say where it \
-     comes from; run it on GitHub's own runners, for example with `runs-on: macos-latest`";
+pub(crate) const UNTRUSTED: &str = "it comes from a fork, or from an event that this machine \
+     does not accept; run it on GitHub's own runners, for example with \
+     `runs-on: macos-latest`";
 
 /// A reason why nothing new starts.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,25 +155,31 @@ pub fn read_key(home: &Home, host: &Host<'_>, org: &str, app_id: u64) -> Result<
 
 /// The script that GitHub's runner starts before the first step of a job. It ends when
 /// the file `verdict` exists. Without one it never ends, because GitHub would run steps
-/// with `if: always()` after a script that fails.
+/// with `if: always()` after a script that fails. If the file `refusal` exists, it shows
+/// what is in it.
 ///
 /// `sleep` is the path of that program. `PATH` is not used, because a job could name
 /// another program there.
-pub fn hook_script(verdict: &Path, sleep: &str) -> String {
+pub fn hook_script(verdict: &Path, refusal: &Path, sleep: &str) -> String {
     let quoted = |text: &str| format!("'{}'", text.replace('\'', r"'\''"));
-    let (verdict, sleep) = (quoted(&verdict.display().to_string()), quoted(sleep));
+    let [verdict, refusal] = [verdict, refusal].map(|path| quoted(&path.display().to_string()));
+    let sleep = quoted(sleep);
     format!(
         "#!/bin/sh
 echo 'xqua: this machine checks whether it may run this job'
 i=0
-while [ \"$i\" -lt {VERDICT_SECS} ]; do
+while [ \"$i\" -lt {VERDICT_SECS} ] && ! [ -e {refusal} ]; do
   if [ -e {verdict} ]; then
     exit 0
   fi
   {sleep} 1 || :
   i=$((i + 1))
 done
-echo '::error::This machine did not accept the job, so no step runs. Jobs of forks, of another class of repository, and of unknown origin are refused. `xqua machine ls` on the machine names the reason.'
+if [ -e {refusal} ]; then
+  /bin/cat {refusal}
+else
+  echo '::error::xqua: this machine did not accept the job in time, so no step runs. `xqua machine ls` on the machine names the reason.'
+fi
 while :; do
   {sleep} 3600 || :
 done

@@ -21,8 +21,8 @@ fn run(dir: &Path, body: &str) -> Output {
         &sleep,
         &format!("#!/bin/sh\ncd '{}'\n{body}", dir.display()),
     );
-    let verdict = dir.join("it's allowed");
-    let script = xqua_machine::hook_script(&verdict, &sleep.display().to_string());
+    let [verdict, refusal] = ["it's allowed", "it's refused"].map(|name| dir.join(name));
+    let script = xqua_machine::hook_script(&verdict, &refusal, &sleep.display().to_string());
     executable(&hook, &script);
     let shell = ["/bin/bash", "/bin/sh"].into_iter();
     let shell = shell.into_iter().find(|shell| Path::new(shell).exists());
@@ -43,6 +43,22 @@ fn hook_without_verdict_never_returns() {
     assert_eq!(text.matches("::error::").count(), 1, "{text}");
     let calls = std::fs::read_to_string(dir.join("calls")).expect("calls");
     assert_eq!(calls.lines().take_while(|line| *line == "1").count(), 120);
+}
+
+#[test]
+fn hook_shows_the_reason_of_a_refusal_and_never_returns() {
+    let dir = xqua_test_support::scratch("hook-refused");
+    // After the reason, a verdict changes nothing.
+    let body = "echo \"$1\" >> calls\nn=$(wc -l < calls)\n\
+                [ \"$n\" -lt 5 ] || { echo '::error::why' > \"it's refused\"; : > \"it's allowed\"; }\n\
+                [ \"$n\" -lt 20 ] || kill -9 $PPID\n";
+    let output = run(&dir, body);
+    assert_eq!(output.status.signal(), Some(9), "{output:?}");
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(text.matches("::error::").count(), 1, "{text}");
+    assert!(text.contains("::error::why"), "{text}");
+    let calls = std::fs::read_to_string(dir.join("calls")).expect("calls");
+    assert_eq!(calls.lines().filter(|line| *line == "1").count(), 5);
 }
 
 #[test]

@@ -12,6 +12,8 @@ use crate::{Source, Trust, UserIdentity, WaitingJob, connect::not_joined, tools:
 
 /// Added to the pool name in the label of runners for private repositories.
 const PRIVATE_SUFFIX: &str = "-private";
+/// How the labels of GitHub's own runners begin, in lower case.
+const HOSTED_LABELS: [&str; 3] = ["macos", "ubuntu", "windows"];
 /// Labels that GitHub's own documentation gives a meaning, in lower case.
 const GENERAL_LABELS: &[&str] = &[
     "self-hosted",
@@ -141,6 +143,21 @@ impl MachineConfig {
         }
     }
 
+    /// The name of a runner of this machine at GitHub. `run` has 16 hex characters.
+    pub(crate) fn runner_name(&self, run: &str) -> String {
+        format!("{}-{}-{run}", self.name, self.id)
+    }
+
+    /// Whether [`MachineConfig::runner_name`] made `runner`. Another machine can have the
+    /// same name, or one that starts like it.
+    pub(crate) fn is_own_runner(&self, runner: &str) -> bool {
+        let run = runner.strip_prefix(&self.runner_name(""));
+        run.is_some_and(|run| {
+            let hex = |b| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+            run.len() == 16 && run.bytes().all(hex)
+        })
+    }
+
     fn validate(&self) -> Result<()> {
         if self.id.len() != 8
             || !self
@@ -161,6 +178,17 @@ impl MachineConfig {
         if self.pool.ends_with(PRIVATE_SUFFIX) {
             return Err(invalid(format!(
                 "pool {:?} must not end with {PRIVATE_SUFFIX}, which marks runners for private repositories",
+                self.pool
+            )));
+        }
+        // Jobs that ask for GitHub's own runners would come here.
+        if GENERAL_LABELS.contains(&self.pool.as_str())
+            || HOSTED_LABELS
+                .iter()
+                .any(|label| self.pool.starts_with(label))
+        {
+            return Err(invalid(format!(
+                "pool {:?} is a label of GitHub's own; choose another name, for example mini",
                 self.pool
             )));
         }
@@ -306,6 +334,7 @@ pub fn upsert_org(config: &mut MachineConfig, org: GithubOrg) {
 pub struct JoinRequest {
     pub pool: Option<String>,
     pub jobs: Option<usize>,
+    pub job_minutes: Option<u32>,
 }
 
 /// Make this computer a machine that takes jobs, or change what it is. Its connections
@@ -335,6 +364,7 @@ pub fn join(
     };
     config.pool = request.pool.clone().unwrap_or(config.pool);
     config.jobs = request.jobs.unwrap_or(config.jobs);
+    config.job_minutes = request.job_minutes.unwrap_or(config.job_minutes);
     store(home, host, &config)?;
     Ok(config)
 }
@@ -626,14 +656,16 @@ installation_id = 456
         let request = JoinRequest {
             pool: Some("mini".to_string()),
             jobs: Some(3),
+            job_minutes: Some(300),
         };
         let second = join(&home, &host, "renamed", &request).expect("join");
         config.pool = "mini".to_string();
         config.jobs = 3;
+        config.job_minutes = 300;
         assert_eq!(second, config);
         let bad = JoinRequest {
             pool: Some("x-private".to_string()),
-            jobs: None,
+            ..JoinRequest::default()
         };
         join(&home, &host, "m", &bad).expect_err("label of another class");
         assert_eq!(load(&home, &host).expect("load"), Some(config));
@@ -708,6 +740,21 @@ installation_id = 456
             &|c| c.pool = "mini-private".to_string(),
             "label of another class",
         );
+        // Jobs that ask for GitHub's own runners must not come here.
+        for pool in [
+            "macos",
+            "macos-26",
+            "macos-latest-xlarge",
+            "ubuntu-24-04",
+            "windows-latest",
+            "self-hosted",
+            "linux",
+            "arm64",
+            "x64",
+            "MacOS-26",
+        ] {
+            refused(&|c| c.pool = pool.to_string(), pool);
+        }
         for tool in [
             "",
             "Rust",

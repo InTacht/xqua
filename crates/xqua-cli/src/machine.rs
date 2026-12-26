@@ -33,7 +33,7 @@ pub enum MachineCmd {
     Setup(Agree),
     /// Undo `setup`: delete its users, services, keys, and caches.
     Remove(Agree),
-    /// Offer this machine to GitHub, or change its label or its number of jobs.
+    /// Offer this machine to GitHub, or change its label and its limits.
     Join {
         /// The service that sends the jobs.
         #[arg(long)]
@@ -44,6 +44,9 @@ pub enum MachineCmd {
         /// Jobs at the same time, 1 unless it is set.
         #[arg(long, value_parser = clap::value_parser!(u8).range(1..=100))]
         jobs: Option<u8>,
+        /// Minutes after which a running job is stopped, 120 unless it is set.
+        #[arg(long, value_name = "MINUTES", value_parser = clap::value_parser!(u32).range(1..=7200))]
+        job_minutes: Option<u32>,
         /// Print the JSON envelope.
         #[arg(long)]
         json: bool,
@@ -265,9 +268,9 @@ mod imp {
     use serde_json::json;
     use xqua_home::RealEnv;
     use xqua_machine::{
-        Caller, ConnectRequest, Github, Helper, HelperClient, JoinRequest, Service, Status,
-        attention, become_supervisor, caller, given_listener, host_name, join, leave, listen,
-        read_status, run_job, run_supervisor, set_drain, unblock,
+        Caller, ConnectRequest, Github, Helper, HelperClient, JoinRequest, MachineConfig, Service,
+        Status, attention, become_supervisor, caller, given_listener, host_name, join, leave,
+        listen, read_status, run_job, run_supervisor, set_drain, unblock,
     };
     use xqua_os::{Error, Host, install_termination_flag, self_exe};
 
@@ -283,26 +286,23 @@ mod imp {
         let output = match &args.cmd {
             MachineCmd::Setup(agree) => setup(agree),
             MachineCmd::Remove(agree) => remove(agree),
-            MachineCmd::Join { pool, jobs, .. } => {
+            MachineCmd::Join {
+                pool,
+                jobs,
+                job_minutes,
+                ..
+            } => {
                 as_supervisor(None)?;
                 let host = Host::real();
                 let home = open_home(&host, timeout_ns)?;
                 let request = JoinRequest {
                     pool: pool.clone(),
                     jobs: jobs.map(usize::from),
+                    job_minutes: *job_minutes,
                 };
+                let old = xqua_machine::load(&home, &host)?;
                 let config = join(&home, &host, &host_name(), &request)?;
-                let mut human = format!(
-                    "{} takes up to {} jobs at the same time, with the label {}",
-                    config.name, config.jobs, config.pool
-                );
-                if config.github.is_empty() {
-                    human += "\nNext: sudo xqua connect github <ORG>";
-                }
-                let data = json!({
-                    "name": config.name, "pool": config.pool, "jobs": config.jobs,
-                });
-                Ok(Output::new(data, human))
+                Ok(joined(old.as_ref(), &config))
             }
             MachineCmd::Ls(_) => read_status().map(|status| {
                 let human = show(&status, now());
@@ -371,6 +371,28 @@ mod imp {
             MachineCmd::RunJob { user } => Err(run_job(user)),
         };
         output.map(|output| (output, true))
+    }
+
+    /// What `join` did, and what must follow. `old` is what was there before.
+    fn joined(old: Option<&MachineConfig>, config: &MachineConfig) -> Output {
+        let mut human = format!(
+            "{} takes up to {} jobs at the same time, for at most {} minutes each, with the \
+             label {}",
+            config.name, config.jobs, config.job_minutes, config.pool
+        );
+        // Every job has a user, and only root can make one.
+        let had = old.map_or(Vec::new(), MachineConfig::users);
+        let needs_setup = config.users().iter().any(|user| !had.contains(user));
+        if config.github.is_empty() {
+            human += "\nNext: sudo xqua connect github <ORG>";
+        } else if needs_setup {
+            human += "\nNext: sudo xqua machine setup, which makes the users for more jobs";
+        }
+        let data = json!({
+            "name": config.name, "pool": config.pool, "jobs": config.jobs,
+            "job_minutes": config.job_minutes, "needs_setup": needs_setup,
+        });
+        Output::new(data, human)
     }
 
     pub fn connect(args: &ConnectArgs, timeout_ns: u64) -> Result<Output> {
@@ -597,9 +619,85 @@ mod imp {
                 let _ = writeln!(text, "{}: this machine lacks {label}, for {repos}", org.org);
             }
         }
+        for refusal in &report.refusals {
+            let minutes = now.saturating_sub(refusal.at) / 60;
+            let _ = write!(text, "{}: refused {minutes} min ago", refusal.org);
+            if let (Some(repo), Some(id)) = (&refusal.repo, refusal.job_id) {
+                let _ = write!(text, ", job {id} of {repo}");
+            }
+            let _ = writeln!(text, ": {}", refusal.reason);
+        }
         for finding in attention(status, now) {
             let _ = writeln!(text, "{}: {}", finding.code, finding.message);
         }
         text.trim_end().to_string()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use xqua_machine::{GithubOrg, Refusal, Report};
+
+        use super::*;
+
+        fn config(jobs: usize, orgs: usize) -> MachineConfig {
+            let org = |id: u64| GithubOrg {
+                org: format!("org{id}"),
+                app_id: id,
+                installation_id: id,
+                group: "Default".to_string(),
+                private_group: None,
+                public_group: None,
+                max_jobs: None,
+            };
+            MachineConfig {
+                id: "0a1b2c3d".to_string(),
+                name: "m".to_string(),
+                pool: "mini".to_string(),
+                jobs,
+                job_minutes: 120,
+                tools: Vec::new(),
+                github: (1..=orgs as u64).map(org).collect(),
+            }
+        }
+
+        #[test]
+        fn join_says_when_setup_must_follow() {
+            for (old, new, needed) in [
+                (config(1, 1), config(3, 1), true),
+                (config(3, 1), config(1, 1), false),
+                (config(1, 1), config(1, 1), false),
+                (config(1, 0), config(3, 0), false),
+            ] {
+                let output = joined(Some(&old), &new);
+                let what = format!("{} jobs to {}: {}", old.jobs, new.jobs, output.human);
+                assert_eq!(output.data["needs_setup"], needed, "{what}");
+                assert_eq!(output.human.contains("machine setup"), needed, "{what}");
+            }
+        }
+
+        #[test]
+        fn ls_shows_past_refusals() {
+            let refusal = |repo: Option<&str>, id| Refusal {
+                org: "org1".to_string(),
+                repo: repo.map(String::from),
+                job_id: id,
+                reason: "it comes from a fork".to_string(),
+                at: 1000,
+            };
+            let status = Status {
+                v: 1,
+                version: "1".to_string(),
+                at: 1300,
+                machine: None,
+                report: Report {
+                    refusals: vec![refusal(Some("org1/r"), Some(7)), refusal(None, None)],
+                    ..Report::default()
+                },
+            };
+            let text = show(&status, 1300);
+            let first = "org1: refused 5 min ago, job 7 of org1/r: it comes from a fork";
+            assert!(text.contains(first), "{text}");
+            assert!(text.contains("org1: refused 5 min ago: it"), "{text}");
+        }
     }
 }

@@ -11,7 +11,7 @@ use crate::{Secret, UserIdentity};
 #[cfg(test)]
 pub(crate) mod fake;
 
-/// The six things that the supervisor can ask for. Users are named by
+/// The seven things that the supervisor can ask for. Users are named by
 /// [`UserIdentity::system_name`]. They are made at setup, and an implementation acts
 /// on no other: it refuses names that are not in its own record.
 ///
@@ -33,6 +33,9 @@ pub trait JobHost {
 
     /// Let the job of a user begin its first step. Can be repeated.
     fn allow(&self, name: &str) -> Result<()>;
+
+    /// Show `reason` in the log of the job of a user that runs no step. Can be repeated.
+    fn refuse(&self, name: &str, reason: &str) -> Result<()>;
 
     /// Stop all processes of an ended job, and make its caches those of its organization
     /// and class. The user is [`Phase::Promoting`], then [`Phase::Ended`] again, after a

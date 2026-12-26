@@ -61,6 +61,7 @@ const DIRS: [(&str, u32); 6] = [
 /// In the folder of a user in `jobs`.
 const HOOK: &str = "job-started.sh";
 const VERDICT: &str = "allowed";
+const REFUSAL: &str = "refused";
 /// Seconds between a failed clean-up and the next try.
 const RETRIES: [u64; 3] = [60, 5 * 60, 30 * 60];
 /// Seconds between two checks of the network, and after a failed one.
@@ -70,6 +71,8 @@ const PROBE_RETRY: u64 = 60;
 const ADDRESS_AGE: u64 = 10;
 /// A registration has about 5 KB.
 const MAX_REGISTRATION: usize = 48 * 1024;
+/// Characters of the reason of a refusal.
+const MAX_REASON: usize = 500;
 
 /// What the helper knows. Only root can read or change it.
 #[derive(Clone, Serialize, Deserialize)]
@@ -430,6 +433,10 @@ impl Helper {
                 self.allow(&name)?;
                 None
             }
+            Request::Refuse { name, reason } => {
+                self.refuse(&name, &reason)?;
+                None
+            }
             Request::Promote { name } => self.promote(&name)?,
             Request::Clean { name } => self.clean(&name)?,
         };
@@ -639,7 +646,7 @@ impl Helper {
         let path = self.job_dir(name);
         let jobs = HeldDir::open(&self.places.state.join("jobs")).map_err(failed)?;
         let dir = jobs.create_dir(OsStr::new(name)).map_err(failed)?;
-        let text = hook_script(&path.join(VERDICT), "/bin/sleep");
+        let text = hook_script(&path.join(VERDICT), &path.join(REFUSAL), "/bin/sleep");
         dir.write(OsStr::new(HOOK), text.as_bytes(), 0o755)
             .and_then(|()| dir.set_mode(0o755))
             .map_err(failed)
@@ -733,13 +740,28 @@ impl Helper {
     }
 
     fn allow(&self, name: &str) -> Result<()> {
+        self.tell(name, VERDICT, b"")
+    }
+
+    /// The script prints the reason and still ends no earlier than the runner.
+    fn refuse(&self, name: &str, reason: &str) -> Result<()> {
+        // One line, so that it can give no other order to the runner.
+        let shown = |c: char| if c.is_ascii_graphic() { c } else { ' ' };
+        let reason: String = reason.chars().map(shown).take(MAX_REASON).collect();
+        let reason = reason.replace('%', "%25");
+        let text = format!("::error::xqua: this machine did not accept the job: {reason}\n");
+        self.tell(name, REFUSAL, text.as_bytes())
+    }
+
+    /// Write the file `what`, which the script of a started runner waits for.
+    fn tell(&self, name: &str, what: &str, text: &[u8]) -> Result<()> {
         let mut state = lock(&self.state);
         let entry = entry(&mut state, name)?;
         if entry.stage != Stage::Started {
             return Err(wrong_stage(name, entry));
         }
         let written = HeldDir::open(&self.job_dir(name))
-            .and_then(|dir| dir.write(OsStr::new(VERDICT), b"", 0o644));
+            .and_then(|dir| dir.write(OsStr::new(what), text, 0o644));
         written.map_err(|error| Error::from_io("machine.hook", error))
     }
 

@@ -42,7 +42,8 @@ const REQUEST_LIMIT: Duration = Duration::from_secs(2);
 #[derive(Clone, Debug)]
 pub struct ConnectRequest {
     pub org: String,
-    /// Names of the runner groups, see [`GithubOrg`].
+    /// Names of the runner groups, see [`GithubOrg`]. `None` keeps those of an earlier
+    /// connection.
     pub group: Option<String>,
     pub private_group: Option<String>,
     pub public_group: Option<String>,
@@ -118,47 +119,76 @@ pub fn connect(
         let key = read_key(home, host, org, app.app_id)?;
         if !github.has_app(org, app.app_id, &key)? {
             // Somebody deleted it.
+            remove(host, &pending_path(home, org))?;
             run.app = None;
         }
     }
-    let limit = u64::try_from(request.limit.as_nanos()).unwrap_or(u64::MAX);
-    let end = host.clock.mono_ns().saturating_add(limit);
-    let mut ask_at = 0;
-    if run.app.is_none() {
-        say(&format!(
-            "Open this page in a browser on this machine: http://{address}"
-        ));
-    }
-    let mut told = false;
-    loop {
-        let now = host.clock.mono_ns();
-        if let Some(app) = &run.app {
-            if !told {
-                let url = app.install_url();
-                say(&format!(
-                    "The GitHub App exists. Install it for {org}: {url}"
-                ));
-                told = true;
-            }
-            if now >= ask_at {
-                if let Some(id) = run.installation(app)? {
-                    return run.finish(app, id, request);
+    let result = run.serve(listener, request, say);
+    let cleaned = remove_unused_keys(home, host, Some(org));
+    let done = result?;
+    cleaned.map(|()| done)
+}
+
+impl Run<'_> {
+    /// Wait for the browser and for the installation.
+    fn serve(
+        &mut self,
+        listener: &TcpListener,
+        request: &ConnectRequest,
+        say: &dyn Fn(&str),
+    ) -> Result<Connected> {
+        let (org, host, address) = (self.org, self.host, self.address);
+        // Of a run that was killed.
+        remove_unused_keys(self.home, host, Some(org))?;
+        let limit = u64::try_from(request.limit.as_nanos()).unwrap_or(u64::MAX);
+        let end = host.clock.mono_ns().saturating_add(limit);
+        let mut ask_at = 0;
+        if self.app.is_none() {
+            say(&format!(
+                "Open this page in a browser on this machine: http://{address}"
+            ));
+        }
+        let mut told = false;
+        let mut problem = None;
+        loop {
+            let now = host.clock.mono_ns();
+            if let Some(app) = &self.app {
+                if !told {
+                    let url = app.install_url();
+                    say(&format!(
+                        "The GitHub App exists. Install it for {org}: {url}"
+                    ));
+                    told = true;
                 }
-                ask_at = now + ASK.as_nanos() as u64;
+                if now >= ask_at {
+                    match self.installation(app) {
+                        Ok(Some(id)) => return self.finish(app, id, request),
+                        Ok(None) => problem = None,
+                        // A new App is not known everywhere at once, and a line can fail for a
+                        // moment.
+                        Err(error) if WAIT_ON.contains(&error.code.as_str()) => {
+                            problem = Some(error)
+                        }
+                        Err(error) => return Err(error),
+                    }
+                    ask_at = now + ASK.as_nanos() as u64;
+                }
             }
-        }
-        if now >= end {
-            let what = match run.app {
-                None => "no GitHub App was made in time",
-                Some(_) => "the GitHub App was not installed in time",
-            };
-            let message = format!("{what}; run the same command again to go on");
-            return Err(Error::operational("machine.connect_timeout", message));
-        }
-        match listener.accept() {
-            Ok((stream, _)) => run.answer(stream)?,
-            // Anything else concerns a single connection.
-            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+            if now >= end {
+                let what = match self.app {
+                    None => "no GitHub App was made in time",
+                    Some(_) => "the GitHub App was not installed in time",
+                };
+                let why = problem.map(|error| format!(" ({})", error.message));
+                let why = why.unwrap_or_default();
+                let message = format!("{what}{why}; run the same command again to go on");
+                return Err(Error::operational("machine.connect_timeout", message));
+            }
+            match listener.accept() {
+                Ok((stream, _)) => self.answer(stream)?,
+                // Anything else concerns a single connection.
+                Err(_) => std::thread::sleep(Duration::from_millis(50)),
+            }
         }
     }
 }
@@ -285,11 +315,7 @@ impl Run<'_> {
     /// The id of the installation of `app`, once there is one.
     fn installation(&self, app: &Pending) -> Result<Option<u64>> {
         let key = read_key(self.home, self.host, self.org, app.app_id)?;
-        match self.github.installation(self.org, app.app_id, &key) {
-            // A new App is not known everywhere at once, and a line can fail for a moment.
-            Err(error) if WAIT_ON.contains(&error.code.as_str()) => Ok(None),
-            result => result,
-        }
+        self.github.installation(self.org, app.app_id, &key)
     }
 
     /// Check the new connection, then use it.
@@ -301,16 +327,23 @@ impl Run<'_> {
     ) -> Result<Connected> {
         let config = load(self.home, self.host)?.ok_or_else(not_joined)?;
         let old = config.github.iter().find(|old| old.is(self.org)).cloned();
-        let entry = GithubOrg {
-            // The names of its users are made from it.
-            org: old.as_ref().map_or(&app.org, |old| &old.org).to_string(),
-            app_id: app.app_id,
-            installation_id: installation,
-            group: request.group.clone().unwrap_or(DEFAULT_GROUP.to_string()),
-            private_group: request.private_group.clone(),
-            public_group: request.public_group.clone(),
-            max_jobs: old.as_ref().and_then(|old| old.max_jobs),
-        };
+        let old_app = old.as_ref().map(|old| old.app_id);
+        let mut entry = old.unwrap_or_else(|| GithubOrg {
+            org: app.org.clone(),
+            app_id: 0,
+            installation_id: 0,
+            group: DEFAULT_GROUP.to_string(),
+            private_group: None,
+            public_group: None,
+            max_jobs: None,
+        });
+        // All else stays: the names of its users are made from its own one, and nobody
+        // named the groups again.
+        entry.app_id = app.app_id;
+        entry.installation_id = installation;
+        entry.group = request.group.clone().unwrap_or(entry.group);
+        entry.private_group = request.private_group.clone().or(entry.private_group);
+        entry.public_group = request.public_group.clone().or(entry.public_group);
         let key = read_key(self.home, self.host, self.org, app.app_id)?;
         let token = self.github.installation_token(&entry, &key)?;
         self.github.groups(&token, &entry)?;
@@ -322,33 +355,25 @@ impl Run<'_> {
             upsert_org(config, new);
             Ok(())
         })?;
-        let old_app = old.map(|old| old.app_id).filter(|id| *id != app.app_id);
-        if let Some(id) = old_app {
-            self.remove(&key_path(self.home, self.org, id))?;
-        }
-        self.remove(&pending_path(self.home, self.org))?;
+        // The caller removes the old key.
+        remove(self.host, &pending_path(self.home, self.org))?;
         Ok(Connected {
             org: entry.org,
             app_id: entry.app_id,
             installation_id: installation,
-            old_app,
+            old_app: old_app.filter(|id| *id != app.app_id),
             other_runners,
         })
     }
 
     fn other_runners(&self, config: &MachineConfig, token: &Token) -> Result<Vec<String>> {
-        let own = format!("{}-", config.name);
         let pools = [Trust::Private, Trust::Public].map(|trust| config.pool_label(trust));
         let same = |labels: &[String]| pools.iter().flatten().any(|pool| contains(labels, pool));
         let runners = self.github.runners(token, self.org)?.into_iter();
         Ok(runners
-            .filter(|runner| !runner.name.starts_with(&own) && same(&runner.labels))
+            .filter(|runner| !config.is_own_runner(&runner.name) && same(&runner.labels))
             .map(|runner| runner.name)
             .collect())
-    }
-
-    fn remove(&self, path: &Path) -> Result<()> {
-        remove(self.host, path)
     }
 
     /// The page with the form that GitHub turns into an App.
@@ -396,13 +421,18 @@ const WAIT_ON: [&str; 4] = [
     "machine.rate_limited",
 ];
 
-/// Remove organizations, `org` or all, with the keys of their Apps. Returns their names.
-/// Refused while one of them has a job.
+/// Remove organizations, `org` or all, with the keys of their Apps, also of Apps that
+/// were not installed yet. Returns their names. Refused while one of them has a job.
 pub fn leave(home: &Home, host: &Host<'_>, org: Option<&str>) -> Result<Vec<String>> {
     let wanted = |entry: &GithubOrg| org.is_none_or(|org| entry.is(org));
     let config = load(home, host)?.ok_or_else(not_joined)?;
     let left: Vec<_> = config.github.into_iter().filter(wanted).collect();
-    if left.is_empty() {
+    let pending: Vec<_> = pending_apps(home, host)?
+        .into_iter()
+        .filter(|app| org.is_none_or(|org| app.org.eq_ignore_ascii_case(org)))
+        .collect();
+    if left.is_empty() && pending.is_empty() {
+        remove_unused_keys(home, host, org)?;
         let what = org.unwrap_or("any organization");
         let message = format!("this machine is not connected to {what}");
         return Err(Error::operational("machine.not_connected", message));
@@ -422,10 +452,65 @@ pub fn leave(home: &Home, host: &Host<'_>, org: Option<&str>) -> Result<Vec<Stri
         config.github.retain(|entry| !wanted(entry));
         Ok(())
     })?;
-    for entry in &left {
-        remove(host, &key_path(home, &entry.org, entry.app_id))?;
+    for app in &pending {
+        remove(host, &pending_path(home, &app.org))?;
     }
-    Ok(left.into_iter().map(|entry| entry.org).collect())
+    remove_unused_keys(home, host, org)?;
+    let mut orgs: Vec<_> = left.into_iter().map(|entry| entry.org).collect();
+    for app in pending {
+        if !contains(&orgs, &app.org) {
+            orgs.push(app.org);
+        }
+    }
+    Ok(orgs)
+}
+
+/// Remove the keys of `org`, or of all organizations, that neither a connection nor an
+/// App that waits for its installation uses.
+fn remove_unused_keys(home: &Home, host: &Host<'_>, org: Option<&str>) -> Result<()> {
+    let config = load(home, host)?;
+    let connected = config.iter().flat_map(|config| &config.github);
+    let connected = connected.map(|entry| key_path(home, &entry.org, entry.app_id));
+    let pending = pending_apps(home, host)?.into_iter();
+    let pending = pending.map(|app| key_path(home, &app.org, app.app_id));
+    let used: Vec<_> = connected.chain(pending).collect();
+    let dir = home.path("machine/keys");
+    for name in names(host, &dir)? {
+        // Names of organizations can have a `-` too.
+        let owner = name.rsplit_once('-').map_or("", |(owner, _)| owner);
+        let path = dir.join(&name);
+        if org.is_none_or(|org| owner.eq_ignore_ascii_case(org)) && !used.contains(&path) {
+            remove(host, &path)?;
+        }
+    }
+    Ok(())
+}
+
+/// All Apps that wait for their installation.
+fn pending_apps(home: &Home, host: &Host<'_>) -> Result<Vec<Pending>> {
+    let mut apps = Vec::new();
+    for name in names(host, &home.path("machine/connecting"))? {
+        if let Some(org) = name.strip_suffix(".json") {
+            apps.extend(read_pending(home, host, org)?);
+        }
+    }
+    Ok(apps)
+}
+
+/// What is in the folder `dir`, if it exists.
+fn names(host: &Host<'_>, dir: &Path) -> Result<Vec<String>> {
+    match host.fs.read_dir(dir) {
+        Ok(entries) => Ok(entries.into_iter().map(|entry| entry.name).collect()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(Vec::new())
+        }
+        Err(error) => Err(Error::from_io("machine.key_read", error)),
+    }
 }
 
 /// The organization of each job that has a record.

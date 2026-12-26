@@ -65,6 +65,9 @@ impl Reply {
     }
 }
 
+/// Gets the path of each request and returns GitHub's time in Unix seconds.
+pub(crate) type Hook = Box<dyn Fn(&str) -> u64 + Send>;
+
 /// Answers `(method, path with query)`. Unknown paths get 404.
 pub(crate) type Routes = BTreeMap<(&'static str, String), Reply>;
 
@@ -72,6 +75,7 @@ pub(crate) struct Server {
     pub(crate) address: SocketAddr,
     pub(crate) routes: Arc<Mutex<Routes>>,
     log: Arc<Mutex<Vec<Request>>>,
+    hook: Arc<Mutex<Option<Hook>>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -83,6 +87,8 @@ impl Server {
         let routes = Arc::new(Mutex::new(Routes::new()));
         let log = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
+        let hook = Arc::new(Mutex::new(None::<Hook>));
+        let hooked = Arc::clone(&hook);
         let (served, seen, ended) = (Arc::clone(&routes), Arc::clone(&log), Arc::clone(&stop));
         let thread = std::thread::spawn(move || {
             for stream in listener.incoming() {
@@ -104,6 +110,9 @@ impl Server {
                     reply.status = 304;
                     reply.body.clear();
                 }
+                if let Some(hook) = &*lock(&hooked) {
+                    reply = reply.with("Date", http_date(hook(&request.path)));
+                }
                 lock(&seen).push(request);
                 let mut text = format!(
                     "HTTP/1.1 {} Status\r\nConnection: close\r\nContent-Length: {}\r\n",
@@ -123,9 +132,14 @@ impl Server {
             address,
             routes,
             log,
+            hook,
             stop,
             thread: Some(thread),
         }
+    }
+
+    pub(crate) fn hook(&self, hook: Hook) {
+        *lock(&self.hook) = Some(hook);
     }
 
     pub(crate) fn set(&self, method: &'static str, path: impl Into<String>, reply: Reply) {
@@ -197,6 +211,26 @@ fn read_request(stream: &TcpStream) -> Request {
         agent: headers.remove("user-agent").unwrap_or_default(),
         body: serde_json::from_slice(&body).unwrap_or(Value::Null),
     }
+}
+
+/// A time on 2023-11-14 or one of the days after it.
+pub(crate) fn iso(seconds: u64) -> String {
+    let day = 1_699_920_000; // 2023-11-14
+    let rest = seconds.max(day) - day;
+    let (hour, minute) = (rest / 3600, rest / 60);
+    format!(
+        "2023-11-{:02}T{:02}:{:02}:{:02}Z",
+        14 + hour / 24,
+        hour % 24,
+        minute % 60,
+        rest % 60
+    )
+}
+
+/// The same time as a header has it.
+fn http_date(seconds: u64) -> String {
+    let iso = iso(seconds);
+    format!("Tue, {} Nov 2023 {} GMT", &iso[8..10], &iso[11..19])
 }
 
 pub(crate) fn first_page(path: &str) -> String {

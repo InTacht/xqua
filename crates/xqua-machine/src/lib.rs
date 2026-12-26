@@ -43,5 +43,5 @@ pub use service::{
     caller, given_listener, host_name, listen, read_status, run_supervisor, unblock,
 };
 pub use slots::{LiveJob, Untaken, WaitingJob, next_job};
-pub use supervisor::{JobReport, OrgReport, Report, State, Supervisor, set_drain};
+pub use supervisor::{JobReport, OrgReport, Refusal, Report, State, Supervisor, set_drain};
 pub use tools::{Tools, Xcode, check_read_only, missing_labels};

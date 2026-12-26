@@ -120,7 +120,7 @@ fn cache_is_promoted_only_after_push_schedule_or_dispatch_success_on_the_default
         event: Some(event.to_string()),
         branch: Some(branch.to_string()),
         default_branch: Some("trunk".to_string()),
-        started_at: 0,
+        started: None,
     };
     for (event, allowed) in [
         ("push", true),
@@ -277,6 +277,10 @@ fn promotion_skips_links_setuid_and_toolchains() {
 }
 
 #[cfg(unix)]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "its file systems have only names that are text"
+)]
 #[test]
 fn failed_promotion_keeps_the_old_cache() {
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
@@ -289,9 +293,7 @@ fn failed_promotion_keeps_the_old_cache() {
         .join(".xqua/registry")
         .join(OsStr::from_bytes(b"bad-\xff"));
     write(&home.join(".xqua/registry/x"), "x");
-    if fs::write(&bad, "x").is_err() {
-        return; // This file system has only names that are text.
-    }
+    fs::write(&bad, "x").expect("a name that is not text");
     let host = Host::real();
     caches
         .promote(&host, Trust::Public, "o", &home, me(&dir))
