@@ -33,6 +33,8 @@ mod self_exe;
 mod sharing;
 mod short;
 mod sys;
+#[cfg(unix)]
+mod tool;
 mod trash;
 mod vsock;
 mod wal;
@@ -50,7 +52,7 @@ pub use grants::{
     ConsentedPaths, GrantAccess, GrantContext, GrantSpec, MAX_GRANTS, PathGrant, PathGrants,
     UserHomes, path_lies_inside, user_homes,
 };
-pub use held_dir::HeldDir;
+pub use held_dir::{EntryKind, HeldDir, HeldEntry};
 pub use iostat::{IoStats, io_stats, read_dir_counted, sync_dir_path, sync_handle};
 pub use ipc::{IpcEndpoint, LocalIpcListener, LocalIpcStream, MAX_UNIX_SOCKET_PATH};
 pub use jobserver::Jobserver;
@@ -98,6 +100,8 @@ pub use sys::{
     probe_landlock_abi, require_satisfiable, run_supervisor_if_requested, set_inheritable,
     take_env, terminate_pid, termination_flag_installed, termination_requested,
 };
+#[cfg(unix)]
+pub use tool::{Tool, ToolOutput, exec_as, run_tool};
 pub use trash::trash;
 pub use vsock::{
     HvVmId, PipedChild, VMADDR_CID_ANY, VMADDR_CID_HOST, VMADDR_CID_LOCAL, VMADDR_PORT_ANY,

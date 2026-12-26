@@ -26,6 +26,9 @@ pub const MAX_UNIX_SOCKET_PATH: usize = 103;
 )))]
 pub const MAX_UNIX_SOCKET_PATH: usize = 107;
 
+/// Limit of each read and write on a connection between two users.
+pub(crate) const OTHER_USER_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Local IPC endpoint address.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IpcEndpoint {
@@ -70,7 +73,23 @@ impl LocalIpcListener {
         })
     }
 
-    /// Wait up to `timeout` for an authenticated same-user client.
+    /// Like [`LocalIpcListener::bind`] for the clients of one other user, by id. The
+    /// caller has to be root. The directory must exist, only its owner may be able to
+    /// change it, and it keeps its mode. Each read and write of an accepted stream fails
+    /// after 30 seconds. Unix only.
+    pub fn bind_for_user(endpoint: &IpcEndpoint, user: u32) -> io::Result<Self> {
+        #[cfg(unix)]
+        return Ok(Self {
+            inner: crate::sys::LocalIpcListener::bind_for_user(endpoint, user)?,
+        });
+        #[cfg(not(unix))]
+        {
+            let _ = (endpoint, user);
+            Err(io::ErrorKind::Unsupported.into())
+        }
+    }
+
+    /// Wait up to `timeout` for an authenticated client of the expected user.
     ///
     /// Returns `Ok(None)` on timeout, and `Err(PermissionDenied)` on peer UID/SID mismatch.
     pub fn accept_timeout(&mut self, timeout: Duration) -> io::Result<Option<LocalIpcStream>> {
@@ -93,6 +112,19 @@ impl LocalIpcStream {
         Ok(Self {
             inner: crate::sys::LocalIpcStream::connect(endpoint)?,
         })
+    }
+
+    /// Like [`LocalIpcStream::connect`] to a server of one other user, by id. Unix only.
+    pub fn connect_to_user(endpoint: &IpcEndpoint, user: u32) -> io::Result<Self> {
+        #[cfg(unix)]
+        return Ok(Self {
+            inner: crate::sys::LocalIpcStream::connect_to_user(endpoint, user)?,
+        });
+        #[cfg(not(unix))]
+        {
+            let _ = (endpoint, user);
+            Err(io::ErrorKind::Unsupported.into())
+        }
     }
 
     /// Clone handle for concurrent `Read` on one clone and `Write` on another.
