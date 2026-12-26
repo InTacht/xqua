@@ -371,17 +371,46 @@ jobs:
   portable:
     # The portable matrix verifies the CLI, simulation crates, core engine
     # crates, and cross-platform native engine suite on Linux arm64, macOS,
-    # and Windows, on GitHub-hosted runners. Keep name as
-    # `${{ matrix.os }} (portable)` so ruleset 28877774 matches
-    # `macos-26 (portable)`.
+    # and Windows. Keep name as `${{ matrix.os }} (portable)` so ruleset
+    # 28877774 matches `macos-26 (portable)`.
+    #
+    # With the repository variable MAC_RUNNER set to `mini`, our own code runs
+    # its macOS job on our Mac. Forks, bots, and everything without that
+    # variable use GitHub's Macs.
     name: ${{ matrix.os }} (portable)
     needs: changes
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04-arm, macos-26, windows-2022]
-    runs-on: ${{ needs.changes.outputs.rust != 'true' && 'ubuntu-24.04' || matrix.os }}
+    runs-on: >-
+      ${{ needs.changes.outputs.rust != 'true' && 'ubuntu-24.04'
+      || matrix.os == 'macos-26' && vars.MAC_RUNNER == 'mini' && github.repository == 'InTacht/xqua'
+      && (github.event_name != 'pull_request'
+      || github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.type == 'User')
+      && fromJSON('["self-hosted","macOS","ARM64","mini"]')
+      || matrix.os }}
+    timeout-minutes: 60
     steps:
+      - name: Prepare our own Mac
+        # A GitHub-hosted machine starts empty; ours keeps files between jobs.
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          set -euo pipefail
+          home="$RUNNER_WORKSPACE/.xqua-ci"
+          if [ -d "$home" ]; then
+            chmod -R u+w "$home"
+            rm -rf "$home"
+          fi
+          # The runner service does not read the shell profile.
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          if [ ! -x "$HOME/.cargo/bin/rustup" ]; then
+            echo "::error::rustup is missing on this Mac. Install it from https://rustup.rs"
+            exit 1
+          fi
+          # GitHub's Macs have clippy for `stable`, and a test needs it.
+          "$HOME/.cargo/bin/rustup" toolchain install stable --profile minimal --component clippy --component rustfmt
       - name: Check out
         if: needs.changes.outputs.rust == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
