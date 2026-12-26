@@ -521,12 +521,17 @@ fn test_random_writer_never_stale() {
             file.write_all(part(value).as_bytes()).expect("write");
         }
     };
+    // Up to a little after the end of a build that compiles.
+    write(&fx.part(), &part(2));
+    let start = Instant::now();
+    fx.expect_next(2, 1);
+    let longest = start.elapsed().as_millis() as u64 * 5 / 4;
     let mut again = 0;
     for round in 0..rounds {
         let value = 1000 + (round * 2) % 8000;
         edit(value, random(3));
         let child = fx.command().spawn().expect("spawn xqua");
-        std::thread::sleep(Duration::from_millis(random(350)));
+        std::thread::sleep(Duration::from_millis(random(longest)));
         edit(value + 1, random(3));
         let _ = child.wait_with_output().expect("wait");
         for _ in 0..2 {
@@ -535,5 +540,6 @@ fn test_random_writer_never_stale() {
             again += data["executed"].as_u64().expect("executed");
         }
     }
-    eprintln!("rounds={rounds} compiles in the two builds after={again}");
+    eprintln!("rounds={rounds} longest={longest}ms compiles in the two builds after={again}");
+    assert!(again > 0, "no edit came after the start of a compiler");
 }
