@@ -18,6 +18,7 @@
 
 mod action;
 mod diag;
+mod looks;
 mod policy;
 mod readpatch;
 mod remote;
@@ -43,6 +44,7 @@ pub use diag::{
     parse_tsc_diagnostics_with_shadow, span_from_failure_location, strip_ansi_escapes,
     truncate_utf8_bytes,
 };
+pub use looks::{FsClock, Looks};
 pub use policy::{inflight_ok, inflight_read_patch_ok, label_ok, replay_ok};
 pub use readpatch::{
     CROSS_DEV_MARGIN_NS, CaptureClock, CapturedReadPatch, CrateReads, DirDigestResult, MARGIN_NS,

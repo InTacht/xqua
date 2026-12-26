@@ -38,6 +38,7 @@ use xqua_os::{
 
 use crate::{
     action::{ActionKey, ActionSpec, Budget, ProcessOutcome, RelPath, build_key},
+    looks::Looks,
     readpatch::{
         CaptureClock, CrateReads, DirDigestResult, NormalizeConfig, READ_PATCH_TRACKED_VERSION,
         ReadPatch, ReadPatchVerification, ReplayPolicy, StagedSnapshot, UnitSandbox,
@@ -167,6 +168,9 @@ pub struct RunRequest {
     /// Optional pre-spawn snapshots for staged task inputs keyed by
     /// slash-separated relative path under `read_patch_root` (or `workdir`).
     pub staged_snapshots: Option<BTreeMap<String, StagedSnapshot>>,
+    /// Looks at inputs that changed right before this request. Without them, such an
+    /// input makes the `ReadPatch` racy.
+    pub looks: Option<Arc<Looks>>,
 }
 
 /// Standard I/O and process-group wiring for an ephemeral child process.
@@ -594,6 +598,7 @@ impl<'a> Scheduler<'a> {
             read_patch_root,
             crate_reads,
             staged_snapshots,
+            looks,
         } = request;
         let rp_root = read_patch_root.as_deref().unwrap_or(&workdir);
         let external =
@@ -875,6 +880,7 @@ impl<'a> Scheduler<'a> {
                     t0,
                     staged_snapshots: staged_snapshots.as_ref(),
                     crate_reads: crate_reads.as_ref(),
+                    looks: looks.as_deref(),
                 };
                 let captured = if external.parents {
                     let label = run.sandbox.label();
@@ -2656,6 +2662,7 @@ mod tests {
                 read_patch_root: None,
                 crate_reads: None,
                 staged_snapshots: None,
+                looks: None,
             })
             .expect_err("require without supervisor must fail");
         assert_eq!(err.code, "readpatch.unsupported");
@@ -2682,6 +2689,7 @@ mod tests {
                 read_patch_root: None,
                 crate_reads: None,
                 staged_snapshots: None,
+                looks: None,
             })
             .expect("auto without supervisor runs");
         assert_eq!(out.record().read_patch_status, "untraced");
@@ -2939,6 +2947,7 @@ mod tests {
             read_patch_root: None,
             crate_reads: None,
             staged_snapshots: None,
+            looks: None,
         }
     }
 

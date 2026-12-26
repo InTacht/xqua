@@ -399,6 +399,7 @@ impl GoPrepared {
                         pre_output_parent_stats: &BTreeMap::new(),
                         t0,
                         staged_snapshots: None,
+                        looks: None,
                         crate_reads: None,
                     },
                 )?;

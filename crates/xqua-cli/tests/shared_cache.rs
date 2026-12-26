@@ -2120,7 +2120,9 @@ fn test_shared_path_attack_nondeterministic_proc_macro_and_tamper() {
 
     // wtB finds no entry for `app` and compiles it. The entry of wtA is back before
     // that compile ends, so wtB compares its result with it.
-    let aside = dir.join("entry");
+    // Not in `dir`, which is on the way to the sources: a folder and the one above it that
+    // both change during a compile count as moved.
+    let aside = home.join("entry");
     writable_tree(&entry);
     std::fs::rename(&entry, &aside).expect("move aside");
     let child = command(&home, &wt_b)

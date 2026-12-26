@@ -16,7 +16,7 @@ use xqua_os::{
     Result, SandboxPolicy, TraceOutcome, TraceSetupErrorKind, file_stat, is_enforced_sandbox_label,
 };
 
-use crate::{action::RelPath, result::ResultRecord};
+use crate::{action::RelPath, looks::Looks, result::ResultRecord};
 
 /// Current canonical `ReadPatch` schema version.
 pub const READ_PATCH_VERSION: u32 = 1;
@@ -666,6 +666,9 @@ pub struct NormalizeConfig<'a> {
     pub staged_snapshots: Option<&'a BTreeMap<String, StagedSnapshot>>,
     /// The crate directories the action may read; `None` applies no rule.
     pub crate_reads: Option<&'a CrateReads>,
+    /// Looks at young inputs from before the start. Without one, a young input
+    /// is racy.
+    pub looks: Option<&'a Looks>,
 }
 
 /// Materialized trace capture ready for CAS storage and `ResultRecord` persistence.
@@ -746,7 +749,7 @@ impl ParentCapture<'_> {
 }
 
 #[derive(Clone)]
-enum PathStep {
+pub(crate) enum PathStep {
     Prefix(OsString),
     Root,
     Cur,
@@ -1107,11 +1110,10 @@ fn materialize(
             Some(st) if st.is_dir => {
                 let staged_dir_clean = all_unshared && staged_parent_dirs.contains(&rel_path);
                 if flags.dir {
-                    if stat_is_racy(&st, cfg.t0) && !staged_dir_clean {
-                        racy = true;
-                    }
                     match hash_dir_listing(&full) {
                         Ok(DirDigestResult::Digest(digest)) => {
+                            racy |= !staged_dir_clean
+                                && may_have_changed(&full, Some(&digest), cfg.t0, cfg.looks);
                             entries.push(ReadPatchEntry::Dir {
                                 path: rel_path,
                                 digest,
@@ -1146,24 +1148,20 @@ fn materialize(
                                 && !stat_is_racy(pre, cfg.t0)
                                 && pre.dev == st.dev
                                 && pre.ino == st.ino;
-                            if stat_is_racy(&st, cfg.t0)
-                                && !output_parent_clean
+                            racy |= !output_parent_clean
                                 && !staged_dir_clean
-                            {
-                                racy = true;
-                            }
+                                && may_have_changed(&full, None, cfg.t0, cfg.looks);
                             entries.push(ReadPatchEntry::DirExists { path: rel_path });
                         }
                         _ => {
-                            if stat_is_racy(&st, cfg.t0) && !staged_dir_clean {
-                                racy = true;
-                            }
+                            racy |= !staged_dir_clean
+                                && may_have_changed(&full, None, cfg.t0, cfg.looks);
                             entries.push(ReadPatchEntry::DirExists { path: rel_path });
                         }
                     }
                 }
             }
-            Some(st) => {
+            Some(_) => {
                 let meta = match std::fs::symlink_metadata(&full) {
                     Ok(meta) => meta,
                     Err(e) if is_absent_io(&e) => {
@@ -1192,17 +1190,13 @@ fn materialize(
                         } else {
                             None
                         };
-                        match snap {
-                            Some(s) if s.matches_unchanged(&st, &blob) => {}
-                            Some(_) => {
-                                racy = true;
-                            }
-                            None => {
-                                if stat_is_racy(&st, cfg.t0) {
-                                    racy = true;
-                                }
-                            }
-                        }
+                        racy |= match snap {
+                            Some(snap) => !matches!(
+                                file_stat(&full),
+                                Ok(Some(st)) if snap.matches_unchanged(&st, &blob)
+                            ),
+                            None => may_have_changed(&full, Some(&blob), cfg.t0, cfg.looks),
+                        };
                         entries.push(ReadPatchEntry::File {
                             path: rel_path,
                             blob,
@@ -1277,6 +1271,9 @@ fn materialize(
 thread_local! {
     /// How many path parts [`process_raw_event`] looked up.
     static LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Called once, right before the next input is hashed.
+    static BEFORE_HASH: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Folders on the way to the paths of one capture that are no links, or are
@@ -1863,6 +1860,8 @@ fn should_skip_inside_root(
 /// Compute deterministic single-level sorted `(name, kind_tag)` BLAKE3 digest
 /// under [`READPATCH_DIR_DOMAIN`] using `std::fs::read_dir` (never `read_dir_counted`).
 pub fn hash_dir_listing(dir: &Path) -> Result<DirDigestResult> {
+    #[cfg(test)]
+    BEFORE_HASH.take().into_iter().for_each(|change| change());
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if is_absent_io(&e) => return Err(Error::from_io("io.not_found", e)),
@@ -1931,6 +1930,8 @@ pub trait WarmFileHasher: Send + Sync {
 /// Stream-hash a regular file under `xqua/blob/v1` without ever opening a
 /// FIFO, socket, device node, directory, or symlink.
 pub fn hash_regular_file_blob(path: &Path) -> Result<Option<String>> {
+    #[cfg(test)]
+    BEFORE_HASH.take().into_iter().for_each(|change| change());
     let meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(e) if is_absent_io(&e) => return Ok(None),
@@ -2301,11 +2302,9 @@ pub fn capture_confined_manifest(
             if !visited_dirs.insert(candidate.clone()) {
                 continue;
             }
-            if stat_is_racy(&st, t0) {
-                racy = true;
-            }
             match hash_dir_listing(&candidate) {
                 Ok(DirDigestResult::Digest(digest)) => {
+                    racy |= may_have_changed(&candidate, Some(&digest), t0, None);
                     entries.insert(ReadPatchEntry::Dir {
                         path: rel_str,
                         digest,
@@ -2366,9 +2365,7 @@ pub fn capture_confined_manifest(
             }
             match hash_regular_file_blob(&candidate)? {
                 Some(blob) => {
-                    if stat_is_racy(&st, t0) {
-                        racy = true;
-                    }
+                    racy |= may_have_changed(&candidate, Some(&blob), t0, None);
                     entries.insert(ReadPatchEntry::File {
                         path: rel_str,
                         blob,
@@ -2519,6 +2516,24 @@ fn has_git_component(rel: &Path) -> bool {
         .any(|c| c == Component::Normal(OsStr::new(".git")))
 }
 
+/// Whether the file or folder at `path` may have changed while the action ran. Call
+/// it after `digest`, what is recorded about it, was taken: a change between a stat
+/// and the hash would get the new hash with the old times.
+fn may_have_changed(
+    path: &Path,
+    digest: Option<&str>,
+    t0: CaptureClock,
+    looks: Option<&Looks>,
+) -> bool {
+    if let Some(still) = looks.and_then(|looks| looks.stood_still(path, digest)) {
+        return !still;
+    }
+    match file_stat(path) {
+        Ok(Some(st)) => stat_is_racy(&st, t0),
+        Ok(None) | Err(_) => true,
+    }
+}
+
 fn stat_is_racy(st: &FileStat, t0: CaptureClock) -> bool {
     let valid_sentinel = t0.mtime_ns > 0;
     let margin = if valid_sentinel && st.dev == t0.dev {
@@ -2556,7 +2571,7 @@ fn resolve_contained(
     type_ok.then_some(resolved)
 }
 
-fn step_from_component(comp: Component<'_>) -> PathStep {
+pub(crate) fn step_from_component(comp: Component<'_>) -> PathStep {
     match comp {
         Component::Prefix(p) => PathStep::Prefix(p.as_os_str().to_os_string()),
         Component::RootDir => PathStep::Root,
@@ -2771,7 +2786,7 @@ fn canonicalize_lenient(path: &Path) -> PathBuf {
     out
 }
 
-fn is_absent_io(err: &io::Error) -> bool {
+pub(crate) fn is_absent_io(err: &io::Error) -> bool {
     let common = matches!(
         err.kind(),
         io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
@@ -2834,6 +2849,7 @@ mod tests {
             pre_output_parent_stats,
             t0,
             staged_snapshots: None,
+            looks: None,
             crate_reads: None,
         }
     }
@@ -3564,6 +3580,120 @@ mod tests {
         )
         .expect("wc_ext");
         assert!(wc_ext.patch.expect("wc_ext patch").outside_root);
+    }
+
+    /// A change between the stat and the hash must not get the new hash with the old
+    /// times. Both capture functions, for a file and for a listed folder.
+    #[test]
+    fn test_stat_follows_hash() {
+        let dir = xqua_test_support::scratch("rp-stat-hash");
+        let (ws, home) = (dir.join("ws"), dir.join("home"));
+        let scratch = home.join("scratch");
+        fs::create_dir_all(ws.join("listed")).expect("ws");
+        fs::create_dir_all(&scratch).expect("scratch");
+        fs::write(ws.join("file"), "A").expect("write");
+        let parents = BTreeMap::new();
+        let ctime = |path: &Path| file_stat(path).expect("stat").expect("exists").ctime_ns;
+        for (kind, name) in [(RawTraceKind::Path, "file"), (RawTraceKind::Dir, "listed")] {
+            let path = ws.join(name);
+            for traced in [true, false] {
+                let racy = |t0| {
+                    let captured = if traced {
+                        let outcome = TraceOutcome::Captured {
+                            backend: ReadPatchBackend::SeccompTraceV1,
+                            events: vec![RawTraceEvent {
+                                kind,
+                                abs_path: path.to_string_lossy().into_owned().into_bytes(),
+                            }],
+                        };
+                        let config = cfg(&ws, &scratch, &home, &[], &[], &parents, t0);
+                        materialize_read_patch(outcome, ReadPatchMode::Auto, &config)
+                    } else {
+                        capture_confined_manifest(&ws, std::slice::from_ref(&path), &[], t0)
+                    };
+                    captured.expect("capture").patch.expect("patch").racy
+                };
+                // The input is 10 ms too old to be racy, the change 10 ms too young.
+                let old = ctime(&path);
+                let mut t0 = clean_clock_for(&path);
+                t0.mtime_ns = old + MARGIN_NS + 10_000_000;
+                t0.t0_wall_ns = t0.mtime_ns;
+                assert!(!racy(t0), "{name}, traced: {traced}");
+                let target = path.clone();
+                BEFORE_HASH.set(Some(Box::new(move || {
+                    while ctime(&target) <= old + 20_000_000 {
+                        if target.is_dir() {
+                            fs::write(target.join("new"), "").expect("create");
+                            fs::remove_file(target.join("new")).expect("remove");
+                        } else {
+                            fs::write(&target, "B").expect("change");
+                        }
+                    }
+                })));
+                assert!(
+                    racy(t0),
+                    "{name}, traced: {traced}: changed before the hash"
+                );
+            }
+        }
+    }
+
+    /// A look proves a young file and folder; without one they are racy as before.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_looks_decide_about_young_inputs() {
+        let dir = xqua_test_support::scratch("rp-looks");
+        let (ws, home) = (dir.join("ws"), dir.join("home"));
+        let scratch = home.join("scratch");
+        fs::create_dir_all(ws.join("listed")).expect("ws");
+        fs::create_dir_all(&scratch).expect("scratch");
+        fs::write(ws.join("file"), "A").expect("write");
+        let ws = fs::canonicalize(&ws).expect("canonical");
+        let folder = File::open(&ws).expect("open");
+        if xqua_os::quiet_dir(&folder).expect("fstatfs").is_none() {
+            eprintln!("skipped: {} is not on ext4", ws.display());
+            return;
+        }
+        let inputs = [ws.join("file"), ws.join("listed")];
+        let young = clean_clock_for(&inputs[0]);
+        let t0 = CaptureClock {
+            mtime_ns: file_stat(&inputs[1]).expect("stat").expect("dir").ctime_ns + MARGIN_NS / 2,
+            ..young
+        };
+        let clock = crate::FsClock {
+            dev: t0.dev,
+            ns: t0.mtime_ns,
+        };
+        let parents = BTreeMap::new();
+        let racy = |kind, path: &Path, looks: Option<&Looks>| {
+            let outcome = TraceOutcome::Captured {
+                backend: ReadPatchBackend::SeccompTraceV1,
+                events: vec![RawTraceEvent {
+                    kind,
+                    abs_path: path.to_string_lossy().into_owned().into_bytes(),
+                }],
+            };
+            let mut config = cfg(&ws, &scratch, &home, &[], &[], &parents, t0);
+            config.looks = looks;
+            let captured = materialize_read_patch(outcome, ReadPatchMode::Auto, &config);
+            captured.expect("capture").patch.expect("patch").racy
+        };
+        let looks = Looks::take(vec![clock], inputs.clone());
+        let unnamed = Looks::take(vec![clock], []);
+        for (kind, path) in [
+            (RawTraceKind::Path, &inputs[0]),
+            (RawTraceKind::Path, &inputs[1]),
+            (RawTraceKind::Dir, &inputs[1]),
+        ] {
+            assert!(racy(kind, path, None));
+            assert!(racy(kind, path, Some(&unnamed)));
+            assert!(!racy(kind, path, Some(&looks)));
+        }
+        fs::write(&inputs[0], "B").expect("change");
+        fs::write(inputs[1].join("new"), "").expect("create");
+        assert!(racy(RawTraceKind::Path, &inputs[0], Some(&looks)));
+        assert!(racy(RawTraceKind::Path, &inputs[1], Some(&looks)));
+        assert!(racy(RawTraceKind::Dir, &inputs[1], Some(&looks)));
     }
 
     #[test]
@@ -4808,6 +4938,7 @@ mod tests {
             pre_output_parent_stats: &empty,
             t0,
             staged_snapshots: None,
+            looks: None,
             crate_reads: None,
         };
 

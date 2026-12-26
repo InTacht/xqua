@@ -1716,6 +1716,7 @@ fn execute_single_task(
                     read_patch_root: Some(stage.in_dir.clone()),
                     crate_reads: None,
                     staged_snapshots: Some(snapshots),
+                    looks: None,
                 };
                 staged_guard = Some(stage);
                 let (outcome, lock) = scheduler.execute_holding_lock(req_run)?;
@@ -1740,6 +1741,7 @@ fn execute_single_task(
                 read_patch_root: None,
                 crate_reads: None,
                 staged_snapshots: None,
+                looks: None,
             })?,
         };
 

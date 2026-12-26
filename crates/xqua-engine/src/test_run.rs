@@ -1734,6 +1734,7 @@ fn evaluate_executed_capture(
             pre_output_parent_stats: &empty_parent_stats,
             t0: capture.t0,
             staged_snapshots: None,
+            looks: None,
             crate_reads: Some(&crate_reads),
         };
         materialize_read_patch_tracked(

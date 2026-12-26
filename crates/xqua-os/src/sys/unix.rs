@@ -1407,6 +1407,67 @@ pub fn file_stat(path: &Path) -> io::Result<Option<super::FileStat>> {
     }
 }
 
+/// Whether an open file or folder is on ext4. The kernel gives ext2 and ext3 the
+/// same number, and its ext4 driver serves them too.
+#[cfg(target_os = "linux")]
+pub(crate) fn on_ext4(file: &File) -> io::Result<bool> {
+    // SAFETY: `statfs` is plain data, and the descriptor is open.
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatfs(file.as_raw_fd(), &mut stat) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(i128::from(stat.f_type) == i128::from(libc::EXT4_SUPER_MAGIC))
+}
+
+/// Whether nobody has the file, which is open for reading only, open for writing or
+/// mapped writable. The kernel grants a read lease only then. It is given back at
+/// once, and not by a close: a process forked meanwhile has a copy of the
+/// descriptor, which would keep it. A program that opens the file for writing in
+/// between makes the kernel signal this process, by default with one that ends it.
+/// `SIGURG` is ignored.
+#[cfg(target_os = "linux")]
+pub(crate) fn has_no_writer(file: &File) -> bool {
+    /// From `asm-generic/fcntl.h`. `libc` has it for some targets only.
+    const F_SETSIG: libc::c_int = 10;
+    let fd = file.as_raw_fd();
+    // SAFETY: `fcntl` on an open descriptor, with integer arguments.
+    unsafe {
+        libc::fcntl(fd, F_SETSIG, libc::SIGURG) == 0
+            && libc::fcntl(fd, libc::F_SETLEASE, libc::F_RDLCK) == 0
+            && libc::fcntl(fd, libc::F_SETLEASE, libc::F_UNLCK) == 0
+    }
+}
+
+/// A shared writable mapping of the start of a file.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) struct SharedMapping {
+    start: *mut libc::c_void,
+    len: usize,
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl SharedMapping {
+    pub(crate) fn new(file: &File, len: usize) -> io::Result<Self> {
+        let access = libc::PROT_READ | libc::PROT_WRITE;
+        let fd = file.as_raw_fd();
+        // SAFETY: a new mapping at an address the kernel chooses.
+        let start =
+            unsafe { libc::mmap(std::ptr::null_mut(), len, access, libc::MAP_SHARED, fd, 0) };
+        if start == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { start, len })
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl Drop for SharedMapping {
+    fn drop(&mut self) {
+        // SAFETY: the mapping made in `new`, which nothing else uses.
+        unsafe { libc::munmap(self.start, self.len) };
+    }
+}
+
 /// Open `name` in `dir`, or `name` itself, only as a place in the file system. A
 /// link is opened itself and not followed.
 #[cfg(target_os = "linux")]
