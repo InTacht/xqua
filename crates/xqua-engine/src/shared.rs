@@ -384,7 +384,16 @@ fn copy_hashed(src: &Path, dst: &Path) -> io::Result<String> {
         std::fs::copy(src, dst)?;
         return blob_of(dst);
     }
-    if xqua_os::reflink_new(src, dst).is_ok() {
+    copy_cloned_hashed(xqua_os::reflink_new, src, dst)
+}
+
+/// As [`copy_hashed`], with `clone` as the way to clone a file.
+fn copy_cloned_hashed(
+    clone: fn(&Path, &Path) -> io::Result<()>,
+    src: &Path,
+    dst: &Path,
+) -> io::Result<String> {
+    if clone(src, dst).is_ok() {
         std::fs::set_permissions(dst, std::fs::metadata(src)?.permissions())?;
         return blob_of(dst);
     }
@@ -2421,8 +2430,16 @@ mod tests {
         (entry, directives, out)
     }
 
+    /// A clone as a file system without reflink can make one: the new file
+    /// has the bytes, but not the permissions.
+    fn cloned(src: &Path, dst: &Path) -> io::Result<()> {
+        let mut to = File::create_new(dst)?;
+        io::copy(&mut File::open(src)?, &mut to).map(|_| ())
+    }
+
     /// The id that comes with a copy is that of the bytes on disk, with and
-    /// without a clone, and the copy keeps the permissions.
+    /// without a clone, and the copy keeps the permissions. No way of copying
+    /// adds an fsync to those of a shared entry.
     #[test]
     fn test_copy_hash_equals_reread_hash() {
         let dir = xqua_test_support::scratch("copy-hash");
@@ -2438,9 +2455,26 @@ mod tests {
             for (how, copy) in [
                 ("any", copy_hashed as fn(&Path, &Path) -> io::Result<String>),
                 ("bytes", copy_bytes_hashed),
+                ("clone", |src, dst| copy_cloned_hashed(cloned, src, dst)),
+                ("no clone", |src, dst| {
+                    copy_cloned_hashed(|_, _| Err(io::ErrorKind::Unsupported.into()), src, dst)
+                }),
             ] {
                 let dst = dir.join(format!("{how}-{n}"));
-                let id = copy(&src, &dst).expect("copy");
+                // The count is that of the whole process, and other tests sync
+                // meanwhile: one quiet copy shows that copying adds none.
+                let mut quiet = false;
+                let mut id = String::new();
+                for _ in 0..200 {
+                    let _ = std::fs::remove_file(&dst);
+                    let before = xqua_os::io_stats().fsyncs;
+                    id = copy(&src, &dst).expect("copy");
+                    quiet = xqua_os::io_stats().fsyncs == before;
+                    if quiet {
+                        break;
+                    }
+                }
+                assert!(quiet, "{how} {len}: a copy syncs");
                 assert_eq!(id, blob_of(&dst).expect("copy id"), "{how} {len}");
                 assert_eq!(id, blob_of(&src).expect("source id"), "{how} {len}");
                 assert!(std::fs::read(&dst).expect("copy") == bytes, "{how} {len}");
