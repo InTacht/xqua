@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+### Changed
+
+- `xqua-bridge` and `xqua-os`: the first build of a `Cargo.lock` starts sooner. The folders of its registry crates are written by several threads, and on Linux and macOS without an fsync for each file. The first run after a restart of the machine compares them with the content store and writes damaged ones again. See [Registry Crates](docs/build-engine.md#registry-crates).
+  - After the upgrade, each crate is also compared once, by the first run that uses it.
+  - A home can be used by this version and older ones in turns, and you can go back to 0.11.0 at any time. One limit applies on Linux and macOS: 0.11.0 does not notice a restart. If it checked crates that this version had just written, and the machine then crashed before they were on the disk, 0.11.0 can use damaged crates. A gate finds them. After such a crash, run this version once in each project, or delete `build/vendor/statcache/c-*.json` in the xqua home.
+
 ## [0.11.0] - 2026-12-25
 
 ### Breaking Changes

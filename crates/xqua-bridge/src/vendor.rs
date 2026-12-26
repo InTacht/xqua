@@ -43,6 +43,32 @@ use crate::{Note, Purpose, trash, vendor_stat};
 pub(crate) const MARKER: &str = ".xqua-vendor.json";
 const ROUNDS: usize = 3;
 
+/// Whether written files reach the disk before they get their final name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Durability {
+    /// Each file and directory is synced.
+    Synced,
+    /// Nothing is synced. A crash of the machine can lose any part, so the
+    /// reader must compare the bytes again in every new boot.
+    BootScoped,
+}
+
+impl Durability {
+    pub(crate) fn sync_file(self, host: &Host<'_>, path: &Path) -> std::io::Result<()> {
+        match self {
+            Durability::Synced => host.fs.sync_file(path),
+            Durability::BootScoped => Ok(()),
+        }
+    }
+
+    pub(crate) fn sync_dir(self, host: &Host<'_>, path: &Path) -> std::io::Result<()> {
+        match self {
+            Durability::Synced => host.fs.sync_dir(path),
+            Durability::BootScoped => Ok(()),
+        }
+    }
+}
+
 /// A verified vendor dir held shared (rank 21) for the whole run. Its fields
 /// stay private to the bridge; dropping it releases the lock.
 pub struct VendorHold {
@@ -451,6 +477,7 @@ pub(crate) fn materialize(
             cas,
             &tree.tree,
             &package_dir,
+            Durability::Synced,
             &mut dirs,
             |entry, bytes| {
                 let sha = sha256_hex(bytes);
@@ -466,6 +493,7 @@ pub(crate) fn materialize(
             &package_dir.join(".cargo-checksum.json"),
             &checksum,
             FILE_MODE,
+            Durability::Synced,
         )?;
         total += checksum.len() as u64;
         files.push((
@@ -480,7 +508,7 @@ pub(crate) fn materialize(
             "tree": tree.tree.as_str(),
         }));
     }
-    seal_dirs(host, &dirs)?;
+    seal_dirs(host, &dirs, Durability::Synced)?;
     let dir_modes: Vec<DirEntryMode> = dirs
         .iter()
         .filter_map(|dir| dir.strip_prefix(&stage).ok())
@@ -587,13 +615,14 @@ pub(crate) fn tree_entries(cas: &Cas<'_>, tree: &TreeHash) -> Result<Vec<TreeEnt
     Ok(out)
 }
 
-/// Write every file of a crate tree below `package_dir`, durable, and add each
-/// directory from `package_dir` down to `dirs`.
+/// Write every file of a crate tree below `package_dir` and add each directory
+/// from `package_dir` down to `dirs`.
 pub(crate) fn write_package(
     host: &Host<'_>,
     cas: &Cas<'_>,
     tree: &TreeHash,
     package_dir: &Path,
+    durability: Durability,
     dirs: &mut BTreeSet<PathBuf>,
     mut on_file: impl FnMut(&TreeEntry, &[u8]),
 ) -> Result<()> {
@@ -612,33 +641,43 @@ pub(crate) fn write_package(
                 }
             }
         }
-        write_file(host, &dest, &bytes, entry.mode())?;
+        write_file(host, &dest, &bytes, entry.mode(), durability)?;
         on_file(&entry, &bytes);
     }
     Ok(())
 }
 
-/// Give every directory [`DIR_MODE`] and make it durable, deepest first.
-pub(crate) fn seal_dirs(host: &Host<'_>, dirs: &BTreeSet<PathBuf>) -> Result<()> {
+/// Give every directory [`DIR_MODE`] and sync it if asked, deepest first.
+pub(crate) fn seal_dirs(
+    host: &Host<'_>,
+    dirs: &BTreeSet<PathBuf>,
+    durability: Durability,
+) -> Result<()> {
     let io = |e: std::io::Error| Error::from_io("vendor.write", e);
     let mut ordered: Vec<&PathBuf> = dirs.iter().collect();
     ordered.sort_by_key(|dir| std::cmp::Reverse(dir.components().count()));
     for dir in ordered {
         host.fs.set_file_mode(dir, DIR_MODE).map_err(io)?;
-        host.fs.sync_dir(dir).map_err(io)?;
+        durability.sync_dir(host, dir).map_err(io)?;
         step(host, "sync_dir")?;
     }
     Ok(())
 }
 
-fn write_file(host: &Host<'_>, path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+fn write_file(
+    host: &Host<'_>,
+    path: &Path,
+    bytes: &[u8],
+    mode: u32,
+    durability: Durability,
+) -> Result<()> {
     let io = |e: std::io::Error| Error::from_io("vendor.write", e);
     host.fs
         .write_new(path, bytes, FileMode::Private)
         .map_err(io)?;
     host.fs.set_file_mode(path, mode).map_err(io)?;
     step(host, "write_file")?;
-    host.fs.sync_file(path).map_err(io)?;
+    durability.sync_file(host, path).map_err(io)?;
     step(host, "sync_file")
 }
 

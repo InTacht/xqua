@@ -11,7 +11,7 @@ use std::{
 use xqua_cas::Cas;
 use xqua_fetch::LockedTree;
 use xqua_home::Home;
-use xqua_os::{Host, LockMode, Result, lock_with};
+use xqua_os::{BootId, Host, LockMode, Result, lock_with};
 use xqua_os_sim::SimFaults;
 
 use crate::{
@@ -20,16 +20,24 @@ use crate::{
         self, CrateDir, CrateHold, CrateSet, HoldOutcome, crates_held_value, crates_root,
         enter_crates, hold_set, repair_inner,
     },
-    crate_gc, gc,
+    crate_gc,
+    crate_stat::Validity,
+    gc,
     tests::{CLOCK, Hook, REAL_FS, home_at, kinds, on_thread, real_host, scratch, trees},
     vendor,
 };
 #[cfg(unix)]
 use crate::{crate_dir::CRATE_MARKER, tests::set_mode};
 
-const SET_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-const SET_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-const NO_GRACE: &str = "[gc]\ngrace_secs = 0\n";
+pub(crate) const SET_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+pub(crate) const SET_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+pub(crate) const NO_GRACE: &str = "[gc]\ngrace_secs = 0\n";
+
+/// The records of one boot, the same on every host that runs the tests.
+pub(crate) fn boot(number: u8) -> Validity {
+    let id = format!("00000000-0000-0000-0000-0000000000{number:02x}");
+    Validity::Boot(BootId::parse(&id).expect("boot id"))
+}
 
 fn hold_once(
     host: &Host<'_>,
@@ -37,6 +45,19 @@ fn hold_once(
     vendor_id: &str,
     trees: &[LockedTree],
     purpose: Purpose,
+    notes: &mut Vec<Note>,
+) -> Result<HoldOutcome> {
+    let run = (purpose, Some(boot(1)));
+    hold_as(host, home, vendor_id, trees, run, notes)
+}
+
+/// [`hold_once`] on a host with another boot id, or without one.
+pub(crate) fn hold_as(
+    host: &Host<'_>,
+    home: &Home,
+    vendor_id: &str,
+    trees: &[LockedTree],
+    run: (Purpose, Option<Validity>),
     notes: &mut Vec<Note>,
 ) -> Result<HoldOutcome> {
     let cas = Cas::new(home, host);
@@ -48,13 +69,13 @@ fn hold_once(
         home,
         &cas,
         (vendor_id, trees, &set),
-        purpose,
+        run,
         notes,
         None,
     )
 }
 
-fn held(outcome: HoldOutcome) -> CrateHold {
+pub(crate) fn held(outcome: HoldOutcome) -> CrateHold {
     match outcome {
         HoldOutcome::Held(hold, confirm) => {
             confirm.join().expect("root is durable");
@@ -76,7 +97,7 @@ fn hold(
     (held(outcome), kinds(&notes))
 }
 
-fn dirs(home: &Home, trees: &[LockedTree]) -> Vec<CrateDir> {
+pub(crate) fn dirs(home: &Home, trees: &[LockedTree]) -> Vec<CrateDir> {
     CrateSet::new(crates_root(home), trees)
         .expect("names")
         .iter()
@@ -84,7 +105,7 @@ fn dirs(home: &Home, trees: &[LockedTree]) -> Vec<CrateDir> {
         .collect()
 }
 
-fn staged(home: &Home) -> usize {
+pub(crate) fn staged(home: &Home) -> usize {
     std::fs::read_dir(home.path("build/vendor/staging"))
         .into_iter()
         .flatten()
