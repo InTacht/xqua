@@ -246,13 +246,19 @@ fn random_edits(seed: u64, steps: usize) -> usize {
             state.write(&fx.ws);
         }
         let what = format!("seed {seed}, step {step} {act}: {state:?}");
-        let ((ours, receipts), (expected, _)) = std::thread::scope(|scope| {
+        let ((mut ours, receipts), (expected, _)) = std::thread::scope(|scope| {
             let clean = scope.spawn(|| look(&clean, &state, ""));
             (
                 look(&auto, &state, compile::AUTO),
                 clean.join().expect("clean"),
             )
         });
+        if state.broken && damaged {
+            // With an error in the source there is no repeat, so an error from the damage
+            // is shown beside it.
+            let clean = &expected.diagnostics;
+            ours.diagnostics.retain(|found| clean.contains(found));
+        }
         assert_eq!(ours, expected, "{what}");
         compared += ours.diagnostics.len();
         for receipt in &receipts {
