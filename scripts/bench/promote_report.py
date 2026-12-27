@@ -8,7 +8,8 @@
       --out <promote-<stamp>.json> \
       [--min-quiet 8] \
       [--ci-rate-usd-per-min 0.008] \
-      [--require-publishable]
+      [--require-publishable] \
+      [--allow-target-loss]
 
 Pure Python 3 standard library. Opens --out with O_EXCL ("x") so result
 artifacts are never overwritten.
@@ -17,6 +18,7 @@ artifacts are never overwritten.
 import argparse
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import json
+import re
 import sys
 
 VALID_SCENARIOS = ("S0", "S1", "S2", "S3", "S4a", "S4b", "S5")
@@ -100,6 +102,16 @@ REQUIRED_DISK_PAIR_KEYS = (
     "disk_ok",
     "disk_after_ok",
 )
+VALID_DAEMON_MODES = ("off", "auto")
+DMI_SCAN_KEYS = ("sys_vendor", "product_name", "board_vendor", "bios_vendor")
+_DMI_VIRT_ALL_RE = re.compile(
+    r"QEMU|KVM|VMware|VirtualBox|Xen|Hyper-V|Amazon EC2|Google Compute Engine|Bochs",
+    re.IGNORECASE,
+)
+_DMI_VIRT_NON_EC2_RE = re.compile(
+    r"QEMU|KVM|VMware|VirtualBox|Xen|Hyper-V|Google Compute Engine|Bochs",
+    re.IGNORECASE,
+)
 
 
 class ReportError(Exception):
@@ -159,6 +171,43 @@ def fmt_ratio(num, den):
     return f"{q:.3f}"
 
 
+def is_aws_bare_metal_product(product_name):
+    """Return True when DMI product_name identifies an AWS Nitro .metal host."""
+    if not isinstance(product_name, str):
+        return False
+    prod = product_name.strip().lower()
+    return prod.endswith(".metal") or ".metal-" in prod
+
+
+def classify_virt_kind(vm_detect_rc, vm_detect_out, dmi_texts, has_hypervisor_flag):
+    """Classify Linux VM virtualization kind from systemd-detect-virt, DMI, and CPU flags.
+
+    AWS Nitro bare-metal instances populate DMI vendor strings with 'Amazon EC2'
+    while setting product_name to '<family>.metal' or '<family>.metal-<size>',
+    exposing no CPU 'hypervisor' flag, and reporting 'none' from
+    'systemd-detect-virt --vm'. Those hosts return 'none' (bare metal).
+    Non-.metal EC2 instances, hosts with CPU 'hypervisor' flag, and hosts matching
+    any VM hypervisor signature remain marked virtualized.
+    """
+    vm_clean = (vm_detect_out or "").strip().lower()
+    if vm_detect_rc == 0 and vm_clean not in ("", "none"):
+        return vm_clean
+
+    dmi = dmi_texts or {}
+    product_name = (dmi.get("product_name") or "").strip()
+    aws_metal = is_aws_bare_metal_product(product_name) and not bool(has_hypervisor_flag)
+    pattern = _DMI_VIRT_NON_EC2_RE if aws_metal else _DMI_VIRT_ALL_RE
+
+    for key in DMI_SCAN_KEYS:
+        match = pattern.search(dmi.get(key) or "")
+        if match:
+            return match.group(0).lower().replace(" ", "_")
+
+    if has_hypervisor_flag:
+        return "hypervisor"
+    return "none"
+
+
 def validate_meta(meta):
     if not isinstance(meta, dict):
         raise ReportError("meta.json root must be a JSON object")
@@ -189,6 +238,9 @@ def validate_meta(meta):
     for key in ("wsl", "container"):
         if not isinstance(host[key], bool):
             raise ReportError(f"meta.host.{key} must be a boolean")
+    if "dmi_product_name" in host and host["dmi_product_name"] is not None:
+        if not isinstance(host["dmi_product_name"], str):
+            raise ReportError("meta.host.dmi_product_name must be a string")
     host = dict(host)
     host["bare_metal_linux"] = (
         host["os"] == "Linux"
@@ -196,6 +248,12 @@ def validate_meta(meta):
         and not host["container"]
         and host["virt_kind"] == "none"
     )
+
+    daemon_mode = meta.get("daemon_mode")
+    if daemon_mode is not None and daemon_mode not in VALID_DAEMON_MODES:
+        raise ReportError(
+            f"meta.daemon_mode must be one of {VALID_DAEMON_MODES}: {daemon_mode}"
+        )
 
     toolchain = meta["toolchain"]
     if not isinstance(toolchain, dict):
@@ -216,6 +274,7 @@ def validate_meta(meta):
 
     normalized = dict(meta)
     normalized["host"] = host
+    normalized["daemon_mode"] = daemon_mode
     return normalized
 
 
@@ -405,7 +464,7 @@ def compute_s5(scenarios, worktrees, ci_rate):
             sc is None
             or sc.get("kind") != "measured"
             or sc.get("conclusive") is not True
-            or sc.get("verdict") not in ("PASS", "REPORTED")
+            or (sc.get("semantic_checks") or {}).get("failed", 0) > 0
             or sc.get("xqua_median_ms") is None
             or sc.get("cargo_median_ms") is None
         ):
@@ -544,6 +603,39 @@ def evaluate_publishability(meta, scenarios, min_quiet):
     return (len(deduped) == 0, deduped)
 
 
+def evaluate_measurement_validity(meta, scenarios, min_quiet):
+    """Decouple measurement validity from target-bar attainment.
+
+    Returns (measurement_valid: bool, invalid_reasons: list[str], targets_met: bool).
+    Pure S0 target-bar losses (s0_failed and scenario_failed:S0 when S0 is
+    conclusive and semantic_checks.failed == 0) leave measurement_valid True
+    while setting targets_met False. Semantic check failures always invalidate
+    measurement_valid.
+    """
+    _, reasons = evaluate_publishability(meta, scenarios, min_quiet)
+    s0 = scenarios.get("S0")
+    s0_pure_target_loss = (
+        s0 is not None
+        and s0.get("conclusive") is True
+        and s0.get("verdict") == "FAIL"
+        and (s0.get("semantic_checks") or {}).get("failed", 0) == 0
+        and s0.get("xqua_median_ms") is not None
+        and (s0.get("cargo_median_ms") or 0) > 0
+    )
+    excluded = {"s0_failed", "scenario_failed:S0"} if s0_pure_target_loss else set()
+    invalid_reasons = [r for r in reasons if r not in excluded]
+    measurement_valid = len(invalid_reasons) == 0
+
+    s0_pass = s0 is not None and s0.get("verdict") == "PASS"
+    any_measured_fail = any(
+        sc.get("verdict") == "FAIL"
+        for sc in scenarios.values()
+        if sc.get("kind") == "measured"
+    )
+    targets_met = bool(s0_pass and not any_measured_fail)
+    return (measurement_valid, invalid_reasons, targets_met)
+
+
 def build_report(pairs, meta, scenario_ids, min_quiet, ci_rate):
     meta = validate_meta(meta)
     if not _is_int(min_quiet) or min_quiet < 1:
@@ -557,6 +649,9 @@ def build_report(pairs, meta, scenario_ids, min_quiet, ci_rate):
         scenarios["S5"] = compute_s5(scenarios, meta["worktrees"], ci_rate)
 
     publishable, reasons = evaluate_publishability(meta, scenarios, min_quiet)
+    measurement_valid, invalid_reasons, targets_met = evaluate_measurement_validity(
+        meta, scenarios, min_quiet
+    )
 
     return {
         "v": 2,
@@ -570,6 +665,7 @@ def build_report(pairs, meta, scenario_ids, min_quiet, ci_rate):
         "worktrees": meta["worktrees"],
         "jobs": meta["jobs"],
         "smoke": bool(meta.get("smoke", False)),
+        "daemon_mode": meta["daemon_mode"],
         "started_at": meta["started_at"],
         "ended_at": meta["ended_at"],
         "host": meta["host"],
@@ -579,6 +675,9 @@ def build_report(pairs, meta, scenario_ids, min_quiet, ci_rate):
         "fsync_probe": meta["fsync_probe"],
         "publishable": publishable,
         "publishable_reasons": reasons,
+        "measurement_valid": measurement_valid,
+        "measurement_invalid_reasons": invalid_reasons,
+        "targets_met": targets_met,
         "scenarios": scenarios,
         "store_bytes": meta["store_bytes"],
         "pack_bytes": meta["pack_bytes"],
@@ -596,7 +695,9 @@ def write_exclusive(path, doc):
         raise ReportError(f"cannot write output file {path}: {exc}") from exc
 
 
-def print_summary_and_exit_code(doc, out_path, require_publishable):
+def print_summary_and_exit_code(
+    doc, out_path, require_publishable, allow_target_loss=False
+):
     failed = []
     inconclusive = []
 
@@ -633,11 +734,26 @@ def print_summary_and_exit_code(doc, out_path, require_publishable):
                 if sc.get("semantic_checks", {}).get("failed", 0) > 0
                 else "bar_exceeded"
             )
-            failed.append((sid, reason))
+            if allow_target_loss and sid == "S0" and reason == "bar_exceeded":
+                print(
+                    f"promote: TARGET_LOSS {sid} {reason} (allowed by --allow-target-loss)"
+                )
+            else:
+                failed.append((sid, reason))
         elif sc["verdict"] == "INCONCLUSIVE":
             inconclusive.append(sid)
 
     reasons_s = ",".join(doc["publishable_reasons"]) if doc["publishable_reasons"] else "none"
+    inv_s = (
+        ",".join(doc["measurement_invalid_reasons"])
+        if doc["measurement_invalid_reasons"]
+        else "none"
+    )
+    print(
+        f"promote: measurement_valid={'true' if doc['measurement_valid'] else 'false'} "
+        f"invalid_reasons={inv_s} "
+        f"targets_met={'true' if doc['targets_met'] else 'false'}"
+    )
     print(
         f"promote: publishable={'true' if doc['publishable'] else 'false'} "
         f"reasons={reasons_s}"
@@ -652,9 +768,14 @@ def print_summary_and_exit_code(doc, out_path, require_publishable):
         for sid in inconclusive:
             print(f"promote: INCONCLUSIVE {sid}", file=sys.stderr)
         return 3
-    if require_publishable and not doc["publishable"]:
-        print(f"promote: NOT_PUBLISHABLE {reasons_s}", file=sys.stderr)
-        return 4
+    if require_publishable:
+        if allow_target_loss:
+            if not doc["measurement_valid"]:
+                print(f"promote: NOT_PUBLISHABLE {inv_s}", file=sys.stderr)
+                return 4
+        elif not doc["publishable"]:
+            print(f"promote: NOT_PUBLISHABLE {reasons_s}", file=sys.stderr)
+            return 4
     return 0
 
 
@@ -673,7 +794,12 @@ def parse_args(argv):
     parser.add_argument(
         "--require-publishable",
         action="store_true",
-        help="Exit 4 if publishable is false",
+        help="Exit 4 if publishable is false (or measurement_valid is false with --allow-target-loss)",
+    )
+    parser.add_argument(
+        "--allow-target-loss",
+        action="store_true",
+        help="Allow pure S0 target-bar misses (> 1.15x cargo with zero semantic failures) to exit 0",
     )
     return parser.parse_args(argv)
 
@@ -687,7 +813,12 @@ def main(argv=None):
         pairs = load_pairs(args.pairs)
         doc = build_report(pairs, meta, scenarios, args.min_quiet, ci_rate)
         write_exclusive(args.out, doc)
-        return print_summary_and_exit_code(doc, args.out, args.require_publishable)
+        return print_summary_and_exit_code(
+            doc,
+            args.out,
+            args.require_publishable,
+            allow_target_loss=args.allow_target_loss,
+        )
     except SystemExit as exc:
         if isinstance(exc.code, int) and exc.code != 0:
             return 2

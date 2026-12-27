@@ -54,7 +54,7 @@ done
 chmod -R u+w "$E2E" 2>/dev/null || true && rm -rf "$E2E"
 ```
 
-Performance benchmarks live in `scripts/bench/bench.sh` and `scripts/bench/report.py`.
+Performance and agent-context benchmarks live in `scripts/bench/` (`bench.sh`, `report.py`, `promote.sh`, `promote_report.py`, `bench_portable.py`, `compare_os.py`, `bench_oss.py`, and `bench_counts.py`); see [docs/benchmarks.md](docs/benchmarks.md) for methodology, CLI flags, and 3-OS Cloud VM runbooks.
 
 ## Self-Session Contributor Workflow
 

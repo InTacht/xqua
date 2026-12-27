@@ -1,0 +1,944 @@
+#!/usr/bin/env python3
+"""Deterministic unit tests for bench_portable.py and compare_os.py."""
+
+import sys
+
+sys.dont_write_bytecode = True
+
+import json  # noqa: E402
+import os  # noqa: E402
+import stat  # noqa: E402
+import subprocess  # noqa: E402
+import tempfile  # noqa: E402
+import unittest  # noqa: E402
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+import bench_portable as bp  # noqa: E402
+import compare_os as co  # noqa: E402
+
+EM_DASH = chr(0x2014)
+
+
+def _sample_v2_artifact(
+    *,
+    os_name="Linux",
+    arch="x86_64",
+    cpu_model="AMD EPYC 9654",
+    nproc=16,
+    mem_bytes=68719476736,
+    fs_type="ext4",
+    virt_kind="none",
+    bare_metal_linux=True,
+    publishable=True,
+    publishable_reasons=None,
+    s0_xqua=11000,
+    s0_cargo=10800,
+    include_extra=False,
+    extra_windows_skip=False,
+    extra_host_fields=None,
+):
+    reasons = list(publishable_reasons) if publishable_reasons is not None else []
+    host = {
+        "os": os_name,
+        "arch": arch,
+        "uname": f"{os_name} host {arch}",
+        "cpu_model": cpu_model,
+        "nproc": nproc,
+        "mem_bytes": mem_bytes,
+        "fs_type": fs_type,
+        "wsl": False,
+        "container": False,
+        "virt_kind": virt_kind,
+        "bare_metal_linux": bare_metal_linux,
+    }
+    if extra_host_fields:
+        host.update(extra_host_fields)
+
+    s0_verdict = "PASS" if s0_xqua * 100 <= s0_cargo * 115 else "FAIL"
+    doc = {
+        "v": 2,
+        "suite": "promote-bench",
+        "daemon_mode": "off",
+        "commit": "a" * 40,
+        "dirty": False,
+        "diff_sha256": "b" * 64,
+        "corpus_commit": "c" * 40,
+        "runs": 10,
+        "min_quiet": 8,
+        "worktrees": 3,
+        "jobs": 4,
+        "smoke": False,
+        "started_at": "2026-12-26T18:00:00Z",
+        "ended_at": "2026-12-26T18:20:00Z",
+        "host": host,
+        "toolchain": {
+            "channel": f"1.97.1-{arch}-unknown",
+            "rustc_vv": "rustc 1.97.1",
+            "cargo_v": "cargo 1.97.1",
+            "clippy_driver_v": "clippy 0.1.97",
+        },
+        "xqua": {
+            "bin": "/opt/xqua/target/release/xqua",
+            "version": "xqua 0.11.0",
+            "sha256": "d" * 64,
+            "is_release_path": True,
+            "has_test_hooks": False,
+        },
+        "disk_gate_us": 5000,
+        "fsync_probe": {
+            "before": {"n": 50, "median_us": 380, "p90_us": 540, "max_us": 980},
+            "after": {"n": 50, "median_us": 395, "p90_us": 560, "max_us": 1020},
+        },
+        "publishable": publishable,
+        "publishable_reasons": reasons,
+        "scenarios": {
+            "S0": {
+                "kind": "measured",
+                "judged_on": "quiet",
+                "bar": "xqua <= 1.15 x cargo",
+                "verdict": s0_verdict,
+                "conclusive": True,
+                "quiet_pairs": 10,
+                "total_pairs": 10,
+                "xqua_median_ms": s0_xqua,
+                "cargo_median_ms": s0_cargo,
+                "xqua_p90_ms": s0_xqua + 250,
+                "cargo_p90_ms": s0_cargo + 300,
+                "ratio_xqua_over_cargo": bp.fmt_ratio(s0_xqua, s0_cargo),
+                "speedup_x": bp.fmt_ratio(s0_cargo, s0_xqua),
+                "semantic_checks": {"passed": 10, "failed": 0, "failures": []},
+                "pairs": [],
+            },
+            "S1": {
+                "kind": "measured",
+                "judged_on": "quiet",
+                "bar": "reported",
+                "verdict": "REPORTED",
+                "conclusive": True,
+                "quiet_pairs": 10,
+                "total_pairs": 10,
+                "xqua_median_ms": 4800,
+                "cargo_median_ms": 21600,
+                "xqua_p90_ms": 5100,
+                "cargo_p90_ms": 22300,
+                "ratio_xqua_over_cargo": "0.222",
+                "speedup_x": "4.500",
+                "worktrees": 3,
+                "disk_bytes": {
+                    "scope": "W_built_worktrees",
+                    "xqua_total": 420000000,
+                    "cargo_total": 1260000000,
+                    "ratio_xqua_over_cargo": "0.333",
+                },
+                "semantic_checks": {"passed": 10, "failed": 0, "failures": []},
+                "pairs": [],
+            },
+            "S5": {
+                "kind": "derived_proxy",
+                "verdict": "DERIVED",
+                "conclusive": True,
+                "xqua_ci_minutes_per_100_prs": "12.500",
+                "cargo_ci_minutes_per_100_prs": "66.500",
+                "saved_ci_minutes_per_100_prs": "54.000",
+                "xqua_usd_per_100_prs": "0.1000",
+                "cargo_usd_per_100_prs": "0.5320",
+                "saved_usd_per_100_prs": "0.4320",
+                "speedup_x": "5.320",
+            },
+        },
+        "store_bytes": 210000000,
+        "pack_bytes": 45000000,
+        "raw_dir": "/home/runner/.cache/xqua-bench/promote/runs/1",
+    }
+
+    if include_extra:
+        s6_pairs = [
+            {
+                "scenario": "S6",
+                "pair_index": i,
+                "xqua_ms": 420,
+                "cargo_ms": 8400,
+                "first": "xqua" if i % 2 == 1 else "cargo",
+                "quiet": True,
+                "idle": 94,
+                "bo": 50,
+                "semantic_ok": True,
+                "semantic_detail": {
+                    "suites": 24,
+                    "suites_executed": 0 if not extra_windows_skip else 24,
+                    "suites_replayed_verified": 24 if os_name == "Linux" else 0,
+                    "suites_replayed_confined": 24 if os_name == "Darwin" else 0,
+                    "replayed_suites": 0 if extra_windows_skip else 24,
+                    "replay_supported": not extra_windows_skip,
+                    "io_fsyncs": 2,
+                },
+            }
+            for i in range(1, 9)
+        ]
+        s7_pairs = [
+            {
+                "scenario": "S7",
+                "pair_index": i,
+                "xqua_ms": 7900,
+                "cargo_ms": 8300,
+                "first": "xqua" if i % 2 == 1 else "cargo",
+                "quiet": True,
+                "idle": 93,
+                "bo": 80,
+                "semantic_ok": True,
+                "semantic_detail": {
+                    "suites": 24,
+                    "suites_executed": 24,
+                    "replayed_suites": 0,
+                    "io_fsyncs": 6,
+                },
+            }
+            for i in range(1, 9)
+        ]
+        s9_records = {}
+        for sb in ("off", "auto", "require"):
+            if extra_windows_skip and sb == "require":
+                continue
+            for rp in ("off", "auto"):
+                ckey = bp.s9_cell_key(sb, rp)
+                base_c = 10000 + (300 if sb != "off" else 0) + (200 if rp != "off" else 0)
+                base_w = 55 + (5 if sb != "off" else 0) + (4 if rp != "off" else 0)
+                s9_records[ckey] = {
+                    "cold": [
+                        {
+                            "xqua_ms": base_c,
+                            "quiet": True,
+                            "io_fsyncs": 12,
+                            "read_patch_backend": "unsupported" if extra_windows_skip else "seccomp-trace-v1",
+                            "semantic_ok": True,
+                            "semantic_detail": {"executed": 27},
+                        }
+                        for _ in range(8)
+                    ],
+                    "warm": [
+                        {
+                            "xqua_ms": base_w,
+                            "quiet": True,
+                            "io_fsyncs": 2,
+                            "read_patch_backend": "unsupported" if extra_windows_skip else "seccomp-trace-v1",
+                            "semantic_ok": True,
+                            "semantic_detail": {"executed": 0},
+                        }
+                        for _ in range(8)
+                    ],
+                }
+        doc["extra_scenarios"] = {
+            "S6": bp.summarize_s6(s6_pairs, 8),
+            "S7": bp.summarize_s7(s7_pairs, 8),
+            "S9": bp.summarize_s9(
+                s9_records, 8, os_name="Windows" if extra_windows_skip else os_name
+            ),
+        }
+    return doc
+
+
+class TestBenchPortableCliAndGuards(unittest.TestCase):
+    def test_cli_defaults_and_flags(self):
+        parser = bp.build_arg_parser()
+        args = parser.parse_args([])
+        opts = bp.resolve_and_validate_options(args, nproc=8)
+        self.assertEqual(opts["suite"], "promote")
+        self.assertEqual(opts["scenarios"], ["S0", "S1", "S2", "S3", "S4a", "S4b", "S5"])
+        self.assertEqual(opts["runs"], 10)
+        self.assertEqual(opts["min_quiet"], 8)
+        self.assertEqual(opts["worktrees"], 3)
+        self.assertEqual(opts["daemon"], "off")
+        self.assertEqual(str(opts["ci_rate"]), "0.008")
+        self.assertFalse(opts["setup_only"])
+        self.assertFalse(opts["smoke"])
+        self.assertFalse(opts["dry_run"])
+        self.assertFalse(opts["require_publishable"])
+        self.assertFalse(opts["allow_target_loss"])
+
+        # Smoke mode lowers floors and defaults cleanly, and accepts S6,S7,S9.
+        args_smoke = parser.parse_args(
+            [
+                "--suite",
+                "promote",
+                "--scenarios",
+                "S0,S6,S7,S9",
+                "--smoke",
+                "--daemon",
+                "auto",
+                "--toolchain",
+                "1.97.1-aarch64-apple-darwin",
+                "--require-publishable",
+                "--allow-target-loss",
+                "--jobs",
+                "2",
+            ]
+        )
+        opts_smoke = bp.resolve_and_validate_options(args_smoke, nproc=8)
+        self.assertEqual(opts_smoke["scenarios"], ["S0", "S6", "S7", "S9"])
+        self.assertEqual(opts_smoke["runs"], 2)
+        self.assertEqual(opts_smoke["min_quiet"], 1)
+        self.assertEqual(opts_smoke["worktrees"], 2)
+        self.assertEqual(opts_smoke["daemon"], "auto")
+        self.assertEqual(opts_smoke["toolchain"], "1.97.1-aarch64-apple-darwin")
+        self.assertTrue(opts_smoke["require_publishable"])
+        self.assertTrue(opts_smoke["allow_target_loss"])
+
+        # Invalid scenario, workload, or worktree range rejected.
+        with self.assertRaises(bp.PortableBenchError):
+            bp.resolve_and_validate_options(parser.parse_args(["--scenarios", "S0,S99"]), nproc=8)
+        with self.assertRaises(bp.PortableBenchError):
+            bp.resolve_and_validate_options(
+                parser.parse_args(["--suite", "bench", "--workloads", "bad-workload"]), nproc=8
+            )
+        with self.assertRaises(bp.PortableBenchError):
+            bp.resolve_and_validate_options(parser.parse_args(["--worktrees", "9"]), nproc=8)
+        with self.assertRaises(bp.PortableBenchError):
+            bp.resolve_and_validate_options(
+                parser.parse_args(["--runs", "10", "--min-quiet", "11"]), nproc=8
+            )
+
+    def test_intel_macos_refused_with_exit_2(self):
+        with self.assertRaises(bp.PortableBenchError) as ctx:
+            bp.check_platform("Darwin", "x86_64")
+        self.assertIn(
+            "conformance.platform_unsupported: xqua supports macOS arm64 only",
+            str(ctx.exception),
+        )
+
+        # Supported platforms pass.
+        self.assertEqual(bp.check_platform("Darwin", "arm64"), ("Darwin", "arm64"))
+        self.assertEqual(bp.check_platform("Linux", "x86_64"), ("Linux", "x86_64"))
+        self.assertEqual(bp.check_platform("Linux", "aarch64"), ("Linux", "aarch64"))
+        self.assertEqual(bp.check_platform("Windows", "AMD64"), ("Windows", "AMD64"))
+
+    def test_xqua_home_guards_unix_and_windows(self):
+        # Unix valid paths
+        u_home = "/Users/alice"
+        u_env = {"HOME": u_home, "TMPDIR": "/var/folders/zz/tmp"}
+        self.assertEqual(
+            bp.validate_xqua_home(
+                "/Users/alice/.cache/xqua-bench-01",
+                home_dir=u_home,
+                os_name="Darwin",
+                env=u_env,
+            ),
+            "/Users/alice/.cache/xqua-bench-01",
+        )
+        self.assertEqual(
+            bp.validate_xqua_home(
+                "/Users/alice/.xqua-e2e/promote-run",
+                home_dir=u_home,
+                os_name="Linux",
+                env=u_env,
+            ),
+            "/Users/alice/.xqua-e2e/promote-run",
+        )
+
+        # Unix rejected paths (/tmp, TMPDIR, ~/.xqua, bare .cache/xqua-, ..)
+        for bad_unix in (
+            "",
+            "/tmp/xqua-bench",
+            "/private/tmp/xqua-bench",
+            "/var/folders/zz/tmp/xqua-bench",
+            "/Users/alice/.xqua",
+            "/Users/alice/.xqua/cas",
+            "/Users/alice/.cache/xqua-",
+            "/Users/alice/.cache/other",
+            "/Users/alice/.xqua-e2e",
+            "/Users/alice/.cache/xqua-bench/../xqua",
+            "relative/.cache/xqua-bench",
+        ):
+            with self.assertRaises(bp.PortableBenchError, msg=f"expected rejection for {bad_unix!r}"):
+                bp.validate_xqua_home(
+                    bad_unix, home_dir=u_home, os_name="Linux", env=u_env
+                )
+
+        # Windows valid paths
+        w_home = r"C:\Users\Runner"
+        w_env = {
+            "USERPROFILE": w_home,
+            "TEMP": r"C:\Users\Runner\AppData\Local\Temp",
+            "TMP": r"C:\Users\Runner\AppData\Local\Temp",
+        }
+        self.assertEqual(
+            bp.validate_xqua_home(
+                r"c:\users\runner\.cache\xqua-bench",
+                home_dir=w_home,
+                os_name="Windows",
+                env=w_env,
+            ).lower(),
+            r"c:\users\runner\.cache\xqua-bench",
+        )
+        self.assertEqual(
+            bp.validate_xqua_home(
+                r"C:\Users\Runner\.xqua-e2e\run1",
+                home_dir=w_home,
+                os_name="Windows",
+                env=w_env,
+            ),
+            r"C:\Users\Runner\.xqua-e2e\run1",
+        )
+
+        # Windows rejected paths (%TEMP%, ~/.xqua, .., /tmp)
+        for bad_win in (
+            r"C:\Users\Runner\AppData\Local\Temp\xqua-bench",
+            r"C:\Windows\Temp\xqua-bench",
+            r"C:\Temp\xqua-bench",
+            r"C:\Users\Runner\.xqua",
+            r"C:\Users\Runner\.xqua\build",
+            r"C:\Users\Runner\.cache\xqua-",
+            r"C:\Users\Runner\.xqua-e2e",
+            r"C:\Users\Runner\.cache\xqua-bench\..\bad",
+        ):
+            with self.assertRaises(bp.PortableBenchError, msg=f"expected rejection for {bad_win!r}"):
+                bp.validate_xqua_home(
+                    bad_win, home_dir=w_home, os_name="Windows", env=w_env
+                )
+
+    def test_xqua_bin_release_and_test_hook_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rel_dir = os.path.join(tmp, "target", "release")
+            dbg_dir = os.path.join(tmp, "target", "debug")
+            os.makedirs(rel_dir)
+            os.makedirs(dbg_dir)
+
+            clean_bin = os.path.join(rel_dir, "xqua")
+            with open(clean_bin, "wb") as f:
+                f.write(b"\x7fELF-clean-release-binary\n")
+            os.chmod(clean_bin, stat.S_IRWXU)
+            resolved = bp.validate_xqua_bin(clean_bin, os_name="Linux", check_exists=True)
+            self.assertEqual(resolved, os.path.realpath(clean_bin))
+
+            # Debug path rejected.
+            dbg_bin = os.path.join(dbg_dir, "xqua")
+            with open(dbg_bin, "wb") as f:
+                f.write(b"\x7fELF-debug\n")
+            os.chmod(dbg_bin, stat.S_IRWXU)
+            with self.assertRaises(bp.PortableBenchError):
+                bp.validate_xqua_bin(dbg_bin, os_name="Linux", check_exists=True)
+
+            # Tainted release binary containing XQUA_TEST_* hook rejected.
+            tainted_bin = os.path.join(rel_dir, "xqua")
+            with open(tainted_bin, "wb") as f:
+                f.write(b"header\x00XQUA_TEST_RESULT_WINDOW_MS\x00footer")
+            os.chmod(tainted_bin, stat.S_IRWXU)
+            with self.assertRaises(bp.PortableBenchError) as ctx:
+                bp.validate_xqua_bin(tainted_bin, os_name="Linux", check_exists=True)
+            self.assertIn("XQUA_TEST_RESULT_WINDOW_MS", str(ctx.exception))
+
+            # Windows path shape check (check_exists=False).
+            win_ok = bp.validate_xqua_bin(
+                r"C:\repo\xqua\target\release\xqua.exe",
+                os_name="Windows",
+                check_exists=False,
+            )
+            self.assertTrue(win_ok.endswith("xqua.exe"))
+
+
+class TestCrossOsMetadataProbesAndQuietGate(unittest.TestCase):
+    def test_mocked_host_metadata_linux_metal_vs_ec2_vm(self):
+        files_metal = {
+            "/proc/cpuinfo": "model name\t: Intel(R) Xeon(R) Platinum 8488C\nflags\t\t: fpu sse4_2 avx2\n",
+            "/proc/meminfo": "MemTotal:       196608000 kB\n",
+            "/proc/version": "Linux version 6.8.0-aws (gcc)\n",
+            "/sys/class/dmi/id/sys_vendor": "Amazon EC2\n",
+            "/sys/class/dmi/id/product_name": "c7i.metal-24xl\n",
+            "/sys/class/dmi/id/board_vendor": "Amazon EC2\n",
+            "/sys/class/dmi/id/bios_vendor": "Amazon EC2\n",
+        }
+
+        def runner_metal(args, **_kw):
+            if args[:2] == ["uname", "-a"]:
+                return 0, "Linux ip-10-0-0-5 6.8.0-aws x86_64"
+            if args[:3] == ["stat", "-f", "-c"]:
+                return 0, "ext2/ext3"
+            if args == ["systemd-detect-virt", "--container"]:
+                return 1, "none"
+            if args == ["systemd-detect-virt", "--vm"]:
+                return 1, "none"
+            return 1, ""
+
+        host_metal = bp.collect_host_metadata(
+            "/home/ubuntu/.cache/xqua-bench",
+            os_name="Linux",
+            arch="x86_64",
+            nproc=96,
+            runner=runner_metal,
+            file_reader=lambda p: files_metal.get(p, ""),
+            path_exists_fn=lambda _p: False,
+            env={},
+        )
+        self.assertEqual(host_metal["virt_kind"], "none")
+        self.assertTrue(host_metal["bare_metal_linux"])
+        self.assertEqual(host_metal["dmi_product_name"], "c7i.metal-24xl")
+        self.assertEqual(host_metal["mem_bytes"], 196608000 * 1024)
+
+        # Non-.metal EC2 instance is classified as amazon_ec2 (virtualized).
+        files_vm = dict(files_metal)
+        files_vm["/sys/class/dmi/id/product_name"] = "c7i.2xlarge\n"
+        host_vm = bp.collect_host_metadata(
+            "/home/ubuntu/.cache/xqua-bench",
+            os_name="Linux",
+            arch="x86_64",
+            nproc=8,
+            runner=runner_metal,
+            file_reader=lambda p: files_vm.get(p, ""),
+            path_exists_fn=lambda _p: False,
+            env={},
+        )
+        self.assertEqual(host_vm["virt_kind"], "amazon_ec2")
+        self.assertFalse(host_vm["bare_metal_linux"])
+
+    def test_mocked_host_metadata_macos_arm64_apfs(self):
+        def runner_mac(args, **_kw):
+            cmd = " ".join(args)
+            if cmd == "uname -a":
+                return 0, "Darwin mac-mini 24.1.0 arm64"
+            if cmd == "sysctl -n machdep.cpu.brand_string":
+                return 0, "Apple M4"
+            if cmd == "sysctl -n hw.memsize":
+                return 0, str(16 * 1024 ** 3)
+            if cmd == "mount":
+                return 0, (
+                    "/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)\n"
+                    "/dev/disk3s5 on /System/Volumes/Data (apfs, local, journaled, nobrowse)\n"
+                )
+            if cmd == "sysctl -n kern.hv_vmm_present":
+                return 0, "1"
+            return 1, ""
+
+        host_mac = bp.collect_host_metadata(
+            "/Users/ec2-user/.cache/xqua-bench",
+            os_name="Darwin",
+            arch="arm64",
+            nproc=10,
+            runner=runner_mac,
+            env={},
+        )
+        self.assertEqual(host_mac["os"], "Darwin")
+        self.assertEqual(host_mac["arch"], "arm64")
+        self.assertEqual(host_mac["cpu_model"], "Apple M4")
+        self.assertEqual(host_mac["fs_type"], "apfs")
+        self.assertTrue(host_mac["apfs"])
+        self.assertEqual(host_mac["virt_kind"], "apple_hv")
+        self.assertFalse(host_mac["bare_metal_linux"])
+        self.assertEqual(host_mac["sandbox_backend"], "seatbelt")
+
+    def test_mocked_host_metadata_windows_ntfs_defender_and_atlmfc(self):
+        def runner_win(args, **_kw):
+            joined = " ".join(args)
+            if "Win32_Processor" in joined:
+                return 0, json.dumps(
+                    {
+                        "cpu": "AMD EPYC 7R13 Processor",
+                        "mem": 34359738368,
+                        "model": "c6a.2xlarge",
+                        "mfg": "Amazon EC2",
+                        "hv": True,
+                        "fs": "NTFS",
+                        "ver": "Microsoft Windows NT 10.0.20348.0",
+                    }
+                )
+            if "Get-MpPreference" in joined:
+                return 0, json.dumps(
+                    {
+                        "DisableRealtimeMonitoring": False,
+                        "ExclusionPath": [r"C:\Users\Administrator\.cache"],
+                    }
+                )
+            return 1, ""
+
+        host_win = bp.collect_host_metadata(
+            r"C:\Users\Administrator\.cache\xqua-bench",
+            os_name="Windows",
+            arch="AMD64",
+            nproc=8,
+            runner=runner_win,
+            path_exists_fn=lambda _p: False,
+            glob_fn=lambda _pat: [],
+            env={},
+        )
+        self.assertEqual(host_win["os"], "Windows")
+        self.assertEqual(host_win["fs_type"], "NTFS")
+        self.assertTrue(host_win["ntfs"])
+        self.assertEqual(host_win["virt_kind"], "amazon_ec2")
+        self.assertEqual(host_win["sandbox_backend"], "windows-restricted-v2")
+        self.assertEqual(host_win["windows_defender"]["status"], "probed")
+        self.assertTrue(host_win["windows_defender"]["realtime_protection_enabled"])
+        self.assertTrue(host_win["windows_defender"]["xqua_home_excluded"])
+        self.assertFalse(host_win["windows_atlmfc"]["present"])
+
+    def test_quiet_gates_and_toolchain_resolution(self):
+        vmstat_txt = (
+            "procs -----------memory---------- ---swap-- -----io---- -system-- ------cpu-----\n"
+            " r  b   swpd   free   buff  cache   si   so    bi    bo   in   cs us sy id wa st\n"
+            " 0  0      0 123456   2000  90000    0    0     4   120  100  200  3  1 96  0  0\n"
+        )
+        q_lin = bp.check_quiet_once(
+            os_name="Linux", runner=lambda _a, **_k: (0, vmstat_txt)
+        )
+        self.assertTrue(q_lin["quiet"])
+        self.assertEqual(q_lin["idle"], 96)
+        self.assertEqual(q_lin["bo"], 120)
+        self.assertEqual(q_lin["quiet_source"], "linux_vmstat")
+
+        iostat_txt = (
+            "              disk0               cpu    load average\n"
+            "    KB/t  tps  MB/s     us sy id   1m   5m   15m\n"
+            "   18.42   12  0.22      4  2 94  0.42 0.38 0.35\n"
+            "    4.00    2  0.01      2  1 97  0.40 0.38 0.35\n"
+        )
+        q_mac = bp.check_quiet_once(
+            os_name="Darwin", runner=lambda _a, **_k: (0, iostat_txt)
+        )
+        self.assertTrue(q_mac["quiet"])
+        self.assertEqual(q_mac["idle"], 97)
+        self.assertEqual(q_mac["quiet_source"], "macos_iostat")
+
+        q_win = bp.check_quiet_once(
+            os_name="Windows", runner=lambda _a, **_k: (0, "91\n")
+        )
+        self.assertTrue(q_win["quiet"])
+        self.assertEqual(q_win["idle"], 91)
+        self.assertEqual(q_win["quiet_source"], "windows_cim_processor")
+
+        q_fallback = bp.check_quiet_once(
+            os_name="Windows", runner=lambda _a, **_k: (127, "")
+        )
+        self.assertEqual(q_fallback["quiet_source"], "unavailable")
+
+        tc = bp.resolve_toolchain(
+            None,
+            os_name="Darwin",
+            arch="arm64",
+            runner=lambda _a, **_k: (0, "rustc 1.97.1\nhost: aarch64-apple-darwin\n"),
+        )
+        self.assertEqual(tc, "1.97.1-aarch64-apple-darwin")
+
+
+class TestExtraScenariosDryRunAndCompareOs(unittest.TestCase):
+    def test_s6_s7_s9_summarization_and_allow_target_loss(self):
+        doc = _sample_v2_artifact(
+            os_name="Windows",
+            arch="AMD64",
+            fs_type="NTFS",
+            virt_kind="amazon_ec2",
+            bare_metal_linux=False,
+            publishable=False,
+            publishable_reasons=["host_not_linux", "host_virtualized"],
+            include_extra=True,
+            extra_windows_skip=True,
+        )
+        s6 = doc["extra_scenarios"]["S6"]
+        s7 = doc["extra_scenarios"]["S7"]
+        s9 = doc["extra_scenarios"]["S9"]
+        self.assertEqual(s6["verdict"], "REPORTED")
+        self.assertFalse(s6["replay_supported"])
+        self.assertEqual(s6["io_fsyncs_median"], 2)
+        self.assertEqual(s7["verdict"], "REPORTED")
+        self.assertEqual(s7["executed_suites_median"], 24)
+        self.assertEqual(s7["replayed_suites_median"], 0)
+        self.assertEqual(s9["verdict"], "REPORTED")
+        self.assertEqual(len(s9["cells"]), 4)
+        self.assertEqual(len(s9["skipped_cells"]), 2)
+        self.assertIn("sandbox=require,read_patch=auto", s9["skipped_cells"])
+
+        # Test pure S0 target loss with --allow-target-loss on otherwise valid Linux run.
+        linux_loss = _sample_v2_artifact(
+            s0_xqua=13000,
+            s0_cargo=10000,
+            publishable=False,
+            publishable_reasons=["s0_failed", "scenario_failed:S0"],
+        )
+        bp.enrich_validity_fields(linux_loss)
+        self.assertTrue(linux_loss["measurement_valid"])
+        self.assertFalse(linux_loss["targets_met"])
+        self.assertEqual(
+            bp.compute_promote_exit_code(
+                linux_loss, require_publishable=True, allow_target_loss=False
+            ),
+            1,
+        )
+        self.assertEqual(
+            bp.compute_promote_exit_code(
+                linux_loss, require_publishable=True, allow_target_loss=True
+            ),
+            0,
+        )
+
+    def test_dry_run_subprocess_writes_schema_compatible_v2_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = os.path.join(tmp, "userhome")
+            xqua_home = os.path.join(fake_home, ".cache", "xqua-dryrun-test")
+            os.makedirs(fake_home)
+            env = dict(os.environ)
+            env["HOME"] = fake_home
+            env["USERPROFILE"] = fake_home
+            env["XQUA_HOME"] = xqua_home
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
+            env.pop("XQUA_BIN", None)
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    "-I",
+                    os.path.join(SCRIPT_DIR, "bench_portable.py"),
+                    "--dry-run",
+                    "--smoke",
+                    "--scenarios",
+                    "S0,S1,S2,S3,S4a,S4b,S5,S6,S7,S9",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            results_dir = os.path.join(xqua_home, "results")
+            files = os.listdir(results_dir)
+            self.assertEqual(len(files), 1)
+            out_file = os.path.join(results_dir, files[0])
+            with open(out_file, "r", encoding="utf-8") as handle:
+                raw_json = handle.read()
+            self.assertNotIn(EM_DASH, raw_json)
+            doc = json.loads(raw_json)
+            self.assertEqual(doc["v"], 2)
+            self.assertTrue(doc["dry_run"])
+            self.assertFalse(doc["publishable"])
+            self.assertIn("dry_run", doc["publishable_reasons"])
+            self.assertIn("S6", doc["extra_scenarios"])
+            self.assertIn("S7", doc["extra_scenarios"])
+            self.assertIn("S9", doc["extra_scenarios"])
+
+            # Standalone extra-only dry-run (S6,S7,S9 without S0..S5) and bench suite dry-run.
+            proc_extra = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    "-I",
+                    os.path.join(SCRIPT_DIR, "bench_portable.py"),
+                    "--dry-run",
+                    "--smoke",
+                    "--scenarios",
+                    "S6,S7,S9",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc_extra.returncode, 0, proc_extra.stderr)
+
+            proc_bench = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    "-I",
+                    os.path.join(SCRIPT_DIR, "bench_portable.py"),
+                    "--suite",
+                    "bench",
+                    "--dry-run",
+                    "--smoke",
+                    "--workloads",
+                    "noop-tiny,cold-check",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc_bench.returncode, 0, proc_bench.stderr)
+
+    def test_fsync_probe_dir_bytes_and_readonly_rmtree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            probe_file = os.path.join(tmp, "probe.bin")
+            res50 = bp.fsync_probe(probe_file, samples=50)
+            self.assertEqual(res50["n"], 50)
+            self.assertGreaterEqual(res50["median_us"], 0)
+            self.assertGreaterEqual(res50["p90_us"], res50["median_us"])
+            self.assertGreaterEqual(res50["max_us"], res50["p90_us"])
+            self.assertFalse(os.path.exists(probe_file))
+
+            d5 = bp.disk_probe(probe_file, samples=5)
+            self.assertGreaterEqual(d5, 0)
+            self.assertFalse(os.path.exists(probe_file))
+
+            sub = os.path.join(tmp, "ro_tree", "nested")
+            os.makedirs(sub)
+            f1 = os.path.join(sub, "a.bin")
+            f2 = os.path.join(sub, "b_hardlink.bin")
+            with open(f1, "wb") as handle:
+                handle.write(b"x" * 2048)
+            os.link(f1, f2)
+            self.assertEqual(bp.dir_bytes(os.path.join(tmp, "ro_tree")), 2048)
+
+            os.chmod(f1, stat.S_IREAD)
+            bp.rmtree_force(os.path.join(tmp, "ro_tree"))
+            self.assertFalse(os.path.exists(os.path.join(tmp, "ro_tree")))
+
+    def test_compare_os_three_platforms_markdown_json_and_zero_em_dashes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ubuntu_path = os.path.join(tmp, "ubuntu.json")
+            macos_path = os.path.join(tmp, "macos.json")
+            windows_path = os.path.join(tmp, "windows.json")
+
+            ubuntu_doc = _sample_v2_artifact(
+                os_name="Linux",
+                arch="x86_64",
+                cpu_model="Intel Xeon Platinum 8488C",
+                fs_type="ext4",
+                virt_kind="none",
+                bare_metal_linux=True,
+                publishable=True,
+                publishable_reasons=[],
+                include_extra=True,
+            )
+            macos_doc = _sample_v2_artifact(
+                os_name="Darwin",
+                arch="arm64",
+                cpu_model="Apple M4",
+                fs_type="apfs",
+                virt_kind="apple_hv",
+                bare_metal_linux=False,
+                publishable=False,
+                publishable_reasons=["host_not_linux", "host_virtualized"],
+                s0_xqua=10400,
+                s0_cargo=10900,
+                include_extra=True,
+            )
+            windows_doc = _sample_v2_artifact(
+                os_name="Windows",
+                arch="AMD64",
+                cpu_model="AMD EPYC 7R13",
+                fs_type="NTFS",
+                virt_kind="amazon_ec2",
+                bare_metal_linux=False,
+                publishable=False,
+                publishable_reasons=["host_not_linux", "host_virtualized"],
+                s0_xqua=15200,
+                s0_cargo=14100,
+                include_extra=True,
+                extra_windows_skip=True,
+                extra_host_fields={
+                    "windows_defender": {
+                        "status": "probed",
+                        "realtime_protection_enabled": True,
+                        "xqua_home_excluded": True,
+                    },
+                    "windows_atlmfc": {
+                        "present": False,
+                        "note": "MSVC atlmfc headers not detected",
+                    },
+                },
+            )
+
+            for path, doc in (
+                (ubuntu_path, ubuntu_doc),
+                (macos_path, macos_doc),
+                (windows_path, windows_doc),
+            ):
+                with open(path, "w", encoding="utf-8") as handle:
+                    json.dump(doc, handle)
+
+            out_md = os.path.join(tmp, "compare-3os.md")
+            out_json = os.path.join(tmp, "compare-3os.json")
+            env = dict(os.environ)
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    "-I",
+                    os.path.join(SCRIPT_DIR, "compare_os.py"),
+                    "--inputs",
+                    f"ubuntu={ubuntu_path}",
+                    f"macos={macos_path}",
+                    f"windows={windows_path}",
+                    "--out-md",
+                    out_md,
+                    "--out-json",
+                    out_json,
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+            with open(out_md, "r", encoding="utf-8") as f_md:
+                md_text = f_md.read()
+            with open(out_json, "r", encoding="utf-8") as f_js:
+                json_text = f_js.read()
+
+            self.assertNotIn(EM_DASH, md_text)
+            self.assertNotIn(EM_DASH, json_text)
+            self.assertIn("STATUS: NON-PUBLISHABLE", md_text)
+            self.assertIn("S1 Multi-Worktree Disk Footprint Ratio", md_text)
+            self.assertIn("Extra v0.11.0 Test Scenarios (S6 Replay and S7 Full Test)", md_text)
+            self.assertIn("Extra v0.11.0 Scenario S9: Cost of Safety Matrix", md_text)
+            self.assertIn("SKIPPED (sandbox.unsupported_on_windows)", md_text)
+            self.assertIn("-500", md_text)  # macOS S0 delta_ms: 10400 - 10900 = -500
+            self.assertIn("+1100", md_text)  # Windows S0 delta_ms: 15200 - 14100 = +1100
+
+            summary = json.loads(json_text)
+            self.assertFalse(summary["overall_publishable"])
+            self.assertEqual(summary["labels"], ["ubuntu", "macos", "windows"])
+            self.assertEqual(summary["scenarios"]["S0"]["macos"]["delta_ms"], -500)
+            self.assertEqual(summary["scenarios"]["S0"]["windows"]["delta_ms"], 1100)
+            self.assertEqual(summary["s1_disk"]["ubuntu"]["ratio_xqua_over_cargo"], "0.333")
+            self.assertIn("S9", summary["extra_scenarios"])
+
+            # O_EXCL refusal when output already exists.
+            proc_dup = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    "-I",
+                    os.path.join(SCRIPT_DIR, "compare_os.py"),
+                    "--inputs",
+                    f"ubuntu={ubuntu_path}",
+                    "--out-md",
+                    out_md,
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc_dup.returncode, 2)
+            self.assertIn("already exists", proc_dup.stderr)
+
+            # Single bare-metal publishable Linux artifact emits PUBLISHABLE banner.
+            pub_md = os.path.join(tmp, "ubuntu-only.md")
+            proc_pub = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    "-I",
+                    os.path.join(SCRIPT_DIR, "compare_os.py"),
+                    "--inputs",
+                    f"ubuntu={ubuntu_path}",
+                    "--out-md",
+                    pub_md,
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc_pub.returncode, 0, proc_pub.stderr)
+            with open(pub_md, "r", encoding="utf-8") as f_pub:
+                pub_text = f_pub.read()
+            self.assertNotIn(EM_DASH, pub_text)
+            self.assertIn("STATUS: PUBLISHABLE", pub_text)
+
+    def test_owned_source_files_contain_zero_em_dashes(self):
+        for fn in ("bench_portable.py", "compare_os.py", "test_bench_portable.py"):
+            fp = os.path.join(SCRIPT_DIR, fn)
+            with open(fp, "r", encoding="utf-8") as handle:
+                content = handle.read()
+            self.assertNotIn(EM_DASH, content, f"found forbidden U+2014 em dash in {fn}")
+
+
+if __name__ == "__main__":
+    unittest.main()

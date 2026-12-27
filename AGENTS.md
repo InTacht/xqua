@@ -43,7 +43,7 @@ See [docs/architecture.md](docs/architecture.md) for the complete crate table an
 8. **Strict self-dogfooding (`xqua` only for self-gates) & Option A single home (`~/.xqua`)**:
    - Hard ban on raw `cargo` for self-verification: contributors, agents, builders, reviewers, and self-gates on `InTacht/xqua` MUST run `xqua` (`xqua lock --check`, `xqua fetch`, `xqua fmt`, `xqua clippy`, `xqua check`, `xqua build`, `xqua test`, `xqua sim`) directly against the default `~/.xqua` home (`env -u RUSTC_WRAPPER -u RUSTC`). Never prescribe or execute raw `cargo test`, `cargo clippy`, `cargo check`, `cargo build`, or `cargo fmt` as normal verification gates for `xqua` itself, and do not scatter `igi-target/xqua-*` or persistent `.xqua-e2e` homes.
    - Short-lived ephemeral directories under `$HOME/.cache/xqua-*` (deleted immediately afterward) are permitted ONLY for destructive E2E/crash-test suites (`scripts/e2e/*.sh`) and detached Gate 2 checkouts.
-   - Raw `cargo` is permitted ONLY for: (a) paired benchmark and Cargo-oracle comparison scripts and tests that explicitly measure or compare against Cargo (`scripts/bench/bench.sh`, `scripts/e2e/toolchain.sh` oracle steps, `corpus_oracle*` tests), (b) one-time cold bootstrap on a host where no `xqua` binary exists yet (install from GitHub Releases or run `make bootstrap` once, then switch immediately to `xqua`), or (c) an explicitly documented ceiling below where `xqua` itself cannot yet execute the command (never a silent fallback).
+   - Raw `cargo` is permitted ONLY for: (a) paired benchmark and Cargo-oracle comparison scripts and tests that explicitly measure or compare against Cargo (`scripts/bench/bench.sh`, `scripts/bench/promote.sh`, `scripts/bench/bench_portable.py`, `scripts/bench/bench_oss.py`, `scripts/bench/bench_counts.py`, `scripts/e2e/toolchain.sh` oracle steps, `corpus_oracle*` tests), (b) one-time cold bootstrap on a host where no `xqua` binary exists yet (install from GitHub Releases or run `make bootstrap` once, then switch immediately to `xqua`), or (c) an explicitly documented ceiling below where `xqua` itself cannot yet execute the command (never a silent fallback).
    - Never set `RUSTC_WRAPPER` (such as `sccache`) or `RUSTC` when running `xqua` native engine gates (`xqua` refuses both with `conformance.rustc_override`).
 9. **Backward compatibility, `~/.xqua` adoption, and breaking-change release notes**:
    - Every `xqua` release must stay maximally backward-compatible and adopt an existing `~/.xqua` home from any prior release without conflict.
@@ -120,10 +120,15 @@ for s in lock bridge engine shared test; do
 done
 chmod -R u+w "$E2E" 2>/dev/null || true && rm -rf "$E2E"
 
-# Benchmark harness (paired runs of xqua and cargo; ephemeral scratch home deleted after archiving)
+# Benchmark harnesses (paired runs of xqua, cargo, and sccache; archive O_EXCL JSON before removing scratch homes)
 BENCH_HOME=$(mktemp -d "$HOME/.cache/xqua-bench-XXXXXX")
 XQUA_HOME="$BENCH_HOME" XQUA_BIN=./target/release/xqua scripts/bench/bench.sh
-chmod -R u+w "$BENCH_HOME" 2>/dev/null || true && rm -rf "$BENCH_HOME"
+XQUA_HOME="${BENCH_HOME}-promote" XQUA_BIN=./target/release/xqua scripts/bench/promote.sh --allow-target-loss
+XQUA_HOME="${BENCH_HOME}-portable" XQUA_BIN=./target/release/xqua PYTHONDONTWRITEBYTECODE=1 python3 -B -I scripts/bench/bench_portable.py --suite promote
+XQUA_BIN=./target/release/xqua PYTHONDONTWRITEBYTECODE=1 python3 -B -I scripts/bench/bench_oss.py --out-dir "${BENCH_HOME}-oss"
+XQUA_BIN=./target/release/xqua PYTHONDONTWRITEBYTECODE=1 python3 -B -I scripts/bench/bench_counts.py --mode all --out-json "${BENCH_HOME}-counts.json"
+chmod -R u+w "$BENCH_HOME" "${BENCH_HOME}-promote" "${BENCH_HOME}-portable" "${BENCH_HOME}-oss" 2>/dev/null || true
+rm -rf "$BENCH_HOME" "${BENCH_HOME}-promote" "${BENCH_HOME}-portable" "${BENCH_HOME}-oss" "${BENCH_HOME}-counts.json"
 ```
 
 Active dogfood ceilings (tracked, never silent):
@@ -141,6 +146,7 @@ Exit codes across CLI commands: `0` ok, `1` usage, `2` operational, `3` home ref
 - [docs/storage-and-journal.md](docs/storage-and-journal.md): BLAKE3 CAS, record packs, run journal, write-ahead barrier, repair, and home v2 migration.
 - [docs/build-engine.md](docs/build-engine.md): Manifests, `Cargo.lock`, sparse fetch, `xqua.lock`, `--via cargo`, native engine, shared store, and ceilings.
 - [docs/workspaces-and-sessions.md](docs/workspaces-and-sessions.md): `xqua.toml` (including root `xqua.toml` self-dogfood configuration), git bare stores, session state machine, gated landing, signing, and evidence/event logs.
+- [docs/benchmarks.md](docs/benchmarks.md): Benchmark methodology, rival fairness rules, CLI harnesses (`bench.sh`, `promote.sh`, `bench_portable.py`, `bench_oss.py`, `bench_counts.py`), and 3-OS Cloud VM runbooks.
 - [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md): Contribution rules and security boundaries.
 - [website/README.md](website/README.md): xqua.dev static site (`website/`). Every claim on the page must trace to this repository's docs; no performance numbers; unshipped work is labelled planned.
 

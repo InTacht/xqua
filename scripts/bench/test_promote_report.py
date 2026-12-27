@@ -147,6 +147,7 @@ def run_cli(pairs, meta, scenarios=ALL_SCENARIOS, extra_args=None, precreate_out
 
         cmd = [
             sys.executable,
+            "-B",
             "-I",
             os.path.join(SCRIPT_DIR, "promote_report.py"),
             "--pairs",
@@ -161,7 +162,9 @@ def run_cli(pairs, meta, scenarios=ALL_SCENARIOS, extra_args=None, precreate_out
         if extra_args:
             cmd.extend(extra_args)
 
-        proc = subprocess.run(cmd, capture_output=True, text=True)
+        env = dict(os.environ)
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        proc = subprocess.run(cmd, capture_output=True, text=True, env=env)
         out_doc = None
         out_raw = None
         if os.path.exists(out_path):
@@ -376,6 +379,229 @@ class TestPromoteReport(unittest.TestCase):
         self.assertFalse(doc["publishable"])
         self.assertIn("smoke_run", doc["publishable_reasons"])
         self.assertIn("min_quiet_below_8", doc["publishable_reasons"])
+
+    def test_measurement_valid_and_targets_met_decoupled(self):
+        # Full passing bare-metal suite: both measurement_valid and targets_met True.
+        proc_ok, doc_ok, _ = run_cli(make_full_pairs(10), make_meta())
+        self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr)
+        self.assertTrue(doc_ok["measurement_valid"])
+        self.assertEqual(doc_ok["measurement_invalid_reasons"], [])
+        self.assertTrue(doc_ok["targets_met"])
+        self.assertTrue(doc_ok["publishable"])
+        self.assertIsNone(doc_ok["daemon_mode"])
+
+        # Passing S0 on WSL: targets_met True, measurement_valid False.
+        proc_wsl, doc_wsl, _ = run_cli(
+            make_full_pairs(10), make_meta(host={"wsl": True})
+        )
+        self.assertEqual(proc_wsl.returncode, 0, proc_wsl.stderr)
+        self.assertTrue(doc_wsl["targets_met"])
+        self.assertFalse(doc_wsl["measurement_valid"])
+        self.assertEqual(doc_wsl["measurement_invalid_reasons"], ["host_wsl"])
+        self.assertFalse(doc_wsl["publishable"])
+
+        # Missing S0 anchor: both targets_met and measurement_valid False.
+        proc_no_s0, doc_no_s0, _ = run_cli(
+            make_full_pairs(10), make_meta(), scenarios="S1,S2"
+        )
+        self.assertEqual(proc_no_s0.returncode, 0, proc_no_s0.stderr)
+        self.assertFalse(doc_no_s0["targets_met"])
+        self.assertFalse(doc_no_s0["measurement_valid"])
+        self.assertIn("missing_s0_anchor", doc_no_s0["measurement_invalid_reasons"])
+
+    def test_allow_target_loss_on_pure_s0_ratio_miss(self):
+        # Pure S0 ratio loss (12000 / 10000 = 1.200x > 1.15x) with 0 semantic failures.
+        pairs_loss = make_full_pairs(10, timings={"S0": (12000, 10000)})
+
+        # Default (without --allow-target-loss): exits 1 and publishable is False,
+        # while measurement_valid is True and S5 is still honestly DERIVED.
+        proc_def, doc_def, _ = run_cli(pairs_loss, make_meta())
+        self.assertEqual(proc_def.returncode, 1)
+        self.assertEqual(doc_def["scenarios"]["S0"]["verdict"], "FAIL")
+        self.assertEqual(doc_def["scenarios"]["S5"]["verdict"], "DERIVED")
+        self.assertFalse(doc_def["targets_met"])
+        self.assertTrue(doc_def["measurement_valid"])
+        self.assertEqual(doc_def["measurement_invalid_reasons"], [])
+        self.assertFalse(doc_def["publishable"])
+        self.assertEqual(
+            doc_def["publishable_reasons"], ["s0_failed", "scenario_failed:S0"]
+        )
+
+        # With --allow-target-loss (and --require-publishable) on valid bare-metal run:
+        # S0 verdict remains FAIL and targets_met remains False, but exits 0.
+        proc_allow, doc_allow, _ = run_cli(
+            pairs_loss,
+            make_meta(),
+            extra_args=["--allow-target-loss", "--require-publishable"],
+        )
+        self.assertEqual(proc_allow.returncode, 0, proc_allow.stderr)
+        self.assertEqual(doc_allow["scenarios"]["S0"]["verdict"], "FAIL")
+        self.assertFalse(doc_allow["targets_met"])
+        self.assertTrue(doc_allow["measurement_valid"])
+        self.assertEqual(doc_allow["measurement_invalid_reasons"], [])
+        self.assertFalse(doc_allow["publishable"])
+        self.assertIn("TARGET_LOSS S0 bar_exceeded", proc_allow.stdout)
+
+        # With --allow-target-loss + --require-publishable on an invalid run (dirty repo):
+        # gates on measurement_valid and exits 4 with repo_dirty (not s0_failed).
+        proc_dirty, doc_dirty, _ = run_cli(
+            pairs_loss,
+            make_meta(dirty=True),
+            extra_args=["--allow-target-loss", "--require-publishable"],
+        )
+        self.assertEqual(proc_dirty.returncode, 4)
+        self.assertFalse(doc_dirty["measurement_valid"])
+        self.assertEqual(doc_dirty["measurement_invalid_reasons"], ["repo_dirty"])
+        self.assertIn("NOT_PUBLISHABLE repo_dirty", proc_dirty.stderr)
+
+    def test_allow_target_loss_never_masks_semantic_failures(self):
+        # S0 semantic failure even with fast timing and --allow-target-loss -> exit 1.
+        s0_sem_fail = [
+            make_pair("S0", i, 9000, 10000, semantic_ok=(i != 2))
+            for i in range(1, 11)
+        ]
+        proc_s0, doc_s0, _ = run_cli(
+            s0_sem_fail,
+            make_meta(),
+            scenarios="S0",
+            extra_args=["--allow-target-loss", "--require-publishable"],
+        )
+        self.assertEqual(proc_s0.returncode, 1)
+        self.assertEqual(doc_s0["scenarios"]["S0"]["verdict"], "FAIL")
+        self.assertFalse(doc_s0["targets_met"])
+        self.assertFalse(doc_s0["measurement_valid"])
+        self.assertIn("semantic_check_failed:S0", doc_s0["measurement_invalid_reasons"])
+        self.assertIn("s0_failed", doc_s0["measurement_invalid_reasons"])
+
+        # S0 slow AND semantic failure -> still exit 1 and measurement_valid False.
+        s0_both_fail = [
+            make_pair("S0", i, 13000, 10000, semantic_ok=(i != 1))
+            for i in range(1, 11)
+        ]
+        proc_both, doc_both, _ = run_cli(
+            s0_both_fail,
+            make_meta(),
+            scenarios="S0",
+            extra_args=["--allow-target-loss"],
+        )
+        self.assertEqual(proc_both.returncode, 1)
+        self.assertFalse(doc_both["measurement_valid"])
+        self.assertIn(
+            "semantic_check_failed:S0", doc_both["measurement_invalid_reasons"]
+        )
+
+        # Non-S0 semantic failure under --allow-target-loss -> exit 1.
+        pairs_s2 = make_full_pairs(10)
+        for p in pairs_s2:
+            if p["scenario"] == "S2" and p["pair_index"] == 1:
+                p["semantic_ok"] = False
+        proc_s2, doc_s2, _ = run_cli(
+            pairs_s2, make_meta(), extra_args=["--allow-target-loss"]
+        )
+        self.assertEqual(proc_s2.returncode, 1)
+        self.assertFalse(doc_s2["measurement_valid"])
+        self.assertFalse(doc_s2["targets_met"])
+        self.assertIn("semantic_check_failed:S2", doc_s2["measurement_invalid_reasons"])
+
+    def test_optional_daemon_mode_validation(self):
+        pairs = [make_pair("S0", i, 10000, 10000) for i in range(1, 11)]
+
+        for mode in ("off", "auto"):
+            proc, doc, _ = run_cli(
+                pairs, make_meta(daemon_mode=mode), scenarios="S0"
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(doc["daemon_mode"], mode)
+
+        proc_bad, _, _ = run_cli(
+            pairs, make_meta(daemon_mode="bogus"), scenarios="S0"
+        )
+        self.assertEqual(proc_bad.returncode, 2)
+        self.assertIn("daemon_mode", proc_bad.stderr)
+
+    def test_aws_nitro_bare_metal_dmi_classification(self):
+        # Real AWS Nitro .metal instances have Amazon EC2 vendor strings,
+        # *.metal or *.metal-<size> product_name, no CPU hypervisor flag,
+        # and systemd-detect-virt --vm reporting none (rc 1 or 0).
+        for prod in ("c7i.metal", "c7i.metal-24xl", "M7G.METAL", "i4i.Metal-48xl\n"):
+            dmi = {
+                "sys_vendor": "Amazon EC2\n",
+                "product_name": prod,
+                "board_vendor": "Amazon EC2\n",
+                "bios_vendor": "Amazon EC2\n",
+            }
+            self.assertTrue(pr.is_aws_bare_metal_product(prod))
+            self.assertEqual(pr.classify_virt_kind(1, "none", dmi, False), "none")
+            self.assertEqual(pr.classify_virt_kind(0, "none", dmi, False), "none")
+
+            meta = pr.validate_meta(
+                make_meta(
+                    host={
+                        "virt_kind": pr.classify_virt_kind(1, "none", dmi, False),
+                        "dmi_product_name": prod.strip(),
+                    }
+                )
+            )
+            self.assertTrue(meta["host"]["bare_metal_linux"])
+            self.assertEqual(meta["host"]["dmi_product_name"], prod.strip())
+
+        # Non-.metal EC2 instances stay virtualized (amazon_ec2).
+        for prod in ("c7i.4xlarge", "m6i.large", "Amazon EC2", ""):
+            dmi = {
+                "sys_vendor": "Amazon EC2\n",
+                "product_name": prod,
+                "board_vendor": "Amazon EC2\n",
+                "bios_vendor": "Amazon EC2\n",
+            }
+            self.assertFalse(pr.is_aws_bare_metal_product(prod))
+            self.assertEqual(
+                pr.classify_virt_kind(1, "none", dmi, False), "amazon_ec2"
+            )
+
+        # .metal product_name with CPU hypervisor flag True MUST remain virtualized.
+        dmi_metal = {
+            "sys_vendor": "Amazon EC2",
+            "product_name": "c7i.metal",
+            "board_vendor": "Amazon EC2",
+            "bios_vendor": "Amazon EC2",
+        }
+        self.assertEqual(
+            pr.classify_virt_kind(1, "none", dmi_metal, True), "amazon_ec2"
+        )
+        self.assertEqual(
+            pr.classify_virt_kind(1, "none", {"product_name": "c7i.metal"}, True),
+            "hypervisor",
+        )
+
+        # .metal product_name when systemd-detect-virt --vm reports a VM -> virtualized.
+        self.assertEqual(
+            pr.classify_virt_kind(0, "kvm", dmi_metal, False), "kvm"
+        )
+
+        # .metal product_name combined with QEMU/Bochs BIOS -> virtualized.
+        dmi_spoof = dict(dmi_metal, bios_vendor="QEMU")
+        self.assertEqual(
+            pr.classify_virt_kind(1, "none", dmi_spoof, False), "qemu"
+        )
+
+        # All other hypervisors remain marked virtualized.
+        hypervisors = {
+            "KVM": "kvm",
+            "QEMU": "qemu",
+            "Google Compute Engine": "google_compute_engine",
+            "VMware, Inc.": "vmware",
+            "innotek GmbH VirtualBox": "virtualbox",
+            "Xen": "xen",
+            "Microsoft Corporation Hyper-V": "hyper-v",
+            "Bochs": "bochs",
+        }
+        for vendor_str, expected in hypervisors.items():
+            self.assertEqual(
+                pr.classify_virt_kind(
+                    1, "none", {"sys_vendor": vendor_str, "product_name": "Standard"}, False
+                ),
+                expected,
+            )
 
 
 if __name__ == "__main__":
