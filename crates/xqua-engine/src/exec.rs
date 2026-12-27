@@ -4526,10 +4526,17 @@ impl Coordinator<'_> {
                 ),
             );
         }
-        // A -L native directory outside the engine dir and the shared run
-        // roots is digested as a tree, also when a link in `OUT_DIR` leads
-        // there.
-        for &run in &self.map.to_link[unit] {
+        // A -L directory outside the engine dir and the shared run roots is
+        // digested, also when a link in `OUT_DIR` leads there. Libraries lie
+        // directly in it, except frameworks and a verbatim library name with
+        // a folder, which rustc joins to the directory.
+        let to_link = &self.map.to_link[unit];
+        let nested_name = to_link
+            .iter()
+            .filter_map(|&run| self.directives[run].as_ref())
+            .flat_map(|directives| &directives.link_libs)
+            .any(|lib| lib.contains(['/', '\\']));
+        for &run in to_link {
             if let Some(directives) = &self.directives[run] {
                 for value in &directives.link_search {
                     let path = if self.layout.is_artifact(value) {
@@ -4540,11 +4547,16 @@ impl Coordinator<'_> {
                     } else {
                         PathBuf::from(script::search_path(value))
                     };
-                    let digest = self
-                        .stat
-                        .path(&path, &mut |_, _, _| {})
-                        .map_err(hash_error(&self.plan.graph, unit))?;
-                    script_digests.insert(format!("native:{}", path.display()), digest);
+                    let name = format!("native:{}", path.display());
+                    let digest = if nested_name || value.starts_with("framework=") {
+                        self.stat.path(&path, &mut |_, _, _| {})
+                    } else if script_digests.contains_key(&name) {
+                        continue;
+                    } else {
+                        self.stat.search_dir(&path)
+                    };
+                    let digest = digest.map_err(hash_error(&self.plan.graph, unit))?;
+                    script_digests.insert(name, digest);
                 }
             }
         }

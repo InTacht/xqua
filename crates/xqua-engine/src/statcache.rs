@@ -446,6 +446,33 @@ impl StatCache {
         Ok(tree_key(files))
     }
 
+    /// The digest of a folder that the compiler or linker searches for
+    /// libraries (`-L`): its files by content, its subfolders by name only,
+    /// because no library is looked up below them. `/usr/lib` can hold many
+    /// gigabytes there. Equal to `path` when there is no subfolder.
+    pub(crate) fn search_dir(&mut self, root: &Path) -> io::Result<String> {
+        let seen = &mut |_: &Path, _: &Stat, _: &str| {};
+        if !stat(root)
+            .map_err(|e| at(root, e))?
+            .is_some_and(|meta| meta.is_dir)
+        {
+            return self.path(root, seen);
+        }
+        let mut files = Vec::new();
+        let mut links = BTreeSet::new();
+        self.walk(root, root, &mut files, &mut links, None, seen, &mut |dir| {
+            if dir == root {
+                Visit::Read
+            } else {
+                Visit::AlreadyRead(String::new())
+            }
+        })?;
+        for link in links {
+            files.push((relative(&link, root), false, "dir:".to_string()));
+        }
+        Ok(tree_key(files))
+    }
+
     /// The tree digest of a build script's `OUT_DIR`. A link to a directory
     /// is recorded as its text and not entered: the script's output is the
     /// link, and its target may hold the target directory (`cxx-build` links
@@ -840,6 +867,74 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("pkg/everything: "), "{error}");
+    }
+
+    #[test]
+    fn test_search_dir_reads_only_its_direct_entries() {
+        let dir = scratch("search-dir");
+        let libs = dir.join("libs");
+        std::fs::create_dir_all(&libs).unwrap();
+        std::fs::write(libs.join("liba.a"), b"one").unwrap();
+        let mut cache = StatCache::load(Path::new(""), Vec::new(), true);
+        let mut digest = || {
+            let before = cache.hashed;
+            let digest = cache.search_dir(&libs).unwrap();
+            (digest, cache.hashed - before)
+        };
+        let flat = digest();
+        // Records of earlier versions stay valid for a folder without subfolders.
+        let full = StatCache::load(Path::new(""), Vec::new(), true)
+            .path(&libs, &mut |_, _, _| {})
+            .unwrap();
+        assert_eq!(flat, (full, 1));
+        std::fs::create_dir_all(libs.join("sub/deep")).unwrap();
+        let with_sub = digest();
+        assert_ne!(with_sub.0, flat.0, "a new subfolder");
+        std::fs::write(libs.join("sub/deep/x"), b"x").unwrap();
+        assert_eq!(digest(), with_sub, "its content is not read");
+        std::fs::write(libs.join("liba.a"), b"two").unwrap();
+        let changed = digest();
+        assert_ne!(changed.0, with_sub.0, "a changed library");
+        std::fs::write(libs.join("libb.a"), b"two").unwrap();
+        let added = digest();
+        assert_ne!(added.0, changed.0, "an added library");
+        std::fs::rename(libs.join("libb.a"), libs.join("libc.a")).unwrap();
+        assert_ne!(digest().0, added.0, "a renamed library");
+        std::fs::remove_file(libs.join("libc.a")).unwrap();
+        assert_eq!(digest(), changed, "a removed library");
+        std::fs::remove_dir_all(libs.join("sub")).unwrap();
+        std::fs::write(libs.join("sub"), b"").unwrap();
+        assert_ne!(digest().0, changed.0, "a file in place of the subfolder");
+        assert_eq!(cache.search_dir(&dir.join("none")).unwrap(), ABSENT);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_search_dir_follows_links_to_files_only() {
+        use std::os::unix::fs::symlink;
+        let dir = scratch("search-dir-link");
+        let (libs, real) = (dir.join("libs"), dir.join("real"));
+        for sub in [&libs, &real] {
+            std::fs::create_dir_all(sub).unwrap();
+        }
+        std::fs::write(real.join("liba.so.1"), b"one").unwrap();
+        symlink("../real/liba.so.1", libs.join("liba.so")).unwrap();
+        symlink("../real", libs.join("dir")).unwrap();
+        symlink("/", libs.join("everything")).unwrap();
+        symlink("../real/later", libs.join("libb.so")).unwrap();
+        let digest = || {
+            StatCache::load(Path::new(""), Vec::new(), true)
+                .search_dir(&libs)
+                .unwrap()
+        };
+        let first = digest();
+        std::fs::write(real.join("other"), b"x").unwrap();
+        assert_eq!(digest(), first, "behind a link to a folder");
+        std::fs::write(real.join("liba.so.1"), b"two").unwrap();
+        let changed = digest();
+        assert_ne!(changed, first, "the target of a link");
+        std::fs::write(real.join("later"), b"x").unwrap();
+        assert_ne!(digest(), changed, "a target that was missing");
     }
 
     #[cfg(unix)]
