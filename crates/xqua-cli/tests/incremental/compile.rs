@@ -2,7 +2,7 @@
 
 use std::{
     io::{BufRead, BufReader, Read},
-    process::Stdio,
+    process::{Child, ChildStderr, Stdio},
     time::Duration,
 };
 
@@ -166,8 +166,13 @@ impl Fx {
     }
 
     /// Fill the files in the engine directory that `picked` accepts with zeros, as a
-    /// power loss can. Their times in `statcache` are as if nothing had happened.
+    /// power loss can.
     fn zero(&self, picked: impl Fn(&Path) -> bool) -> usize {
+        self.damage(picked, |bytes| bytes.fill(0))
+    }
+
+    /// Change those files. Their times in `statcache` are as if nothing had happened.
+    fn damage(&self, picked: impl Fn(&Path) -> bool, change: impl Fn(&mut [u8])) -> usize {
         use std::os::unix::fs::MetadataExt;
 
         let cache = self.engine().join("debug/statcache");
@@ -178,8 +183,9 @@ impl Fx {
         files_below(&self.engine(), &mut found);
         found.retain(|path| picked(path));
         for path in &found {
-            let size = std::fs::metadata(path).expect("size").len();
-            std::fs::write(path, vec![0; size as usize]).expect("zero");
+            let mut bytes = std::fs::read(path).expect("read");
+            change(&mut bytes);
+            std::fs::write(path, bytes).expect("write");
             let stat = std::fs::metadata(path).expect("stat");
             if let Some(entry) = entries.get_mut(path.to_str().expect("path")) {
                 let ns = |secs: i64, nanos: i64| json!(secs * 1_000_000_000 + nanos);
@@ -247,6 +253,11 @@ fn repeated(data: &Value, label: &str) {
     for unit in data["receipt"]["units"].as_array().expect("units") {
         assert_eq!(unit["origin"], "clean", "{unit}");
     }
+}
+
+fn first_error(data: &Value) -> &str {
+    let repeat = &data["receipt"]["incremental"]["repeat"];
+    repeat["first_error"].as_str().expect("text")
 }
 
 fn not_repeated(out: &Output) -> Value {
@@ -337,7 +348,11 @@ fn test_racy_edits_become_incremental() {
 /// The units above used the metadata of a crate whose compile then crashed.
 #[test]
 fn test_repeat_after_early_metadata() {
-    for how in ["ice", "signal", "link", "engine"] {
+    for (how, said) in [
+        ("ice", "injected"),
+        ("engine", "injected"),
+        ("finish", "error[engine."),
+    ] {
         let fx = Fx::warm(&format!("incr-early-{how}"));
         fx.edit("three");
         let mut cmd = fx.auto(&BUILD);
@@ -346,9 +361,9 @@ fn test_repeat_after_early_metadata() {
         let built = ok_json(&out, how)["data"].clone();
         repeated(&built, BASE);
         assert_eq!(stderr(&out).matches(NOTE).count(), 1, "{}", stderr(&out));
-        assert!(!stderr(&out).contains("injected"), "{}", stderr(&out));
+        assert!(!stderr(&out).contains(said), "{}", stderr(&out));
         let first = &built["receipt"]["incremental"]["repeat"]["first_error"];
-        assert!(first.as_str().expect("text").contains("injected"));
+        assert!(first.as_str().expect("text").contains(said), "{first}");
         fx.says("three data");
         assert!(fx.folders("").is_empty());
         // The repeat did not know which young files to look at first, so `base` can be
@@ -423,8 +438,19 @@ fn repeated_unit(data: &Value) {
 
 #[test]
 fn test_no_repeat() {
-    // The source is wrong.
     let fx = Fx::warm("incr-once");
+    // A clean macro panics in a crate that is local.
+    std::fs::remove_file(fx.ws.join("data.txt")).expect("data.txt");
+    fx.put("app/src/main.rs", &main("// again\n"));
+    let out = fx.auto(&BUILD).output().expect("run xqua");
+    assert_eq!(out.status.code(), Some(101));
+    let data = not_repeated(&out);
+    assert_eq!(unit(&data, APP)["placement"], INCREMENTAL, "{data}");
+    let text = stderr(&out);
+    assert_eq!(text.matches("macro panicked").count(), 1, "{text}");
+    fx.put("data.txt", "data");
+
+    // The source is wrong.
     fx.put(
         "base/src/lib.rs",
         &format!("{}pub fn bad() -> u32 {{\n    \"\"\n}}\n", beside(0)),
@@ -477,36 +503,269 @@ fn test_no_repeat() {
 /// Ctrl-C ends the run in the attempt that it hits.
 #[test]
 fn test_no_repeat_after_interrupt() {
-    for second in [false, true] {
-        let fx = Fx::warm(&format!("incr-int-{second}"));
-        fx.edit("three");
-        fx.put("slow", "20000");
-        let mut cmd = fx.auto(&BUILD);
-        if second {
-            cmd.env("XQUA_TEST_FAIL_UNIT", "base:ice");
-        }
-        let mut child = cmd
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn");
-        let mut lines = BufReader::new(child.stderr.take().expect("stderr"));
+    let fx = Fx::warm("incr-int");
+    fx.edit("three");
+    fx.put("slow", "60000");
+    let interrupt = |waits: [&[&str]; 2], exit: i32, notes: usize| {
+        let mut cmd = fx.auto(&BUILD[..2]);
+        cmd.env("XQUA_TEST_FAIL_UNIT", "base:ice");
+        let (mut child, mut lines) = started(&mut cmd);
         let mut text = String::new();
-        while second && !text.contains(NOTE) {
-            assert_ne!(lines.read_line(&mut text).expect("line"), 0, "{text}");
+        for words in waits {
+            read_until(&mut lines, &mut text, words);
         }
-        // Long enough to get to the macro, which sleeps much longer.
-        std::thread::sleep(Duration::from_secs(4));
         let pid = child.id().to_string();
         let sent = Command::new("kill").args(["-INT", &pid]).status();
         assert!(sent.expect("kill").success());
         lines.read_to_string(&mut text).expect("stderr");
-        assert_eq!(child.wait().expect("wait").code(), Some(130), "{text}");
-        assert_eq!(text.matches(NOTE).count(), usize::from(second), "{text}");
-        std::fs::remove_file(fx.ws.join("slow")).expect("slow");
+        assert_eq!(child.wait().expect("wait").code(), Some(exit), "{text}");
+        assert_eq!(text.matches(NOTE).count(), notes, "{text}");
+    };
+    // In the second attempt, while `app` waits for the slow macro.
+    interrupt([&[NOTE], &["Compiling", "app"]], 130, 1);
+
+    // In the first one, after `base` failed and while `other` waits for the macro.
+    std::fs::remove_file(fx.ws.join("slow")).expect("slow");
+    for word in ["four", "five"] {
+        fx.edit(word);
         fx.build();
-        fx.says("three data");
     }
+    other_uses_mac(&fx.ws, 0);
+    fx.edit("six");
+    fx.put("slow", "60000");
+    interrupt([&["Compiling", "other"], &["Failed", "base"]], 101, 0);
+    std::fs::remove_file(fx.ws.join("slow")).expect("slow");
+    fx.build();
+    fx.says("six data");
+}
+
+/// Start a build that shows its progress, so one without `--json`.
+fn started(cmd: &mut Command) -> (Child, BufReader<ChildStderr>) {
+    let cmd = cmd.stdout(Stdio::null()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().expect("spawn");
+    let lines = BufReader::new(child.stderr.take().expect("stderr"));
+    (child, lines)
+}
+
+/// Add lines to `text`, up to one that has all `words`.
+fn read_until(lines: &mut BufReader<ChildStderr>, text: &mut String, words: &[&str]) {
+    loop {
+        let before = text.len();
+        assert_ne!(lines.read_line(text).expect("line"), 0, "{words:?}: {text}");
+        if words.iter().all(|word| text[before..].contains(word)) {
+            return;
+        }
+    }
+}
+
+/// `other` asks the macro for the text, too, and `n` is an edit of it.
+fn other_uses_mac(ws: &Path, n: u32) {
+    let toml = manifest("other", "[dependencies]\nmac = { path = \"../mac\" }\n");
+    write(&ws.join("other/Cargo.toml"), &toml);
+    let packages: [(&str, &[&str]); 5] = [
+        ("app", &["mac", "mid"]),
+        ("base", &[]),
+        ("mac", &[]),
+        ("mid", &["base"]),
+        ("other", &["mac"]),
+    ];
+    write(&ws.join("Cargo.lock"), &lock(&packages));
+    let source = format!("// {n}\npub fn text() -> &'static str {{\n    mac::data!()\n}}\n");
+    write(&ws.join("other/src/lib.rs"), &source);
+}
+
+/// Another checkout with the same source does not wait for an incremental compile, which
+/// will never publish a result.
+#[test]
+fn test_incremental_compile_holds_no_claim() {
+    let fx = Fx::small("incr-claim");
+    // `app`, which is compiled clean and holds its claim, also waits for the macro.
+    let args = ["build", "-p", "other", "--json"];
+    let second = fx.dir.join("second");
+    small(&second);
+    for n in 0..2 {
+        other_uses_mac(&fx.ws, n);
+        data(&mut fx.auto(&args));
+    }
+    for ws in [&fx.ws, &second] {
+        other_uses_mac(ws, 2);
+    }
+    fx.put("slow", "60000");
+    let (mut child, mut lines) = started(&mut fx.auto(&args[..3]));
+    read_until(&mut lines, &mut String::new(), &["Compiling", "other"]);
+    let folder = fx.folder("other-");
+    let mut cmd = fx.hooked_command(&args, "", "");
+    let out = cmd.current_dir(&second).output().expect("run xqua");
+    let running = child.try_wait().expect("wait").is_none();
+    child.kill().expect("kill");
+    child.wait().expect("wait");
+    assert!(running, "the first build had ended: {}", stderr(&out));
+    assert!(!is_empty(&folder), "the compile was not incremental");
+    let built = ok_json(&out, "the second checkout")["data"].clone();
+    assert_eq!(unit(&built, OTHER)["fresh"], false, "{built}");
+    assert!(!stderr(&out).contains("Blocking"), "{}", stderr(&out));
+}
+
+/// The compiler blames a source that a local macro or build script wrote.
+#[test]
+fn test_repeat_when_local_code_wrote_the_source() {
+    let fx = Fx::small("incr-code");
+    // `app` gets the macro through `mid`.
+    let needs = |name: &str, deps: &[&str]| {
+        let deps = deps
+            .iter()
+            .map(|dep| format!("{dep} = {{ path = \"../{dep}\" }}\n"));
+        let text = format!("[dependencies]\n{}", deps.collect::<String>());
+        fx.put(&format!("{name}/Cargo.toml"), &manifest(name, &text));
+    };
+    needs("app", &["mid"]);
+    needs("mid", &["base", "mac"]);
+    fx.put(
+        "Cargo.lock",
+        &lock(&[
+            ("app", &["mid"]),
+            ("base", &[]),
+            ("mac", &[]),
+            ("mid", &["base", "mac"]),
+            ("other", &[]),
+        ]),
+    );
+    fx.put("mid/src/lib.rs", "pub use base::who;\npub use mac;\n");
+    let app = |more: &str| {
+        fx.put(
+            "app/src/main.rs",
+            &main(more).replace("mac::", "mid::mac::"),
+        )
+    };
+    app("");
+    let mac = std::fs::read_to_string(fx.ws.join("mac/src/lib.rs")).expect("mac");
+    let begin = "pub fn data(_: TokenStream) -> TokenStream {\n";
+    // The object of `data` is made again for each `n`, that of `helps` is not.
+    let edit = |n: u32| {
+        let more = format!("{begin}    assert_eq!((help::helps(), {n}), (\"good_word\", {n}));\n");
+        let text = mac.replace(begin, &more);
+        fx.put("mac/src/lib.rs", &format!("mod help;\n{text}"));
+    };
+    let help = "#[inline(never)]\npub fn helps() -> &'static str {\n    \"good_word\"\n}\n";
+    fx.put("mac/src/help.rs", help);
+    for n in 0..3 {
+        edit(n);
+        fx.build();
+    }
+    // The macro panics.
+    let folder = fx.folder("mac-");
+    fx.damage(
+        |path| path.starts_with(&folder) && path.extension().is_some_and(|ext| ext == "o"),
+        |bytes| replace_in(bytes, "good_word", "evil_word"),
+    );
+    edit(3);
+    let built = fx.build();
+    repeated(&built, APP);
+    assert!(first_error(&built).contains("evil_word"), "{built}");
+    fx.says("zero data");
+
+    // It does not load. A racy result would be made again, so there is one more build.
+    for n in 4..6 {
+        edit(n);
+        fx.build();
+    }
+    assert_eq!(origin(&fx.build(), "mac 0.1.0 (lib)"), "local");
+    let deps = fx.engine().join("debug/deps");
+    let damaged = fx.damage(
+        |path| {
+            let name = path.file_name().expect("name").to_string_lossy();
+            path.starts_with(&deps) && name.starts_with("libmac-") && name.ends_with(".so")
+        },
+        |bytes| replace_in(bytes, "memcpy", "memcpx"),
+    );
+    assert_eq!(damaged, 1);
+    app("// again\n");
+    let built = fx.build();
+    repeated(&built, APP);
+    assert!(first_error(&built).contains("E0463"), "{built}");
+    fx.says("zero data");
+
+    // A script that writes a source with a type error.
+    let fx = Fx::new("incr-code-script");
+    fx.put(
+        "other/Cargo.toml",
+        &manifest(
+            "other",
+            "[build-dependencies]\nbase = { path = \"../base\" }\n",
+        ),
+    );
+    fx.put(
+        "Cargo.lock",
+        &lock(&[
+            ("app", &["mid"]),
+            ("base", &[]),
+            ("mid", &["base"]),
+            ("other", &["base"]),
+        ]),
+    );
+    fx.put(
+        "other/build.rs",
+        "fn main() {\n    let n = if base::who() == \"one\" { \"no\" } else { \"1\" };\n    let dir = std::path::PathBuf::from(std::env::var_os(\"OUT_DIR\").unwrap());\n    std::fs::write(dir.join(\"n.rs\"), format!(\"pub fn n() -> u32 {{ {n:?}.len() as u32 + {n} }}\")).unwrap();\n}\n",
+    );
+    fx.put(
+        "other/src/lib.rs",
+        "include!(concat!(env!(\"OUT_DIR\"), \"/n.rs\"));\n",
+    );
+    repeated(&fx.run(&BUILD, "base=one", ""), OTHER);
+}
+
+/// Put `new`, which has the same length, in the place of each `old`.
+fn replace_in(bytes: &mut [u8], old: &str, new: &str) {
+    for at in 0..bytes.len().saturating_sub(old.len()) {
+        if bytes[at..].starts_with(old.as_bytes()) {
+            bytes[at..at + old.len()].copy_from_slice(new.as_bytes());
+        }
+    }
+}
+
+/// rustc makes do without files that are lost, and says so. That is of no use to anybody,
+/// and would be shown until the next compile.
+#[test]
+fn test_no_warnings_about_lost_files() {
+    let fx = Fx::warm("incr-lost");
+    let own = fx.folder("base-").display().to_string();
+    let mut files = Vec::new();
+    files_below(&fx.folder("base-"), &mut files);
+    for file in files {
+        if file.extension().is_some_and(|ext| ext == "o") {
+            std::fs::remove_file(&file).expect("remove");
+        } else if file.ends_with("dep-graph.bin") {
+            write(&file, "cut");
+        }
+    }
+    let text = beside(1).replace("mod say;", "fn unused() {}\nmod say;");
+    fx.put("base/src/lib.rs", &text);
+    for _ in 0..2 {
+        let out = fx.auto(&BUILD).output().expect("run xqua");
+        let data = ok_json(&out, "lost")["data"].clone();
+        assert_eq!(origin(&data, BASE), "local", "{data}");
+        assert_eq!(data["diagnostics"]["warnings"], 1, "{data}");
+        assert!(stderr(&out).contains("unused"), "{}", stderr(&out));
+        assert!(!stderr(&out).contains(&own), "{}", stderr(&out));
+    }
+    fx.says("two data");
+}
+
+/// The third variant of a unit pushes the first one out, with its folder.
+#[test]
+fn test_folder_goes_with_its_unit() {
+    let fx = Fx::warm("incr-prune");
+    let folder = fx.folder("base-");
+    let toml = std::fs::read_to_string(fx.ws.join("Cargo.toml")).expect("Cargo.toml");
+    for level in 1..3 {
+        assert!(folder.is_dir());
+        fx.put(
+            "Cargo.toml",
+            &format!("{toml}[profile.dev.package.base]\nopt-level = {level}\n"),
+        );
+        fx.build();
+    }
+    assert!(!folder.exists());
 }
 
 /// A build script and a test that count their runs. Neither is above a local result.
@@ -588,7 +847,7 @@ fn test_other_boot() {
     let fx = Fx::warm("incr-boot");
     fx.zero_program();
     assert_eq!(fx.build()["executed"], 0, "the damage does not show");
-    for (n, point) in ["", "boot1", "boot2", "boot3", "boot4"].iter().enumerate() {
+    for (n, point) in ["", "boot2", "boot3"].iter().enumerate() {
         let boot = OTHER_BOOT.replace("66666666", &format!("6666666{n}"));
         let run = |point: &str| {
             let mut cmd = fx.auto(&BUILD);

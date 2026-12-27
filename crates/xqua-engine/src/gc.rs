@@ -1653,11 +1653,16 @@ mod tests {
         let trimmed = notes.iter().filter(|n| n.data["reason"] == "joint_budget");
         assert_eq!(trimmed.count(), 4);
 
-        // Low disk has no floor.
+        // Low disk has no floor, and the engine dir in use loses its incremental folders.
+        let profile = home.path("build/engine/dirs").join(&pending).join("debug");
+        for name in ["deps", "incr/base-1-build"] {
+            std::fs::create_dir_all(profile.join(name)).expect("dir");
+        }
         let error = run(&config("low_disk_bytes = 9223372036854775807\n")).expect_err("low disk");
         assert_eq!(error.code, "build.disk_full");
         assert_eq!(left(), [0u64; 0]);
-        assert!(home.path("build/engine/dirs").join(&pending).exists());
+        assert!(profile.join("deps").exists());
+        assert!(!profile.join("incr").exists());
     }
 
     #[test]

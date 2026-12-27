@@ -234,16 +234,6 @@ fn remove(host: &Host<'_>, dir: &Path) -> Result<()> {
     }
 }
 
-/// Remove the folders of all units, with the engine lock held.
-pub(crate) fn remove_all(host: &Host<'_>, layout: &Layout) -> Result<()> {
-    let dir = root(layout);
-    if !dir.exists() {
-        return Ok(());
-    }
-    host.barrier()?;
-    remove(host, &dir)
-}
-
 /// What `incr/boot` has to say: this boot, and the files of the compiler.
 fn identity(boot: BootId, rustc: &Path) -> Result<Vec<u8>> {
     let mut files = vec![rustc.to_path_buf()];
@@ -295,16 +285,13 @@ pub(crate) fn enter(
         return Ok(());
     }
     host.barrier()?;
-    kill_at("boot1");
     remove(host, &dir)?;
     kill_at("boot2");
     stat.forget_below(&plan.engine_dir);
     stat.save()
         .map_err(|e| Error::from_io("engine.statcache", e))?;
     kill_at("boot3");
-    xqua_os::replace_unsynced(host.fs, &home.cas_tmp(), &file, &now).map_err(failed(&file))?;
-    kill_at("boot4");
-    Ok(())
+    xqua_os::replace_unsynced(host.fs, &home.cas_tmp(), &file, &now).map_err(failed(&file))
 }
 
 /// Remove every local result and all folders, with the engine lock held. The slots go
@@ -355,7 +342,8 @@ const LIBRARY_ERRORS: [&str; 7] = [
     "E0460", "E0461", "E0462", "E0463", "E0464", "E0514", "E0786",
 ];
 
-/// Whether a failed compile plainly blames the source. A wrong `false` costs one clean
+/// Whether a failed compile plainly blames the source. The source that the compiler sees
+/// can also come from a local macro or script, which the caller looks at. A wrong `false` costs one clean
 /// run, a wrong `true` would leave a damaged result in place.
 pub(crate) fn blames_source(outcome: &ProcessOutcome, stderr: &str) -> bool {
     if *outcome != (ProcessOutcome::Exited { exit: 1 }) {
@@ -389,6 +377,32 @@ pub(crate) fn blames_source(outcome: &ProcessOutcome, stderr: &str) -> bool {
         }
     }
     blamed
+}
+
+/// `stderr` without the warnings of rustc about its files in `dir`, as after some of them
+/// were lost. rustc makes do without them, and with the result such a warning would be
+/// shown until the next compile. No source can cause one: they have no span and no code,
+/// and name the folder.
+pub(crate) fn without_own_warnings(stderr: &str, dir: &IncrDir) -> String {
+    let inside = format!("{}{}", dir.path().display(), std::path::MAIN_SEPARATOR);
+    let plain_warning = |line: &str| {
+        let value = serde_json::from_str::<Value>(line).ok()?;
+        let plain = value["level"] == "warning"
+            && value["code"].is_null()
+            && value["spans"].as_array().is_some_and(Vec::is_empty);
+        value["message"]
+            .as_str()
+            .filter(|_| plain)
+            .map(String::from)
+    };
+    let own = |line: &str| plain_warning(line).is_some_and(|text| text.contains(&inside));
+    if !stderr.lines().any(own) {
+        return stderr.to_string();
+    }
+    // Then the line that counts the warnings is wrong, too.
+    let counts = |line: &str| plain_warning(line).is_some_and(|text| text.ends_with(" emitted"));
+    let kept = stderr.lines().filter(|line| !own(line) && !counts(line));
+    kept.flat_map(|line| [line, "\n"]).collect()
 }
 
 /// The value of a test hook.
@@ -528,6 +542,30 @@ mod tests {
             cargo_env: None,
             release: false,
         }
+    }
+
+    #[test]
+    fn test_only_warnings_about_the_folder_are_dropped() {
+        let dir = IncrDir(PathBuf::from("/e/debug/incr/base-1-build"));
+        let line = |level: &str, code: Value, spans: Value, message: &str| {
+            let line = json!({"$message_type": "diagnostic", "level": level, "code": code, "spans": spans, "message": message});
+            format!("{line}\n")
+        };
+        let plain = |message: &str| line("warning", Value::Null, json!([]), message);
+        let lost = "could not load dep-graph from `/e/debug/incr/base-1-build/x/dep-graph.bin`";
+        let kept = [
+            line("error", Value::Null, json!([]), lost),
+            line("warning", json!({"code": "unused"}), json!([]), lost),
+            line("warning", Value::Null, json!([{"is_primary": true}]), lost),
+            plain("unused `/e/debug/incr/base-1-build2/x`"),
+            "not JSON\n".to_string(),
+        ]
+        .concat();
+        let count = plain("5 warnings emitted");
+        let all = format!("{kept}{count}");
+        assert_eq!(without_own_warnings(&all, &dir), all);
+        let all = format!("{}{all}", plain(lost));
+        assert_eq!(without_own_warnings(&all, &dir), kept);
     }
 
     #[test]

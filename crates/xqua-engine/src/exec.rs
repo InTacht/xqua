@@ -1126,7 +1126,6 @@ impl PreparedEngine {
             Incremental::On { boot } => {
                 incremental::enter(host, home, &plan, &layout, boot, &mut stat)?;
             }
-            Incremental::Off(OffWhy::LowDisk) => incremental::remove_all(host, &layout)?,
             Incremental::Off(_) => {}
         }
         let toolchain_root = plan
@@ -2903,6 +2902,7 @@ impl Coordinator<'_> {
                         // Without an incremental attempt nobody asks, and nothing is read.
                         let blamed = self.local(unit)
                             && self.kind(unit) == Kind::Compile
+                            && !self.uses_local_code(unit)
                             && incremental::blames_source(
                                 &outcome,
                                 &String::from_utf8_lossy(&self.blob(&record.stderr_blob)),
@@ -6432,6 +6432,10 @@ impl Coordinator<'_> {
     /// are capped, as cargo hides them), and raw non-JSON lines.
     fn print_output(&mut self, unit: usize, record: &ResultRecord, failed: bool) {
         let stderr = self.blob(&record.stderr_blob);
+        let mut stderr = String::from_utf8_lossy(&stderr).into_owned();
+        if let Some(dir) = self.incr_dir[unit].as_ref().filter(|_| self.incr[unit]) {
+            stderr = incremental::without_own_warnings(&stderr, dir);
+        }
         let pkg_idx = self.graph().units[unit].key.pkg;
         let registry = self.graph().packages[pkg_idx].registry.is_some();
         let pkg_dir = self
@@ -6443,7 +6447,7 @@ impl Coordinator<'_> {
         let mut diag = Vec::new();
         let mut text = String::new();
         let mut non_json = String::new();
-        for line in String::from_utf8_lossy(&stderr).lines() {
+        for line in stderr.lines() {
             if !is_run && line.starts_with('{') {
                 if let Ok(value) = serde_json::from_str::<Value>(line)
                     && value.get("$message_type").and_then(Value::as_str) == Some("diagnostic")
@@ -6553,13 +6557,29 @@ impl Coordinator<'_> {
         }
     }
 
+    /// Whether a local macro or build script may have written a part of the source that
+    /// the compiler sees in `unit` or in a library below. A damaged one panics, does not
+    /// load, or writes something wrong, and the error then points at good source.
+    fn uses_local_code(&mut self, unit: usize) -> bool {
+        let graph = &self.plan.graph;
+        let mut units = self.closure(unit);
+        units.push(unit);
+        let below = units.iter().flat_map(|&unit| &graph.units[unit].deps);
+        let code: Vec<usize> = below
+            .map(|dep| dep.unit)
+            .filter(|&dep| self.kind(dep) == Kind::Run || graph.pkg(dep).is_proc_macro())
+            .collect();
+        code.into_iter().any(|dep| self.local(dep))
+    }
+
     fn running(&self, unit: usize) -> bool {
         matches!(self.states[unit], State::Running | State::MetaReady)
     }
 
-    /// `XQUA_TEST_FAIL_UNIT=<crate>:<link|ice|signal|source|engine>` replaces how a
-    /// compile of the crate ended in an attempt that is on. The compile did run, so the
-    /// units above have used its early metadata.
+    /// `XQUA_TEST_FAIL_UNIT=<crate>:<link|ice|signal|source|engine|finish>` replaces
+    /// how a compile of the crate ended in an attempt that is on. The compile did run, so
+    /// the units above have used its early metadata. With `finish` it did well, but its
+    /// result cannot be read.
     #[cfg(feature = "test-hooks")]
     fn fail_hook(
         &self,
@@ -6580,6 +6600,11 @@ impl Coordinator<'_> {
         let span = json!({"is_primary": true, "file_name": "src/lib.rs"});
         let (exit, level, spans) = match how {
             "engine" => return Ok(Box::new(Err(Error::invariant("engine.hook", "injected")))),
+            "finish" => {
+                let files = rustc_args::artifacts(self.graph(), &self.layout, unit);
+                std::fs::remove_file(files.dep_info).map_err(io("engine.hook"))?;
+                return Ok(Box::new(Ok(record)));
+            }
             "source" => (1, "error", json!([span])),
             "ice" => (101, "error: internal compiler error", json!([])),
             _ => (1, "error", json!([])),
