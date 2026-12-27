@@ -31,6 +31,7 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 - `xqua test`: when a failing suite stops the others (the default, without `--no-fail-fast`), the output now says which results are missing. Before, suites that were stopped or never started left no trace, so a summary like `tests: suites=1 passed=2 failed=1` looked complete.
   - Each such suite or doctest gets one line on stderr: `note: suite <id> stopped after a failure in another suite; run with --no-fail-fast to see all results`, or `not started` in place of `stopped`.
   - The summary line ends with `cancelled=N`, `--json` has the new field `tests.suites_cancelled`, and the evidence lists `tests:cancelled=N` under `unverified`. All three appear only as additions. Exit codes, and which suites are stopped, are unchanged.
+- `xqua-eco-rust`: `xqua lock --generate` and `--update` add an optional dependency of a crate only when a feature turns it on, as Cargo does. Before, all of them were added and searched, so the command did not finish for common crates such as `serde_json`, `memchr`, `hashbrown`, and `cfg-if`. Where it did finish, `Cargo.lock` could list crates that nothing uses. Such a lock stays valid; the next `--generate` or `--update` that resolves dependencies removes them.
 
 ## [0.11.0] - 2026-12-25
 
