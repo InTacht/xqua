@@ -668,18 +668,37 @@ fn test_shim_lock_wait() {
             String::from_utf8_lossy(&text).into_owned(),
         )
     };
-    let (code, text) = run("50", &["test"]);
-    assert_eq!(code, Some(0), "{text}");
+    // What is built from files younger than a second is built once more. Their change time
+    // cannot be set back, so repeat until nothing runs.
+    let settled = (0..20).any(|_| {
+        let (code, text) = run("50", &["test"]);
+        assert_eq!(code, Some(0), "{text}");
+        text.contains(" executed=0 ")
+    });
+    assert!(settled, "the build never settles");
     let (code, text) = run("60", &["test"]);
     assert_eq!(code, Some(0), "{text}");
     assert!(text.contains(" executed=0 "), "nothing runs again: {text}");
 
-    let (_, text) = run("50", &["tree"]);
-    assert!(text.contains("real=50\n"), "{text}");
+    // Only the command counts, not its arguments or the values of global flags.
+    for (args, seen) in [
+        (&["tree"][..], "real=50\n"),
+        (&["xtask", "check"], "real=50\n"),
+        (&["nextest", "run"], "real=50\n"),
+        (&["--config", "test", "xtask"], "real=50\n"),
+        (&["bench"], "real=\n"),
+        (&["+nightly", "test"], "real=\n"),
+        (
+            &["--color", "always", "-Zunstable-options", "bench"],
+            "real=\n",
+        ),
+        (&["-C", "xtask", "--offline", "run"], "real=\n"),
+    ] {
+        let (_, text) = run("50", args);
+        assert!(text.contains(seen), "{args:?}: {text}");
+    }
     let (_, text) = run("9999", &["tree"]);
     assert!(text.contains("real=3600\n"), "{text}");
-    let (_, text) = run("50", &["bench"]);
-    assert!(text.contains("real=\n"), "{text}");
 
     let locks = fs::read_dir(home.join("build/engine/locks")).expect("locks");
     let lock = locks
