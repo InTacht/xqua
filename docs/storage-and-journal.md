@@ -124,9 +124,25 @@ Unarmed ──(defer)──► Pending(Commit) ──(barrier)──► Running 
 ```
 
 1. **Deferred appends**: `build.toolchain_unpinned`, `build.requested` (which arms the barrier), GC/prepare notes, the engine receipt (`Receipts::append_deferred`), and `build.completed` are appended to the active journal segment without an immediate fsync, registering a `Commit` closure in `WriteAhead`. Calling `append_deferred` requires a `Deferred<'_>` witness returned only by `Host::deferred()`, which is `None` in gate runs (`journal.deferred_gate` if misused).
-2. **Barrier enforcement**: Any run side effect, including `WalFs::{sync_file, sync_dir}`, non-fresh unit dispatch, `Scheduler::execute`, `Scheduler::run_ephemeral`, binary uplift, trash/GC moves, and engine owner eviction, invokes `host.barrier()?` first. `WriteAhead::barrier` executes the pending `Commit` once, making all buffered journal frames durable before the side effect executes. Read-only tool probes bypass the barrier through `xqua_os::spawn_probe`.
+2. **Barrier enforcement**: Any run side effect, including every sync call of `WalFs` (`sync_file`, `sync_dir`, `sync_file_ordered`, `sync_file_written`, and `sync_dir_ordered`), non-fresh unit dispatch, `Scheduler::execute`, `Scheduler::run_ephemeral`, binary uplift, trash/GC moves, and engine owner eviction, invokes `host.barrier()?` first. `WriteAhead::barrier` executes the pending `Commit` once, making all buffered journal frames durable before the side effect executes. Read-only tool probes bypass the barrier through `xqua_os::spawn_probe`.
 3. **Overlapped root confirmation**: `Cas::retain_deferred` returns a `RootConfirm` handle. When `state/roots/<id>` already has identical bytes, `Fs::confirm_dir` (fsyncing `state/roots`) runs concurrently on a background thread (`xqua-root-confirm`) during planning/execution, rather than blocking inline. `PreparedEngine::run` joins `RootConfirm::join()` to obtain a `Confirmed` witness before `Receipts::append_deferred` seals the run.
 4. **2-fsync warm no-op budget**: On a warm no-op `xqua check`, `build`, or `test --no-run` (0 units executed), the entire process performs exactly 2 fsyncs: 1 identical-root directory confirm on `xqua-root-confirm` and 1 journal commit at the seal.
+
+## Written, Ordered, Durable
+
+A durable write stages a file, syncs it, renames it, and syncs the folder. Only the last sync has to wait for the medium of the drive. The one before the rename only has to make sure that no crash leaves the new name with incomplete bytes. The file system seam (`Fs`) has a call for each:
+
+| State | Calls | After a loss of power |
+|---|---|---|
+| Written | `sync_file_written` | Nothing is promised yet. `sync_dir_ordered` of the folder orders all files that were written this way. |
+| Ordered | `sync_file_ordered`, `sync_dir_ordered` | If the drive holds anything that followed, it also holds this. |
+| Durable | `sync_file`, `sync_dir` | It is there, with everything on the same device that was ordered or written before. |
+
+- **APFS**: written is `fsync`, ordered is `F_BARRIERFSYNC`, and durable is `F_FULLFSYNC`. A record, a blob, and a finished shared entry therefore need one flush of the drive each instead of two or more. The file system is asked by name, because others can accept a barrier and do less. If a barrier fails, a full flush takes its place; after an I/O error the write fails instead.
+- **All other file systems**: all three states are a full sync, as before.
+- **One device**: a successful rename proves that the file and its folder are on the same device, so the flush of the folder covers both. Where source and target can be on two devices, each gets its own flush.
+- **Unchanged full flushes**: journal commits, pack records, and the confirmation of roots.
+- **Tests**: `xqua-os-sim` keeps the three states apart and can lose the power after every step, with every set of changes that the drive may then hold (`crash_everywhere`). The content store, the shared store, and `atomic_write` run in it.
 
 ## Crash Recovery and Journal Repair
 

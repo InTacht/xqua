@@ -344,9 +344,10 @@ impl<'a> Cas<'a> {
         let hash = *hasher.finalize().as_bytes();
         let key = hex_encode(&hash);
         self.step(kind, "4")?;
-        fs.sync_file(&temp)
+        // Before the rename. The sync of the directory after it makes both durable.
+        fs.sync_file_ordered(&temp)
             .map_err(|e| Error::from_io("cas.sync", e))?;
-        // A crash here leaves a fully synced `.part` that was never made
+        // A crash here leaves a complete `.part` that was never made
         // read-only and never renamed: it must not be visible as a published
         // object, and the next publish rewrites it from scratch.
         self.step(kind, "4b")?;
@@ -1311,7 +1312,7 @@ impl<'a> Cas<'a> {
         let (_lock, path, body) = self.retain_checked(root, keys)?;
         // Identical bytes need no rewrite, but the writer that put them there
         // may have crashed between its rename and its directory fsync (the
-        // file itself was fsynced before the rename). Fsync the directory so
+        // file itself was ordered before the rename). Fsync the directory so
         // the entry is durable before reporting the root retained.
         if fs.read(&path).ok().as_deref() == Some(body.as_slice()) {
             if let Some(dir) = path.parent() {

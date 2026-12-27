@@ -1011,7 +1011,7 @@ impl Store {
     /// the new one, never a part. The new one is not durable yet.
     fn place_file(fs: &dyn Fs, tmp: &Path, target: &Path, mode: u32) -> io::Result<()> {
         set_mode_in(fs, tmp, mode)?;
-        fs.sync_file(tmp)?;
+        fs.sync_file_ordered(tmp)?;
         fs.rename(tmp, target)
     }
 
@@ -1044,17 +1044,18 @@ impl Store {
         })
     }
 
-    /// Add `entry.json`, and sync the stage before the rename that publishes it.
+    /// Add `entry.json`, and order the stage before the rename that publishes it. The
+    /// sync after that rename makes all of it durable.
     fn finish_stage(fs: &dyn Fs, stage: &Path, entry_json: &[u8]) -> Result<()> {
         let sync = || -> io::Result<()> {
             fs.write_new(&stage.join("entry.json"), entry_json, FileMode::Private)?;
             for item in fs.read_dir(stage)? {
                 let path = stage.join(item.name);
                 let exec = fs.file_mode(&path)?.is_some_and(|mode| mode & 0o111 != 0);
-                fs.sync_file(&path)?;
+                fs.sync_file_written(&path)?;
                 set_mode_in(fs, &path, if exec { 0o555 } else { 0o444 })?;
             }
-            fs.sync_dir(stage)
+            fs.sync_dir_ordered(stage)
         };
         sync().map_err(io("build.store_write"))
     }
@@ -1543,7 +1544,9 @@ impl Store {
                 std::fs::write(&dst, bytes).map_err(io("build.store_write"))?;
                 set_mode(&dst, if *exec { 0o755 } else { 0o644 })
                     .map_err(io("build.store_write"))?;
-                host.fs.sync_file(&dst).map_err(io("build.store_write"))?;
+                host.fs
+                    .sync_file_ordered(&dst)
+                    .map_err(io("build.store_write"))?;
             }
             let got_out_digest = tree_digest(&staged_out).map_err(io("build.store_write"))?;
             if got_out_digest != entry.out_dir {

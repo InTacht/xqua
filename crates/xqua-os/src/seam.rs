@@ -309,7 +309,7 @@ pub trait Fs: Send + Sync {
         let temp = parent.join(format!(".{}.xqua-part", crate::random_16_hex()?));
         let written = self
             .write_new(&temp, bytes, FileMode::Private)
-            .and_then(|()| self.sync_file(&temp))
+            .and_then(|()| self.sync_file_ordered(&temp))
             .and_then(|()| self.set_file_mode(&temp, mode))
             .and_then(|()| self.rename(&temp, dst));
         if let Err(error) = written {

@@ -409,6 +409,23 @@ fn test_cas_crash_keeps_order_and_durability() {
             assert!(retained.is_none_or(whole), "{crash:?}");
         },
     );
+    // `retain` also flushes the object, so look at `put_blob` alone, too.
+    crash_everywhere(
+        |fs| drop(home(fs)),
+        |fs| {
+            let host = Host::new(fs, &clock, &faults);
+            let home = Home::resolve(&env, &host)?;
+            Cas::new(&home, &host).put_blob(b"an object").map(drop)
+        },
+        |fs, crash| {
+            let host = Host::new(fs, &clock, &faults);
+            let home = Home::resolve(&env, &host).expect("resolve");
+            match fs.read(&blob_path(&home, &blob)) {
+                Ok(object) => assert_eq!(object, b"an object", "{crash:?}"),
+                Err(_) => assert!(!crash.finished, "lost: {crash:?}"),
+            }
+        },
+    );
 }
 
 /// A writer that crashed between renaming a root into place and fsyncing

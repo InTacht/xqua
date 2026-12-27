@@ -1,5 +1,7 @@
-//! Atomic file replacement: stage in a temp dir, fsync, set the mode, rename,
-//! fsync the parent. Old or new, never partial.
+//! Atomic file replacement: stage in a temp dir, order the bytes before what
+//! follows, set the mode, rename, fsync the parent. Old or new, never partial.
+//! The rename proves that all of it is on one device, so the last fsync makes the
+//! bytes durable, too.
 
 use std::{io, path::Path};
 
@@ -27,7 +29,7 @@ pub fn atomic_write(
         cleanup(fs, &temp);
         return Err(err);
     }
-    if let Err(err) = fs.sync_file(&temp) {
+    if let Err(err) = fs.sync_file_ordered(&temp) {
         cleanup(fs, &temp);
         return Err(err);
     }
@@ -85,7 +87,7 @@ pub fn atomic_write_mode(
         cleanup(fs, &temp);
         return Err(err);
     }
-    if let Err(err) = fs.sync_file(&temp) {
+    if let Err(err) = fs.sync_file_ordered(&temp) {
         cleanup(fs, &temp);
         return Err(err);
     }

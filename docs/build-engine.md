@@ -210,7 +210,7 @@ A result that failed without an own loopback, also one stored by 0.11.2 or earli
 
 ### Times in the Receipt
 
-The `receipt` of `--json` splits the time of a build. All values are milliseconds:
+The `receipt` of `--json` splits the time of a build. All values except `io.flushes` are milliseconds:
 
 | Field | Meaning |
 |---|---|
@@ -220,6 +220,7 @@ The `receipt` of `--json` splits the time of a build. All values are millisecond
 | `crates_check_ms` | The rest: stat records, listings, and the comparison with the content store. |
 | `noop_ms` | From the first freshness check to the last unit. |
 | `coordinator_ms` | The part of `noop_ms` in which the one thread that starts all units was busy. |
+| `io.flushes` | The number of syncs that waited for the medium of the drive. On APFS that is one for each durable step; elsewhere it is the same as `io.fsyncs`. |
 | `io.flush_ms` | The time of all `io.flushes`, summed over the threads, so it can be more than the time that passed. |
 | `units[].duration_ms` | The process, with its start. |
 | `units[].setup_ms` | From the request until the process was started, without the wait for a job slot. This contains the wait for the lock of the action, which another run may hold, and a remote pull that did not find a usable result. |
