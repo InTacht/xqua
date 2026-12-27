@@ -1497,7 +1497,7 @@ fn test_dropped_sdk_root_is_reported_and_stays_denied() {
 /// A tracked directory may hold links to directories, as the
 /// `/usr/lib/x86_64-linux-gnu` that `pkg-config` scripts search does. They are
 /// followed, so a change behind the link causes a rebuild, and an unhashable
-/// input is named.
+/// input is named. A search folder follows only links to files.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn test_directory_link_in_a_tracked_directory_is_hashed_and_named_on_error() {
@@ -1521,6 +1521,8 @@ fn test_directory_link_in_a_tracked_directory_is_hashed_and_named_on_error() {
     fs::create_dir_all(ws.join("versions/1")).expect("versions");
     fs::write(ws.join("versions/1/data"), "one").expect("data");
     symlink("../versions/1", ws.join("native/current")).expect("link");
+    symlink("../versions/1/data", ws.join("native/libdata.so")).expect("link");
+    fs::write(ws.join("versions/1/other"), "one").expect("other");
     // Whether the build script and the library were executed.
     let build = || {
         std::thread::sleep(std::time::Duration::from_millis(1200));
@@ -1535,6 +1537,8 @@ fn test_directory_link_in_a_tracked_directory_is_hashed_and_named_on_error() {
     assert_eq!(build(), [false, false], "unchanged targets must stay fresh");
     fs::write(ws.join("shared/icons/a.svg"), "two").expect("icon");
     assert!(build()[0], "a change behind the link must rerun the script");
+    fs::write(ws.join("versions/1/other"), "two").expect("other");
+    assert_eq!(build(), [false, false], "no library is searched below it");
     fs::write(ws.join("versions/1/data"), "two").expect("data");
     assert_eq!(build(), [false, true], "only the library searches `native`");
 

@@ -723,6 +723,22 @@ pub(crate) fn extract_user_linker_inputs(
     out
 }
 
+/// Whether a `-l` among rustc arguments names a library with a folder, such as
+/// `-l dylib:+verbatim=sub/libx.so`.
+pub(crate) fn names_nested_lib(args: &[String]) -> bool {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let lib = match arg.strip_prefix("-l") {
+            Some("") => args.next().map(String::as_str),
+            lib => lib,
+        };
+        if lib.is_some_and(|lib| lib.contains(['/', '\\'])) {
+            return true;
+        }
+    }
+    false
+}
+
 /// The files and programs that extra rustc arguments name.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct NamedInputs {
@@ -1712,6 +1728,20 @@ mod tests {
 
     fn vec_s(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn test_names_nested_lib() {
+        for (args, nested) in [
+            (&["-lstatic:-bundle,+verbatim=sub/x.a"][..], true),
+            (&["-Copt-level=1", "-l", "static:+verbatim=sub/x.a"], true),
+            (&["-lfoo", "-l", "bar", "-l", "sub\\baz"], true),
+            (&["-lfoo", "-l", "bar", "-L", "native=/opt/x"], false),
+            (&["-L/opt/x", "-Clinker=/usr/bin/cc", "-l"], false),
+            (&[], false),
+        ] {
+            assert_eq!(names_nested_lib(&vec_s(args)), nested, "{args:?}");
+        }
     }
 
     #[test]

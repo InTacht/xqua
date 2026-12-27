@@ -2390,6 +2390,149 @@ fn test_directive_reach() {
     assert_eq!(run_app(&fx), "alpha 1 7 3 42 /demo/root");
 }
 
+/// The folder of a `rustc-link-search` is an input by its direct entries.
+#[test]
+fn test_link_search_folder_inputs() {
+    let fx = fixture("e2d-link-search");
+    let (libs, real) = (fx.ws.join("libs"), fx.ws.join("real"));
+    let put = |path: PathBuf, body: &str| {
+        write(&path, body);
+        settle();
+    };
+    let search = |lines: &str| {
+        put(
+            fx.ws.join("sys/build.rs"),
+            &format!(
+                "fn main() {{\n    println!(\"cargo:rerun-if-changed=build.rs\");\n    println!(\"cargo:rerun-if-changed=lib.txt\");\n    println!(\"cargo:root=/demo/root\");\n    let out = std::env::var(\"OUT_DIR\").unwrap();\n    let _ = &out;\n    let libs = {:?};\n    let _ = libs;\n{lines}}}\n",
+                libs.display().to_string()
+            ),
+        );
+    };
+    let relinks = |verb: &str| executed(&engine_ok(&fx, &[verb]), APP_BIN);
+    put(fx.ws.join("sys/lib.txt"), "one");
+    put(real.join("libreal.so.1"), "one");
+    put(libs.join("liba.a"), "one");
+    put(libs.join("sub/libb.a"), "one");
+    symlink("../real/libreal.so.1", libs.join("libreal.so")).expect("link");
+
+    for kind in ["native=", ""] {
+        search(&format!(
+            "    println!(\"cargo:rustc-link-search={kind}{{libs}}\");\n"
+        ));
+        assert!(relinks("build"), "{kind}");
+        assert!(!relinks("build"), "{kind}: nothing changed");
+        put(libs.join("sub/libb.a"), kind);
+        assert!(!relinks("build"), "{kind}: a subfolder is not searched");
+        put(libs.join("liba.a"), &format!("changed {kind}"));
+        assert!(relinks("build"), "{kind}: a changed library");
+    }
+    put(real.join("libreal.so.1"), "two");
+    assert!(relinks("build"), "a changed target of a link");
+    put(libs.join("libnew.a"), "new");
+    assert!(relinks("build"), "an added library");
+    std::fs::remove_file(libs.join("libnew.a")).expect("remove");
+    assert!(relinks("build"), "a removed library");
+    assert!(!relinks("build"));
+
+    // A framework is a subfolder, also when the folder is named twice.
+    search(
+        "    println!(\"cargo:rustc-link-search=framework={libs}\");\n    println!(\"cargo:rustc-link-search=native={libs}\");\n",
+    );
+    assert!(relinks("build"));
+    put(libs.join("sub/libb.a"), "framework");
+    assert!(relinks("build"), "below a framework folder");
+    assert!(!relinks("build"));
+
+    // rustc joins a verbatim library name to the folder.
+    search(
+        "    println!(\"cargo:rustc-link-search=native={libs}\");\n    println!(\"cargo:rustc-link-lib=dylib:+verbatim=sub/libb.a\");\n",
+    );
+    assert!(relinks("check"));
+    put(libs.join("sub/libb.a"), "verbatim");
+    assert!(relinks("check"), "a library name with a folder");
+    assert!(!relinks("check"));
+
+    // The caller can name such a library too. A comment is a valid linker script.
+    search("    println!(\"cargo:rustc-link-search=native={libs}\");\n");
+    put(libs.join("sub/libb.a"), "/* one */");
+    for flags in [
+        &["-ldylib:+verbatim=sub/libb.a"][..],
+        &["-l", "dylib:+verbatim=sub/libb.a"],
+    ] {
+        let mut args = vec!["rustc", "-p", "app", "--bin", "app", "--"];
+        args.extend(flags);
+        let relinks = || executed(&engine_ok(&fx, &args), APP_BIN);
+        assert!(relinks(), "{flags:?}");
+        assert!(!relinks(), "{flags:?}: nothing changed");
+        put(libs.join("sub/libb.a"), &format!("/* {} */", flags.len()));
+        assert!(relinks(), "{flags:?}: a library name with a folder");
+    }
+
+    // The objects of a thin archive lie elsewhere, often in a subfolder.
+    put(libs.join("libthin.a"), "!<thin>\n/");
+    assert!(relinks("build"));
+    assert!(!relinks("build"));
+    put(libs.join("sub/libb.a"), "member");
+    assert!(relinks("build"), "a member of a thin archive");
+    assert!(!relinks("build"));
+    std::fs::remove_file(libs.join("libthin.a")).expect("remove");
+
+    // `OUT_DIR` and its subfolders are inputs as a whole.
+    for (dir, file) in [
+        ("", "libown.a"),
+        ("/libs", "libs/libown.a"),
+        ("", "sub/libown.a"),
+    ] {
+        search(&format!(
+            "    let file = format!(\"{{out}}/{file}\");\n    std::fs::create_dir_all(std::path::Path::new(&file).parent().unwrap()).unwrap();\n    std::fs::copy(\"lib.txt\", file).unwrap();\n    println!(\"cargo:rustc-link-search=native={{out}}{dir}\");\n"
+        ));
+        assert!(relinks("build"), "{file}");
+        assert!(!relinks("build"), "{file}: nothing changed");
+        put(fx.ws.join("sys/lib.txt"), file);
+        assert!(relinks("build"), "{file}: a library that the script made");
+    }
+}
+
+#[test]
+fn test_signal_ends_the_reading_of_a_large_folder() {
+    let fx = fixture("e2d-signal-digest");
+    for directive in ["rerun-if-changed", "rustc-link-search=native"] {
+        let big = fx.dir.join(directive.replace('=', "-"));
+        write(&big.join("small"), "");
+        write(
+            &fx.ws.join("sys/build.rs"),
+            &format!(
+                "fn main() {{\n    println!(\"cargo:rerun-if-changed=build.rs\");\n    println!(\"cargo:root=/demo/root\");\n    println!(\"cargo:{directive}={}\");\n}}\n",
+                big.display()
+            ),
+        );
+        settle();
+        engine_ok(&fx, &["build"]);
+        // 50 GiB without blocks on the disk: minutes to read.
+        for index in 0..800 {
+            let file = std::fs::File::create(big.join(format!("f{index}"))).expect("create");
+            file.set_len(64 << 20).expect("set_len");
+        }
+        let mut child = command(&fx.home, &fx.ws)
+            .arg("build")
+            .spawn()
+            .expect("spawn xqua");
+        std::thread::sleep(Duration::from_secs(2));
+        assert!(child.try_wait().expect("wait").is_none(), "still reading");
+        let killed = Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status();
+        assert!(killed.expect("kill").success());
+        let start = std::time::Instant::now();
+        let status = child.wait().expect("wait");
+        assert_eq!(status.code(), Some(130), "{directive}");
+        assert!(start.elapsed() < Duration::from_secs(30), "{directive}");
+        std::fs::remove_dir_all(&big).expect("remove");
+        write(&big.join("small"), "");
+        engine_ok(&fx, &["build"]);
+    }
+}
+
 /// Add `dep` to the lock's dependency list of path package `pkg`.
 fn lock_dep(ws: &Path, pkg: &str, dep: &str) {
     let path = ws.join("Cargo.lock");

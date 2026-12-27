@@ -60,6 +60,9 @@ const LINK_CAP: LinkCap = LinkCap {
     bytes: 8 << 30,
 };
 
+/// How an archive starts that names its objects instead of holding them.
+const THIN_ARCHIVE: &[u8] = b"!<thin>\n";
+
 /// The cache of one engine dir profile.
 pub(crate) struct StatCache {
     path: PathBuf,
@@ -70,6 +73,8 @@ pub(crate) struct StatCache {
     /// file server's clock says nothing about this run's start.
     local: BTreeMap<u64, bool>,
     fs_kind: fn(&Path) -> io::Result<FsKind>,
+    /// By blob id: whether a file of a search folder is a thin archive.
+    thin: BTreeMap<String, bool>,
     sentinels: Vec<Sentinel>,
     bypass: bool,
     dirty: bool,
@@ -100,6 +105,7 @@ impl StatCache {
             foreign: BTreeMap::new(),
             local: BTreeMap::new(),
             fs_kind: resolved_fs_kind,
+            thin: BTreeMap::new(),
             sentinels,
             bypass,
             dirty: false,
@@ -446,6 +452,73 @@ impl StatCache {
         Ok(tree_key(files))
     }
 
+    /// The digest of a folder that the compiler or linker searches for
+    /// libraries (`-L`): its files by content, its subfolders by name only.
+    /// A library without a folder in its name is not looked up below them, and
+    /// `/usr/lib` can hold many gigabytes there. What else can name a file
+    /// there is in `docs/build-engine.md`. Equal to `path` when there is no
+    /// subfolder, or when a file is a thin archive, whose objects lie elsewhere.
+    pub(crate) fn search_dir(&mut self, root: &Path) -> io::Result<String> {
+        if !stat(root)
+            .map_err(|e| at(root, e))?
+            .is_some_and(|meta| meta.is_dir)
+        {
+            return self.path(root, &mut |_, _, _| {});
+        }
+        let mut direct = Vec::new();
+        let seen = &mut |path: &Path, stat: &Stat, blob: &str| {
+            direct.push((path.to_path_buf(), *stat, blob.to_string()));
+        };
+        let mut subfolders = false;
+        let mut files = Vec::new();
+        let mut links = BTreeSet::new();
+        self.walk(root, root, &mut files, &mut links, None, seen, &mut |dir| {
+            if dir == root {
+                Visit::Read
+            } else {
+                subfolders = true;
+                Visit::AlreadyRead(String::new())
+            }
+        })?;
+        if subfolders || !links.is_empty() {
+            for (path, stat, blob) in &direct {
+                if self.is_thin_archive(path, stat, blob)? {
+                    return self.path(root, &mut |_, _, _| {});
+                }
+            }
+        }
+        for link in links {
+            files.push((relative(&link, root), false, "dir:".to_string()));
+        }
+        Ok(tree_key(files))
+    }
+
+    /// Whether the file at `path`, just hashed as `blob`, is a thin archive.
+    /// Its first bytes are read once per run and content.
+    fn is_thin_archive(&mut self, path: &Path, hashed: &Stat, blob: &str) -> io::Result<bool> {
+        if hashed.size < THIN_ARCHIVE.len() as u64 {
+            return Ok(false);
+        }
+        if let Some(thin) = self.thin.get(blob) {
+            return Ok(*thin);
+        }
+        let mut start = Vec::new();
+        match open_input(path) {
+            Ok(Ok(file)) => file
+                .take(THIN_ARCHIVE.len() as u64)
+                .read_to_end(&mut start)
+                .map_err(|e| at(path, e))?,
+            Ok(Err(_)) => return Ok(false),
+            Err(error) if clock::absent(&error) => return Ok(false),
+            Err(error) => return Err(at(path, error)),
+        };
+        let thin = start == THIN_ARCHIVE;
+        if stat(path).map_err(|e| at(path, e))? == Some(*hashed) {
+            self.thin.insert(blob.to_string(), thin);
+        }
+        Ok(thin)
+    }
+
     /// The tree digest of a build script's `OUT_DIR`. A link to a directory
     /// is recorded as its text and not entered: the script's output is the
     /// link, and its target may hold the target directory (`cxx-build` links
@@ -520,6 +593,9 @@ impl StatCache {
                 Err(error) => return Err(at(&dir, error)),
             };
             for entry in entries {
+                if xqua_os::termination_requested() {
+                    return Err(at(&dir, io::Error::other("cancelled")));
+                }
                 let entry = entry.map_err(|e| at(&dir, e))?;
                 let path = entry.path();
                 let kind = entry.file_type().map_err(|e| at(&path, e))?;
@@ -840,6 +916,111 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("pkg/everything: "), "{error}");
+    }
+
+    #[test]
+    fn test_search_dir_reads_only_its_direct_entries() {
+        let dir = scratch("search-dir");
+        let libs = dir.join("libs");
+        std::fs::create_dir_all(&libs).unwrap();
+        std::fs::write(libs.join("liba.a"), b"one").unwrap();
+        let mut cache = StatCache::load(Path::new(""), Vec::new(), true);
+        let mut digest = || {
+            let before = cache.hashed;
+            let digest = cache.search_dir(&libs).unwrap();
+            (digest, cache.hashed - before)
+        };
+        let flat = digest();
+        // Records of earlier versions stay valid for a folder without subfolders.
+        let full = StatCache::load(Path::new(""), Vec::new(), true)
+            .path(&libs, &mut |_, _, _| {})
+            .unwrap();
+        assert_eq!(flat, (full, 1));
+        std::fs::create_dir_all(libs.join("sub/deep")).unwrap();
+        let with_sub = digest();
+        assert_ne!(with_sub.0, flat.0, "a new subfolder");
+        std::fs::write(libs.join("sub/deep/x"), b"x").unwrap();
+        assert_eq!(digest(), with_sub, "its content is not read");
+        std::fs::write(libs.join("liba.a"), b"two").unwrap();
+        let changed = digest();
+        assert_ne!(changed.0, with_sub.0, "a changed library");
+        std::fs::write(libs.join("libb.a"), b"two").unwrap();
+        let added = digest();
+        assert_ne!(added.0, changed.0, "an added library");
+        std::fs::rename(libs.join("libb.a"), libs.join("libc.a")).unwrap();
+        assert_ne!(digest().0, added.0, "a renamed library");
+        std::fs::remove_file(libs.join("libc.a")).unwrap();
+        assert_eq!(digest(), changed, "a removed library");
+        std::fs::remove_dir_all(libs.join("sub")).unwrap();
+        std::fs::write(libs.join("sub"), b"").unwrap();
+        assert_ne!(digest().0, changed.0, "a file in place of the subfolder");
+        assert_eq!(cache.search_dir(&dir.join("none")).unwrap(), ABSENT);
+    }
+
+    #[test]
+    fn test_search_dir_reads_the_members_of_a_thin_archive() {
+        let dir = scratch("search-dir-thin");
+        let libs = dir.join("libs");
+        std::fs::create_dir_all(libs.join("liba.a.p")).unwrap();
+        let put = |name: &str, body: &str| std::fs::write(libs.join(name), body).unwrap();
+        put("liba.a", "!<arch>\nmember");
+        put("short", "!<th");
+        put("liba.a.p/a.o", "one");
+        let later = Sentinel {
+            mtime_ns: touch(&dir.join("clock")).unwrap().mtime_ns + 5 * MARGIN_NS,
+            ..touch(&dir.join("clock")).unwrap()
+        };
+        let mut cache = StatCache::load(Path::new(""), vec![later], false);
+        let plain = cache.search_dir(&libs).unwrap();
+        put("liba.a.p/a.o", "two");
+        assert_eq!(cache.search_dir(&libs).unwrap(), plain);
+        // Another length: the clock of Windows can give both writes one time.
+        put("liba.a", "!<thin>\nmembers");
+        let thin = cache.search_dir(&libs).unwrap();
+        assert_eq!(thin, cache.path(&libs, &mut |_, _, _| {}).unwrap());
+        let hashed = cache.hashed;
+        assert_eq!(cache.search_dir(&libs).unwrap(), thin);
+        assert_eq!(cache.hashed, hashed, "unchanged files come from the cache");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        put("liba.a.p/a.o", "three");
+        assert_ne!(cache.search_dir(&libs).unwrap(), thin, "a member");
+        #[cfg(unix)]
+        {
+            std::fs::rename(libs.join("liba.a"), dir.join("real.a")).unwrap();
+            std::os::unix::fs::symlink("../real.a", libs.join("liba.a")).unwrap();
+            let linked = cache.search_dir(&libs).unwrap();
+            put("liba.a.p/a.o", "fourth");
+            assert_ne!(cache.search_dir(&libs).unwrap(), linked, "behind a link");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_search_dir_follows_links_to_files_only() {
+        use std::os::unix::fs::symlink;
+        let dir = scratch("search-dir-link");
+        let (libs, real) = (dir.join("libs"), dir.join("real"));
+        for sub in [&libs, &real] {
+            std::fs::create_dir_all(sub).unwrap();
+        }
+        std::fs::write(real.join("liba.so.1"), b"one").unwrap();
+        symlink("../real/liba.so.1", libs.join("liba.so")).unwrap();
+        symlink("../real", libs.join("dir")).unwrap();
+        symlink("/", libs.join("everything")).unwrap();
+        symlink("../real/later", libs.join("libb.so")).unwrap();
+        let digest = || {
+            StatCache::load(Path::new(""), Vec::new(), true)
+                .search_dir(&libs)
+                .unwrap()
+        };
+        let first = digest();
+        std::fs::write(real.join("other"), b"x").unwrap();
+        assert_eq!(digest(), first, "behind a link to a folder");
+        std::fs::write(real.join("liba.so.1"), b"two").unwrap();
+        let changed = digest();
+        assert_ne!(changed, first, "the target of a link");
+        std::fs::write(real.join("later"), b"x").unwrap();
+        assert_ne!(digest(), changed, "a target that was missing");
     }
 
     #[cfg(unix)]
