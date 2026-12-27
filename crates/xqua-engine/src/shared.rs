@@ -60,6 +60,7 @@ pub(crate) enum FallbackWhy {
     Poisoned,
     OtherKey,
     Local,
+    LocalInput,
     ClaimWait,
     Gate,
     Reads,
@@ -74,6 +75,7 @@ impl FallbackWhy {
             FallbackWhy::Poisoned => "poisoned",
             FallbackWhy::OtherKey => "other_key",
             FallbackWhy::Local => "local",
+            FallbackWhy::LocalInput => "local_input",
             FallbackWhy::ClaimWait => "claim_wait",
             FallbackWhy::Gate => "gate",
             FallbackWhy::Reads => "reads",
@@ -101,14 +103,18 @@ impl Placement {
 
 /// The placement rule: a portable unit is `Shared` unless a
 /// cause in the table makes it `Fallback`. Markers are read by the caller.
+/// `local_input` is `Coordinator::local`, `local` the store's marker on a run.
 pub(crate) fn place(
     is_run: bool,
     gate: bool,
     reads_fallback: bool,
     poisoned: bool,
     local: bool,
+    local_input: bool,
 ) -> Placement {
-    if poisoned {
+    if local_input {
+        Placement::Fallback(FallbackWhy::LocalInput)
+    } else if poisoned {
         Placement::Fallback(FallbackWhy::Poisoned)
     } else if reads_fallback {
         Placement::Fallback(FallbackWhy::Reads)
@@ -2521,9 +2527,14 @@ mod tests {
         ];
         for ((is_run, gate, reads, poisoned, local), want) in cases {
             assert_eq!(
-                place(is_run, gate, reads, poisoned, local),
+                place(is_run, gate, reads, poisoned, local, false),
                 want,
                 "{is_run} {gate} {reads} {poisoned} {local}"
+            );
+            // Whatever else holds, a local unit is not shared.
+            assert_eq!(
+                place(is_run, gate, reads, poisoned, local, true),
+                Placement::Fallback(LocalInput)
             );
         }
         assert_eq!(Placement::Fallback(ClaimWait).name(), "fallback:claim_wait");

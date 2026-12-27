@@ -271,9 +271,9 @@ jobs:
               python_ecosystem init loops
             untraced: >-
               untrusted_repo external_path_deps remote_cas remote_exec
-              edit_once
+              edit_once incremental
             hooks: >-
-              scheduler journal_wal capacity_bench native_test
+              scheduler journal_wal capacity_bench native_test incremental
     runs-on: ubuntu-24.04
     steps:
       - name: Check out

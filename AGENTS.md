@@ -36,7 +36,7 @@ See [docs/architecture.md](docs/architecture.md) for the complete crate table an
    - Gate runs forbid deferred appends (`journal.deferred_gate`) and forward zero caller environment variables.
    - `Cas::retain_deferred` overlaps identical-root directory confirmation on `xqua-root-confirm` (`Confirmed` witness before receipt seal), keeping warm no-op builds at 2 fsyncs (`test_noop_fsync_budget`).
 6. **Zero `XQUA_TEST_*` hooks in release builds**:
-   - Test fault/crash hooks (`XQUA_TEST_HOOKS`, `XQUA_TEST_RESULT_WINDOW_MS`, `XQUA_TEST_ATTACH_NOTIFY_DIR`, `XQUA_TEST_DAEMON_RESULT_WINDOW_MS`, `XQUA_TEST_WORKER_PANIC`, `XQUA_TEST_WAL_FAIL`, `XQUA_TEST_DEV_KILL_AFTER`) live behind opt-in `test-hooks` features (off by default).
+   - Test fault/crash hooks (`XQUA_TEST_HOOKS`, `XQUA_TEST_RESULT_WINDOW_MS`, `XQUA_TEST_ATTACH_NOTIFY_DIR`, `XQUA_TEST_DAEMON_RESULT_WINDOW_MS`, `XQUA_TEST_WORKER_PANIC`, `XQUA_TEST_WAL_FAIL`, `XQUA_TEST_DEV_KILL_AFTER`, `XQUA_TEST_LOCAL_UNITS`, `XQUA_TEST_NO_BARRIER`) live behind opt-in `test-hooks` features (off by default).
    - The release workflow, `scripts/release.sh`, and `test_release_build_ignores_result_window_hook` reject any release binary containing those hook names.
 7. **No `xqua.lock` at repository root**:
    - Never commit `xqua.lock` to the root of `InTacht/xqua` (`.gitignore` lists it).
@@ -78,7 +78,7 @@ xqua check -p xqua-rs --features dual_runtime --all-targets
 
 # Workspace tests and opt-in test-hooks crash/barrier suites (via xqua)
 xqua test --workspace
-xqua test -p xqua-cli --features test-hooks --test scheduler --test journal_wal --test capacity_bench --test native_test
+xqua test -p xqua-cli --features test-hooks --test scheduler --test journal_wal --test capacity_bench --test native_test --test incremental
 xqua test -p xqua-daemon --features test-hooks
 
 # Python checks and unit tests (keep source clean of __pycache__)
@@ -103,7 +103,7 @@ xqua task run verify --json
 # cli, scheduler, fetch_lock, cargo_bridge, engine, engine_portable,
 # shared_cache, perf_budget, capacity_bench, clean, diag_and_fix,
 # journal_wal, native_test, native_clippy, cargoless_toolchain, ergonomics,
-# exec, fmt, intel, lock_update, loops, mcp, progress, readpatch, sandbox,
+# exec, fmt, incremental, intel, lock_update, loops, mcp, progress, readpatch, sandbox,
 # scope_gate, signing_proof, task
 
 # Full fresh-home dogfood pass (self-cleaning ephemeral dir)

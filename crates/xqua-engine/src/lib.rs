@@ -20,6 +20,7 @@ mod gc;
 mod generations;
 pub mod go;
 mod graph;
+mod incremental;
 pub mod js;
 mod keys;
 mod lints;

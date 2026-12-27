@@ -39,6 +39,7 @@ use crate::{
     diag::{self, FixCandidate},
     flags::{self, DroppedRoot},
     graph::{CompileKind, Target, UnitGraph, UnitMode},
+    incremental::{Barrier, Marks, Origin},
     keys::{
         self, ABSENT, BS_KEY, BsPre, ENV_UNKEYED, PreParts, RUSTC_KEY, RustcPre, SCRIPT_OUT,
         Tokens, UNSET,
@@ -239,6 +240,9 @@ pub struct UnitReport {
     /// True when satisfied from a remote shared-unit cache.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub remote_hit: bool,
+    /// `clean`, or `local` when this unit or something it was built on may differ from
+    /// a clean result. A `local` unit is never shared, and its `key` covers its bytes.
+    pub origin: &'static str,
 }
 
 /// What one engine run did.
@@ -668,10 +672,15 @@ struct Slot {
     sandbox: String,
     #[serde(default)]
     sandbox_network: bool,
+    /// Left out when clean, as in the slots of older versions.
+    #[serde(default, skip_serializing_if = "Origin::is_clean")]
+    origin: Origin,
 }
 
 struct ExecJob {
     unit: usize,
+    /// The result is local, so a success gets no record that `xqua remote push` sends.
+    local: bool,
     spec: ActionSpec,
     workdir: PathBuf,
     pipelined: bool,
@@ -949,6 +958,12 @@ struct Coordinator<'r> {
     remote_probed: Vec<bool>,
     remote_fetching_run: Vec<Option<RunEntry>>,
     lockfile_readers: BTreeSet<String>,
+    marks: Marks,
+    /// Of each unit's own compile, or of the slot it was fresh from. It is final before
+    /// a unit above is prepared.
+    origin: Vec<Origin>,
+    /// The memo of [`Coordinator::on_local`], filled only when an origin is local.
+    on_local: Vec<Option<bool>>,
 }
 
 fn is_terminal(state: State) -> bool {
@@ -1166,6 +1181,7 @@ impl PreparedEngine {
                     sandbox_dropped_roots: Vec::new(),
                     rerun_reason: None,
                     remote_hit: false,
+                    origin: Origin::Clean.as_str(),
                 })
                 .collect(),
             remaining: remaining_path(&plan.graph),
@@ -1225,8 +1241,12 @@ impl PreparedEngine {
             remote_probed: vec![false; n],
             remote_fetching_run: vec![None; n],
             lockfile_readers: BTreeSet::new(),
+            marks: Marks::read(gate),
+            origin: vec![Origin::Clean; n],
+            on_local: vec![None; n],
             plan: &plan,
         };
+        co.mark_local_units();
         let noop_start = host.clock.mono_ns();
         let session = plan
             .ctx
@@ -1345,6 +1365,7 @@ impl PreparedEngine {
                 return Err(err);
             }
         };
+        let local = co.seal_local();
         let noop_ms = (host.clock.mono_ns().saturating_sub(noop_start)) / 1_000_000;
         let coordinator_ms = driven_ns.saturating_sub(co.idle_ns) / 1_000_000;
         let (mut exit, mut state, diagnosis) = co.failure.clone().unwrap_or((0, "exited", None));
@@ -1389,6 +1410,7 @@ impl PreparedEngine {
                     &co.directives,
                     &co.run_out,
                     &co.key,
+                    &local,
                     &co.tokens,
                     &mut co.stat,
                     sched,
@@ -1435,6 +1457,7 @@ impl PreparedEngine {
         co.stat.save().map_err(io("engine.statcache"))?;
         for unit in 0..n {
             co.reports[unit].state = state_name(co.states[unit]);
+            co.reports[unit].origin = Origin::of(local[unit]).as_str();
             let facts = std::mem::take(&mut co.facts[unit]);
             co.reports[unit].scope = co.scope[unit].as_str();
             co.reports[unit].placement = co.placement[unit].map(Placement::name);
@@ -1929,7 +1952,7 @@ fn run_job(
                 buf: Vec::new(),
                 watching: job.pipelined,
             };
-            let outcome = sched.execute(RunRequest {
+            let request = RunRequest {
                 spec: job.spec,
                 workdir: job.workdir,
                 session: session.to_string(),
@@ -1948,7 +1971,12 @@ fn run_job(
                 crate_reads: job.crate_reads,
                 staged_snapshots: None,
                 looks: Some(Arc::clone(&looks)),
-            });
+            };
+            let outcome = if job.local {
+                sched.execute_local(request)
+            } else {
+                sched.execute(request)
+            };
             if matches!(outcome, Ok(Outcome::Replayed(_))) {
                 // Another process ran it, and may have started before the clock.
                 t0.clear();
@@ -2176,6 +2204,13 @@ fn remaining_path(graph: &UnitGraph) -> Vec<usize> {
         }
     }
     longest
+}
+
+/// The key of a local result: its own key, the digests of its outputs, and the keys of
+/// the local results right below it, which cover those further down.
+fn local_key(key: &str, bytes: &[Option<String>; 2], below: &BTreeSet<&str>) -> String {
+    let fields = [key.as_bytes(), &keys::canon(bytes), &keys::canon(below)];
+    keys::key(keys::LOCAL_KEY, &fields)
 }
 
 impl Coordinator<'_> {
@@ -4187,6 +4222,7 @@ impl Coordinator<'_> {
             read_patch: entry.read_patch.clone(),
             sandbox: entry.sandbox.clone(),
             sandbox_network: entry.sandbox_network,
+            origin: Origin::of(self.local(unit)),
         };
         self.write_slot(unit, &slot)?;
         self.directives[unit] = Some(directives);
@@ -4269,6 +4305,7 @@ impl Coordinator<'_> {
             read_patch: slot_read_patch,
             sandbox: entry.sandbox.clone(),
             sandbox_network: entry.sandbox_network,
+            origin: Origin::of(self.local(unit)),
         };
         self.write_slot(unit, &slot)?;
         self.produced[unit] = Some(Produced {
@@ -4364,6 +4401,76 @@ impl Coordinator<'_> {
         out.into_iter().collect()
     }
 
+    /// Mark the units that a test wants to be local.
+    fn mark_local_units(&mut self) {
+        for unit in 0..self.origin.len() {
+            if self.marks.args(self.graph(), unit).is_some() {
+                self.origin[unit] = Origin::Local;
+            }
+        }
+    }
+
+    /// True when a unit's result is local: its own compile was, or anything it was built
+    /// on is. Asked only when the origins of all units below are final, so when it is
+    /// prepared or later.
+    fn local(&mut self, unit: usize) -> bool {
+        // Only a run that may use local results can have one.
+        self.marks.any() && (self.origin[unit] == Origin::Local || self.on_local(unit))
+    }
+
+    /// True when any unit below is local. This follows every edge, unlike `closure`,
+    /// which leaves out that from a script run to its program and that from an
+    /// integration test to the programs it starts.
+    fn on_local(&mut self, unit: usize) -> bool {
+        if let Some(known) = self.on_local[unit] {
+            return known;
+        }
+        let found = self.below(unit).into_iter().any(|dep| self.local(dep));
+        self.on_local[unit] = Some(found);
+        found
+    }
+
+    /// Every unit that `unit` was built on directly.
+    fn below(&self, unit: usize) -> BTreeSet<usize> {
+        let deps = &self.graph().units[unit].deps;
+        let mut below: BTreeSet<usize> = deps.iter().map(|dep| dep.unit).collect();
+        below.extend(self.reads(unit));
+        below.remove(&unit);
+        below
+    }
+
+    /// Which units are local. The key of a finished one becomes a digest of its bytes,
+    /// too, and of the local units below: other bytes can come from the same inputs, and
+    /// a doctest is keyed by the keys of the libraries it links.
+    fn seal_local(&mut self) -> Vec<bool> {
+        let mut local = vec![false; self.states.len()];
+        if !self.marks.any() {
+            return local;
+        }
+        let plan = self.plan;
+        for &unit in &plan.graph.order {
+            local[unit] = self.local(unit);
+            if !local[unit] || self.states[unit] != State::Done {
+                continue;
+            }
+            let below: BTreeSet<&str> = self
+                .below(unit)
+                .into_iter()
+                .filter(|&dep| local[dep])
+                .map(|dep| self.key[dep].as_str())
+                .collect();
+            let bytes = match (&self.produced[unit], &self.runs[unit]) {
+                (Some(made), _) => [made.rmeta.clone(), made.link.clone()],
+                (None, Some(run)) => [Some(run.digest()), None],
+                (None, None) => [None, None],
+            };
+            let key = local_key(&self.key[unit], &bytes, &below);
+            self.key[unit] = key.clone();
+            self.reports[unit].key = key;
+        }
+        local
+    }
+
     /// Static portability: registry units (non-clippy `Lib`, `BuildScript`,
     /// `Run`) and path compile units (`Lib`, `Bin`, `BuildScript` across
     /// `Check`, `Build`, `Clippy`) whose closure, read runs, and flags stay portable.
@@ -4448,6 +4555,7 @@ impl Coordinator<'_> {
         let checkout = self.keyed_scope(&self.plan.ctx.checkout_id);
         let shared_scope = self.keyed_scope(PORTABLE_SCOPE);
         let static_portable = self.static_portable(unit);
+        let local_input = self.local(unit) && self.marks.stands(Barrier::Place);
         if u.key.target == Target::Run {
             let unit_tokens = ext_tokens.as_ref().unwrap_or(&self.tokens);
             let compile = graph.script_compile(unit);
@@ -4529,6 +4637,7 @@ impl Coordinator<'_> {
                         self.reads_fallback(unit),
                         self.store.poisoned(Kind::Run, &shared_pre),
                         self.store.local(&shared_pre),
+                        local_input,
                     ),
                 };
                 if placement == Placement::Shared {
@@ -4823,6 +4932,7 @@ impl Coordinator<'_> {
                     self.reads_fallback(unit),
                     self.store.poisoned(Kind::Compile, &shared_pre),
                     false,
+                    local_input,
                 ),
             };
             if placement == Placement::Shared {
@@ -5431,6 +5541,13 @@ impl Coordinator<'_> {
                 details: Vec::new(),
             }));
         }
+        // Also in a gate, where the units of the registry use their slots.
+        if slot.origin == Origin::Local && !self.marks.any() {
+            return Ok(Freshness::Stale(RerunReason {
+                code: "local_off".to_string(),
+                details: Vec::new(),
+            }));
+        }
         if slot.pre != self.pre[unit] {
             let details = if self.why_rerun {
                 slot.pre_parts
@@ -5619,6 +5736,9 @@ impl Coordinator<'_> {
             {
                 self.replay_diagnostics(unit);
             }
+        }
+        if slot.origin == Origin::Local {
+            self.origin[unit] = Origin::Local;
         }
         self.key[unit] = slot.key.clone();
         self.reports[unit].key = slot.key;
@@ -5858,8 +5978,8 @@ impl Coordinator<'_> {
             .then(|| self.registry_reads(unit))
             .flatten()
             .map(|reads| reads.crates);
-        #[allow(unused_mut)]
         let mut argv = invocation.argv.clone();
+        argv.extend(self.marks.args(graph, unit).into_iter().flatten());
         let mut sandbox = self.unit_policy(unit, is_run);
         for dir in held {
             sandbox.hold(dir);
@@ -5894,6 +6014,7 @@ impl Coordinator<'_> {
         }
         Ok(Job::Exec(Box::new(ExecJob {
             unit,
+            local: self.local(unit),
             spec: ActionSpec {
                 tool,
                 argv,
@@ -6588,6 +6709,7 @@ impl Coordinator<'_> {
         };
         // Once, after the last input was hashed: a folder can be swapped in between.
         let racy = racy.get() || looks.path_moved(inputs.take());
+        let local = self.local(unit);
         let racy_vendor = racy_vendor.get() || racy_vendor_dep;
         self.reports[unit].key = self.key[unit].clone();
         self.reports[unit].racy = racy;
@@ -6614,6 +6736,7 @@ impl Coordinator<'_> {
             read_patch: slot_read_patch,
             sandbox: record.sandbox.clone(),
             sandbox_network: record.network,
+            origin: Origin::of(local),
         };
         // The key counts on the trace to show every read of a registry unit.
         let untraced = needs_trace
@@ -6637,7 +6760,9 @@ impl Coordinator<'_> {
             return Ok(None);
         }
         let absent = is_run && slot.manifest.values().any(|digest| digest == ABSENT);
-        let withheld = if self.read_patch_mode == ReadPatchMode::Off {
+        let withheld = if local && self.marks.stands(Barrier::Finish) {
+            Some("withheld:incremental")
+        } else if self.read_patch_mode == ReadPatchMode::Off {
             Some("withheld:readpatch_off")
         } else if racy {
             Some("withheld:racy")
@@ -6672,7 +6797,7 @@ impl Coordinator<'_> {
                 // Its outputs serve this run only; its readers fall back.
                 self.unpublished[unit] = true;
                 let _ = std::fs::remove_file(self.slot_path(unit));
-                if absent {
+                if absent && !local {
                     self.store.mark_local(&self.pre[unit])?;
                 }
             } else if racy || untraced || crate_changed || moved_temp {
@@ -7513,6 +7638,33 @@ fn unlink_stale_link_outputs(art: &rustc_args::Artifacts) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_old_slot_reads_clean() {
+        let old = json!({
+            "v": 1, "pre": "p", "manifest": {}, "env_deps": {}, "key": "k",
+            "outputs": {}, "action_key": "a",
+        });
+        let mut slot: Slot = serde_json::from_value(old).expect("old slot");
+        assert_eq!(slot.origin, Origin::Clean);
+        let text = String::from_utf8(keys::canon(&slot)).expect("text");
+        assert!(!text.contains("origin"), "{text}");
+        slot.origin = Origin::Local;
+        let read: Slot = serde_json::from_slice(&keys::canon(&slot)).expect("slot");
+        assert_eq!(read.origin, Origin::Local);
+    }
+
+    #[test]
+    fn test_local_key_covers_its_bytes_and_all_below() {
+        let bytes = |meta: &str, link: &str| [Some(meta.to_string()), Some(link.to_string())];
+        // The object code of the base differs, its metadata does not.
+        let base = local_key("b", &bytes("m", "1"), &BTreeSet::new());
+        let other = local_key("b", &bytes("m", "2"), &BTreeSet::new());
+        assert_ne!(base, other);
+        let above = |below: &str| local_key("t", &bytes("m", "l"), &BTreeSet::from([below]));
+        assert_ne!(above(&base), above(&other));
+        assert_eq!(above(&base), above(&base));
+    }
 
     #[cfg(unix)]
     #[test]

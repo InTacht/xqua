@@ -2102,6 +2102,16 @@ pub(crate) fn os_sandbox_rank(mode: SandboxMode) -> u8 {
 /// Run compiled test binaries (parallel by default) and doctests sequentially
 /// in Cargo order, with hermetic CAS/remote caching, impurity sensing, and
 /// flake quarantine.
+/// The scope of a suite's result. One that ran local code is local, also where the
+/// confinement of macOS makes every other one portable.
+fn suite_scope(confined: bool, replay_scope: &'static str, local: bool) -> &'static str {
+    match (local, confined) {
+        (true, _) => "local",
+        (false, true) => "portable",
+        (false, false) => replay_scope,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run(
     host: &Host<'_>,
@@ -2113,6 +2123,7 @@ pub(crate) fn run(
     runs: &[Option<Directives>],
     outs: &[PathBuf],
     unit_keys: &[String],
+    local_units: &[bool],
     tokens: &Tokens,
     stat: &mut StatCache,
     sched: &Scheduler<'_>,
@@ -2188,11 +2199,7 @@ pub(crate) fn run(
     } else {
         Vec::new()
     };
-    let suite_replay_scope = if confined_enabled {
-        "portable"
-    } else {
-        replay_scope
-    };
+    let suite_replay_scope = |local: bool| suite_scope(confined_enabled, replay_scope, local);
     let sandbox_posture = (
         test_sandbox_mode.as_str(),
         test_network,
@@ -2415,7 +2422,7 @@ pub(crate) fn run(
                 isolation_mode: base_env.isolation_mode,
                 env_allowlist: &test_cfg.env_allowlist,
                 sandbox_posture,
-                replay_scope: suite_replay_scope,
+                replay_scope: suite_replay_scope(local_units[unit]),
                 confinement_tag: confinement_tag.as_deref(),
             },
             stat,
@@ -2583,6 +2590,12 @@ pub(crate) fn run(
                 &placeholder_scratch,
             );
         }
+        let deps = dt.deps.iter().map(|dep| dep.unit);
+        let runs_read = dt.to_link.iter().chain(&dt.plugins).copied();
+        let local = deps
+            .chain(runs_read)
+            .chain([dt.lib_unit])
+            .any(|unit| local_units[unit]);
         let mut extern_digests = BTreeMap::new();
         if let Some(key) = unit_keys.get(dt.lib_unit) {
             extern_digests.insert(dt.crate_name.clone(), key.clone());
@@ -2627,7 +2640,7 @@ pub(crate) fn run(
                 isolation_mode: base_env.isolation_mode,
                 env_allowlist: &test_cfg.env_allowlist,
                 sandbox_posture,
-                replay_scope: suite_replay_scope,
+                replay_scope: suite_replay_scope(local),
                 confinement_tag: confinement_tag.as_deref(),
             },
             stat,
@@ -4109,6 +4122,18 @@ fn run_parallel_suites(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_local_suite_scope_wins_over_confinement() {
+        for confined in [false, true] {
+            for scope in ["portable", "local"] {
+                assert_eq!(suite_scope(confined, scope, true), "local");
+            }
+        }
+        assert_eq!(suite_scope(true, "local", false), "portable");
+        assert_eq!(suite_scope(false, "local", false), "local");
+        assert_eq!(suite_scope(false, "portable", false), "portable");
+    }
 
     #[test]
     fn confined_manifest_with_external_packages_is_not_replayable() {

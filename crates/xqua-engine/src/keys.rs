@@ -18,6 +18,8 @@ pub(crate) const BS_KEY: &str = "xqua/bs/v1";
 pub(crate) const LINKER: &str = "xqua/linker/v1";
 pub(crate) const SCRIPT_OUT: &str = "xqua/script-out/v1";
 pub(crate) const DIR_TREE: &str = "xqua/engine-tree/v1";
+/// The key of a local result, see `Coordinator::seal_local`.
+pub(crate) const LOCAL_KEY: &str = "xqua/local-key/v1";
 pub(crate) const PRE_PART: &str = "xqua/pre-part/v1";
 
 /// The marker for an absent file, directory, or environment value.

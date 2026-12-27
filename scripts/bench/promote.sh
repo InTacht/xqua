@@ -147,6 +147,8 @@ hooks = (
     b"XQUA_TEST_WORKER_PANIC",
     b"XQUA_TEST_WAL_FAIL",
     b"XQUA_TEST_DEV_KILL_AFTER",
+    b"XQUA_TEST_LOCAL_UNITS",
+    b"XQUA_TEST_NO_BARRIER",
 )
 with open(sys.argv[1], "rb") as f:
     data = f.read()

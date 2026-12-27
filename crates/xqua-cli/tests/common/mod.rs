@@ -34,7 +34,9 @@ pub fn command(home: &Path, cwd: &Path) -> Command {
         .env_remove("CARGO_BUILD_JOBS")
         .env_remove("XQUA_TEST_HOOKS")
         .env_remove("XQUA_TEST_WAL_FAIL")
-        .env_remove("XQUA_TEST_DEV_KILL_AFTER");
+        .env_remove("XQUA_TEST_DEV_KILL_AFTER")
+        .env_remove("XQUA_TEST_LOCAL_UNITS")
+        .env_remove("XQUA_TEST_NO_BARRIER");
     cmd
 }
 
