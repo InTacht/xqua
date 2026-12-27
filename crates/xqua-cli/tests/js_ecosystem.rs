@@ -11,6 +11,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha512};
 use tar::{Builder, Header};
 
+mod common;
+
 const BIN: &str = env!("CARGO_BIN_EXE_xqua");
 
 fn unique(tag: &str) -> PathBuf {
@@ -901,6 +903,32 @@ fn test_affected_runs_tests_after_source_edit() {
     let body = json_out(&edited);
     assert!(body["data"].get("skipped").is_none(), "{body}");
     assert!(!edited.status.success(), "{body}");
+}
+
+/// A second command waits for the first as `XQUA_LOCK_WAIT` says, and one that the tests
+/// start does not wait for them.
+#[cfg(unix)]
+#[test]
+fn test_second_command_waits_as_told() {
+    let dir = unique("js-wait");
+    let (home, ws, ctl) = (init_home(&dir), dir.join("ws"), dir.join("ctl"));
+    write(
+        &ws.join("package.json"),
+        r#"{"name":"demo","version":"1.0.0"}"#,
+    );
+    write(&ws.join("package-lock.json"), &canonical_lock(3));
+    write(&ws.join("tsconfig.json"), r#"{"compilerOptions":{}}"#);
+    write(&ws.join("app.ts"), "export const n = 1;\n");
+    let version = "#!/bin/sh\ncase \"$1\" in --version|-v|-V) echo 1.0.0; exit 0 ;; esac\n";
+    let tsgo = sh_shim(&dir.join("tools/tsgo.sh"), version);
+    let hold = common::hold_as_suite(&home, &ws, &ctl, "js");
+    let node = sh_shim(&dir.join("tools/node.sh"), &format!("{version}{hold}"));
+    adopt(&home, &ws, &tsgo, "tsgo");
+    adopt(&home, &ws, &node, "node");
+    git(&ws, &["init"]);
+    git(&ws, &["add", "-A"]);
+    git(&ws, &["commit", "-m", "init"]);
+    common::second_command_waits_as_told(&home, &ws, &ctl, "js");
 }
 
 /// Tests never see what an earlier run left in `TMPDIR`, and are not blocked by it

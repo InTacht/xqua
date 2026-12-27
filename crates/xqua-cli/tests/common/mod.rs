@@ -113,6 +113,63 @@ pub fn commit_all(cwd: &Path, message: &str) {
     git(cwd, &["commit", "-q", "-m", message]);
 }
 
+/// Lines for a stand-in tool that `xqua test` runs. They check that the tool runs as a
+/// test suite, start an `xqua check` in the same checkout, and wait for `ctl/go`.
+pub fn hold_as_suite(home: &Path, ws: &Path, ctl: &Path, eco: &str) -> String {
+    let (home, ws, ctl) = (home.display(), ws.display(), ctl.display());
+    format!(
+        "[ \"$XQUA_IN_SUITE\" = 1 ] || exit 9\n[ -z \"$XQUA_LOCK_WAIT\" ] || exit 8\n\
+         (cd {ws} && XQUA_HOME={home} {BIN} --lock-timeout 2 check --eco {eco} --sandbox off --read-patch off) >{ctl}/nested 2>&1\n\
+         touch {ctl}/held\nwhile [ ! -e {ctl}/go ]; do sleep 0.05; done\n"
+    )
+}
+
+/// Beside an `xqua test` that runs [`hold_as_suite`], a second command waits as long as
+/// `XQUA_LOCK_WAIT` says, for every lock that the first one keeps.
+pub fn second_command_waits_as_told(home: &Path, ws: &Path, ctl: &Path, eco: &str) {
+    use std::time::{Duration, Instant};
+    fs::create_dir_all(ctl).expect("ctl");
+    let args = |verb| {
+        [
+            verb,
+            "--eco",
+            eco,
+            "--sandbox",
+            "off",
+            "--read-patch",
+            "off",
+        ]
+    };
+    let first = command(home, ws)
+        .args(args("test"))
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("start xqua test");
+    let end = Instant::now() + Duration::from_secs(60);
+    while !ctl.join("held").exists() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let start = Instant::now();
+    let second = command(home, ws)
+        .env("XQUA_LOCK_WAIT", "1")
+        .args(args("check"))
+        .output()
+        .expect("run xqua check");
+    let took = start.elapsed();
+    write(&ctl.join("go"), "");
+    ok(&first.wait_with_output().expect("wait"), "xqua test");
+    let stderr = String::from_utf8_lossy(&second.stderr);
+    assert_eq!(second.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("Blocking waiting"), "{stderr}");
+    assert!(took < Duration::from_secs(30), "{took:?}: {stderr}");
+    if cfg!(target_os = "linux") {
+        assert!(stderr.contains("xqua test (process "), "{stderr}");
+        let nested = fs::read_to_string(ctl.join("nested")).expect("nested");
+        assert!(nested.contains("started this command"), "{nested}");
+    }
+}
+
 /// Append `text` to the `config.toml` of `home`.
 pub fn append_config(home: &Path, text: &str) {
     let config = home.join("config.toml");

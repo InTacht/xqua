@@ -353,7 +353,7 @@ impl GoPrepared {
                     program: self.tool_path.clone(),
                     argv: self.argv.clone(),
                     workdir: self.worktree.clone(),
-                    env: self.env.clone(),
+                    env: crate::exec::suite_env(&self.env),
                     cancel: None,
                     sink: Box::new(NopSink),
                     sandbox: Some(self.policy.clone()),
@@ -371,7 +371,7 @@ impl GoPrepared {
                     program: self.tool_path.clone(),
                     argv: self.argv.clone(),
                     workdir: self.worktree.clone(),
-                    env: self.env.clone(),
+                    env: crate::exec::suite_env(&self.env),
                     cancel: None,
                     sink: Box::new(NopSink),
                     sandbox: Some(self.policy.clone()),
@@ -923,7 +923,7 @@ fn prepare_go_with(
     host.barrier()?;
     let modcache_dir = go_modcache_root(home.root()).join(&modcache_key);
     let warm = host.fs.metadata(&modcache_dir.join(".complete")).is_ok();
-    let mut modcache_guard = acquire(
+    let mut modcache_guard = crate::exec::acquire_checkout_lock(
         host,
         home,
         &go_modcache_lock_path(home, &modcache_key),
@@ -936,7 +936,7 @@ fn prepare_go_with(
     if host.fs.metadata(&modcache_dir.join(".complete")).is_err() {
         if warm {
             drop(modcache_guard);
-            modcache_guard = acquire(
+            modcache_guard = crate::exec::acquire_checkout_lock(
                 host,
                 home,
                 &go_modcache_lock_path(home, &modcache_key),
@@ -946,7 +946,7 @@ fn prepare_go_with(
         materialize_modcache(host, home, &modcache_dir, &modcache_key, &selected)?;
     }
 
-    let build_guard = acquire(
+    let build_guard = crate::exec::acquire_checkout_lock(
         host,
         home,
         &go_build_lock_path(home, &buildkey),

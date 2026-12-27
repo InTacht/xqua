@@ -2,6 +2,7 @@
 //! `status`, and `argv[0] = cargo` dispatch with anti-recursion and fallback).
 
 use std::{
+    collections::BTreeMap,
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
 };
@@ -1134,10 +1135,35 @@ fn should_fallback(err: &Error) -> bool {
         )
 }
 
+/// Whether the command in `args`, after `+toolchain` and the global flags, is one with
+/// which cargo itself builds. Its tests and build scripts must not see the wait for the
+/// build lock. Others, such as an alias for `cargo run`, can start an `xqua` that needs
+/// it.
+fn cargo_builds(args: &[OsString]) -> bool {
+    const WITH_VALUE: &[&str] = &["--color", "--config", "--explain", "-C", "-Z"];
+    const BUILDS: &[&str] = &[
+        "b", "bench", "build", "c", "check", "clippy", "d", "doc", "fix", "install", "package",
+        "publish", "r", "run", "rustc", "rustdoc", "t", "test",
+    ];
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if WITH_VALUE.iter().any(|flag| arg == *flag) {
+            args.next();
+        } else if !matches!(arg.as_encoded_bytes().first(), Some(b'-' | b'+')) {
+            return BUILDS.iter().any(|name| arg == *name);
+        }
+    }
+    false
+}
+
 fn fallback_to_real_cargo(raw: &[OsString], next_depth: u32) -> ! {
     match find_real_cargo() {
         Ok(program) => {
-            let err = xqua_os::exec_passthrough(&program, raw, next_depth);
+            let mut env = BTreeMap::new();
+            if !cargo_builds(raw.get(1..).unwrap_or_default()) {
+                crate::lock_wait::pass_on(&mut env);
+            }
+            let err = xqua_os::exec_passthrough(&program, raw, next_depth, &env);
             eprintln!("xqua-shim: failed to exec {}: {err}", program.display());
             std::process::exit(xqua_os::EXIT_OPERATIONAL);
         }

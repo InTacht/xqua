@@ -211,6 +211,7 @@ pub struct Home {
     default_root: Option<PathBuf>,
     lock_deadline_ns: Option<u64>,
     lock_timeout_ns: Option<u64>,
+    checkout_wait_ns: Option<u64>,
 }
 
 impl Home {
@@ -278,6 +279,7 @@ impl Home {
             default_root,
             lock_deadline_ns: None,
             lock_timeout_ns: None,
+            checkout_wait_ns: None,
         })
     }
 
@@ -304,6 +306,22 @@ impl Home {
     pub fn with_lock_timeout(mut self, timeout_ns: Option<u64>) -> Self {
         self.lock_timeout_ns = timeout_ns;
         self
+    }
+
+    /// Carry a wait for the build lock of a checkout that differs from
+    /// `--lock-timeout`. See [`Home::checkout_deadline_ns`].
+    pub fn with_checkout_wait(mut self, wait_ns: Option<u64>) -> Self {
+        self.checkout_wait_ns = wait_ns;
+        self
+    }
+
+    /// The monotonic deadline for a wait for the build lock of a checkout that
+    /// starts at `mono_now_ns`.
+    pub fn checkout_deadline_ns(&self, mono_now_ns: u64) -> Option<u64> {
+        match self.checkout_wait_ns {
+            Some(wait) => Some(mono_now_ns.saturating_add(wait)),
+            None => self.renew_lock_deadline(mono_now_ns).lock_deadline_ns(),
+        }
     }
 
     /// This home with the deadline restarted at `mono_now_ns` plus the

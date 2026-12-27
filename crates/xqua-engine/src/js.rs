@@ -607,7 +607,12 @@ pub fn prepare_js(
 
     let home = home.renew_lock_deadline(host.clock.mono_ns());
     host.barrier()?;
-    let nm_guard = acquire(host, &home, &js_nm_lock_path(&home, &nm_key))?;
+    let nm_guard = crate::exec::acquire_checkout_lock(
+        host,
+        &home,
+        &js_nm_lock_path(&home, &nm_key),
+        LockMode::Exclusive,
+    )?;
     let mut pkg_list: Vec<String> = pkg_keys.iter().cloned().collect();
     pkg_list.sort();
     for pkg_key in &pkg_list {
@@ -619,7 +624,12 @@ pub fn prepare_js(
     materialize_nm_links(host, &home, &worktree, &nm_dir, &links)?;
     materialize_bins(host, &nm_dir, &bins)?;
 
-    let build_guard = acquire(host, &home, &js_build_lock_path(&home, &buildkey))?;
+    let build_guard = crate::exec::acquire_checkout_lock(
+        host,
+        &home,
+        &js_build_lock_path(&home, &buildkey),
+        LockMode::Exclusive,
+    )?;
     let build_dir = home.path("build/js/dirs").join(&buildkey);
     let shadow_ws = build_dir.join("ws");
     let out_dir = build_dir.join("out");
@@ -1507,12 +1517,13 @@ fn spawn_js_tool(
     trace: Option<&TraceRequest>,
 ) -> Result<(xqua_os::ProcessTree, TraceHandle)> {
     let invoked = argv.first().cloned().unwrap_or_default();
+    let env = crate::exec::suite_env(&prepared.env);
     if let Some(supervisor) = &prepared.supervisor {
         let spec = SupervisedCommand {
             argv,
             tool_path: &prepared.tool_path,
             cwd,
-            env: &prepared.env,
+            env: &env,
             supervisor,
             inherit: &[],
             sandbox: Some(policy),
@@ -1529,7 +1540,7 @@ fn spawn_js_tool(
             tool_path: &prepared.tool_path,
             invoked: &invoked,
             cwd,
-            env: &prepared.env,
+            env: &env,
             inherit: &[],
             sandbox: Some(policy),
             grants: None,

@@ -27,6 +27,7 @@ mod init;
 mod intel;
 mod key;
 mod lock;
+mod lock_wait;
 mod loops;
 mod mcp;
 mod metadata;
@@ -53,9 +54,9 @@ mod workspace;
     about = "xqua: developer toolchain for the AI era."
 )]
 struct Cli {
-    /// Seconds a blocking lock waits before exiting 2 `lock.timeout`.
-    #[arg(long, global = true, default_value_t = 120, value_name = "SECS")]
-    lock_timeout: u64,
+    /// Seconds a blocking lock waits before exiting 2 `lock.timeout` [default: 120].
+    #[arg(long, global = true, value_name = "SECS")]
+    lock_timeout: Option<u64>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -184,6 +185,7 @@ fn main() -> anyhow::Result<()> {
     {
         std::process::exit(xqua_daemon::serve());
     }
+    lock_wait::take();
     let mut raw: Vec<std::ffi::OsString> = std::env::args_os().collect();
     if let Some(arg0) = raw.first()
         && shim::is_cargo_invocation(arg0)
@@ -215,7 +217,9 @@ fn main() -> anyhow::Result<()> {
             std::process::exit(code);
         }
     };
-    let timeout_ns = cli.lock_timeout.saturating_mul(1_000_000_000);
+    lock_wait::set_explicit(cli.lock_timeout);
+    let lock_timeout = cli.lock_timeout.unwrap_or(lock_wait::DEFAULT_SECS);
+    let timeout_ns = lock_timeout.saturating_mul(1_000_000_000);
     match cli.cmd {
         Cmd::Upgrade {
             major,
@@ -577,7 +581,7 @@ fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Cmd::Mcp(args) => {
-            let code = mcp::run(&args, cli.lock_timeout);
+            let code = mcp::run(&args, lock_timeout);
             if code == 0 {
                 Ok(())
             } else {
@@ -791,9 +795,10 @@ fn main() -> anyhow::Result<()> {
 }
 
 fn run_bridge_cli(bridge: &build::BridgeCli) -> ! {
+    lock_wait::set_explicit(bridge.lock_timeout);
     let timeout_ns = bridge
         .lock_timeout
-        .unwrap_or(120)
+        .unwrap_or(lock_wait::DEFAULT_SECS)
         .saturating_mul(1_000_000_000);
     let host = Host::real();
     let command = bridge.argv.get(1).cloned().unwrap_or_default();
@@ -1016,7 +1021,8 @@ pub(crate) fn resolve_home(host: &Host<'_>, timeout_ns: u64) -> xqua_os::Result<
     let deadline = Some(host.clock.mono_ns().saturating_add(timeout_ns));
     Ok(Home::resolve(&RealEnv, host)?
         .with_lock_deadline(deadline)
-        .with_lock_timeout(Some(timeout_ns)))
+        .with_lock_timeout(Some(timeout_ns))
+        .with_checkout_wait(lock_wait::checkout_wait_ns()))
 }
 
 pub(crate) fn open_home(host: &Host<'_>, timeout_ns: u64) -> xqua_os::Result<Home> {

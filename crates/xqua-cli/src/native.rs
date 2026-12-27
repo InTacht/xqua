@@ -388,6 +388,8 @@ pub(crate) struct NativeRequest<'a> {
     pub(crate) flags: RemoteFlags,
     /// Whether the command may start the daemon.
     pub(crate) allow_daemon: bool,
+    /// `--lock-timeout` of the outer command, if given.
+    pub(crate) lock_timeout: Option<u64>,
 }
 
 /// A command that passed every check. Only [`check`] makes one.
@@ -560,9 +562,9 @@ pub(crate) fn check(
         if ceiling.network { "net" } else { "nonet" }.to_string(),
         root_text.to_string(),
     ];
-    if let Some(timeout) = home.lock_timeout_ns() {
+    if let Some(secs) = req.lock_timeout {
         argv.push("--lock-timeout".to_string());
-        argv.push((timeout / 1_000_000_000).to_string());
+        argv.push(secs.to_string());
     }
     argv.push(verb.as_str().to_string());
     argv.extend(extra);
@@ -598,6 +600,7 @@ pub(crate) fn check(
         xqua_os::env_upsert(&mut env, "RUSTUP_AUTO_INSTALL", "0".to_string());
     }
     if verb.builds() {
+        crate::lock_wait::hand_to_task(&mut env);
         xqua_os::env_upsert(&mut env, REMOTE_ENV, req.remote.to_native()?);
     }
     Ok(NativeCommand {
@@ -1052,9 +1055,7 @@ mod tests {
                 "aws_secret_access_key": null, "aws_session_token": null, "ssh_bin": null,
             });
             Self {
-                home: Home::resolve(&TestEnv(home.to_path_buf()), &Host::real())
-                    .expect("home")
-                    .with_lock_timeout(Some(7_000_000_000)),
+                home: Home::resolve(&TestEnv(home.to_path_buf()), &Host::real()).expect("home"),
                 ws,
                 remote: ResolvedRemote::from_native(&remote.to_string()).expect("remote"),
             }
@@ -1074,6 +1075,7 @@ mod tests {
                 remote: &self.remote,
                 flags: RemoteFlags::default(),
                 allow_daemon: true,
+                lock_timeout: Some(7),
             };
             change(&mut request);
             let verb = NativeVerb::parse(&argv[1]).expect("verb");

@@ -10,6 +10,8 @@ use std::{
     time::Duration,
 };
 
+mod common;
+
 const BIN: &str = env!("CARGO_BIN_EXE_xqua");
 
 fn unique(tag: &str) -> PathBuf {
@@ -839,6 +841,26 @@ fn test_affected_runs_tests_after_source_edit() {
     let body = json_out(&edited);
     assert!(body["data"].get("skipped").is_none(), "{body}");
     assert!(!edited.status.success(), "{body}");
+}
+
+/// A second command waits for the first as `XQUA_LOCK_WAIT` says, and one that the tests
+/// start does not wait for them.
+#[cfg(unix)]
+#[test]
+fn test_second_command_waits_as_told() {
+    let dir = unique("go-wait");
+    let (home, ws, ctl) = (init_home(&dir), dir.join("ws"), dir.join("ctl"));
+    module(&ws, "");
+    let hold = common::hold_as_suite(&home, &ws, &ctl, "go");
+    let test = format!("exit 0\nfi\nif [ \"$1\" = \"test\" ]; then\n{hold}fi\nexit 0\n");
+    let shim = go_shim_bytes().replace("exit 0\nfi\nexit 0\n", &test);
+    // The module cache is new, so the first command keeps its lock too.
+    let go_bin = install_bytes(&dir.join("tools"), shim_name(), &shim);
+    adopt(&home, &ws, &go_bin, "go");
+    git(&ws, &["init"]);
+    git(&ws, &["add", "-A"]);
+    git(&ws, &["commit", "-m", "init"]);
+    common::second_command_waits_as_told(&home, &ws, &ctl, "go");
 }
 
 /// Tests never see what an earlier run left in `TMPDIR`, and are not blocked by it

@@ -303,7 +303,7 @@ impl PyPrepared {
                 program: self.tool_path.clone(),
                 argv: self.argv.clone(),
                 workdir: self.worktree.clone(),
-                env: self.env.clone(),
+                env: crate::exec::suite_env(&self.env),
                 cancel: None,
                 sink: Box::new(NopSink),
                 sandbox: Some(self.policy.clone()),
@@ -321,7 +321,7 @@ impl PyPrepared {
                 program: self.tool_path.clone(),
                 argv: self.argv.clone(),
                 workdir: self.worktree.clone(),
-                env: self.env.clone(),
+                env: crate::exec::suite_env(&self.env),
                 cancel: None,
                 sink: Box::new(NopSink),
                 sandbox: Some(self.policy.clone()),
@@ -573,7 +573,12 @@ pub fn prepare_py(
     }
 
     host.barrier()?;
-    let env_guard = acquire(host, home, &py_env_lock_path(home, &env_key))?;
+    let env_guard = crate::exec::acquire_checkout_lock(
+        host,
+        home,
+        &py_env_lock_path(home, &env_key),
+        LockMode::Exclusive,
+    )?;
     for wheel in &selected {
         let store_guard = acquire(host, home, &py_store_lock_path(home, &wheel.pkg_key))?;
         materialize_store_pkg(host, home, wheel)?;
@@ -584,7 +589,12 @@ pub fn prepare_py(
         host, home, &env_dir, &env_key, &selected, &workspace, &worktree,
     )?;
 
-    let build_guard = acquire(host, home, &py_build_lock_path(home, &buildkey))?;
+    let build_guard = crate::exec::acquire_checkout_lock(
+        host,
+        home,
+        &py_build_lock_path(home, &buildkey),
+        LockMode::Exclusive,
+    )?;
     let build_dir = home.path("build/py/dirs").join(&buildkey);
     let scratch_dir = build_dir.join("tmp");
     let tmp_dir = build_dir.join("t");
