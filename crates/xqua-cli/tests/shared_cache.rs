@@ -204,22 +204,9 @@ impl RegCrate {
     }
 
     /// `links = "genreg"`; its script writes `OUT_DIR/gen.rs` (included by
-    /// the lib), records `NUM_JOBS` and `TMPDIR` in `OUT_DIR/env.txt`, and
-    /// while `<ctl>/hold` exists starts a `setsid` waiter (outside the
-    /// supervisor group, so it outlives a group kill with every inherited
-    /// descriptor) and sleeps. The waiter itself touches `<ctl>/started`, so
-    /// the file appears only after `setsid` moved it out of the group.
-    fn genreg(ctl: Option<&Path>) -> Self {
-        let ctl_block = match ctl {
-            Some(ctl) => format!(
-                "    let ctl = Path::new({:?});\n    if ctl.join(\"hold\").exists() {{\n        let wait = format!(\": > {{}}; while [ -e {{}} ]; do sleep 0.05; done\", ctl.join(\"started\").display(), ctl.join(\"hold\").display());\n        std::process::Command::new(\"setsid\").args([\"sh\", \"-c\", &wait]).spawn().unwrap();\n        while ctl.join(\"hold\").exists() {{\n            std::thread::sleep(std::time::Duration::from_millis(50));\n        }}\n    }}\n",
-                ctl.display().to_string()
-            ),
-            None => String::new(),
-        };
-        let build = format!(
-            "use std::path::Path;\nfn main() {{\n    println!(\"cargo:rerun-if-changed=build.rs\");\n    println!(\"cargo:val=7\");\n{ctl_block}    let out = std::env::var(\"OUT_DIR\").unwrap();\n    let jobs = std::env::var(\"NUM_JOBS\").unwrap();\n    let tmp = std::env::var(\"TMPDIR\").unwrap_or_default();\n    std::fs::write(Path::new(&out).join(\"gen.rs\"), \"pub const GEN: u32 = 7;\\n\").unwrap();\n    std::fs::write(Path::new(&out).join(\"env.txt\"), format!(\"{{jobs}}\\n{{tmp}}\\n\")).unwrap();\n}}\n"
-        );
+    /// the lib) and records `NUM_JOBS` and `TMPDIR` in `OUT_DIR/env.txt`.
+    fn genreg() -> Self {
+        let build = "use std::path::Path;\nfn main() {\n    println!(\"cargo:rerun-if-changed=build.rs\");\n    println!(\"cargo:val=7\");\n    let out = std::env::var(\"OUT_DIR\").unwrap();\n    let jobs = std::env::var(\"NUM_JOBS\").unwrap();\n    let tmp = std::env::var(\"TMPDIR\").unwrap_or_default();\n    std::fs::write(Path::new(&out).join(\"gen.rs\"), \"pub const GEN: u32 = 7;\\n\").unwrap();\n    std::fs::write(Path::new(&out).join(\"env.txt\"), format!(\"{jobs}\\n{tmp}\\n\")).unwrap();\n}\n";
         Self::new(
             "genreg",
             &[
@@ -231,12 +218,31 @@ impl RegCrate {
                     "src/lib.rs",
                     "include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"));\n\npub fn gen() -> u32 {\n    GEN\n}\n",
                 ),
-                ("build.rs", &build),
+                ("build.rs", build),
             ],
         )
     }
 
     fn pmreg() -> Self {
+        Self::pmreg_with("")
+    }
+
+    /// `pmreg` whose macro, while `<ctl>/hold` exists, starts a `setsid`
+    /// waiter (outside the supervisor group, so it outlives a group kill with
+    /// every inherited descriptor) and sleeps. The waiter itself touches
+    /// `<ctl>/started`, so the file appears only after `setsid` moved it out
+    /// of the group.
+    fn pmreg_waiting(ctl: &Path) -> Self {
+        Self::pmreg_with(&format!(
+            "    let ctl = std::path::Path::new({:?});\n    if ctl.join(\"hold\").exists() {{\n        let wait = format!(\": > {{}}; while [ -e {{}} ]; do sleep 0.05; done\", ctl.join(\"started\").display(), ctl.join(\"hold\").display());\n        std::process::Command::new(\"setsid\").args([\"sh\", \"-c\", &wait]).spawn().unwrap();\n        while ctl.join(\"hold\").exists() {{\n            std::thread::sleep(std::time::Duration::from_millis(50));\n        }}\n    }}\n",
+            ctl.display().to_string()
+        ))
+    }
+
+    fn pmreg_with(first: &str) -> Self {
+        let lib = format!(
+            "use proc_macro::TokenStream;\n\n#[proc_macro]\npub fn answer(_input: TokenStream) -> TokenStream {{\n{first}    \"42\".parse().unwrap()\n}}\n"
+        );
         Self::new(
             "pmreg",
             &[
@@ -244,10 +250,7 @@ impl RegCrate {
                     "Cargo.toml",
                     &Self::manifest("pmreg", "[lib]\nproc-macro = true\n"),
                 ),
-                (
-                    "src/lib.rs",
-                    "use proc_macro::TokenStream;\n\n#[proc_macro]\npub fn answer(_input: TokenStream) -> TokenStream {\n    \"42\".parse().unwrap()\n}\n",
-                ),
+                ("src/lib.rs", &lib),
             ],
         )
     }
@@ -327,21 +330,10 @@ struct Fx {
 /// `app` printing `genreg::gen()`, `pmreg::answer!()`, and the `links`
 /// value its own script reads from `DEP_GENREG_VAL`.
 fn standard(tag: &str) -> Fx {
-    standard_inner(tag, false)
-}
-
-fn standard_with_ctl(tag: &str) -> Fx {
-    standard_inner(tag, true)
-}
-
-fn standard_inner(tag: &str, with_ctl: bool) -> Fx {
     let dir = xqua_test_support::scratch(tag);
     let ctl = dir.join("ctl");
     std::fs::create_dir_all(&ctl).expect("ctl");
-    let crates = vec![
-        RegCrate::genreg(with_ctl.then_some(ctl.as_path())),
-        RegCrate::pmreg(),
-    ];
+    let crates = vec![RegCrate::genreg(), RegCrate::pmreg()];
     let main = "fn main() {\n    println!(\"{} {} {}\", genreg::gen(), pmreg::answer!(), env!(\"GENVAL\"));\n}\n";
     let build = "fn main() {\n    println!(\"cargo:rerun-if-env-changed=DEP_GENREG_VAL\");\n    println!(\"cargo:rustc-env=GENVAL={}\", std::env::var(\"DEP_GENREG_VAL\").unwrap());\n}\n";
     Fx::new(dir, ctl, crates, main, Some(build))
@@ -1477,24 +1469,34 @@ fn test_shared_claim_bypass() {
 }
 
 /// The claim descriptor is inherited by the supervised tree: with the xqua
-/// process killed mid-run, the claim stays held by the script's `setsid`
+/// process killed mid-run, the claim stays held by the macro's `setsid`
 /// waiter (which escapes the group kill, a known ceiling) until it exits.
 #[test]
 fn test_shared_claim_inherited_by_supervisor() {
-    let fx = standard_with_ctl("shared-claim-inherit");
-    // The script writes `<ctl>/started` and spawns a `setsid` waiter outside the
+    const APP: &str = "app 0.1.0 (bin app)";
+    let dir = xqua_test_support::scratch("shared-claim-inherit");
+    let ctl = dir.join("ctl");
+    std::fs::create_dir_all(&ctl).expect("ctl");
+    let fx = Fx::new(
+        dir,
+        ctl.clone(),
+        vec![RegCrate::pmreg_waiting(&ctl)],
+        "fn main() {\n    println!(\"{}\", pmreg::answer!());\n}\n",
+        None,
+    );
+    // The macro writes `<ctl>/started` and spawns a `setsid` waiter outside the
     // sandbox (which under `read_patch` would also be killed by `PTRACE_O_EXITKILL`).
     fx.config("[build]\nsandbox = \"off\"\nread_patch = \"off\"\n");
     let one = fx.checkout("one", "");
     let two = fx.checkout("two", "");
     settle();
     let first = fx.engine_ok(&one, &["build"]);
-    let pre = unit(&first, GEN_RUN)["pre"].as_str().unwrap().to_string();
+    let pre = unit(&first, APP)["pre"].as_str().unwrap().to_string();
     clear_store(&fx.home);
     remove_tree(&fx.home.join("build/engine/dirs"));
     let hold = fx.ctl.join("hold");
     write(&hold, "");
-    // Removing `hold` ends the script and its waiter, even on a failure.
+    // Removing `hold` ends the macro and its waiter, even on a failure.
     struct Release(PathBuf);
     impl Drop for Release {
         fn drop(&mut self) {
@@ -1507,21 +1509,26 @@ fn test_shared_claim_inherited_by_supervisor() {
     child.kill().expect("kill xqua");
     let _ = child.wait();
     std::thread::sleep(Duration::from_millis(500));
+    // The name also has a hash of the sources.
+    let claim = std::fs::read_dir(fx.home.join("build/shared/claims"))
+        .expect("claims")
+        .map(|entry| entry.expect("claim").path())
+        .find(|path| {
+            let name = path.file_name().expect("name").to_string_lossy();
+            name.starts_with(&format!("{pre}-"))
+        })
+        .expect("the claim of the app");
     let probe = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(
-            fx.home
-                .join("build/shared/claims")
-                .join(format!("{pre}.lock")),
-        )
+        .open(claim)
         .expect("claim");
     assert!(
         matches!(probe.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
         "the claim was released while a holder of its descriptor still ran"
     );
-    std::fs::remove_file(&hold).expect("release the script");
+    std::fs::remove_file(&hold).expect("release the macro");
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         match probe.try_lock() {
@@ -1534,9 +1541,9 @@ fn test_shared_claim_inherited_by_supervisor() {
     }
     probe.unlock().expect("unlock");
     let data = fx.engine_ok(&two, &["build"]);
-    assert_eq!(run_bin(&two, "debug"), "7 42 7");
+    assert_eq!(run_bin(&two, "debug"), "42");
     assert_eq!(
-        unit(&data, GEN_RUN)["shared"].as_str().unwrap_or(""),
+        unit(&data, APP)["shared"].as_str().unwrap_or(""),
         "withheld:readpatch_off"
     );
 }

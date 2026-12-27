@@ -2403,7 +2403,12 @@ impl Coordinator<'_> {
                             Lookup::OtherKey => self.fall_back(unit, FallbackWhy::OtherKey)?,
                             found => lookup = Some(found),
                         }
-                        if lookup.is_none() {
+                        let unpublishable =
+                            matches!(lookup, Some(Lookup::Miss)) && self.run_stays_here(unit);
+                        if unpublishable {
+                            self.fall_back(unit, FallbackWhy::ReadPatchOff)?;
+                        }
+                        if lookup.is_none() || unpublishable {
                             match self.check_fresh(unit)? {
                                 Freshness::Fresh => {
                                     if self.why_rerun {
@@ -2419,6 +2424,10 @@ impl Coordinator<'_> {
                                     }
                                 }
                             }
+                        }
+                        if unpublishable {
+                            // Another machine can still have a result.
+                            self.prepare_unit(unit)?;
                         }
                     }
                     self.host.barrier()?;
@@ -3906,6 +3915,14 @@ impl Coordinator<'_> {
         self.fall_back(unit, FallbackWhy::Corrupt)
     }
 
+    /// Whether `unit` is a build script whose result is not published, because
+    /// its reads are not traced (`--read-patch off`). It runs in its checkout,
+    /// which can use the result again: a run root in the shared store belongs
+    /// to no checkout until it is published.
+    fn run_stays_here(&self, unit: usize) -> bool {
+        self.read_patch_mode == ReadPatchMode::Off && self.kind(unit) == Kind::Run
+    }
+
     fn claim_key(&mut self, unit: usize) -> Result<String> {
         if self.graph().pkg(unit).registry.is_some() || self.kind(unit) == Kind::Run {
             return Ok(self.pre[unit].clone());
@@ -4032,6 +4049,10 @@ impl Coordinator<'_> {
     fn resolve(&mut self, unit: usize, found: Lookup) -> Result<Option<Job>> {
         if let Lookup::Hit(entry) = found {
             return self.hit(unit, entry);
+        }
+        if matches!(found, Lookup::Miss) && self.run_stays_here(unit) {
+            self.fall_back(unit, FallbackWhy::ReadPatchOff)?;
+            return self.job(unit).map(Some);
         }
         let now = self.host.clock.mono_ns();
         let claim_key = self.claim_key(unit)?;
@@ -6604,6 +6625,9 @@ impl Coordinator<'_> {
         // into the output, and the next run has another one.
         let moved_temp = shared && self.moved_temp[unit] && self.runs_project_code(unit);
         if !shared {
+            if self.placement[unit] == Some(Placement::Fallback(FallbackWhy::ReadPatchOff)) {
+                self.facts[unit].result = Some("withheld:readpatch_off".to_string());
+            }
             if racy || untraced || crate_changed {
                 let _ = std::fs::remove_file(self.slot_path(unit));
             } else {
