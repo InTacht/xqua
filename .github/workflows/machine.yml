@@ -1,0 +1,48 @@
+name: Machine
+
+# `xqua machine` as root on a real macOS. The script changes users, services, and the
+# firewall, so this must only ever run on a machine that GitHub throws away afterwards.
+on:
+  pull_request:
+    paths:
+      - 'crates/xqua-machine/**'
+      - 'crates/xqua-os/**'
+      - 'scripts/e2e/machine-macos.sh'
+      - '.github/workflows/machine.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: machine-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    name: machine on macOS
+    # A fixed name. Never a label of our own runners, and never a variable.
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Setup xqua (released binary)
+        id: setup-xqua
+        uses: ./
+        with:
+          version: latest
+      - name: Install the pinned toolchain
+        run: |
+          rustup toolchain install 1.101.0 --profile minimal
+          rustup default 1.101.0
+      - name: Build xqua
+        run: |
+          set -euo pipefail
+          export XQUA_HOME="$RUNNER_WORKSPACE/.xqua-ci"
+          mkdir -p "$XQUA_HOME"
+          xqua fetch
+          xqua build --profile test -p xqua-cli
+      - name: Test the machine
+        timeout-minutes: 40
+        run: scripts/e2e/machine-macos.sh target/debug/xqua

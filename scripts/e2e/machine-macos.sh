@@ -1,0 +1,361 @@
+#!/usr/bin/env bash
+# `xqua machine` on a real macOS, as root: setup, jobs, clean-up, and remove.
+#
+#   scripts/e2e/machine-macos.sh <path of the xqua binary>
+#
+# It makes and deletes users, services, firewall rules, and mounts. So it runs only on
+# a machine that GitHub makes for one job and then throws away. The organization in it
+# is a name in a file: it has no key, so nothing asks GitHub for a runner. The runner
+# program is an archive that this script makes.
+#
+# Every check runs, also after a failed one. The script fails at the end.
+set -uo pipefail
+
+if [ "${GITHUB_ACTIONS:-}" != true ] || [ "${RUNNER_ENVIRONMENT:-}" != github-hosted ] ||
+  [ "$(uname -s)" != Darwin ]; then
+  echo "machine-macos: this runs only on a Mac hosted by GitHub" >&2
+  exit 2
+fi
+[ -x "${1:-}" ] || { echo "machine-macos: name the xqua binary" >&2; exit 2; }
+XQUA="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
+sudo -n true || exit 2
+
+WORK=/private/var/xqua-e2e
+STATE=/private/var/db/xqua-machine
+KEEPER=/private/var/db/xqua-supervisor
+HELPER=dev.xqua.machine.helper
+FAILED=0
+
+step() { printf '\n== %s\n' "$*"; }
+pass() { printf 'ok    %s\n' "$*"; }
+fail() { printf 'FAIL  %s\n' "$*"; FAILED=$((FAILED + 1)); }
+# check <text> <command...>
+check() { local text=$1; shift; if "$@"; then pass "$text"; else fail "$text"; fi; }
+# equal <text> <expected> <found>
+equal() {
+  if [ "$2" = "$3" ]; then pass "$1"; return; fi
+  fail "$1"
+  diff <(printf '%s\n' "$2") <(printf '%s\n' "$3") | sed 's/^/      /'
+}
+# limit <command...>: some of these programs can wait for ever.
+limit() { /usr/bin/perl -e 'alarm 60; exec @ARGV or exit 127' "$@" < /dev/null; }
+show() { printf '$ %s\n' "$*"; limit "$@" 2>&1 | sed 's/^/    /'; }
+
+sudo mkdir -m 755 "$WORK"
+sudo chown "$(id -u):$(id -g)" "$WORK"
+cd "$WORK" || exit 1
+
+# What setup and remove must leave as it was.
+folders() { ls -ldO /Users /Applications /Library/Caches /Users/Shared /private/tmp /private/var/tmp; }
+# The number of entries and the time change by themselves.
+flags() { folders | awk '{print $1, $3, $4, $5, $NF}'; }
+state() {
+  echo "users:"; dscl . -list /Users UniqueID
+  echo "groups:"; dscl . -list /Groups PrimaryGroupID
+  echo "services:"; ls -1 /Library/LaunchDaemons
+  echo "firewall:"; sudo pfctl -s info 2>/dev/null | sed -n 's/^\(Status: [A-Za-z]*\).*/\1/p'
+  sudo pfctl -a com.apple/xqua -s rules 2>/dev/null
+  echo "folders:"; flags
+}
+
+# One request to the helper, as the supervisor.
+cat > ask.pl <<'PERL'
+use strict; use warnings; use IO::Socket::UNIX;
+my $socket = IO::Socket::UNIX->new(Peer => "/private/var/db/xqua-machine/helper.sock")
+  or die "helper: $!\n";
+print $socket pack("V", length $ARGV[0]), $ARGV[0]; $socket->flush;
+read($socket, my $head, 4) == 4 or die "no answer\n";
+read($socket, my $text, unpack("V", $head)); print "$text\n";
+PERL
+ask() { sudo -u xqua-supervisor -g xqua-supervisor /usr/bin/perl "$WORK/ask.pl" "$1"; }
+do_ask() { local answer; answer=$(ask "$1"); [ "$answer" = '"done"' ] || { echo "      $answer"; false; }; }
+phase() {
+  ask '{"request":"status"}' 2>/dev/null | python3 -c '
+import json, sys
+try: users = json.load(sys.stdin)["status"]["users"]
+except Exception: print("none"); sys.exit()
+user = users[sys.argv[1]]; phase = user["phase"]
+name = phase if isinstance(phase, str) else next(iter(phase))
+print(name, json.dumps(user) if name == "Blocked" or user["problem"] else "")' "$1"
+}
+# wait_for <user> <phase> <seconds>
+wait_for() {
+  local found end=$((SECONDS + $3))
+  while [ "$SECONDS" -lt "$end" ]; do
+    found=$(phase "$1")
+    [ "${found%% *}" = "$2" ] && return 0
+    sleep 0.5
+  done
+  echo "      it is: $found"
+  return 1
+}
+# run_job <user> <script>: a new home, and a runner in it that is the script.
+run_job() {
+  cat "$2" > "$WORK/job.sh"
+  do_ask "{\"request\":\"prepare\",\"user\":$(identity "$1")}" && wait_for "$1" Ready 120 &&
+    do_ask "{\"request\":\"start\",\"name\":\"$1\",\"registration\":\"eHF1YQ==\",\"xcode\":null}"
+}
+clean() { do_ask "{\"request\":\"clean\",\"name\":\"$1\"}"; }
+record() { sudo cat "$STATE/record.json"; }
+identity() { record | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin)["users"][sys.argv[1]]["identity"]))' "$1"; }
+uid() { dscl . -read "/Users/$1" UniqueID | awk '{print $2}'; }
+# Processes with this effective or real user id. Those that have ended do not count.
+alive() { ps -ax -o uid= -o ruid= -o stat= | awk -v id="$1" '($1 == id || $2 == id) && $3 !~ /^Z/' | wc -l | tr -d ' '; }
+until_file() { local i; for i in $(seq 240); do sudo test -e "$1" && return 0; sleep 0.5; done; return 1; }
+
+# image <name>: a small disk image with a file that must survive everything.
+image() {
+  mkdir "src-$1" && echo "canary $1" > "src-$1/canary" && chmod 777 "src-$1" && chmod 666 "src-$1/canary"
+  limit hdiutil create -quiet -srcfolder "src-$1" -fs HFS+ -volname "xqe2e-$1" -format UDRW "$1.dmg"
+  chmod 666 "$1.dmg"
+}
+canary() {
+  mkdir -p "$WORK/look" && limit hdiutil attach -quiet -nobrowse -readonly -mountpoint "$WORK/look" "$WORK/$1.dmg" || return 1
+  local text; text=$(cat "$WORK/look/canary" 2>/dev/null)
+  limit hdiutil detach -quiet -force "$WORK/look"
+  [ "$text" = "canary $1" ]
+}
+
+step "this Mac"
+show sw_vers
+folders
+show mount
+BEFORE=$(state)
+FLAGS=$(flags)
+
+step "setup"
+check "setup" sudo "$XQUA" machine setup --yes
+equal "setup changes no shared folder" "$FLAGS" "$(flags)"
+check "setup again" sudo "$XQUA" machine setup --yes
+equal "nor does the second one" "$FLAGS" "$(flags)"
+check "join" sudo "$XQUA" machine join --runner github --pool mini --jobs 2
+sudo tee -a "$KEEPER/xqua/machine/machine.toml" > /dev/null <<'TOML'
+
+[[github]]
+org = "ExampleOrg"
+app_id = 1
+installation_id = 1
+group = "Default"
+TOML
+check "setup with an organization" sudo "$XQUA" machine setup --yes
+show id xqua-supervisor
+SUPERVISOR=$(ps -ax -o uid= -o command= | awk '$1 == 60990' | wc -l | tr -d ' ')
+check "the supervisor runs as its own user" [ "$SUPERVISOR" -ge 1 ]
+USERS=$(record | python3 -c 'import json,sys; print(*json.load(sys.stdin)["users"])')
+# shellcheck disable=SC2086
+set -- $USERS
+equal "four job users" 4 "$#"
+[ $# -eq 4 ] || exit 1
+A=$1 B=$2
+for user in "$@"; do show id "$user"; done
+# From here on this script asks the helper.
+sudo launchctl bootout system/dev.xqua.machine.supervisor
+sleep 2
+
+step "runner program"
+# Not a shell: a shell gives up an effective group that is not the real one.
+mkdir program && cat > program/run.sh <<'PERL'
+#!/usr/bin/perl
+use POSIX; my ($user, $group) = ($>, (split / /, $))[0]);
+open my $out, ">", "$ENV{HOME}/first"; print $out "first program: user $< $user group ", (split / /, $()[0], " $group, ";
+print $out "wheel file ", (open(my $in, "<", "/private/var/xqua-e2e/wheel") ? "read" : "refused"), "\n"; close $out;
+$ENV{PATH} = $1 if $ENV{PATH} =~ /(.*)/s; delete @ENV{qw(IFS CDPATH ENV BASH_ENV)};
+exec "/bin/sh", "/private/var/xqua-e2e/job.sh";
+PERL
+chmod 755 program/run.sh
+mkdir program/many
+(cd program/many && seq 4000 | xargs touch)
+tar -czf program.tgz -C program .
+SUM=$(shasum -a 256 program.tgz | cut -d' ' -f1)
+KEEP="sudo -u xqua-supervisor -g xqua-supervisor"
+$KEEP mkdir -p "$KEEPER/xqua/machine/program"
+$KEEP tee "$KEEPER/xqua/machine/program/$SUM.archive" < program.tgz > /dev/null
+printf '{"v":1,"version":"1.0.0","sha256":"%s","checked_at":%s}' "$SUM" "$(date +%s)" |
+  $KEEP tee "$KEEPER/xqua/machine/program/program.json" > /dev/null
+
+step "network"
+for _ in $(seq 60); do
+  CHECKED=$(ask '{"request":"status"}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["status"]["facts"]["network_checked_at"])')
+  [ "$CHECKED" != None ] && break
+  sleep 2
+done
+check "the helper's own check of the network is good" [ "$CHECKED" != None ]
+[ "$CHECKED" != None ] || show sudo cat "$STATE/helper.log"
+show sudo pfctl -a com.apple/xqua -s rules
+OWN=$(ipconfig getifaddr en0 || ifconfig | awk '$1 == "inet" && $2 !~ /^127/ {print $2; exit}')
+python3 -m http.server 18080 --bind 0.0.0.0 --directory "$WORK/src-none" > /dev/null 2>&1 &
+SERVER=$!
+sleep 2
+check "other users reach the address of this Mac" nc -z -G 5 -w 5 "$OWN" 18080
+
+step "a job: ids, files, network"
+echo "for wheel only" > wheel
+chmod 640 wheel
+sudo chown root:wheel wheel
+printf 'OWN=%s\n' "$OWN" > names
+cat > ids.sh <<'SH'
+. /private/var/xqua-e2e/names
+cd "$HOME"
+{
+  cat first
+  echo "ps $(ps -o uid= -o ruid= -o svuid= -o gid= -o rgid= -o svgid= -p $$ | xargs)"
+  /usr/bin/perl -e 'print "groups ", join(" ", sort { $a <=> $b } keys %{{ map { $_ => 1 } split / /, "$( $)" }}), "\n"'
+  /usr/bin/perl -MPOSIX -e 'for ([0, "gid"], [0, "uid"]) { my $r = $_->[1] eq "gid" ? POSIX::setgid(0) : POSIX::setuid(0); print "become root by $_->[1]: ", ($r ? "yes" : "no"), "\n" }'
+  if cat /private/var/xqua-e2e/wheel > /dev/null 2>&1; then echo "wheel file: read"; else echo "wheel file: refused"; fi
+  nc -z -G 5 -w 5 "$OWN" 18080; echo "own address: $?"
+  nc -z -G 5 -w 5 127.0.0.1 18080; echo "loopback: $?"
+  nc -z -G 5 -w 10 www.apple.com 443; echo "internet: $?"
+  id
+} > ids 2>&1
+echo done > finished
+SH
+check "the job starts" run_job "$A" ids.sh
+IDA=$(uid "$A")
+check "the job ends" until_file "/Users/$A/finished"
+IDS=$(sudo cat "/Users/$A/ids")
+printf '%s\n' "$IDS" | sed 's/^/    /'
+has() { printf '%s\n' "$IDS" | grep -qx "$1"; }
+check "real, effective, and saved ids are the job user's" has "ps $IDA $IDA $IDA 61000 61000 61000"
+check "nor does its first program run in another group" has "first program: user $IDA $IDA group 61000 61000, wheel file refused"
+# macOS adds everyone, localaccounts, and what is shared with them to every user.
+check "it is not in wheel, staff, or admin" [ "$(printf '%s\n' "$IDS" | grep '^groups ' | grep -cE ' (0|20|80)( |$)')" = 0 ]
+check "it cannot become root" [ "$(printf '%s\n' "$IDS" | grep -c '^become root by .*: no$')" = 2 ]
+check "it cannot read a file for wheel" has "wheel file: refused"
+check "it does not reach the address of this Mac" has "own address: 1"
+check "it reaches loopback" has "loopback: 0"
+check "it reaches the internet" has "internet: 0"
+check "other users still reach the address of this Mac" nc -z -G 5 -w 5 "$OWN" 18080
+check "clean" clean "$A"
+check "its slot is empty" wait_for "$A" Empty 120
+check "its home is gone" sudo test ! -e "/Users/$A"
+equal "the clean-up changes no shared folder" "$FLAGS" "$(flags)"
+
+step "output of the programs that the helper reads"
+printf '$ ps -axo uid=,ruid=,stat=\n'; ps -axo uid=,ruid=,stat= | head -4 | cat -A 2>/dev/null || ps -axo uid=,ruid=,stat= | head -4
+printf '$ ps -ax -o uid= -o ruid= -o stat=\n'; ps -ax -o uid= -o ruid= -o stat= | head -4
+printf '$ crontab -u %s -l\n' "$A"; limit sudo crontab -u "$A" -l; echo "exit $?"
+printf '$ atq, as the job user\n'; limit sudo -u "$A" atq; echo "exit $?"
+
+step "a job that leaves everything behind"
+for name in volumes below new at other guest; do image "$name" || fail "image $name"; done
+limit hdiutil attach -nobrowse other.dmg
+sleep 9999 &
+OTHER=$!
+cat > mess.sh <<'SH'
+cd "$HOME"
+exec > log 2>&1
+set -x
+E=/private/var/xqua-e2e
+hdiutil attach -nobrowse $E/volumes.dmg
+mkdir mnt && hdiutil attach -nobrowse -mountpoint "$HOME/mnt" $E/below.dmg
+diskutil image attach $E/new.dmg
+echo '* * * * * /usr/bin/true' | crontab -
+crontab -l
+echo /usr/bin/true | at now + 1 hour
+atq; echo "atq $?"
+/usr/bin/perl -MPOSIX -e 'exit if fork; setsid; $SIG{TERM} = $SIG{HUP} = "IGNORE"; for (1..3) { fork } sleep 9999'
+mkdir -p /Users/Shared/left-$$ /private/tmp/left-$$ && touch /Users/Shared/left-$$/f /private/tmp/left-$$/f
+chflags uchg /private/tmp/left-$$/f /private/tmp/left-$$
+mkdir -p closed/in && touch closed/in/f && chmod 000 closed/in && chflags uchg closed/in closed
+mount
+touch ready && chmod 644 ready log
+chflags uchg "$HOME"
+sleep 9999
+SH
+check "the job starts" run_job "$A" mess.sh
+check "it is ready" until_file "/Users/$A/ready"
+sudo sed 's/^/    /' "/Users/$A/log"
+printf '$ crontab -u %s -l\n' "$A"; limit sudo crontab -u "$A" -l; echo "exit $?"
+printf '$ mount\n'; mount | grep xqe2e
+sudo hdiutil info -plist | plutil -convert json -o - - | python3 -c 'import json, sys
+for image in json.load(sys.stdin)["images"]:
+  print("   ", image["owner-uid"], image.get("image-path", "")[-40:], [disk["dev-entry"] for disk in image["system-entities"]])'
+ps -ax -o user= -o command= | grep -i diskimage | grep -v grep | cut -c1-150
+check "clean" clean "$A"
+check "its slot is empty" wait_for "$A" Empty 240
+check "its home is gone" sudo test ! -e "/Users/$A"
+equal "no process of it is left" 0 "$(alive "$IDA")"
+check "it has no crontab" bash -c "! sudo crontab -u $A -l 2>/dev/null | grep -q ."
+equal "nothing of it is left in shared folders" "" "$(sudo find /Users/Shared /private/tmp /private/var/tmp /Library/Caches -user "$IDA" 2>/dev/null)"
+equal "none of its mounts is left" "" "$(mount | grep -E 'xqe2e-(volumes|below|new)|on /Users/xq')"
+equal "the clean-up changes no shared folder" "$FLAGS" "$(flags)"
+check "a file in the image in /Volumes survives" canary volumes
+check "a file in the image below the home survives" canary below
+check "a file in the image of diskutil survives" canary new
+equal "none of its images is attached" "" "$(sudo hdiutil info | grep -E 'xqua-e2e/(volumes|below|new)' )"
+equal "it has no job of at" "" "$(limit sudo atq | grep "$A")"
+check "the mount of another user is there" test -f /Volumes/xqe2e-other/canary
+check "the process of another user runs" kill -0 "$OTHER"
+
+step "a job that mounts an image at its home"
+cat > at.sh <<'SH'
+E=/private/var/xqua-e2e
+cd /
+hdiutil attach -nobrowse -mountpoint "$HOME" $E/at.dmg > /private/tmp/at-log 2>&1
+echo "exit $?" >> /private/tmp/at-log
+touch /private/tmp/at-ready
+sleep 9999
+SH
+check "the job starts" run_job "$B" at.sh
+check "it is ready" until_file /private/tmp/at-ready
+sudo sed 's/^/    /' /private/tmp/at-log
+printf '$ mount\n'; mount | grep xq
+check "clean" clean "$B"
+check "its slot is empty" wait_for "$B" Empty 240
+check "its home is gone" sudo test ! -e "/Users/$B"
+equal "its mount is not left" "" "$(mount | grep 'on /Users/xq')"
+check "a file in the image at the home survives" canary at
+
+step "somebody else mounts an image at the home of a job"
+cat > wait.sh <<'SH'
+touch "$HOME/ready"
+sleep 9999
+SH
+check "the job starts" run_job "$B" wait.sh
+check "it is ready" until_file "/Users/$B/ready"
+show sudo hdiutil attach -nobrowse -mountpoint "/Users/$B" "$WORK/guest.dmg"
+check "clean" clean "$B"
+check "its slot is blocked" wait_for "$B" Blocked 240
+printf '      %s\n' "$(phase "$B")"
+check "that mount stays" test -f "/Users/$B/canary"
+GUEST=$(mount | awk -v at="/Users/$B" '$3 == at {print $1}')
+show sudo hdiutil detach -force "$GUEST"
+check "a file in that image survives" canary guest
+check "clean again" clean "$B"
+check "its slot is empty" wait_for "$B" Empty 240
+
+step "the helper is ended in the middle"
+stop_helper() { sudo launchctl kill SIGKILL "system/$HELPER"; }
+check "prepare" do_ask "{\"request\":\"prepare\",\"user\":$(identity "$B")}"
+sleep 0.2
+stop_helper
+sleep 3
+check "half a home is removed" wait_for "$B" Empty 180
+check "there is no home" sudo test ! -e "/Users/$B"
+cat > many.sh <<'SH'
+cd "$HOME" && mkdir many-more && cd many-more
+for d in $(seq 40); do mkdir $d; (cd $d; seq 1000 | xargs touch); done
+echo done > "$HOME/finished"
+sleep 9999
+SH
+check "a job with many files starts" run_job "$B" many.sh
+check "it has written them" until_file "/Users/$B/finished"
+check "clean" clean "$B"
+sleep 0.5
+stop_helper
+sleep 3
+check "the clean-up goes on" wait_for "$B" Empty 240
+check "its home is gone" sudo test ! -e "/Users/$B"
+
+step "remove"
+show sudo tail -40 "$STATE/helper.log"
+kill "$SERVER"
+check "remove" sudo "$XQUA" machine remove --yes
+equal "everything is as before" "$BEFORE" "$(state)"
+for path in "$STATE" "$KEEPER"; do check "$path is gone" sudo test ! -e "$path"; done
+check "the mount of another user is there" test -f /Volumes/xqe2e-other/canary
+check "the process of another user runs" kill -0 "$OTHER"
+kill "$OTHER"
+
+printf '\n%s checks failed\n' "$FAILED"
+[ "$FAILED" -eq 0 ]
