@@ -17,6 +17,10 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 - `xqua-bridge`: the check of the registry crates lists each crate once instead of three times, and twice if it had to wait.
 - `xqua-engine`, `xqua-bridge`, `xqua-build`, and `xqua-os`: the build receipt says where the time went. `crates_write_ms`, `crates_wait_ms`, and `crates_check_ms` split `vendor_verify_ms`, `coordinator_ms` is the work of the thread that starts all units, `io` has `flushes` and `flush_ms`, and each unit that ran has `setup_ms`, `finish_ms`, and `publish_ms`. See [Times in the receipt](docs/build-engine.md#times-in-the-receipt).
 
+### Fixed
+
+- `xqua-os`: `xqua clippy --workspace --all-targets -- -D warnings` in this repository passes on macOS again, and the Windows build no longer warns about two unused imports. CI now runs clippy on macOS, on our own Mac (#209).
+
 ## [0.11.2] - 2026-12-27
 
 ### Fixed

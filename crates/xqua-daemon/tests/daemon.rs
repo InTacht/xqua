@@ -284,6 +284,7 @@ fn connect(home: &Home) -> LocalIpcStream {
     stream
 }
 
+#[cfg(any(target_os = "linux", feature = "test-hooks"))]
 fn wait_for_file(path: &Path, limit: Duration) {
     let start = Instant::now();
     while start.elapsed() < limit {

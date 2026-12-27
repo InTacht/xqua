@@ -1,7 +1,5 @@
 #![allow(unsafe_code)]
 
-#[cfg(not(target_os = "linux"))]
-use std::os::unix::fs::MetadataExt;
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::OpenOptionsExt;
 use std::{
