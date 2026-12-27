@@ -85,11 +85,29 @@ jobs:
             triple: x86_64-unknown-linux-gnu
           - os: ubuntu-22.04-arm
             triple: aarch64-unknown-linux-gnu
-          - os: macos-26
+          # Our own Mac: GitHub often has none free.
+          - os: [self-hosted, macOS, ARM64, mini]
             triple: aarch64-apple-darwin
           - os: windows-2022
             triple: x86_64-pc-windows-msvc
     steps:
+      - name: Prepare our own Mac
+        # A GitHub-hosted machine starts empty; ours keeps files between jobs.
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          set -euo pipefail
+          home="$RUNNER_WORKSPACE/.xqua-rel"
+          if [ -d "$home" ]; then
+            chmod -R u+w "$home"
+            rm -rf "$home"
+          fi
+          # The runner service does not read the shell profile.
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          if [ ! -x "$HOME/.cargo/bin/rustup" ]; then
+            echo "::error::rustup is missing on this Mac. Install it from https://rustup.rs"
+            exit 1
+          fi
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -155,6 +173,18 @@ jobs:
           echo "highest glibc symbol version: $needed"
           if [ "$(printf '%s\n' "$needed" 2.35 | sort -V | tail -n 1)" != "2.35" ]; then
             echo "the binary needs glibc $needed, newer than 2.35" >&2
+            exit 1
+          fi
+      - name: Check the macOS the Mac binary needs
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The build machine may run a newer macOS than our users.
+          needed=$(otool -l "target/${{ matrix.triple }}/release/xqua" | awk '$1 == "minos" { print $2 }')
+          echo "oldest macOS: $needed"
+          if [ "$needed" != "11.0" ]; then
+            echo "the binary needs macOS ${needed:-unknown}, not 11.0" >&2
             exit 1
           fi
       - name: Package the archive

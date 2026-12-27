@@ -375,9 +375,9 @@ jobs:
     # and Windows. Keep name as `${{ matrix.os }} (portable)` so ruleset
     # 28877774 matches `macos-26 (portable)`.
     #
-    # With the repository variable MAC_RUNNER set to `mini`, our own code runs
-    # its macOS job on our Mac. Forks, bots, and everything without that
-    # variable use GitHub's Macs.
+    # The macOS job runs only on our own Mac, never on GitHub's, and our Mac
+    # runs only our own code. For forks and bots the job fails with a note
+    # until a maintainer puts the change on a branch of this repository.
     name: ${{ matrix.os }} (portable)
     needs: changes
     strategy:
@@ -386,13 +386,20 @@ jobs:
         os: [ubuntu-24.04-arm, macos-26, windows-2022]
     runs-on: >-
       ${{ needs.changes.outputs.rust != 'true' && 'ubuntu-24.04'
-      || matrix.os == 'macos-26' && vars.MAC_RUNNER == 'mini' && github.repository == 'InTacht/xqua'
+      || matrix.os == 'macos-26' && github.repository == 'InTacht/xqua'
       && (github.event_name != 'pull_request'
       || github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.type == 'User')
       && fromJSON('["self-hosted","macOS","ARM64","mini"]')
+      || matrix.os == 'macos-26' && 'ubuntu-24.04'
       || matrix.os }}
     timeout-minutes: 60
     steps:
+      - name: Refuse macOS checks of code that is not ours
+        if: matrix.os == 'macos-26' && needs.changes.outputs.rust == 'true' && runner.os != 'macOS'
+        shell: bash
+        run: |
+          echo "::error::The macOS checks run only on our own Mac and only for branches of InTacht/xqua. A maintainer has to push this change to a branch there."
+          exit 1
       - name: Prepare our own Mac
         # A GitHub-hosted machine starts empty; ours keeps files between jobs.
         if: runner.environment == 'self-hosted'
