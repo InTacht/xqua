@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 ### Changed
 
 - `xqua-build`: a finished compile or test no longer waits for the next look of the thread that watches for Ctrl-C, which looks every 20 ms. This saves about 10 ms per process on all systems.
-- `xqua-cli`, `xqua-fetch`, and `xqua-bridge`: `xqua fetch` writes the folders of the registry crates in `build/vendor/c`, while other crates still download. Before, the first build did that. If a second passes between the two, the first build waits for no crate on any system, which saves most on macOS and Windows. See [Registry Crates](docs/build-engine.md#registry-crates).
+- `xqua-cli`, `xqua-fetch`, and `xqua-bridge`: `xqua fetch` writes the folders of the registry crates in `build/vendor/c`, while other crates still download. Before, the first build did that. If a second passes between the two, the first build no longer waits until its crates are a second old, which it did on macOS and Windows. On Linux with ext4 it did not wait before, and the first build of ripgrep takes about as long as in 0.11.1. See [Registry Crates](docs/build-engine.md#registry-crates).
   - `xqua fetch` now uses the disk space that the first build used before, also in a CI job that only fetches. `xqua fetch --no-retain` writes no folders.
   - A problem with these folders is a warning, because the sources themselves are fetched. The next build writes or repairs them.
   - What is checked, and when a gate compares every byte, has not changed. Earlier versions can use the same home in turns.
