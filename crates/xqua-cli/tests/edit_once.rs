@@ -671,7 +671,9 @@ fn test_random_writer_never_stale() {
     fx.expect_next(2, 1);
     let longest = start.elapsed().as_millis() as u64 * 5 / 4;
     let mut again = 0;
-    for round in 0..rounds {
+    let mut round = 0;
+    // On a busy machine, every edit of a few rounds can miss the compiler.
+    while round < rounds || (again == 0 && round < rounds * 10) {
         let value = 1000 + (round * 2) % 8000;
         edit(value, random(3));
         let child = fx.command().spawn().expect("spawn xqua");
@@ -683,7 +685,8 @@ fn test_random_writer_never_stale() {
             assert_eq!(fx.app(), value + 1, "round {round}: {data}");
             again += data["executed"].as_u64().expect("executed");
         }
+        round += 1;
     }
-    eprintln!("rounds={rounds} longest={longest}ms compiles in the two builds after={again}");
+    eprintln!("rounds={round} longest={longest}ms compiles in the two builds after={again}");
     assert!(again > 0, "no edit came after the start of a compiler");
 }
