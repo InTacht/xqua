@@ -440,6 +440,41 @@ fn test_portable_engine_build_test_and_warm_noop() {
     );
 }
 
+/// A library this large takes a while to store and to publish.
+#[test]
+fn test_receipt_times_the_storing_of_a_result() {
+    let dir = unique("engine-large-output");
+    let home = dir.join("home");
+    write_home_config(&home, "auto");
+    let ws = dir.join("ws");
+    let app = "name = \"app\"\nversion = \"0.1.0\"\n";
+    write_file(
+        &ws.join("Cargo.toml"),
+        &format!("[package]\n{app}edition = \"2021\"\n"),
+    );
+    write_file(
+        &ws.join("Cargo.lock"),
+        &format!("version = 4\n\n[[package]]\n{app}"),
+    );
+    write_file(
+        &ws.join("src/lib.rs"),
+        "pub static DATA: [u8; 32 << 20] = [7; 32 << 20];\n",
+    );
+    adopt_toolchain(&home, &ws);
+    settle();
+    let build = xqua(&home, &ws, &["build", "--json"]);
+    ok(&build, "xqua build");
+    let body = json_stdout(&build);
+    let receipt = &body["data"]["receipt"];
+    let units = receipt["units"].as_array().expect("units");
+    assert_eq!(units.len(), 1, "{body}");
+    let finish = units[0]["finish_ms"].as_u64().expect("finish_ms");
+    assert!(finish > 0, "{body}");
+    assert!(units[0]["publish_ms"].as_u64() > Some(0), "{body}");
+    // Only the first of them keeps the coordinator busy.
+    assert!(Some(finish) <= receipt["coordinator_ms"].as_u64(), "{body}");
+}
+
 /// A `.crate` of `<name> 0.1.0` with `fn value() -> 7`.
 fn crate_file(name: &str) -> Vec<u8> {
     let manifest =

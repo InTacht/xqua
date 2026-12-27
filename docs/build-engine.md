@@ -170,7 +170,7 @@ The `receipt` of `--json` splits the time of a build. All values are millisecond
 | `coordinator_ms` | The part of `noop_ms` in which the one thread that starts all units was busy. |
 | `io.flush_ms` | The time of all `io.flushes`, summed over the threads, so it can be more than the time that passed. |
 | `units[].duration_ms` | The process, with its start. |
-| `units[].setup_ms` | What a worker did until the process was started, without the wait for a job slot. |
+| `units[].setup_ms` | From the request until the process was started, without the wait for a job slot. This contains the wait for the lock of the action, which another run may hold, and a remote pull that did not find a usable result. |
 | `units[].finish_ms` | Checking the inputs and outputs of the unit and storing the result. This is part of `coordinator_ms`. |
 | `units[].publish_ms` | Copying the outputs to the shared store. |
 
