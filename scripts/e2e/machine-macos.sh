@@ -278,7 +278,9 @@ atq; echo "atq $?"
 mkdir -p /Users/Shared/left-$$ /private/tmp/left-$$ && touch /Users/Shared/left-$$/f /private/tmp/left-$$/f
 chflags uchg /private/tmp/left-$$/f /private/tmp/left-$$
 mkdir -p closed/in && touch closed/in/f && chmod 000 closed/in && ln -s /nowhere closed/link && mkfifo closed/pipe
-chflags -h uchg closed/link closed/pipe closed/in closed
+/usr/bin/perl -MIO::Socket::UNIX -e 'IO::Socket::UNIX->new(Local => "closed/socket", Listen => 1) or die "socket: $!"'
+chflags -h uchg closed/link closed/pipe closed/socket closed/in closed
+ls -lO closed
 mount
 touch ready && chmod 644 ready log
 chflags uchg "$HOME"

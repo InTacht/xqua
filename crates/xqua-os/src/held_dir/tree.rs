@@ -616,7 +616,9 @@ mod tests {
         fs::create_dir_all(dir.join("home/sub")).expect("dir");
         fs::write(dir.join("home/sub/f"), "f").expect("file");
         symlink("/nowhere", dir.join("home/link")).expect("link");
-        flags(&["-h", "uchg", "home/link", "home/sub/f", "home/sub", "home"]);
+        std::os::unix::net::UnixListener::bind(dir.join("home/s")).expect("socket");
+        let locked = ["home/link", "home/s", "home/sub/f", "home/sub", "home"];
+        flags(&[&["-h", "uchg"], &locked[..]].concat());
         held.remove_tree(OsStr::new("home")).expect("own flags");
         fs::create_dir(dir.join("home")).expect("dir");
         fs::write(dir.join("elsewhere"), "f").expect("file");
