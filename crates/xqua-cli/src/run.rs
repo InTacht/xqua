@@ -1684,6 +1684,7 @@ fn execute_native(
             remote: &remote,
             flags,
             allow_daemon: false,
+            lock_timeout: crate::lock_wait::explicit(),
         },
     )?;
     if flags.remote_require {

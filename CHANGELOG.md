@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+### Fixed
+
+- `xqua task run`: several tasks that run `xqua`, such as a check, a lint, and a test task, no longer fail with `engine.busy` when one of them builds or tests for more than 120 seconds. An `xqua` below `xqua task run` now waits up to one hour for the build lock of the checkout, also when a script starts it. An explicit `--lock-timeout` still wins. See [Typed Tasks](docs/workspaces-and-sessions.md#typed-tasks-tasks-and-xqua-task).
+  - On Linux, the note about the wait names the command that holds the lock, and a command that would wait for its own parent, such as `xqua check` inside a test of the same checkout, fails at once instead of after 120 seconds.
+  - Ctrl-C now also ends an `xqua fix` that waits for the lock.
+
 ## [0.11.1] - 2026-12-27
 
 ### Changed

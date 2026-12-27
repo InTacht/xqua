@@ -584,7 +584,12 @@ pub fn prepare_py(
         host, home, &env_dir, &env_key, &selected, &workspace, &worktree,
     )?;
 
-    let build_guard = acquire(host, home, &py_build_lock_path(home, &buildkey))?;
+    let build_guard = crate::exec::acquire_checkout_lock(
+        host,
+        home,
+        &py_build_lock_path(home, &buildkey),
+        LockMode::Exclusive,
+    )?;
     let build_dir = home.path("build/py/dirs").join(&buildkey);
     let scratch_dir = build_dir.join("tmp");
     let tmp_dir = build_dir.join("t");

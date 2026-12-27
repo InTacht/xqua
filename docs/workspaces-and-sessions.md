@@ -282,6 +282,12 @@ EOF
   - `xqua mcp` provides matching operations on `xqua_workspace`: `op = "task_ls"` (`session`, `cwd`, `detail`) and `op = "task_run"` (required `task`, optional `params`, `dry_run`, `no_cache`, `session`, `cwd`, `jobs`, `detail`) within the fixed 7-tool, `8_192`-byte `tools/list` budget, preserving stdout purity and session/symlink `cwd` containment.
 - **Topological `WAIT` barriers**:
   - The reachable closure is partitioned into topological waves (`wave 0` leaves through `wave k` root `<NAME>`). Tasks within a wave run in parallel up to `jobs`; wave `w + 1` starts only after every task in wave `w` exits `0`.
+  - **Tasks that run `xqua`**: `xqua build`, `check`, `clippy`, `exec`, and `fix` hold the build lock of the checkout while they build, `xqua test` for its whole run. Below `xqua task run`, an `xqua` waits for that lock for up to one hour instead of 120 seconds, also when a script starts it. A task has no time limit of its own, so the hour is the bound if the holder never ends.
+    - An explicit `--lock-timeout` wins, on the inner command or on `xqua task run`.
+    - The task runner hands the wait down in `XQUA_LOCK_WAIT` (seconds). It is part of no key. Programs that run under the lock (tests, build scripts, macros) do not get it; the program of `xqua exec` does, because the lock is free then.
+    - The wait prints one note, on Linux with the command and process that holds the lock. Tasks that run side by side show their output when they end, so the note appears then.
+    - On Linux, a command that would wait for a process that started it, such as `xqua check` inside a test of `xqua test` in the same checkout, fails at once with `engine.busy`.
+    - `ceiling: a cached task that the daemon runs keeps 120 seconds, revisit: when one that builds JS, Python, or Go has to wait longer`. The Rust engine never runs in a cached task.
   - Any task failure cancels active siblings in the same wave, joins worker threads, preserves the primary failing exit code over sibling cancellation (`130`), and skips waves `w + 1..`. `SIGINT`/`SIGTERM` propagates cleanly through `CancelToken`.
 - **CAS caching, output restoration, and `[scope].protected`**:
   - Pre-run `[scope].protected` checks (using `session.protected_globs` inside a session, or `xqua.toml` `[scope].protected` outside) fail closed before wave `0` if any declared output matches (`task.protected_output`, exit `4`).

@@ -17,6 +17,7 @@ mod exposure;
 mod fskind;
 mod grants;
 mod held_dir;
+mod holder;
 mod iostat;
 mod ipc;
 mod jobserver;
@@ -52,13 +53,14 @@ pub use grants::{
     UserHomes, path_lies_inside, user_homes,
 };
 pub use held_dir::HeldDir;
+pub use holder::{LockHolder, lock_holder};
 pub use iostat::{IoStats, io_stats, read_dir_counted, sync_dir_path, sync_handle};
 pub use ipc::{IpcEndpoint, LocalIpcListener, LocalIpcStream, MAX_UNIX_SOCKET_PATH};
 pub use jobserver::Jobserver;
 pub use link::dir_link;
 pub use lock::{
     DEFAULT_LOCK_TIMEOUT_NS, RankFloor, RankedFile, flock_excludes, held_ranks, lock, lock_file,
-    lock_with, rank_floor, try_lock, try_lock_file, try_lock_with,
+    lock_with, lock_with_stop, rank_floor, try_lock, try_lock_file, try_lock_with,
 };
 pub use memory::usable_memory;
 pub use probe::{

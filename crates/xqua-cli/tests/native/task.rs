@@ -4,7 +4,8 @@ use std::{
     fs,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Child, Command, Output, Stdio},
+    time::{Duration, Instant},
 };
 
 use serde_json::{Value, json};
@@ -435,4 +436,300 @@ fn native_task_refuses_an_unapproved_required_remote() {
         asked.requests().is_empty(),
         "the unapproved remote was used"
     );
+}
+
+/// A shell line that runs this `xqua` with the home of the test.
+fn sh_xqua(fx: &Fx, args: &str) -> String {
+    format!("XQUA_HOME={} {} {args}", fx.home.display(), common::BIN)
+}
+
+/// Another process that holds the build lock of the checkout. Its first build has to
+/// be done.
+fn hold_lock(fx: &Fx) -> Child {
+    let locks = fs::read_dir(fx.home.join("build/engine/locks")).expect("locks");
+    let lock = locks
+        .map(|entry| entry.expect("entry").path())
+        .next()
+        .expect("one lock");
+    let ready = fx.dir.join("held");
+    let child = Command::new("flock")
+        .arg("-o")
+        .arg(lock)
+        .args(["sh", "-c", "touch \"$1\"; exec sleep 60", "sh"])
+        .arg(&ready)
+        .spawn()
+        .expect("flock");
+    until("the lock is held", || ready.exists());
+    child
+}
+
+fn until(what: &str, done: impl Fn() -> bool) {
+    let end = Instant::now() + Duration::from_secs(60);
+    while !done() {
+        assert!(Instant::now() < end, "{what}: not in time");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Start `xqua args` and return once a process in the workspace waits for the lock.
+fn start_waiting(fx: &Fx, args: &[&str]) -> Child {
+    let child = command(&fx.home, &fx.ws)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start xqua");
+    until("a process waits for the lock", || {
+        let locks = fs::read_to_string("/proc/locks").expect("locks");
+        let waits =
+            |pid: &str| fs::read_link(format!("/proc/{pid}/cwd")).is_ok_and(|cwd| cwd == fx.ws);
+        locks
+            .lines()
+            .filter(|line| line.contains("-> FLOCK"))
+            .any(|line| line.split_whitespace().nth(5).is_some_and(waits))
+    });
+    child
+}
+
+fn signal(child: &Child, name: &str) {
+    let status = Command::new("kill")
+        .args([name, &child.id().to_string()])
+        .status();
+    assert!(status.expect("kill").success());
+}
+
+/// The programs that still run in the workspace.
+fn left_in(ws: &Path) -> Vec<String> {
+    let entries = fs::read_dir("/proc").expect("proc").flatten();
+    entries
+        .filter(|entry| fs::read_link(entry.path().join("cwd")).is_ok_and(|cwd| cwd == ws))
+        .map(|entry| fs::read_to_string(entry.path().join("cmdline")).unwrap_or_default())
+        .filter(|line| !line.is_empty())
+        .collect()
+}
+
+/// The tasks of a wave run side by side. Those that need the build lock wait for the
+/// one that holds it, also below a shell, and an explicit `--lock-timeout` bounds that.
+#[test]
+fn native_wave_waits_for_the_build_lock() {
+    // `other` can only write `go` if it runs beside the test that holds the lock.
+    let main = "fn main() {}\n#[test]\nfn slow() { use std::{fs, path::Path, thread::sleep, time::Duration}; \
+                fs::write(\"held\", \"\").unwrap(); \
+                for _ in 0..600 { if Path::new(\"go\").exists() { break; } sleep(Duration::from_millis(50)); } \
+                assert!(Path::new(\"go\").exists()); sleep(Duration::from_secs(4)); }\n";
+    let fx = Fx::new("native-wave", main);
+    let after = |line: &str| format!("while [ ! -e held ]; do sleep 0.05; done; {line}");
+    let below_shell = after(&sh_xqua(&fx, "check"));
+    let in_shell = after(&format!("{}; true", sh_xqua(&fx, "exec -q")));
+    let off = "cache = false\nsandbox = \"off\"";
+    fx.configure(&[
+        task("long", &["xqua", "test", "--no-test-cache"], ""),
+        task("short-a", &["sh", "-c", &below_shell], off),
+        task("short-b", &["sh", "-c", &in_shell], off),
+        task("other", &["sh", "-c", &after("touch go")], "cache = false"),
+        task(
+            "all",
+            &["true"],
+            "depends_on = [\"long\", \"short-a\", \"short-b\", \"other\"]",
+        ),
+    ]);
+    allow(&fx.home, &fx.ws, "sandbox_off = [\"short-a\", \"short-b\"]");
+    let out = fx.run(&["all", "-j", "4"]);
+    ok(&out, "the wave");
+    let printed = text(&out);
+    let note = "Blocking waiting for checkout build lock (xqua test (process ";
+    assert!(printed.contains(note), "{printed}");
+
+    for file in ["held", "go"] {
+        fs::remove_file(fx.ws.join(file)).expect(file);
+    }
+    let args = ["--lock-timeout", "1", "task", "run", "all", "-j", "4"];
+    let out = common::xqua(&fx.home, &fx.ws, &args);
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    assert!(text(&out).contains("engine.busy"), "{}", text(&out));
+}
+
+/// Each kind of task gets the wait, a program that runs under the lock does not, and it
+/// is part of no key.
+#[test]
+fn native_lock_wait_reaches_every_task() {
+    let main = "fn main() { println!(\"exec={}\", std::env::var(\"XQUA_LOCK_WAIT\").unwrap()); }\n\
+                #[test]\nfn unset() { assert!(std::env::var_os(\"XQUA_LOCK_WAIT\").is_none()); }\n";
+    let fx = Fx::new("native-lock-wait", main);
+    write(
+        &fx.ws.join("build.rs"),
+        "fn main() { println!(\"cargo:rerun-if-env-changed=XQUA_LOCK_WAIT\"); \
+         assert!(std::env::var_os(\"XQUA_LOCK_WAIT\").is_none()); }\n",
+    );
+    let show = |name: &str| format!("echo {name}=$XQUA_LOCK_WAIT");
+    fx.configure(&[
+        task("boxed", &["sh", "-c", &show("boxed")], "cache = false"),
+        task(
+            "off",
+            &["sh", "-c", &show("off")],
+            "cache = false\nsandbox = \"off\"",
+        ),
+        task(
+            "cached",
+            &["sh", "-c", &show("cached")],
+            "inputs = [\"src/**\"]",
+        ),
+        task("exec", EXEC, ""),
+        task("test", &["xqua", "test"], ""),
+        task(
+            "all",
+            &["true"],
+            "depends_on = [\"boxed\", \"off\", \"cached\", \"exec\", \"test\"]",
+        ),
+    ]);
+    allow(&fx.home, &fx.ws, "sandbox_off = [\"off\"]");
+    let run = |args: &[&str], env: Option<&str>| {
+        let mut run = command(&fx.home, &fx.ws);
+        run.env_remove("XQUA_LOCK_WAIT")
+            .args(args)
+            .args(["task", "run", "all"]);
+        if let Some(name) = env {
+            run.env(name, "1");
+        }
+        let out = run.output().expect("run xqua");
+        ok(&out, "tasks");
+        text(&out)
+    };
+    let first = run(&[], None);
+    for line in ["boxed=3600", "off=3600", "cached=3600", "exec=3600"] {
+        assert!(first.contains(line), "{line}: {first}");
+    }
+    let explicit = run(&["--lock-timeout", "50"], None);
+    for line in ["boxed=50", "off=50", "exec=50"] {
+        assert!(explicit.contains(line), "{line}: {explicit}");
+    }
+    // A replay prints nothing.
+    assert!(!explicit.contains("cached="), "it replays: {explicit}");
+    assert!(
+        !explicit.contains("Compiled"),
+        "nothing builds again: {explicit}"
+    );
+    // Below a test suite, whose `xqua` may hold the lock.
+    let suite = run(&[], Some("XQUA_IN_SUITE"));
+    assert!(suite.contains("boxed=120"), "{suite}");
+}
+
+/// An `xqua` that a test starts in the same checkout would wait for its own parent. It
+/// fails at once, also with a task runner between them. `xqua exec` holds no lock while
+/// its program runs.
+#[test]
+fn native_wait_for_the_own_parent_fails_at_once() {
+    let main = "fn main() { run(&[\"check\"]); }\n\
+                fn run(args: &[&str]) { \
+                let out = std::process::Command::new(BIN).env(\"XQUA_HOME\", HOME).args(args).output().unwrap(); \
+                print!(\"code={:?} {}\", out.status.code(), String::from_utf8_lossy(&out.stderr)); }\n\
+                #[test]\nfn nested() { run(&[\"check\"]); run(&[\"task\", \"run\", \"check\"]); }\n";
+    let fx = Fx::new("native-own-parent", "");
+    let consts = format!(
+        "const BIN: &str = {:?};\nconst HOME: &str = {:?};\n",
+        common::BIN,
+        fx.home
+    );
+    write(&fx.ws.join("src/main.rs"), &format!("{consts}{main}"));
+    let off = "cache = false\nsandbox = \"off\"";
+    fx.configure(&[
+        task("check", &["xqua", "check"], ""),
+        task(
+            "test",
+            &["sh", "-c", &sh_xqua(&fx, "test -- --nocapture")],
+            off,
+        ),
+        task(
+            "exec",
+            &["sh", "-c", &sh_xqua(&fx, "exec -q --sandbox off")],
+            off,
+        ),
+    ]);
+    allow(&fx.home, &fx.ws, "sandbox_off = [\"test\", \"exec\"]");
+    let start = Instant::now();
+    let out = fx.run(&["test"]);
+    ok(&out, "test");
+    let printed = text(&out);
+    assert_eq!(
+        printed.matches("started this command").count(),
+        2,
+        "{printed}"
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(60),
+        "{:?}",
+        start.elapsed()
+    );
+
+    let out = fx.run(&["exec"]);
+    ok(&out, "exec");
+    assert!(text(&out).contains("code=Some(0)"), "{}", text(&out));
+}
+
+/// Ctrl-C and a failed sibling end a task that waits for the lock at once and leave no
+/// process. If the holder is killed, the task goes on.
+#[test]
+fn native_wait_ends_with_the_run_or_the_holder() {
+    let fx = Fx::new("native-wait-ends", "fn main() {}\n");
+    let off = "cache = false\nsandbox = \"off\"";
+    fx.configure(&[
+        task("native", &["xqua", "check"], ""),
+        task(
+            "shell",
+            &["sh", "-c", &format!("{}; true", sh_xqua(&fx, "check"))],
+            off,
+        ),
+        task(
+            "fails",
+            &[
+                "sh",
+                "-c",
+                "while [ ! -e fail ]; do sleep 0.05; done; exit 7",
+            ],
+            "cache = false",
+        ),
+        task(
+            "both",
+            &["true"],
+            "depends_on = [\"native\", \"shell\", \"fails\"]",
+        ),
+    ]);
+    allow(&fx.home, &fx.ws, "sandbox_off = [\"shell\"]");
+    ok(&common::xqua(&fx.home, &fx.ws, &["check"]), "first build");
+    let mut holder = hold_lock(&fx);
+    let ends = |child: Child, code: i32| {
+        let start = Instant::now();
+        let out = child.wait_with_output().expect("wait");
+        assert_eq!(out.status.code(), Some(code), "{}", text(&out));
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            start.elapsed()
+        );
+        until("no process is left", || left_in(&fx.ws).is_empty());
+    };
+    for name in ["native", "shell"] {
+        let child = start_waiting(&fx, &["task", "run", name]);
+        signal(&child, "-INT");
+        ends(child, 130);
+    }
+    // `fix` turns signals into a flag before it waits.
+    let child = start_waiting(&fx, &["fix", "--machine-applicable"]);
+    signal(&child, "-INT");
+    ends(child, 130);
+
+    let child = start_waiting(&fx, &["task", "run", "both", "-j", "3"]);
+    write(&fx.ws.join("fail"), "");
+    ends(child, 7);
+
+    for name in ["native", "shell"] {
+        let child = start_waiting(&fx, &["task", "run", name]);
+        signal(&holder, "-KILL");
+        holder.wait().expect("holder");
+        ends(child, 0);
+        fs::remove_file(fx.dir.join("held")).expect("held");
+        holder = hold_lock(&fx);
+    }
+    signal(&holder, "-KILL");
+    holder.wait().expect("holder");
 }

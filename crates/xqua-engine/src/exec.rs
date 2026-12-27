@@ -504,31 +504,79 @@ fn acquire_engine_lock(
     home: &Home,
     lock_path: &Path,
 ) -> Result<Box<dyn LockHandle>> {
-    if let Some(lock) = xqua_os::try_lock_with(host.fs, lock_path, LockMode::Exclusive)? {
-        return Ok(lock);
-    }
-    let now = host.clock.mono_ns();
-    let deadline = home.renew_lock_deadline(now).lock_deadline_ns();
-    if deadline.is_some_and(|d| d <= now) {
-        return Err(engine_busy());
-    }
-    eprintln!(
-        "  Blocking waiting for checkout build lock (another xqua build, check, test, or clippy is running)"
-    );
-    xqua_os::lock_with(
-        host.fs,
-        lock_path,
-        LockMode::Exclusive,
-        deadline,
-        host.clock,
-    )
-    .map_err(|e| {
+    acquire_checkout_lock(host, home, lock_path, LockMode::Exclusive).map_err(|e| {
         if e.code == "lock.timeout" {
             engine_busy()
         } else {
             e
         }
     })
+}
+
+/// Take the build lock of a checkout (rank 26), and say who holds it before a wait.
+/// `ceiling: only Linux names the holder; elsewhere a command that waits for the
+/// process that started it fails at the deadline, revisit: with [`xqua_os::lock_holder`]`.
+pub(crate) fn acquire_checkout_lock(
+    host: &Host<'_>,
+    home: &Home,
+    lock_path: &Path,
+    mode: LockMode,
+) -> Result<Box<dyn LockHandle>> {
+    if let Some(lock) = xqua_os::try_lock_with(host.fs, lock_path, mode)? {
+        return Ok(lock);
+    }
+    let holder = xqua_os::lock_holder(lock_path);
+    let name = holder.as_ref().map(holder_name);
+    if let (Some(name), true) = (&name, holder.is_some_and(|holder| holder.is_ancestor)) {
+        return Err(Error::operational(
+            "engine.busy",
+            format!(
+                "{name} builds in this checkout and started this command, so waiting for it would never end; use another checkout or --target-dir"
+            ),
+        ));
+    }
+    let now = host.clock.mono_ns();
+    let deadline = home.checkout_deadline_ns(now);
+    if deadline.is_none_or(|deadline| deadline > now) {
+        let by = name.unwrap_or_else(|| "another xqua build, check, test, or clippy".to_string());
+        eprintln!("  Blocking waiting for checkout build lock ({by} is running)");
+    }
+    xqua_os::lock_with_stop(
+        host.fs,
+        lock_path,
+        mode,
+        deadline,
+        host.clock,
+        &xqua_os::termination_requested,
+    )
+    .map_err(|e| {
+        if e.code == "lock.stopped" {
+            Error::new(
+                xqua_build::RUN_CANCELLED,
+                130,
+                "cancelled while waiting for the checkout build lock; nothing ran",
+            )
+        } else {
+            e
+        }
+    })
+}
+
+/// `xqua test (process 7)`. Other words of the command line can be secret.
+fn holder_name(holder: &xqua_os::LockHolder) -> String {
+    const VERBS: &[&str] = &[
+        "build", "check", "test", "lint", "clippy", "rustc", "fix", "exec", "xtask", "session",
+        "run", "prove", "mcp",
+    ];
+    let verb = holder
+        .argv
+        .iter()
+        .skip(1)
+        .find(|word| VERBS.contains(&word.as_str()));
+    match verb {
+        Some(verb) => format!("xqua {verb} (process {})", holder.pid),
+        None => format!("process {}", holder.pid),
+    }
 }
 
 /// Digests a finished compile unit produced.

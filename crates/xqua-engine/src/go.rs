@@ -946,7 +946,7 @@ fn prepare_go_with(
         materialize_modcache(host, home, &modcache_dir, &modcache_key, &selected)?;
     }
 
-    let build_guard = acquire(
+    let build_guard = crate::exec::acquire_checkout_lock(
         host,
         home,
         &go_build_lock_path(home, &buildkey),

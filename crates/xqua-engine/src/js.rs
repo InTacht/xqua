@@ -619,7 +619,12 @@ pub fn prepare_js(
     materialize_nm_links(host, &home, &worktree, &nm_dir, &links)?;
     materialize_bins(host, &nm_dir, &bins)?;
 
-    let build_guard = acquire(host, &home, &js_build_lock_path(&home, &buildkey))?;
+    let build_guard = crate::exec::acquire_checkout_lock(
+        host,
+        &home,
+        &js_build_lock_path(&home, &buildkey),
+        LockMode::Exclusive,
+    )?;
     let build_dir = home.path("build/js/dirs").join(&buildkey);
     let shadow_ws = build_dir.join("ws");
     let out_dir = build_dir.join("out");

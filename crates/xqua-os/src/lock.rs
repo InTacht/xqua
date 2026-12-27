@@ -579,6 +579,18 @@ pub fn lock_with(
     deadline_mono_ns: Option<u64>,
     clock: &dyn Clock,
 ) -> Result<Box<dyn LockHandle>> {
+    lock_with_stop(fs, path, mode, deadline_mono_ns, clock, &|| false)
+}
+
+/// [`lock_with`] that ends with `lock.stopped` once `stop` returns true.
+pub fn lock_with_stop(
+    fs: &dyn Fs,
+    path: &Path,
+    mode: LockMode,
+    deadline_mono_ns: Option<u64>,
+    clock: &dyn Clock,
+    stop: &dyn Fn() -> bool,
+) -> Result<Box<dyn LockHandle>> {
     let rank = enter_rank(path, mode)?;
     let mut handle = fs
         .open_lock(path)
@@ -591,6 +603,13 @@ pub fn lock_with(
             .map_err(|e| Error::from_io("lock.failure", e))?
         {
             return Ok(track(handle, rank, mode));
+        }
+        if stop() {
+            let _ = handle.release();
+            return Err(Error::operational(
+                "lock.stopped",
+                format!("stopped waiting for {}", path.display()),
+            ));
         }
         if clock.mono_ns() >= deadline {
             let _ = handle.release();

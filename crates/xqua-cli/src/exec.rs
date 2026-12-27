@@ -364,6 +364,7 @@ pub fn run(home: &Home, host: &Host<'_>, args: &ExecArgs) -> Result<(Value, i32)
     env.retain(|k, _| !k.eq_ignore_ascii_case(IN_ACTION_ENV));
     #[cfg(not(windows))]
     env.remove(IN_ACTION_ENV);
+    crate::lock_wait::pass_on(&mut env);
     let stdio = if args.json {
         EphemeralStdio::PipedInheritStdin
     } else {
