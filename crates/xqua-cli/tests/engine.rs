@@ -2468,6 +2468,46 @@ fn test_link_search_folder_inputs() {
     }
 }
 
+#[test]
+fn test_signal_ends_the_reading_of_a_large_folder() {
+    let fx = fixture("e2d-signal-digest");
+    for directive in ["rerun-if-changed", "rustc-link-search=native"] {
+        let big = fx.dir.join(directive.replace('=', "-"));
+        write(&big.join("small"), "");
+        write(
+            &fx.ws.join("sys/build.rs"),
+            &format!(
+                "fn main() {{\n    println!(\"cargo:rerun-if-changed=build.rs\");\n    println!(\"cargo:root=/demo/root\");\n    println!(\"cargo:{directive}={}\");\n}}\n",
+                big.display()
+            ),
+        );
+        settle();
+        engine_ok(&fx, &["build"]);
+        // 50 GiB without blocks on the disk: minutes to read.
+        for index in 0..800 {
+            let file = std::fs::File::create(big.join(format!("f{index}"))).expect("create");
+            file.set_len(64 << 20).expect("set_len");
+        }
+        let mut child = command(&fx.home, &fx.ws)
+            .arg("build")
+            .spawn()
+            .expect("spawn xqua");
+        std::thread::sleep(Duration::from_secs(2));
+        assert!(child.try_wait().expect("wait").is_none(), "still reading");
+        let killed = Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status();
+        assert!(killed.expect("kill").success());
+        let start = std::time::Instant::now();
+        let status = child.wait().expect("wait");
+        assert_eq!(status.code(), Some(130), "{directive}");
+        assert!(start.elapsed() < Duration::from_secs(30), "{directive}");
+        std::fs::remove_dir_all(&big).expect("remove");
+        write(&big.join("small"), "");
+        engine_ok(&fx, &["build"]);
+    }
+}
+
 /// Add `dep` to the lock's dependency list of path package `pkg`.
 fn lock_dep(ws: &Path, pkg: &str, dep: &str) {
     let path = ws.join("Cargo.lock");

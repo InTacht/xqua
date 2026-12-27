@@ -1232,6 +1232,14 @@ impl PreparedEngine {
                 ))
             }
         });
+        // A signal ends the reading of a large folder early, with this error.
+        let loop_result = match loop_result {
+            Err(error) if error.code == "engine.hash" && xqua_os::termination_requested() => {
+                co.failure.get_or_insert((130, "cancelled", None));
+                Ok(())
+            }
+            other => other,
+        };
         let uplifted = if loop_result.is_ok()
             && co.failure.is_none()
             && matches!(plan.args.mode, Mode::Build | Mode::Test | Mode::Rustc)

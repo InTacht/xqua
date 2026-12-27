@@ -547,6 +547,9 @@ impl StatCache {
                 Err(error) => return Err(at(&dir, error)),
             };
             for entry in entries {
+                if xqua_os::termination_requested() {
+                    return Err(at(&dir, io::Error::other("cancelled")));
+                }
                 let entry = entry.map_err(|e| at(&dir, e))?;
                 let path = entry.path();
                 let kind = entry.file_type().map_err(|e| at(&path, e))?;

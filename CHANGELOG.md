@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
   - A library in the folder that is changed, added, or removed still leads to a new link, and so does a changed target of a link to a library. `framework=` folders are still read completely.
   - A file in a subfolder that only a linker script or a link argument names is no longer noticed. Name it with `rerun-if-changed` in the build script; Cargo needs that too. See [Keys](docs/build-engine.md).
   - After the upgrade, crates that link a folder with subfolders are compiled once more.
+- `xqua-engine`: Ctrl-C and SIGTERM now end a build at once also while it reads a large input folder. Before, the build read the folder to its end first, which could take minutes.
 - `xqua-engine`: on Linux, a source folder that is swapped with another one, or a link to it that is changed, while the compiler runs is now noticed, also when it is put back before the compiler ends. Before, the result could be stored for the wrong sources. The crate is compiled again by the next build. Moving a folder during a compile, for example by switching branches, can therefore cost one more compile.
 - `xqua-engine`: a source file, such as one named in `include_str!`, that is deleted while the compiler runs is now noticed. Before, the result could be stored, and the next build did not report the missing file.
 - `xqua-build`: a file that changed in the moment between reading its times and hashing it could be recorded with its new content and its old times. The times are now read after the hash.
