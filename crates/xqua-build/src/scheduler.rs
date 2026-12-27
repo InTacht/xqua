@@ -173,6 +173,38 @@ pub struct RunRequest {
     pub looks: Option<Arc<Looks>>,
 }
 
+/// How often a [`CancelWatch`] looks at its token.
+const CANCEL_POLL: Duration = Duration::from_millis(20);
+
+/// A thread that acts once when a token is cancelled, until it is stopped.
+struct CancelWatch {
+    stopped: Arc<AtomicBool>,
+    thread: thread::JoinHandle<()>,
+}
+
+impl CancelWatch {
+    fn start(token: CancelToken, on_cancel: impl FnOnce() + Send + 'static) -> Self {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&stopped);
+        let thread = thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                if token.is_cancelled() {
+                    return on_cancel();
+                }
+                thread::park_timeout(CANCEL_POLL);
+            }
+        });
+        CancelWatch { stopped, thread }
+    }
+
+    /// Wakes the thread and waits for its end, so it does not act any more.
+    fn stop(self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        self.thread.thread().unpark();
+        let _ = self.thread.join();
+    }
+}
+
 /// Standard I/O and process-group wiring for an ephemeral child process.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum EphemeralStdio {
@@ -1540,27 +1572,19 @@ impl<'a> Scheduler<'a> {
         let trace_thread = thread::spawn(move || trace_handle.collect());
 
         let killed = Arc::new(AtomicBool::new(false));
-        let done = Arc::new(AtomicBool::new(false));
-        let watcher = cancel.map(|token| {
+        let watch = cancel.map(|token| {
             let killed = Arc::clone(&killed);
-            let done = Arc::clone(&done);
-            thread::spawn(move || {
-                while !done.load(Ordering::SeqCst) {
-                    if token.is_cancelled() {
-                        if foreground {
-                            if supervised_spawn {
-                                let _ = xqua_os::terminate_pid(pid);
-                            } else {
-                                let _ = xqua_os::kill_pid(pid);
-                            }
-                        } else {
-                            let _ = xqua_os::kill_group(pid);
-                        }
-                        killed.store(true, Ordering::SeqCst);
-                        break;
+            CancelWatch::start(token, move || {
+                if foreground {
+                    if supervised_spawn {
+                        let _ = xqua_os::terminate_pid(pid);
+                    } else {
+                        let _ = xqua_os::kill_pid(pid);
                     }
-                    thread::sleep(Duration::from_millis(20));
+                } else {
+                    let _ = xqua_os::kill_group(pid);
                 }
+                killed.store(true, Ordering::SeqCst);
             })
         });
 
@@ -1568,12 +1592,11 @@ impl<'a> Scheduler<'a> {
             tree.wait_killing_leftovers()
         } else {
             tree.wait()
+        };
+        if let Some(watch) = watch {
+            watch.stop();
         }
-        .map_err(|e| Error::operational("run.wait", e.to_string()))?;
-        done.store(true, Ordering::SeqCst);
-        if let Some(handle) = watcher {
-            let _ = handle.join();
-        }
+        let status = status.map_err(|e| Error::operational("run.wait", e.to_string()))?;
         // A cancel that arrived just before the child exited may still have
         // left descendants alive; never let them outlive a cancelled result.
         // Terminate the whole tree (Job Object on Windows) and drop `tree`
@@ -2332,6 +2355,22 @@ mod tests {
         parents: false,
     };
     use crate::action::ToolId;
+
+    /// Every run ends with this, so it must not wait for the next poll.
+    #[test]
+    fn test_cancel_watch_stops_at_once() {
+        let fastest = (0..20)
+            .map(|_| {
+                let watch = CancelWatch::start(CancelToken::new(), || panic!("not cancelled"));
+                thread::sleep(CANCEL_POLL / 4);
+                let started = std::time::Instant::now();
+                watch.stop();
+                started.elapsed()
+            })
+            .min()
+            .expect("runs");
+        assert!(fastest < CANCEL_POLL / 4, "{fastest:?}");
+    }
 
     #[test]
     fn test_transient_msvc_lnk1104_matches_rustc_only() {
