@@ -497,18 +497,18 @@ fn pending_apps(home: &Home, host: &Host<'_>) -> Result<Vec<Pending>> {
     Ok(apps)
 }
 
+fn is_missing(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
+}
+
 /// What is in the folder `dir`, if it exists.
 fn names(host: &Host<'_>, dir: &Path) -> Result<Vec<String>> {
     match host.fs.read_dir(dir) {
         Ok(entries) => Ok(entries.into_iter().map(|entry| entry.name).collect()),
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-            ) =>
-        {
-            Ok(Vec::new())
-        }
+        Err(error) if is_missing(&error) => Ok(Vec::new()),
         Err(error) => Err(Error::from_io("machine.key_read", error)),
     }
 }
@@ -550,7 +550,7 @@ fn read_pending(home: &Home, host: &Host<'_>, org: &str) -> Result<Option<Pendin
     let path = pending_path(home, org);
     let text = match host.fs.read(&path) {
         Ok(text) => text,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if is_missing(&error) => return Ok(None),
         Err(error) => return Err(Error::from_io("machine.key_read", error)),
     };
     let pending: Option<Pending> = serde_json::from_slice(&text).ok();
