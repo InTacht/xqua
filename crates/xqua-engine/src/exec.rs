@@ -1131,221 +1131,40 @@ impl PreparedEngine {
             )?),
             None => None,
         };
-        let mut co = Coordinator {
+        let held_roots = plan.hold_roots(host)?;
+        let noop_start = host.clock.mono_ns();
+        let setting = AttemptSetting {
             host,
+            home,
             cas,
-            home_root: home.root().to_path_buf(),
-            layout: layout.clone(),
-            map: rustc_args::build_map(&plan.graph),
-            tokens,
-            gate,
-            stat,
-            crates: &vendor,
-            states: vec![State::Waiting; n],
-            produced: vec![None; n],
-            runs: vec![None; n],
-            upstream: vec![String::new(); n],
-            directives: vec![None; n],
-            pre: vec![String::new(); n],
-            pre_parts: vec![PreParts::default(); n],
-            key: vec![String::new(); n],
-            invocations: vec![None; n],
-            reports: (0..n)
-                .map(|unit| UnitReport {
-                    unit: plan.graph.label(unit),
-                    kind: unit_kind(&plan.graph, unit),
-                    mode: plan.graph.units[unit].key.mode.as_str(),
-                    pre: String::new(),
-                    key: String::new(),
-                    fresh: false,
-                    racy: false,
-                    action_key: None,
-                    duration_ms: 0,
-                    setup_ms: 0,
-                    finish_ms: 0,
-                    publish_ms: 0,
-                    stable_path_eligible: false,
-                    state: "pending",
-                    scope: "checkout",
-                    placement: None,
-                    shared: None,
-                    shared_lookup: None,
-                    shared_reject: None,
-                    shared_withheld_path: None,
-                    claim_wait_ms: 0,
-                    claim_bypassed: false,
-                    shared_from: None,
-                    read_patch_status: String::new(),
-                    read_patch_entries: 0,
-                    read_patch_outside_root_samples: Vec::new(),
-                    sandbox_dropped_roots: Vec::new(),
-                    rerun_reason: None,
-                    remote_hit: false,
-                    origin: Origin::Clean.as_str(),
-                })
-                .collect(),
-            remaining: remaining_path(&plan.graph),
-            capacity,
-            grants: (0..n).map(|_| None).collect(),
-            publishing: 0,
-            failure: None,
-            linker: BTreeMap::new(),
-            rustc_tool,
-            clippy_tool,
-            worker_ranks: BTreeSet::new(),
+            sched,
+            config,
+            plan: &plan,
+            vendor: &vendor,
             store: &store,
-            home_cpu: config.jobs_cpu.max(1),
-            claim_wait_ns: config
-                .build_shared_claim_wait_secs
-                .saturating_mul(1_000_000_000),
-            scope: vec![Scope::Checkout; n],
-            placement: vec![None; n],
-            run_out: vec![PathBuf::new(); n],
-            unpublished: vec![false; n],
-            claims: (0..n).map(|_| None).collect(),
-            moved_temp: vec![false; n],
-            deferred: vec![None; n],
-            facts: vec![SharedFacts::default(); n],
-            producer: Producer {
-                checkout_id: plan.ctx.checkout_id.clone(),
-                session: plan
-                    .ctx
-                    .session
-                    .clone()
-                    .unwrap_or_else(|| "cli".to_string()),
-                purpose: plan.ctx.purpose.as_str().to_string(),
-                run: format!("{}-{started_at}", plan.enginekey),
-            },
-            notes: Vec::new(),
-            fetching: vec![None; n],
-            pending_slot: vec![None; n],
-            held_roots: plan.hold_roots(host)?,
+            layout: &layout,
+            tokens: &tokens,
+            rustc_tool: &rustc_tool,
+            clippy_tool: clippy_tool.as_ref(),
+            capacity: &capacity,
+            held_roots: &held_roots,
+            clock_dir: &clock_dir,
+            ws_clock_dir: ws_clock_dir.as_ref(),
             sandbox_mode,
             sandbox_scope,
             sandbox_network,
             sandbox_label: predicted.label(),
-            observed_sandbox: Some(predicted.label()),
-            progress: ProgressReporter::stderr(progress, host.clock),
-            completed: 0,
-            idle_ns: 0,
-            dispatched_at_ns: vec![None; n],
-            raw_diags: Vec::new(),
-            fix_candidates: Vec::new(),
-            fallback_stderr: String::new(),
             read_patch_mode,
-            cached_read_patch_probe: None,
-            observed_read_patch_backend: None,
-            why_rerun: plan.args.why_rerun,
-            remote: remote.clone(),
-            remote_stats,
-            remote_probed: vec![false; n],
-            remote_fetching_run: vec![None; n],
-            lockfile_readers: BTreeSet::new(),
-            marks: Marks::read(gate),
-            origin: vec![Origin::Clean; n],
-            on_local: vec![None; n],
-            plan: &plan,
+            remote: remote.as_ref(),
+            cancel: &cancel,
+            progress,
+            started_at,
         };
-        co.mark_local_units();
-        let noop_start = host.clock.mono_ns();
-        let session = plan
-            .ctx
-            .session
-            .clone()
-            .unwrap_or_else(|| "cli".to_string());
-        let checkout = plan.ctx.checkout_id.clone();
-        let (job_tx, job_rx) = mpsc::channel::<Job>();
-        let job_rx = Arc::new(Mutex::new(job_rx));
-        let (ev_tx, ev_rx) = mpsc::channel::<Event>();
-        let spawned = std::sync::atomic::AtomicBool::new(false);
-        let capacity = co.capacity.clone();
-        let (clock_dir, ws_clock_dir) = (&clock_dir, ws_clock_dir.as_ref());
-        let mut driven_ns = 0;
-        let loop_result = std::thread::scope(|scope| {
-            let mut ev_tx = Some(ev_tx);
-            let mut ensure = || -> Result<()> {
-                if spawned.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                    return Ok(());
-                }
-                let ev_tx = ev_tx.take().expect("event sender");
-                capacity
-                    .ensure_jobserver()
-                    .map_err(io("engine.jobserver"))?;
-                for worker in 0..plan.jobs {
-                    let job_rx = Arc::clone(&job_rx);
-                    let ev_tx = ev_tx.clone();
-                    let cancel = cancel.clone();
-                    let session = session.clone();
-                    let checkout = checkout.clone();
-                    let clocks = WorkerClocks {
-                        worktree: clock_dir,
-                        ws_worktree: ws_clock_dir,
-                        name: format!("{}-w{worker}", plan.enginekey),
-                        store: store.sentinel(&format!("{}-w{worker}", plan.enginekey)),
-                    };
-                    let store = &store;
-                    let remote = remote.as_deref();
-                    let home_root = home.root();
-                    let vendor_dir = plan.inputs.crates.root();
-                    let workspace_root = plan.inputs.workspace_root.as_path();
-                    scope.spawn(move || {
-                        worker_loop(
-                            host,
-                            sched,
-                            store,
-                            remote,
-                            home_root,
-                            vendor_dir,
-                            workspace_root,
-                            &job_rx,
-                            ev_tx,
-                            cancel,
-                            &session,
-                            &checkout,
-                            &clocks,
-                        )
-                    });
-                }
-                drop(ev_tx);
-                Ok(())
-            };
-            let result = co.drive(&job_tx, &ev_rx, &cancel, &mut ensure);
-            driven_ns = host.clock.mono_ns().saturating_sub(noop_start);
-            // Drop `ensure` and its unmoved `ev_tx` before draining `ev_rx`;
-            // otherwise an error returned before workers spawn self-deadlocks.
-            drop(ensure);
-            drop(ev_tx);
-            drop(job_tx);
-            // Drain events of units that were running when the loop returned
-            // with an error; the scope joins every worker.
-            if result.is_err() {
-                cancel.cancel();
-                while ev_rx.recv().is_ok() {}
-            }
-            result
-        });
-        // Every worker is joined. A run that ended in order holds no grant
-        // (I1.3); one that failed returns what its units still held.
-        let leaked = co.capacity.live();
-        co.grants.clear();
-        let loop_result = loop_result.and_then(|()| {
-            if leaked == 0 {
-                Ok(())
-            } else {
-                Err(Error::invariant(
-                    "engine.grant_leak",
-                    format!("{leaked} capacity grants were live when the run ended"),
-                ))
-            }
-        });
-        // A signal ends the reading of a large folder early, with this error.
-        let loop_result = match loop_result {
-            Err(error) if error.code == "engine.hash" && xqua_os::termination_requested() => {
-                co.failure.get_or_insert((130, "cancelled", None));
-                Ok(())
-            }
-            other => other,
-        };
+        let Attempt {
+            mut co,
+            result: loop_result,
+            driven_ns,
+        } = setting.attempt(stat, remote_stats);
         let uplifted = if loop_result.is_ok()
             && co.failure.is_none()
             && matches!(plan.args.mode, Mode::Build | Mode::Test | Mode::Rustc)
@@ -1686,6 +1505,281 @@ impl PreparedEngine {
             why_rerun,
             remote: co.remote_stats,
         })
+    }
+}
+
+/// What every attempt of one run shares.
+struct AttemptSetting<'a> {
+    host: &'a Host<'a>,
+    home: &'a Home,
+    cas: &'a Cas<'a>,
+    sched: &'a Scheduler<'a>,
+    config: &'a Config,
+    plan: &'a EnginePlan,
+    vendor: &'a CrateHold,
+    store: &'a Store,
+    layout: &'a Layout,
+    tokens: &'a Tokens,
+    rustc_tool: &'a ToolId,
+    clippy_tool: Option<&'a ToolId>,
+    capacity: &'a Capacity,
+    held_roots: &'a [Arc<HeldDir>],
+    clock_dir: &'a HeldDir,
+    ws_clock_dir: Option<&'a HeldDir>,
+    sandbox_mode: SandboxMode,
+    sandbox_scope: Option<&'static str>,
+    sandbox_network: bool,
+    sandbox_label: String,
+    read_patch_mode: ReadPatchMode,
+    remote: Option<&'a Arc<dyn RemoteSharedStore>>,
+    cancel: &'a xqua_build::CancelToken,
+    progress: ProgressLevel,
+    started_at: u64,
+}
+
+/// One pass over the graph, with every worker joined.
+struct Attempt<'a> {
+    co: Coordinator<'a>,
+    result: Result<()>,
+    driven_ns: u64,
+}
+
+impl<'a> AttemptSetting<'a> {
+    /// Build every unit that is not fresh.
+    fn attempt(&'a self, stat: StatCache, remote_stats: Option<RemoteRunStats>) -> Attempt<'a> {
+        let &AttemptSetting {
+            host,
+            home,
+            cas,
+            sched,
+            config,
+            plan,
+            store,
+            cancel,
+            clock_dir,
+            ws_clock_dir,
+            ..
+        } = self;
+        let n = plan.graph.units.len();
+        let gate = plan.ctx.purpose == Purpose::Gate;
+        let mut co = Coordinator {
+            host,
+            cas,
+            home_root: home.root().to_path_buf(),
+            layout: self.layout.clone(),
+            map: rustc_args::build_map(&plan.graph),
+            tokens: self.tokens.clone(),
+            gate,
+            stat,
+            crates: self.vendor,
+            states: vec![State::Waiting; n],
+            produced: vec![None; n],
+            runs: vec![None; n],
+            upstream: vec![String::new(); n],
+            directives: vec![None; n],
+            pre: vec![String::new(); n],
+            pre_parts: vec![PreParts::default(); n],
+            key: vec![String::new(); n],
+            invocations: vec![None; n],
+            reports: (0..n)
+                .map(|unit| UnitReport {
+                    unit: plan.graph.label(unit),
+                    kind: unit_kind(&plan.graph, unit),
+                    mode: plan.graph.units[unit].key.mode.as_str(),
+                    pre: String::new(),
+                    key: String::new(),
+                    fresh: false,
+                    racy: false,
+                    action_key: None,
+                    duration_ms: 0,
+                    setup_ms: 0,
+                    finish_ms: 0,
+                    publish_ms: 0,
+                    stable_path_eligible: false,
+                    state: "pending",
+                    scope: "checkout",
+                    placement: None,
+                    shared: None,
+                    shared_lookup: None,
+                    shared_reject: None,
+                    shared_withheld_path: None,
+                    claim_wait_ms: 0,
+                    claim_bypassed: false,
+                    shared_from: None,
+                    read_patch_status: String::new(),
+                    read_patch_entries: 0,
+                    read_patch_outside_root_samples: Vec::new(),
+                    sandbox_dropped_roots: Vec::new(),
+                    rerun_reason: None,
+                    remote_hit: false,
+                    origin: Origin::Clean.as_str(),
+                })
+                .collect(),
+            remaining: remaining_path(&plan.graph),
+            capacity: self.capacity.clone(),
+            grants: (0..n).map(|_| None).collect(),
+            publishing: 0,
+            failure: None,
+            linker: BTreeMap::new(),
+            rustc_tool: self.rustc_tool.clone(),
+            clippy_tool: self.clippy_tool.cloned(),
+            worker_ranks: BTreeSet::new(),
+            store,
+            home_cpu: config.jobs_cpu.max(1),
+            claim_wait_ns: config
+                .build_shared_claim_wait_secs
+                .saturating_mul(1_000_000_000),
+            scope: vec![Scope::Checkout; n],
+            placement: vec![None; n],
+            run_out: vec![PathBuf::new(); n],
+            unpublished: vec![false; n],
+            claims: (0..n).map(|_| None).collect(),
+            moved_temp: vec![false; n],
+            deferred: vec![None; n],
+            facts: vec![SharedFacts::default(); n],
+            producer: Producer {
+                checkout_id: plan.ctx.checkout_id.clone(),
+                session: plan
+                    .ctx
+                    .session
+                    .clone()
+                    .unwrap_or_else(|| "cli".to_string()),
+                purpose: plan.ctx.purpose.as_str().to_string(),
+                run: format!("{}-{}", plan.enginekey, self.started_at),
+            },
+            notes: Vec::new(),
+            fetching: vec![None; n],
+            pending_slot: vec![None; n],
+            held_roots: self.held_roots.to_vec(),
+            sandbox_mode: self.sandbox_mode,
+            sandbox_scope: self.sandbox_scope,
+            sandbox_network: self.sandbox_network,
+            sandbox_label: self.sandbox_label.clone(),
+            observed_sandbox: Some(self.sandbox_label.clone()),
+            progress: ProgressReporter::stderr(self.progress, host.clock),
+            completed: 0,
+            idle_ns: 0,
+            dispatched_at_ns: vec![None; n],
+            raw_diags: Vec::new(),
+            fix_candidates: Vec::new(),
+            fallback_stderr: String::new(),
+            read_patch_mode: self.read_patch_mode,
+            cached_read_patch_probe: None,
+            observed_read_patch_backend: None,
+            why_rerun: plan.args.why_rerun,
+            remote: self.remote.cloned(),
+            remote_stats,
+            remote_probed: vec![false; n],
+            remote_fetching_run: vec![None; n],
+            lockfile_readers: BTreeSet::new(),
+            marks: Marks::read(gate),
+            origin: vec![Origin::Clean; n],
+            on_local: vec![None; n],
+            plan,
+        };
+        co.mark_local_units();
+        let start_ns = host.clock.mono_ns();
+        let session = plan
+            .ctx
+            .session
+            .clone()
+            .unwrap_or_else(|| "cli".to_string());
+        let checkout = plan.ctx.checkout_id.clone();
+        let (job_tx, job_rx) = mpsc::channel::<Job>();
+        let job_rx = Arc::new(Mutex::new(job_rx));
+        let (ev_tx, ev_rx) = mpsc::channel::<Event>();
+        let spawned = std::sync::atomic::AtomicBool::new(false);
+        let capacity = co.capacity.clone();
+        let mut driven_ns = 0;
+        let loop_result = std::thread::scope(|scope| {
+            let mut ev_tx = Some(ev_tx);
+            let mut ensure = || -> Result<()> {
+                if spawned.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    return Ok(());
+                }
+                let ev_tx = ev_tx.take().expect("event sender");
+                capacity
+                    .ensure_jobserver()
+                    .map_err(io("engine.jobserver"))?;
+                for worker in 0..plan.jobs {
+                    let job_rx = Arc::clone(&job_rx);
+                    let ev_tx = ev_tx.clone();
+                    let cancel = cancel.clone();
+                    let session = session.clone();
+                    let checkout = checkout.clone();
+                    let clocks = WorkerClocks {
+                        worktree: clock_dir,
+                        ws_worktree: ws_clock_dir,
+                        name: format!("{}-w{worker}", plan.enginekey),
+                        store: store.sentinel(&format!("{}-w{worker}", plan.enginekey)),
+                    };
+                    let remote = self.remote.map(|remote| &**remote);
+                    let home_root = home.root();
+                    let vendor_dir = plan.inputs.crates.root();
+                    let workspace_root = plan.inputs.workspace_root.as_path();
+                    scope.spawn(move || {
+                        worker_loop(
+                            host,
+                            sched,
+                            store,
+                            remote,
+                            home_root,
+                            vendor_dir,
+                            workspace_root,
+                            &job_rx,
+                            ev_tx,
+                            cancel,
+                            &session,
+                            &checkout,
+                            &clocks,
+                        )
+                    });
+                }
+                drop(ev_tx);
+                Ok(())
+            };
+            let result = co.drive(&job_tx, &ev_rx, cancel, &mut ensure);
+            driven_ns = host.clock.mono_ns().saturating_sub(start_ns);
+            // Drop `ensure` and its unmoved `ev_tx` before draining `ev_rx`;
+            // otherwise an error returned before workers spawn self-deadlocks.
+            drop(ensure);
+            drop(ev_tx);
+            drop(job_tx);
+            // Drain events of units that were running when the loop returned
+            // with an error; the scope joins every worker.
+            if result.is_err() {
+                cancel.cancel();
+                while ev_rx.recv().is_ok() {}
+            }
+            result
+        });
+        // Every worker is joined. A run that ended in order holds no grant
+        // (I1.3); one that failed returns what its units still held.
+        let leaked = co.capacity.live();
+        co.grants.clear();
+        let loop_result = loop_result.and_then(|()| {
+            if leaked == 0 {
+                Ok(())
+            } else {
+                Err(Error::invariant(
+                    "engine.grant_leak",
+                    format!("{leaked} capacity grants were live when the run ended"),
+                ))
+            }
+        });
+        // A signal ends the reading of a large folder early, with this error.
+        let loop_result = match loop_result {
+            Err(error) if error.code == "engine.hash" && xqua_os::termination_requested() => {
+                co.failure.get_or_insert((130, "cancelled", None));
+                Ok(())
+            }
+            other => other,
+        };
+        Attempt {
+            co,
+            result: loop_result,
+            driven_ns,
+        }
     }
 }
 
