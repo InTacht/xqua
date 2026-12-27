@@ -593,6 +593,15 @@ mod tests {
     #[test]
     fn only_own_flags_are_taken_away() {
         let (dir, held, _) = scratch("tree-flags");
+        // Otherwise a failure leaves files that nobody can remove.
+        struct Unlock(PathBuf);
+        impl Drop for Unlock {
+            fn drop(&mut self) {
+                let mut command = std::process::Command::new("/usr/bin/chflags");
+                let _ = command.args(["-R", "-P", "nouchg"]).arg(&self.0).status();
+            }
+        }
+        let _unlock = Unlock(dir.clone());
         let flags = |args: &[&str]| {
             let mut command = std::process::Command::new("/usr/bin/chflags");
             assert!(

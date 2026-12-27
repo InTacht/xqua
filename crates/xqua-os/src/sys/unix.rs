@@ -1724,9 +1724,16 @@ pub(crate) fn copy_at(from: &File, dir: &File, name: &OsStr, mode: u32) -> io::R
 /// followed.
 #[cfg(target_os = "macos")]
 pub(crate) fn clear_flags_at(dir: &File, name: &OsStr, owner: u32) -> io::Result<()> {
-    use std::os::unix::fs::MetadataExt;
-    let mode = libc::O_EVTONLY | libc::O_SYMLINK | libc::O_NONBLOCK;
-    let file = open_at(dir, name, mode, 0)?;
+    let name = c_name(name)?;
+    // Not with `O_NOFOLLOW`, which refuses a link. `O_SYMLINK` opens the link itself.
+    let mode = libc::O_EVTONLY | libc::O_SYMLINK | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    // SAFETY: `name` is a valid C string and `dir` is open during the call.
+    let file = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), mode) };
+    if file < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the call succeeded, so `file` is open and owned by nobody else.
+    let file = unsafe { File::from_raw_fd(file) };
     let meta = file.metadata()?;
     if meta.uid() != owner || !(meta.is_dir() || meta.nlink() == 1) {
         let message = "it is locked, and it belongs to somebody else or has a second name";
@@ -2045,7 +2052,7 @@ fn own_ids() -> io::Result<([libc::uid_t; 3], [libc::gid_t; 3])> {
 /// group of a device can include other users, so only its owner counts.
 #[cfg(target_os = "macos")]
 pub fn eject(path: &Path) -> io::Result<()> {
-    use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
     /// `DKIOCEJECT` of `sys/disk.h`.
     const EJECT: libc::c_ulong = 0x2000_6415;
     let mut options = File::options();

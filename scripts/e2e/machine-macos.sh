@@ -277,7 +277,8 @@ atq; echo "atq $?"
 /usr/bin/perl -MPOSIX -e 'exit if fork; setsid; $SIG{TERM} = $SIG{HUP} = "IGNORE"; for (1..3) { fork } sleep 9999'
 mkdir -p /Users/Shared/left-$$ /private/tmp/left-$$ && touch /Users/Shared/left-$$/f /private/tmp/left-$$/f
 chflags uchg /private/tmp/left-$$/f /private/tmp/left-$$
-mkdir -p closed/in && touch closed/in/f && chmod 000 closed/in && chflags uchg closed/in closed
+mkdir -p closed/in && touch closed/in/f && chmod 000 closed/in && ln -s /nowhere closed/link && mkfifo closed/pipe
+chflags -h uchg closed/link closed/pipe closed/in closed
 mount
 touch ready && chmod 644 ready log
 chflags uchg "$HOME"
