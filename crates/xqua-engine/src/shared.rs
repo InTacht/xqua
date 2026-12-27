@@ -64,6 +64,8 @@ pub(crate) enum FallbackWhy {
     Gate,
     Reads,
     Corrupt,
+    /// `--read-patch off`: the result of a build script is not published.
+    ReadPatchOff,
 }
 
 impl FallbackWhy {
@@ -76,6 +78,7 @@ impl FallbackWhy {
             FallbackWhy::Gate => "gate",
             FallbackWhy::Reads => "reads",
             FallbackWhy::Corrupt => "corrupt",
+            FallbackWhy::ReadPatchOff => "readpatch_off",
         }
     }
 }

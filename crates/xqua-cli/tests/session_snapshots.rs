@@ -1,6 +1,9 @@
 //! End-to-end CLI tests for O(1) CAS session snapshots, `/bakeoff` forking,
 //! read-only `xqua session stats`, and native engine `--why-rerun`.
 
+// Some tests are only for Linux, and so is the code that only they use.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
+
 use std::{
     io::Write,
     path::{Path, PathBuf},

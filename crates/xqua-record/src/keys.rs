@@ -439,7 +439,7 @@ mod tests {
             clock: &clock,
             fp: &faults,
         };
-        let env = MapEnv::new().with_var("XQUA_HOME", "/home/sim/.xqua");
+        let env = MapEnv::new().with_var("XQUA_HOME", xqua_os_sim::SIM_HOME);
         let home = Home::resolve(&env, &host).expect("resolve home");
         home.ensure(&host).expect("ensure home");
 

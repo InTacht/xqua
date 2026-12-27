@@ -1,6 +1,9 @@
 //! End-to-end and cross-platform integration tests for F.16 User-Space Two-Phase
 //! ABFS `ReadPatch` Input Verification.
 
+// Some tests are only for Linux, and so is the code that only they use.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
+
 use std::{
     fs,
     io::{BufRead, BufReader, Write},

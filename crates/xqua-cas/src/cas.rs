@@ -2525,7 +2525,7 @@ mod tests {
                 clock: &clock,
                 fp: &faults,
             };
-            let env = xqua_home::MapEnv::new().with_var("XQUA_HOME", "/xqua");
+            let env = xqua_home::MapEnv::new().with_var("XQUA_HOME", xqua_os_sim::SIM_HOME);
             let home = Home::resolve(&env, &host).expect("resolve");
             home.ensure(&host).expect("ensure");
             home

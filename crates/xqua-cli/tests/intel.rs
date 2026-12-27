@@ -1,6 +1,9 @@
 //! Integration, soundness, and adversarial test suite for `xqua intel` and
 //! `xqua test --affected` (Section E, Rulings R1..R14).
 
+// Some tests are only for Linux, and so is the code that only they use.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
+
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},

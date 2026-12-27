@@ -2,6 +2,8 @@
 //! hermetic `TestResultRecord` caching, impurity sensing, flake quarantine,
 //! gate replay policy, `RemoteCas` reuse, and `-- <filter>` AST pruning.
 
+// Some tests are only for Linux, and so is the code that only they use.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
 #![cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 
 use std::{

@@ -17,7 +17,7 @@ use xqua_os::{
     Clock, FileMode, Fs, Host, LockMode, RealClock, RealFs, WalFs, WriteAhead, atomic_write,
     lock_with, try_lock_with,
 };
-use xqua_os_sim::{SimClock, SimFaults, SimFs};
+use xqua_os_sim::{SIM_HOME, SimClock, SimFaults, SimFs};
 use xqua_record::{
     Actor, Approval, ApprovalSignature, CarriedGate, CommandSpec, EventLog, Evidence, EvidenceBody,
     EvidenceLog, Gate, GateExpectation, JOURNAL_POISON, JournalUpgrade, KeyId, KeyStore,
@@ -59,7 +59,7 @@ fn fixture() -> Fixture {
             clock: &clock,
             fp: &faults,
         };
-        let env = MapEnv::new().with_var("XQUA_HOME", "/xqua");
+        let env = MapEnv::new().with_var("XQUA_HOME", SIM_HOME);
         let home = Home::resolve(&env, &host).expect("resolve");
         home.ensure_with(&host, None, Some(&JournalUpgrade))
             .expect("ensure");
@@ -79,7 +79,7 @@ fn make_v1_home(fs: &SimFs, clock: &SimClock, faults: &SimFaults) -> Home {
         clock,
         fp: faults,
     };
-    let env = MapEnv::new().with_var("XQUA_HOME", "/xqua");
+    let env = MapEnv::new().with_var("XQUA_HOME", SIM_HOME);
     let home = Home::resolve(&env, &host).expect("resolve");
     for dir in ["events", "evidence/records", "cas/tmp", "run", "journal"] {
         fs.create_dir_all(&home.path(dir)).expect("dir");

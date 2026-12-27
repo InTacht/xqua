@@ -1035,6 +1035,63 @@ fn test_crate_key_untraced_is_lock_scoped() {
     assert!(!off.ran().contains("leaf 1.0.0"), "{:?}", off.ran());
 }
 
+/// Without a trace the result of a build script is not shared, but its checkout
+/// uses it again until an input changes.
+#[test]
+fn test_untraced_script_is_reused_in_its_checkout() {
+    const OFF: &[&str] = &["--read-patch", "off"];
+    let settle = || std::thread::sleep(std::time::Duration::from_millis(1100));
+    let mut world = World::new("ck-off-reuse", chain());
+    sandbox(&world, "off");
+    let input = world.dir.join("input");
+    write(&input, "one");
+    let build = format!(
+        "fn main() {{\n    let input = {:?};\n    println!(\"cargo:rerun-if-changed={{input}}\");\n    println!(\"cargo:rustc-env=XQ_SEEN={{}}\", std::fs::read_to_string(input).unwrap());\n}}\n",
+        input.display().to_string()
+    );
+    let lib = "pub fn seen() -> &'static str {\n    env!(\"XQ_SEEN\")\n}\n";
+    let files = [("src/lib.rs", lib), ("build.rs", build.as_str())];
+    world.publish(Krate::new("declares", "1.0.0", "", &[], &files));
+    let deps = [("declares", "1.0.0"), ("leaf", "1.0.0")];
+    let ws = world.checkout("ws", &deps, &["declares::seen()"]);
+    let run = run_label("declares 1.0.0");
+    let ran = |build: &Build| build.ran_labels().contains(&run);
+    // Two builds, because the first one leaves work for the next.
+    let unchanged = |what: &str| {
+        for _ in 0..2 {
+            assert_eq!(world.build(&ws, OFF).data["executed"], 0, "{what}");
+        }
+        let noop = world.build(&ws, OFF).data;
+        assert_eq!(noop["executed"], 0, "{what}: {noop}");
+        assert_eq!(noop["io"]["fsyncs"], 2, "{what}: {noop}");
+    };
+    settle();
+    let first = world.build(&ws, OFF);
+    assert!(ran(&first));
+    assert_eq!(first.shared(&run), "withheld:readpatch_off");
+    unchanged("first");
+
+    write(&input, "two");
+    settle();
+    assert!(ran(&world.build(&ws, OFF)), "a declared input changed");
+    assert_eq!(run_app(&ws), ["two"]);
+    unchanged("input");
+
+    // What the script reads without telling is not known: the lock counts.
+    world.relock(&ws, "0.1.0", &[("declares", "1.0.0"), ("leaf", "1.0.1")]);
+    settle();
+    assert!(ran(&world.build(&ws, OFF)), "the lock changed");
+    unchanged("lock");
+
+    let other = world.checkout("other", &deps, &["declares::seen()"]);
+    settle();
+    assert!(ran(&world.build(&other, OFF)), "it was shared");
+    assert!(
+        ran(&world.build(&ws, &[])),
+        "a traced build took a result without a trace"
+    );
+}
+
 /// The provider reads the workspace lock into its `OUT_DIR`; the reader of
 /// that directory declares nothing.
 #[test]

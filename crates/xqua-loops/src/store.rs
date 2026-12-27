@@ -1150,7 +1150,7 @@ mod tests {
 
     use xqua_home::MapEnv;
     use xqua_os::Fs;
-    use xqua_os_sim::{SimClock, SimFaults, SimFs, Suffix};
+    use xqua_os_sim::{SIM_HOME, SimClock, SimFaults, SimFs, Suffix};
 
     use super::*;
 
@@ -1177,7 +1177,7 @@ mod tests {
         faults.crash_on("loops.install.before_rename", 1);
 
         let host = Host::new(&fs, &clock, &faults);
-        let env = MapEnv::new().with_var("XQUA_HOME", "/xqua-home");
+        let env = MapEnv::new().with_var("XQUA_HOME", SIM_HOME);
         let home = Home::resolve(&env, &host).expect("resolve");
         home.ensure(&host).expect("ensure");
 
@@ -1246,7 +1246,7 @@ mod tests {
         let clock = SimClock::new();
         let faults = SimFaults::new();
         let host = Host::new(&fs, &clock, &faults);
-        let env = MapEnv::new().with_var("XQUA_HOME", "/xqua-home");
+        let env = MapEnv::new().with_var("XQUA_HOME", SIM_HOME);
         let home = Home::resolve(&env, &host).expect("resolve");
         home.ensure(&host).expect("ensure");
 
@@ -1316,7 +1316,7 @@ mod tests {
         let clock = SimClock::new();
         let faults = SimFaults::new();
         let host = Host::new(&fs, &clock, &faults);
-        let env = MapEnv::new().with_var("XQUA_HOME", "/xqua-home");
+        let env = MapEnv::new().with_var("XQUA_HOME", SIM_HOME);
         let home = Home::resolve(&env, &host).expect("resolve");
         home.ensure(&host).expect("ensure");
 

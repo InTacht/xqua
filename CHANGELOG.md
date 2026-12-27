@@ -18,6 +18,13 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 - `xqua-engine`, `xqua-bridge`, `xqua-build`, and `xqua-os`: the build receipt says where the time went. `crates_write_ms`, `crates_wait_ms`, and `crates_check_ms` split `vendor_verify_ms`, `coordinator_ms` is the work of the thread that starts all units, `io` has `flushes` and `flush_ms`, and each unit that ran has `setup_ms`, `finish_ms`, and `publish_ms`. See [Times in the receipt](docs/build-engine.md#times-in-the-receipt).
 - `xqua-cli`: when a test fails, the output of `xqua test --json` is about a third as long as before, and the compact MCP result about two thirds. They leave out what they say twice and fields at their default value; MCP `detail: "full"`, the receipt file, and, for `failure_context`, the sealed evidence still have all fields. The test, its place, the message, both sides of the diff, and the code are still there. Passing runs and compile errors have not changed. A script that reads another field of a failed test run may have to read it from there. See "Short output of a failing test" under [Supported Surface](docs/build-engine.md#supported-surface).
 
+### Fixed
+
+- `xqua-engine`: with `--read-patch off`, a build in which nothing changed no longer runs the build scripts of registry crates again (#212). Before, their results were made in the shared store but not published there, so no build could use them. Now such a script runs in its checkout, which uses the result again until the script, an input that it declares, or the `Cargo.lock` changes, as other units without a trace do. The results are still not shared with other checkouts. The first build after the upgrade runs these scripts once more.
+- `xqua-os`: `xqua clippy --workspace --all-targets -- -D warnings` in this repository passes on macOS again, and the Windows build no longer warns about two unused imports. CI now runs clippy on macOS, on our own Mac (#209).
+- `xqua-cli`: a unit test of `xqua lock` no longer expects a Linux path on macOS and Windows (#210).
+- `xqua-cas`, `xqua-record`, `xqua-loops`, and `xqua-fetch`: the unit tests on a simulated file system use a home path that is valid on Windows. CI now runs the tests of the first two on macOS and Windows as well (#211).
+
 ## [0.11.2] - 2026-12-27
 
 ### Fixed

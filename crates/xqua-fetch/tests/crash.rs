@@ -15,7 +15,7 @@ use xqua_fetch::{
 };
 use xqua_home::{Home, MapEnv};
 use xqua_os::{FileMode, Fs, Host, Result};
-use xqua_os_sim::{SimClock, SimFaults, SimFs};
+use xqua_os_sim::{SIM_HOME, SimClock, SimFaults, SimFs};
 
 struct SimFixture {
     fs: SimFs,
@@ -34,7 +34,7 @@ fn sim_fixture() -> SimFixture {
             clock: &clock,
             fp: &faults,
         };
-        let env = MapEnv::new().with_var("XQUA_HOME", "/xqua");
+        let env = MapEnv::new().with_var("XQUA_HOME", SIM_HOME);
         Home::resolve(&env, &host).expect("resolve")
     };
     {

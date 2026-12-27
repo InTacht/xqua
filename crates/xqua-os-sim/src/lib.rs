@@ -14,3 +14,7 @@ pub use fault::SimFaults;
 pub use fs::{SimFs, Suffix};
 pub use watch::{SimWatcher, SimWatcherControl};
 pub use xqua_os::{ReadPatchBackend, ReadPatchProbe};
+
+/// The `XQUA_HOME` of tests on [`SimFs`]: an absolute path on this system. On
+/// Windows, `/xqua` is not one, and `Home::resolve` refuses it.
+pub const SIM_HOME: &str = if cfg!(windows) { r"C:\xqua" } else { "/xqua" };

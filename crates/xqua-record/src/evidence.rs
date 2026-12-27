@@ -1841,7 +1841,7 @@ pub(crate) struct Line {
 mod tests {
     use serde_json::json;
     use xqua_home::{Home, MapEnv};
-    use xqua_os_sim::{SimClock, SimFaults, SimFs};
+    use xqua_os_sim::{SIM_HOME, SimClock, SimFaults, SimFs};
 
     use super::*;
     use crate::test_support::ReadOnlyFs;
@@ -1856,8 +1856,7 @@ mod tests {
             clock: &clock,
             fp: &fp,
         };
-        let home_path = if cfg!(windows) { r"C:\xqua" } else { "/xqua" };
-        let env = MapEnv::new().with_var("XQUA_HOME", home_path);
+        let env = MapEnv::new().with_var("XQUA_HOME", SIM_HOME);
         let home = Home::resolve(&env, &host).expect("home");
         home.ensure(&host).expect("ensure");
 
@@ -1893,8 +1892,7 @@ mod tests {
 
     fn setup_log<'a>(fs: &'a SimFs, clock: &'a SimClock, fp: &'a SimFaults) -> (Home, Host<'a>) {
         let host = Host { fs, clock, fp };
-        let home_path = if cfg!(windows) { r"C:\xqua" } else { "/xqua" };
-        let env = MapEnv::new().with_var("XQUA_HOME", home_path);
+        let env = MapEnv::new().with_var("XQUA_HOME", SIM_HOME);
         let home = Home::resolve(&env, &host).expect("home");
         home.ensure(&host).expect("ensure");
         (home, host)
