@@ -24,6 +24,7 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 use xqua_build::CrateLook;
@@ -44,7 +45,7 @@ const MAX_SETTLE_ATTEMPTS: usize = 4;
 const SETTLE_SLACK_NS: i128 = 15_000_000;
 /// How long [`tick`] may take. The clock of a kernel moves every 1 to 10 ms.
 const MAX_TICKS: usize = 100;
-const TICK: std::time::Duration = std::time::Duration::from_millis(1);
+const TICK: Duration = Duration::from_millis(1);
 
 /// How long the records of a full check hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -229,10 +230,16 @@ pub(crate) fn file_count(top: &Path) -> usize {
     walk(top).map_or(0, |stats| stats.files.len())
 }
 
+fn pause(time: Duration, waited: &mut Duration) {
+    let started = Instant::now();
+    std::thread::sleep(time);
+    *waited += started.elapsed();
+}
+
 /// On ext4, write the clock file until it is newer than every change time of
 /// `crates`, which normally takes one tick of the kernel. `None` elsewhere, and
-/// when it does not get there.
-pub(crate) fn tick(home: &Home, crates: &[&CrateDir]) -> Option<Clock> {
+/// when it does not get there. Adds the time it slept to `waited`.
+pub(crate) fn tick(home: &Home, crates: &[&CrateDir], waited: &mut Duration) -> Option<Clock> {
     let root = xqua_os::open_read_nonblocking(&crate_dir::crates_root(home)).ok()?;
     xqua_os::quiet_dir(&root).ok()??;
     let newest = crate_dir::pooled(crates, |krate| {
@@ -248,15 +255,16 @@ pub(crate) fn tick(home: &Home, crates: &[&CrateDir]) -> Option<Clock> {
         if newest.is_none_or(|newest| newest < clock.oldest_ns()) {
             return Some(clock);
         }
-        std::thread::sleep(TICK);
+        pause(TICK, waited);
     }
     None
 }
 
 /// Wait until the change time of every file of `crates` is outside the clock
 /// window, once for all of them, and return the clock. Bounded: a file from
-/// the future or a clock that stands still only leaves tuples untrusted.
-pub(crate) fn settle(home: &Home, crates: &[&CrateDir]) -> Option<Clock> {
+/// the future or a clock that stands still only leaves tuples untrusted. Adds
+/// the time it slept to `waited`.
+pub(crate) fn settle(home: &Home, crates: &[&CrateDir], waited: &mut Duration) -> Option<Clock> {
     let mut clock = vendor_stat::touch_clock(home)?;
     let settles_at = crate_dir::pooled(crates, |krate| {
         walk(krate.top()).and_then(|stats| stats.settles_at(&clock))
@@ -272,9 +280,10 @@ pub(crate) fn settle(home: &Home, crates: &[&CrateDir]) -> Option<Clock> {
         if !(0..=OTHER_DEVICE_MARGIN_NS + MARGIN_NS).contains(&remaining) {
             break;
         }
-        std::thread::sleep(std::time::Duration::from_nanos(
-            (remaining + SETTLE_SLACK_NS) as u64,
-        ));
+        pause(
+            Duration::from_nanos((remaining + SETTLE_SLACK_NS) as u64),
+            waited,
+        );
         clock = vendor_stat::touch_clock(home)?;
     }
     Some(clock)

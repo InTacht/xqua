@@ -127,6 +127,7 @@ mod tests {
             started_at: 1,
             ended_at: 1,
             duration_ms: 0,
+            setup_ms: 0,
             session: "s".to_string(),
             checkout: "c".to_string(),
             host: "h".to_string(),

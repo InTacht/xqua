@@ -71,6 +71,7 @@ pub(crate) struct Facts<'a> {
     pub(crate) racy: usize,
     pub(crate) pruned: bool,
     pub(crate) noop_ms: u64,
+    pub(crate) coordinator_ms: u64,
     pub(crate) started_at: u64,
     pub(crate) ended_at: u64,
     pub(crate) exit: i32,
@@ -199,6 +200,9 @@ pub(crate) fn write(
         "vendor_id": plan.inputs.vendor_id,
         "files_digest": facts.vendor.files_digest(),
         "vendor_verify_ms": facts.vendor.verify_ms(),
+        "crates_write_ms": facts.vendor.times().write_ms,
+        "crates_wait_ms": facts.vendor.times().wait_ms,
+        "crates_check_ms": facts.vendor.times().check_ms,
         "vendor_verify": facts.vendor.verify().as_str(),
         "toolchain_probe": plan.inputs.toolchain_probe.as_str(),
         "rustc_env": plan.rustc_reads,
@@ -208,6 +212,7 @@ pub(crate) fn write(
         "fresh": facts.fresh,
         "racy": facts.racy,
         "noop_ms": facts.noop_ms,
+        "coordinator_ms": facts.coordinator_ms,
         "started_at": facts.started_at,
         "ended_at": facts.ended_at,
         "outcome": {"state": facts.state, "exit": facts.exit},
@@ -233,7 +238,12 @@ pub(crate) fn write(
         let io = xqua_os::io_stats();
         map.insert(
             "io".into(),
-            json!({"fsyncs": io.fsyncs, "dirs_read": io.dirs_read}),
+            json!({
+                "fsyncs": io.fsyncs,
+                "flushes": io.flushes,
+                "flush_ms": io.flush_ms,
+                "dirs_read": io.dirs_read,
+            }),
         );
         map.insert("shared_gc".into(), Value::Array(shared_gc));
         map.insert("shared_from".into(), json!(facts.shared_from));

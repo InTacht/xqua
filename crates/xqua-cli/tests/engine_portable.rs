@@ -355,6 +355,30 @@ fn test_portable_engine_build_test_and_warm_noop() {
         assert_eq!(receipt_sandbox, "unsupported", "{body1}");
     }
 
+    // The receipt tells where the time went.
+    let receipt = &body1["data"]["receipt"];
+    let ms = |name: &str| {
+        receipt[name]
+            .as_u64()
+            .unwrap_or_else(|| panic!("no {name}: {body1}"))
+    };
+    let crates = ms("crates_write_ms") + ms("crates_wait_ms") + ms("crates_check_ms");
+    assert_eq!(crates, ms("vendor_verify_ms"), "{body1}");
+    assert!(ms("coordinator_ms") <= ms("noop_ms"), "{body1}");
+    let io = |name: &str| receipt["io"][name].as_u64().expect(name);
+    assert!(
+        io("flushes") > 0 && io("flushes") <= io("fsyncs"),
+        "{body1}"
+    );
+    assert!(receipt["io"]["flush_ms"].is_u64(), "{body1}");
+    let setup = receipt["units"]
+        .as_array()
+        .expect("units")
+        .iter()
+        .filter_map(|unit| unit["setup_ms"].as_u64())
+        .sum::<u64>();
+    assert!(setup > 0, "{body1}");
+
     // 2. Execute the uplifted binary and verify stdout.
     let bin_name = format!("app{}", std::env::consts::EXE_SUFFIX);
     let bin_path = ws.join("target").join("debug").join(&bin_name);

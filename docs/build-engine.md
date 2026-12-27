@@ -155,6 +155,26 @@ The sandbox has limits that some tests cannot work with: they get no terminal, c
 - Pipelining starts library consumers on the producer's `--json` metadata artifact message; link units wait for all closure libraries; script runs wait for their script binary and `links` dependencies' runs.
 - Compiled root binaries and root `cdylib`/`staticlib` libraries are uplifted to `<root>/target/[<triple>/]<profile-dir>/<artifact>` (`debug`, `release`, or custom `<name>`) via temp file, fsync, and rename when digests differ (never hardlinked). Binary test suites execute via `Scheduler::run_ephemeral` (bounded parallel by default up to `-j`/CPU count, or sequentially with `--sequential` or `-j 1`, followed by sequential doctests) with `CARGO_TARGET_TMPDIR` and `CARGO_BIN_EXE_*` populated; `xqua test` strips `XQUA_IN_ACTION` for ephemeral test processes so tests invoking `xqua` succeed.
 
+### Times in the Receipt
+
+The `receipt` of `--json` splits the time of a build. All values are milliseconds:
+
+| Field | Meaning |
+|---|---|
+| `vendor_verify_ms` | Making sure that the registry crates are there and unchanged. The sum of the next three. |
+| `crates_write_ms` | Writing crates that had no directory yet. |
+| `crates_wait_ms` | Sleeping until new crates are old enough for the check. |
+| `crates_check_ms` | The rest: stat records, listings, and the comparison with the content store. |
+| `noop_ms` | From the first freshness check to the last unit. |
+| `coordinator_ms` | The part of `noop_ms` in which the one thread that starts all units was busy. |
+| `io.flush_ms` | The time of all `io.flushes`, summed over the threads, so it can be more than the time that passed. |
+| `units[].duration_ms` | The process, with its start. |
+| `units[].setup_ms` | What a worker did until the process was started, without the wait for a job slot. |
+| `units[].finish_ms` | Checking the inputs and outputs of the unit and storing the result. This is part of `coordinator_ms`. |
+| `units[].publish_ms` | Copying the outputs to the shared store. |
+
+A unit leaves out its last three fields where they are 0.
+
 ### Registry Crates
 
 - **One directory per crate**: the native engine compiles a registry crate from `<home>/build/vendor/c/<crate_id>/<name>-<version>/`. `crate_id` covers source, name, version, checksum, and content. All projects and all versions of a `Cargo.lock` share these directories. After an edit of `Cargo.lock`, only the changed crates, new crates, and the units that depend on them run again.

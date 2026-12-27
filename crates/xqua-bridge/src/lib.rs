@@ -58,7 +58,7 @@ pub use config::{
     scan_bounded, scan_cargo_home, scan_for_dir,
 };
 pub use crate_dir::{
-    CRATE_ROUNDS, CRATES_HELD_ENV, CrateDir, CrateHold, CrateId, CrateSet, CratesGuard,
+    CRATE_ROUNDS, CRATES_HELD_ENV, CrateDir, CrateHold, CrateId, CrateSet, CrateTimes, CratesGuard,
     HoldOutcome, VendorPhase, VendorProgress, crates_contended, crates_held_value, crates_root,
     enter_crates, hold_crates, hold_crates_repairing, repair_crates,
 };

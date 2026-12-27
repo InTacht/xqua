@@ -8,9 +8,12 @@ use std::{
     io,
     path::Path,
     sync::atomic::{AtomicU64, Ordering},
+    time::Instant,
 };
 
 static FSYNCS: AtomicU64 = AtomicU64::new(0);
+static FLUSHES: AtomicU64 = AtomicU64::new(0);
+static FLUSH_NS: AtomicU64 = AtomicU64::new(0);
 static DIRS_READ: AtomicU64 = AtomicU64::new(0);
 
 /// Counts since process start.
@@ -18,6 +21,10 @@ static DIRS_READ: AtomicU64 = AtomicU64::new(0);
 pub struct IoStats {
     /// File and directory fsyncs.
     pub fsyncs: u64,
+    /// The fsyncs that waited until the drive had everything on its medium.
+    pub flushes: u64,
+    /// The time of `flushes`, summed over all threads.
+    pub flush_ms: u64,
     /// Directory listings made through [`read_dir_counted`].
     pub dirs_read: u64,
 }
@@ -26,6 +33,8 @@ pub struct IoStats {
 pub fn io_stats() -> IoStats {
     IoStats {
         fsyncs: FSYNCS.load(Ordering::Relaxed),
+        flushes: FLUSHES.load(Ordering::Relaxed),
+        flush_ms: FLUSH_NS.load(Ordering::Relaxed) / 1_000_000,
         dirs_read: DIRS_READ.load(Ordering::Relaxed),
     }
 }
@@ -33,7 +42,12 @@ pub fn io_stats() -> IoStats {
 /// Fsync an open file's data and metadata.
 pub fn sync_handle(file: &File) -> io::Result<()> {
     FSYNCS.fetch_add(1, Ordering::Relaxed);
-    file.sync_all()
+    FLUSHES.fetch_add(1, Ordering::Relaxed);
+    let started = Instant::now();
+    let synced = file.sync_all();
+    let took = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    FLUSH_NS.fetch_add(took, Ordering::Relaxed);
+    synced
 }
 
 /// Fsync a directory so entry changes in it are durable. A no-op where the

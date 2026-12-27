@@ -124,7 +124,9 @@ fn test_new_crates_need_no_wait() {
                 || took >= Duration::from_secs(1),
             "a young crate was recorded"
         );
+        let times = hold.times();
         drop(hold);
+        assert!(times.write_ms + times.wait_ms + times.check_ms <= took.as_millis() as u64);
         if took >= WAIT {
             eprintln!("round {round}: {took:?}");
             continue;
@@ -148,6 +150,7 @@ fn test_crate_settle_without_lease_sleeps() {
     };
     let (hold, took) = fx.hold(Purpose::Gate);
     assert!(took >= WAIT, "a gate waited {took:?}");
+    assert!(hold.times().wait_ms > 500, "{:?}", hold.times());
     assert!(fx.unchanged(&hold));
     drop(hold);
     fx.change_and_undo();
@@ -185,7 +188,7 @@ fn test_edit_in_the_tick_of_the_clock_proves_nothing() {
         let cas = Cas::new(&fx.home, &host);
         verify_crate(&host, &cas, &fx.krate, Some(clock), &|| ()).expect("check")
     };
-    let clock = crate_stat::tick(&fx.home, &[&fx.krate]).expect("tick");
+    let clock = crate_stat::tick(&fx.home, &[&fx.krate], &mut Duration::default()).expect("tick");
     assert!(matches!(check(&clock), Checked::Still(..)));
     let ctime = |path: &Path| {
         let stat = xqua_os::file_stat(path).expect("stat");

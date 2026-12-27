@@ -151,6 +151,14 @@ enum Freshness {
     Stale(RerunReason),
 }
 
+fn is_zero(ms: &u64) -> bool {
+    *ms == 0
+}
+
+fn ms_since(host: &Host<'_>, start_ns: u64) -> u64 {
+    host.clock.mono_ns().saturating_sub(start_ns) / 1_000_000
+}
+
 /// One unit's line in the receipt and the envelope.
 #[derive(Clone, Debug, Serialize)]
 pub struct UnitReport {
@@ -172,6 +180,17 @@ pub struct UnitReport {
     pub action_key: Option<String>,
     /// Wall milliseconds of the execution.
     pub duration_ms: u64,
+    /// Milliseconds a worker took to start the process, without the wait for a
+    /// job slot. The start itself also counts in `duration_ms`.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub setup_ms: u64,
+    /// Milliseconds the coordinator took to check and store the result. It
+    /// starts no other unit meanwhile.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub finish_ms: u64,
+    /// Milliseconds a worker took to publish the result in the shared store.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub publish_ms: u64,
     /// Recorded for the shared store: path-package lib or bin with every input inside its
     /// package directory and no `OUT_DIR` input.
     pub stable_path_eligible: bool,
@@ -777,6 +796,7 @@ enum Event {
         unit: usize,
         run: bool,
         result: Box<Result<Published>>,
+        took_ms: u64,
         remote_push: Option<Result<u64>>,
     },
     RemoteProbed {
@@ -914,6 +934,8 @@ struct Coordinator<'r> {
     observed_sandbox: Option<String>,
     progress: ProgressReporter<'r, std::io::Stderr>,
     completed: usize,
+    /// How long `drive` waited for events.
+    idle_ns: u64,
     dispatched_at_ns: Vec<Option<u64>>,
     raw_diags: Vec<DiagnosticSummary>,
     fix_candidates: Vec<FixCandidate>,
@@ -1124,6 +1146,9 @@ impl PreparedEngine {
                     racy: false,
                     action_key: None,
                     duration_ms: 0,
+                    setup_ms: 0,
+                    finish_ms: 0,
+                    publish_ms: 0,
                     stable_path_eligible: false,
                     state: "pending",
                     scope: "checkout",
@@ -1186,6 +1211,7 @@ impl PreparedEngine {
             observed_sandbox: Some(predicted.label()),
             progress: ProgressReporter::stderr(progress, host.clock),
             completed: 0,
+            idle_ns: 0,
             dispatched_at_ns: vec![None; n],
             raw_diags: Vec::new(),
             fix_candidates: Vec::new(),
@@ -1214,6 +1240,7 @@ impl PreparedEngine {
         let spawned = std::sync::atomic::AtomicBool::new(false);
         let capacity = co.capacity.clone();
         let (clock_dir, ws_clock_dir) = (&clock_dir, ws_clock_dir.as_ref());
+        let mut driven_ns = 0;
         let loop_result = std::thread::scope(|scope| {
             let mut ev_tx = Some(ev_tx);
             let mut ensure = || -> Result<()> {
@@ -1263,6 +1290,7 @@ impl PreparedEngine {
                 Ok(())
             };
             let result = co.drive(&job_tx, &ev_rx, &cancel, &mut ensure);
+            driven_ns = host.clock.mono_ns().saturating_sub(noop_start);
             // Drop `ensure` and its unmoved `ev_tx` before draining `ev_rx`;
             // otherwise an error returned before workers spawn self-deadlocks.
             drop(ensure);
@@ -1318,6 +1346,7 @@ impl PreparedEngine {
             }
         };
         let noop_ms = (host.clock.mono_ns().saturating_sub(noop_start)) / 1_000_000;
+        let coordinator_ms = driven_ns.saturating_sub(co.idle_ns) / 1_000_000;
         let (mut exit, mut state, diagnosis) = co.failure.clone().unwrap_or((0, "exited", None));
         if exit == 0 {
             let compiled = co.reports.iter().filter(|r| r.action_key.is_some()).count();
@@ -1528,6 +1557,7 @@ impl PreparedEngine {
                 racy,
                 pruned,
                 noop_ms,
+                coordinator_ms,
                 started_at,
                 ended_at,
                 exit,
@@ -1790,6 +1820,7 @@ impl Drop for PanicGuard<'_> {
                 unit,
                 run,
                 result: Box::new(Err(error)),
+                took_ms: 0,
                 remote_push: None,
             },
             PanicKind::RemoteProbe => Event::RemoteProbed {
@@ -1941,6 +1972,7 @@ fn run_job(
             result: Box::new(store.fetch(&entry, &dest)),
         },
         Job::Publish { unit, claim, work } => {
+            let started_ns = host.clock.mono_ns();
             let meta = match &work {
                 PublishWork::Compile { entry, .. } => PublishRemoteMeta::Compile {
                     pre: entry.pre.clone(),
@@ -1972,6 +2004,7 @@ fn run_job(
                     store.publish_run(host, claim.as_ref(), *entry, &directives, &out_dir),
                 ),
             };
+            let took_ms = ms_since(host, started_ns);
             // The requester's claim descriptor is released only now, before remote push.
             drop(claim);
             let remote_push = if matches!(result, Ok(Published::New))
@@ -2009,6 +2042,7 @@ fn run_job(
                 unit,
                 run,
                 result: Box::new(result),
+                took_ms,
                 remote_push,
             }
         }
@@ -2469,7 +2503,10 @@ impl Coordinator<'_> {
                 }
                 continue;
             }
-            match events.recv_timeout(Duration::from_millis(5)) {
+            let idle_since = self.host.clock.mono_ns();
+            let event = events.recv_timeout(Duration::from_millis(5));
+            self.idle_ns += self.host.clock.mono_ns().saturating_sub(idle_since);
+            match event {
                 Ok(event) => self.handle(event, jobs, ensure)?,
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
@@ -2579,6 +2616,7 @@ impl Coordinator<'_> {
                 };
                 self.reports[unit].action_key = Some(record.key.clone());
                 self.reports[unit].duration_ms = record.duration_ms;
+                self.reports[unit].setup_ms = record.setup_ms;
                 if !record.sandbox.is_empty() {
                     self.observed_sandbox = Some(record.sandbox.clone());
                 }
@@ -2599,7 +2637,10 @@ impl Coordinator<'_> {
                 }
                 match record.outcome {
                     ProcessOutcome::Exited { exit: 0 } => {
-                        if let Some(job) = self.finish_ok(unit, &record, &t0, &looks)? {
+                        let started_ns = self.host.clock.mono_ns();
+                        let publication = self.finish_ok(unit, &record, &t0, &looks)?;
+                        self.reports[unit].finish_ms = ms_since(self.host, started_ns);
+                        if let Some(job) = publication {
                             self.publishing += 1;
                             self.send(jobs, job, ensure)?;
                         }
@@ -2692,8 +2733,10 @@ impl Coordinator<'_> {
                 unit,
                 run,
                 result,
+                took_ms,
                 remote_push,
             } => {
+                self.reports[unit].publish_ms = took_ms;
                 self.publishing = self.publishing.checked_sub(1).ok_or_else(|| {
                     Error::invariant("engine.invalid_transition", "no publication was in flight")
                 })?;

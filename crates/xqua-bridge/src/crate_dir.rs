@@ -40,6 +40,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
+    time::Duration,
 };
 
 use serde_json::{Value, json};
@@ -377,11 +378,22 @@ pub struct CrateHold {
     looks: Arc<CrateLooks>,
     files_digest: String,
     bytes: u64,
-    verify_ms: u64,
+    times: CrateTimes,
     verify: VendorVerify,
     // Fields drop in this order: rank 21, then rank 16.
     _set: Box<dyn LockHandle>,
     _crates: CratesGuard,
+}
+
+/// How the time of [`CrateHold::verify_ms`] was spent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CrateTimes {
+    /// Writing crates that had no directory.
+    pub write_ms: u64,
+    /// Sleeping until new crates were old enough for the check.
+    pub wait_ms: u64,
+    /// Everything else: records, listings, and the comparison.
+    pub check_ms: u64,
 }
 
 /// What [`hold_crates`] found.
@@ -406,7 +418,12 @@ impl CrateHold {
 
     /// Wall milliseconds the verification took.
     pub fn verify_ms(&self) -> u64 {
-        self.verify_ms
+        self.times.write_ms + self.times.wait_ms + self.times.check_ms
+    }
+
+    /// The parts of [`CrateHold::verify_ms`].
+    pub fn times(&self) -> CrateTimes {
+        self.times
     }
 
     /// `Stat` only when every crate passed by stat.
@@ -707,6 +724,8 @@ pub(crate) fn hold_set(
         }
         let mut held: BTreeMap<CrateId, Held> = BTreeMap::new();
         let mut looks = Vec::new();
+        let mut times = CrateTimes::default();
+        let mut waited = Duration::ZERO;
         if let Some(records) = &records
             && let Some(live) = pooled(&crates, |krate| {
                 records.crates.get(krate.id.as_str())?.matches(krate.top())
@@ -738,6 +757,7 @@ pub(crate) fn hold_set(
         };
         if !check.is_empty() {
             let durability = Validity::durability(validity);
+            let write_started = host.clock.mono_ns();
             publish_missing(
                 host,
                 &home,
@@ -747,8 +767,10 @@ pub(crate) fn hold_set(
                 notes,
                 on_progress,
             )?;
+            times.write_ms = elapsed_ms(host, write_started);
             let mut bad = Vec::new();
-            for (krate, checked, clock) in check_all(host, &home, cas, &check, dev, on_progress)? {
+            let all = check_all(host, &home, cas, &check, dev, &mut waited, on_progress)?;
+            for (krate, checked, clock) in all {
                 let (stats, settled) = match checked {
                     Checked::Same(stats) => {
                         let settled = clock.is_some_and(|clock| stats.settled(&clock));
@@ -798,13 +820,17 @@ pub(crate) fn hold_set(
             .filter(|(rel, _)| rel != CRATE_MARKER)
             .map(|(_, tuple)| tuple.0)
             .sum();
+        times.wait_ms = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX);
+        times.check_ms = elapsed_ms(host, started)
+            .saturating_sub(times.write_ms)
+            .saturating_sub(times.wait_ms);
         return Ok(HoldOutcome::Held(
             CrateHold {
                 crates: held,
                 looks: Arc::new(CrateLooks::new(set.root(), looks)),
                 files_digest: set.files_digest(),
                 bytes,
-                verify_ms: elapsed_ms(host, started),
+                times,
                 verify,
                 _set: set_lock,
                 _crates: guard,
@@ -825,18 +851,19 @@ pub fn crates_contended(vendor_id: &str) -> Error {
 
 /// Verify the crates of `check`, each with the clock written before. A dev run
 /// first tries it without a wait. Only a gate, and crates that this does not
-/// prove, wait until the crates are old enough.
+/// prove, wait until the crates are old enough, which adds to `waited`.
 fn check_all<'a>(
     host: &Host<'_>,
     home: &Home,
     cas: &Cas<'_>,
     check: &[&'a CrateDir],
     dev: bool,
+    waited: &mut Duration,
     on_progress: Option<VendorProgressCb<'_>>,
 ) -> Result<Vec<(&'a CrateDir, Checked, Option<Clock>)>> {
     let mut done = Vec::with_capacity(check.len());
     let mut rest = check.to_vec();
-    if dev && let Some(clock) = crate_stat::tick(home, check) {
+    if dev && let Some(clock) = crate_stat::tick(home, check, waited) {
         let checked = verify_all(host, cas, check, Some(&clock), on_progress)?;
         rest.clear();
         for (krate, checked) in check.iter().zip(checked) {
@@ -849,7 +876,7 @@ fn check_all<'a>(
     if !rest.is_empty() {
         // One wait for the whole batch, before the check, so the tuples below
         // are final and one full read serves the stat cache, too.
-        let clock = crate_stat::settle(home, &rest);
+        let clock = crate_stat::settle(home, &rest, waited);
         let checked = verify_all(host, cas, &rest, None, on_progress)?;
         done.extend(rest.into_iter().zip(checked).map(|(k, c)| (k, c, clock)));
     }

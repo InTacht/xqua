@@ -1309,6 +1309,7 @@ impl UncachedRun {
             started_at,
             ended_at,
             duration_ms: ran.duration_ms,
+            setup_ms: 0,
             session: context
                 .session
                 .as_ref()
@@ -1959,6 +1960,7 @@ fn run_engine_gate(
         started_at: done.run.started_at,
         ended_at: done.run.ended_at,
         duration_ms: done.run.ended_at.saturating_sub(done.run.started_at),
+        setup_ms: 0,
         session: context
             .session
             .as_ref()
@@ -2157,6 +2159,7 @@ fn run_prove_gate(
         started_at,
         ended_at,
         duration_ms: ended_at.saturating_sub(started_at),
+        setup_ms: 0,
         session: context
             .session
             .as_ref()

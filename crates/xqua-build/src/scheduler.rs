@@ -312,6 +312,8 @@ struct Collected {
     outcome: EphemeralOutcome,
     sandbox: SandboxStatus,
     trace: TraceOutcome,
+    /// How long it took to start the process.
+    spawn_ns: u64,
 }
 
 /// What an execution did.
@@ -611,6 +613,7 @@ impl<'a> Scheduler<'a> {
         request: RunRequest,
         hold_lock: bool,
     ) -> Result<(Outcome, Option<RankedFile>)> {
+        let entered_ns = self.host.clock.mono_ns();
         self.host.barrier()?;
         let RunRequest {
             spec,
@@ -742,6 +745,7 @@ impl<'a> Scheduler<'a> {
                 .write_all(started_at.to_string().as_bytes())
                 .map_err(|e| Error::from_io("run.marker", e))?;
         }
+        let slot_asked_ns = clock.mono_ns();
         let slot = match slot_wait {
             SlotWait::Deadline => self.acquire_slot(deadline).map(Some),
             SlotWait::UntilCancelled => self.acquire_slot_until(cancel.as_ref()),
@@ -760,6 +764,8 @@ impl<'a> Scheduler<'a> {
                 return Err(error);
             }
         };
+
+        let slot_wait_ns = clock.mono_ns().saturating_sub(slot_asked_ns);
 
         // TMPDIR is key-derived, or fixed by the caller, and never enters the
         // key. Reads in there are not recorded, so what another run left must be
@@ -819,6 +825,10 @@ impl<'a> Scheduler<'a> {
         let mut inherited: Vec<&std::fs::File> = vec![lock_file.file()];
         inherited.extend(inherit.iter());
         let cwd = workdir.join(spec.cwd.as_str());
+        let prepared_ns = clock
+            .mono_ns()
+            .saturating_sub(entered_ns)
+            .saturating_sub(slot_wait_ns);
         let run = self.spawn_and_collect(
             SpawnParams {
                 tool_path: &spec.tool.tool_path,
@@ -843,6 +853,7 @@ impl<'a> Scheduler<'a> {
             let _ = self.host.fs.remove_dir_all(&dir);
         }
         let run = run?;
+        let setup_ms = prepared_ns.saturating_add(run.spawn_ns) / 1_000_000;
         // The group is reaped and both pipes reached EOF,
         // so the CPU slot (rank 35) is released before the result is stored.
         // The action lock (rank 28) stays held until the record is durable
@@ -995,6 +1006,7 @@ impl<'a> Scheduler<'a> {
             started_at,
             ended_at,
             duration_ms: run.outcome.duration_ms,
+            setup_ms,
             session,
             checkout,
             host: spec.host.clone(),
@@ -1558,6 +1570,7 @@ impl<'a> Scheduler<'a> {
                 (tree, handle)
             }
         };
+        let spawn_ns = self.host.clock.mono_ns().saturating_sub(started_ns);
         let sandbox_status = tree.sandbox_status().clone();
         let pid = tree.id();
 
@@ -1643,6 +1656,7 @@ impl<'a> Scheduler<'a> {
             },
             sandbox: sandbox_status,
             trace,
+            spawn_ns,
         })
     }
 
@@ -2431,6 +2445,7 @@ mod tests {
             started_at,
             ended_at: started_at,
             duration_ms: 0,
+            setup_ms: 0,
             session: "s".to_string(),
             checkout: "c".to_string(),
             host: "h".to_string(),
