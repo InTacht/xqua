@@ -384,7 +384,10 @@ mod enforced {
     #[test]
     fn native_network_needs_every_setting() {
         let fx = Plain::new("native-net");
-        let probe = "std::net::TcpListener::bind(\"127.0.0.1:0\").is_ok()";
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        // Inside a closed run a listener of its own can work, this one never.
+        let probe = format!("std::net::TcpStream::connect(\"{addr}\").is_ok()");
         common::write(
             &fx.ws.join("Cargo.toml"),
             "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",

@@ -56,16 +56,116 @@ pub enum SandboxBackend {
     Seatbelt,
 }
 
+/// What an enforced sandbox does about the network.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetState {
+    /// The network is open, or this system cannot close it.
+    Unenforced,
+    /// The machine's network is closed.
+    Closed(ClosedNet),
+}
+
+impl NetState {
+    /// `Closed` without an own loopback when `closed`, else `Unenforced`.
+    pub fn without_loopback(closed: bool) -> Self {
+        match closed {
+            true => NetState::Closed(ClosedNet::NoLocalTcp(None)),
+            false => NetState::Unenforced,
+        }
+    }
+}
+
+/// What a run with a closed network can still reach.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClosedNet {
+    /// The run has its own network namespace: its processes reach each other over
+    /// loopback, and no IP traffic leaves it.
+    OwnLoopback,
+    /// TCP bind and connect (all networking on Seatbelt) are denied, loopback
+    /// included. Holds the reason when the caller asked for an own loopback.
+    NoLocalTcp(Option<LoopbackError>),
+}
+
+/// Why a run has no own loopback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoopbackError {
+    /// The step that failed.
+    pub step: LoopbackStep,
+    /// The OS error, or 0 when nothing was tried.
+    pub errno: i32,
+}
+
+/// What a run needs for its own loopback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum LoopbackStep {
+    /// Not tried for root, which would lose its rights over files of other users.
+    RootUser = 1,
+    /// A standard stream is an internet socket, which keeps its network.
+    InheritedSocket,
+    /// Make the namespaces.
+    Unshare,
+    /// Give up `setgroups`.
+    SetGroups,
+    /// Keep the user id.
+    UidMap,
+    /// Keep the group id.
+    GidMap,
+    /// Set the loopback interface up.
+    LoopbackUp,
+}
+
+impl LoopbackStep {
+    #[cfg(target_os = "linux")]
+    pub(crate) const ALL: [Self; 7] = [
+        Self::RootUser,
+        Self::InheritedSocket,
+        Self::Unshare,
+        Self::SetGroups,
+        Self::UidMap,
+        Self::GidMap,
+        Self::LoopbackUp,
+    ];
+
+    /// The step with the number `code`, as it comes from the child.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn from_code(code: u8) -> Option<Self> {
+        Self::ALL.into_iter().find(|step| *step as u8 == code)
+    }
+
+    /// Stable name for messages and JSON.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RootUser => "root user",
+            Self::InheritedSocket => "standard stream is an internet socket",
+            Self::Unshare => "unshare",
+            Self::SetGroups => "setgroups",
+            Self::UidMap => "uid_map",
+            Self::GidMap => "gid_map",
+            Self::LoopbackUp => "loopback up",
+        }
+    }
+}
+
+impl std::fmt::Display for LoopbackError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.step.as_str())?;
+        if self.errno != 0 {
+            write!(f, ": {}", std::io::Error::from_raw_os_error(self.errno))?;
+        }
+        Ok(())
+    }
+}
+
 /// What a spawn actually enforced.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SandboxStatus {
-    /// Full filesystem default-deny sandbox is enforced. `net_enforced` is true
-    /// when TCP bind and connect (or all networking on Seatbelt) are denied.
+    /// Full filesystem default-deny sandbox is enforced.
     Enforced {
         /// Enforcing OS backend.
         backend: SandboxBackend,
-        /// Network restrictions are active.
-        net_enforced: bool,
+        /// What holds for the network.
+        net: NetState,
     },
     /// Partial OS restriction fallback (not full filesystem/network containment).
     Fallback {
@@ -101,6 +201,35 @@ impl SandboxStatus {
     pub fn is_enforced(&self) -> bool {
         matches!(self, SandboxStatus::Enforced { .. })
     }
+
+    /// True when the machine's network is closed: TCP bind and connect are denied
+    /// (all networking on Seatbelt), or the run has only its own loopback.
+    pub fn net_enforced(&self) -> bool {
+        self.closed_net().is_some()
+    }
+
+    /// True when the run has its own loopback.
+    pub fn own_loopback(&self) -> bool {
+        self.closed_net() == Some(ClosedNet::OwnLoopback)
+    }
+
+    /// Why the run has no own loopback although the caller asked for one.
+    pub fn loopback_error(&self) -> Option<LoopbackError> {
+        match self.closed_net() {
+            Some(ClosedNet::NoLocalTcp(error)) => error,
+            _ => None,
+        }
+    }
+
+    fn closed_net(&self) -> Option<ClosedNet> {
+        match self {
+            SandboxStatus::Enforced {
+                net: NetState::Closed(net),
+                ..
+            } => Some(*net),
+            _ => None,
+        }
+    }
 }
 
 /// True when `label` names an enforced OS sandbox (`landlock-vN` with `N >= 1`,
@@ -121,7 +250,7 @@ pub fn is_enforced_sandbox_label(label: &str) -> bool {
 ///
 /// Required RW paths must exist before the ruleset is built. Missing
 /// optional RO paths are skipped. `network` allows TCP bind and connect
-/// on ABI 4 and newer; `false` denies them.
+/// on ABI 4 and newer; `false` denies them, except inside an own loopback.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SandboxPolicy {
     /// Auto, require, or off.
@@ -143,12 +272,20 @@ pub struct SandboxPolicy {
     pub rw_files: Vec<PathBuf>,
     /// Allow TCP bind and connect when the ABI supports network rules.
     pub network: bool,
+    /// Ask for an own loopback while `network` is false. Only Linux has one, and only
+    /// where the system allows it; [`SandboxStatus`] says whether the run got it.
+    pub own_loopback: bool,
     /// Open directories for entries of `ro_paths` and `rw_paths`, see
     /// [`SandboxPolicy::hold`].
     pub held_dirs: Vec<Arc<HeldDir>>,
 }
 
 impl SandboxPolicy {
+    /// True when this policy asks for an own loopback and it would mean something.
+    pub fn wants_own_loopback(&self) -> bool {
+        self.own_loopback && !self.network && self.mode != SandboxMode::Off
+    }
+
     /// Give the access of the entry `dir.path()` of `ro_paths` or `rw_paths` to the
     /// directory that is open, not to what its path names at the start of the program.
     /// The start fails when the path names another directory by then. No effect
@@ -209,6 +346,7 @@ impl Default for SandboxPolicy {
             ro_override_paths: Vec::new(),
             rw_files: Vec::new(),
             network: false,
+            own_loopback: false,
             held_dirs: Vec::new(),
         }
     }
@@ -549,7 +687,7 @@ mod tests {
 
         let sb = SandboxStatus::Enforced {
             backend: SandboxBackend::Seatbelt,
-            net_enforced: true,
+            net: NetState::without_loopback(true),
         };
         assert!(sb.is_enforced());
         assert_eq!(sb.label(), "seatbelt-v1");
@@ -559,6 +697,32 @@ mod tests {
         };
         assert!(!fb.is_enforced());
         assert_eq!(fb.label(), "windows-restricted-v2");
+    }
+
+    #[test]
+    fn status_tells_the_closed_networks_apart() {
+        let status = |net| SandboxStatus::Enforced {
+            backend: SandboxBackend::Landlock { abi: 4 },
+            net,
+        };
+        let error = LoopbackError {
+            step: LoopbackStep::SetGroups,
+            errno: 13,
+        };
+        let refused = NetState::Closed(ClosedNet::NoLocalTcp(Some(error)));
+        for (net, enforced, own, why) in [
+            (NetState::Unenforced, false, false, None),
+            (NetState::Closed(ClosedNet::OwnLoopback), true, true, None),
+            (NetState::without_loopback(true), true, false, None),
+            (refused, true, false, Some(error)),
+        ] {
+            let status = status(net);
+            assert_eq!(status.net_enforced(), enforced, "{net:?}");
+            assert_eq!(status.own_loopback(), own, "{net:?}");
+            assert_eq!(status.loopback_error(), why, "{net:?}");
+            assert_eq!(status.label(), "landlock-v4", "the label never changes");
+        }
+        assert!(error.to_string().starts_with("setgroups: "), "{error}");
     }
 
     #[test]

@@ -2204,7 +2204,10 @@ const NAMES_PATHS: bool = cfg!(all(
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const WRITES_OUTSIDE: &str = r#"std::fs::write("{outside}/x", "x").unwrap();"#;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 const LISTENS: &str = r#"std::net::TcpListener::bind("127.0.0.1:0").unwrap();"#;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2293,7 +2296,10 @@ const TEST_TABLE_0_5_2: &str = "[test]\ncache = \"auto\"\nsandbox = \"trace\"\n\
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn sandbox_leaves_the_network_open_unless_a_file_closes_it() {
-    let suites = Suites::new("tc-auto-network", "", &[("listens", LISTENS)]);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let connects = format!("std::net::TcpStream::connect(\"{addr}\").unwrap();");
+    let suites = Suites::new("tc-auto-network", "", &[("connects", &connects)]);
     let tests = suites.passes(&[]);
     let label = tests["sandbox"].as_str().unwrap_or_default();
     let abi = label.strip_prefix("landlock-v").map(str::parse::<u32>);
@@ -2997,6 +3003,95 @@ fn gate_with_network_passes_and_stores_nothing() {
         assert!(body["test_cache_roots"].is_null(), "{body}");
         let proof = body["proof"].to_string();
         assert!(!proof.contains("tests:replayed_verified:"), "{proof}");
+    }
+}
+
+/// Suites and doctests with a server on loopback pass under `network = false`, also in
+/// a gate. Without a private network they fail, and the note says why.
+#[cfg(target_os = "linux")]
+#[test]
+fn gate_with_loopback_suite_passes() {
+    let private = Command::new("unshare").args(["-Unr", "true"]).output();
+    if !private.is_ok_and(|out| out.status.success()) {
+        assert!(std::env::var_os("CI").is_none(), "CI allows them");
+        eprintln!("SKIP gate_with_loopback_suite_passes: no private networks here");
+        return;
+    }
+    let root = unique("tc-gate-loopback");
+    let home = root.join("home");
+    write_home_config(&home, "");
+    let serves = r#"let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    std::net::TcpStream::connect(server.local_addr().unwrap()).unwrap();
+    server.accept().unwrap();"#;
+    let (session, worktree) = setup_session_repo(
+        &home,
+        &root,
+        "g-lo",
+        &|repo_id| {
+            format!(
+                "[workspace]\nschema = 1\nname = \"g-lo-ws\"\nmembers = [{{ repo = \"{repo_id}\", pin = \"main\" }}]\n\n\
+                 [gates]\nrequired = [\"t\"]\n\
+                 [[gates.checks]]\nname = \"t\"\nargv = [\"xqua\", \"test\", \"--workspace\"]\n\
+                 network = false\nsandbox = \"require\"\n"
+            )
+        },
+        &|ws| {
+            create_simple_ws(ws);
+            let text = format!("#[test]\nfn t() {{\n    {serves}\n}}\n");
+            write_file(&ws.join("a/tests/serves.rs"), &text);
+            let lib = ws.join("a/src/lib.rs");
+            let old = fs::read_to_string(&lib).expect("lib");
+            let doc: String = serves
+                .lines()
+                .map(|l| format!("/// {}\n", l.trim()))
+                .collect();
+            write_file(
+                &lib,
+                &format!("{old}\n/// ```\n{doc}/// ```\npub fn served() {{}}\n"),
+            );
+        },
+    );
+    settle();
+    let gate = ["run", "--in", &session, "--gate", "t", "--json", "--"];
+    let argv = ["xqua", "test", "--workspace"];
+    let value = ok_json(&home, &worktree, &[&gate[..], &argv[..]].concat());
+    assert_eq!(value["data"]["own_loopback"], true, "{value}");
+
+    let closed = "[test]\nsandbox = \"require\"\nnetwork = false\n";
+    write_home_config(&home, closed);
+    let value = ok_json(&home, &worktree, &["test", "--workspace", "--json"]);
+    let tests = &value["data"]["tests"];
+    assert_eq!(tests["own_loopback"], true, "{tests}");
+    assert!(tests["doctests_passed"].as_u64() > Some(0), "{tests}");
+
+    // The same suite where no network namespace can be made.
+    let ids = fs::metadata(&home).expect("home");
+    let (user, group) = (
+        std::os::unix::fs::MetadataExt::uid(&ids),
+        std::os::unix::fs::MetadataExt::gid(&ids),
+    );
+    let script = format!(
+        "echo 0 > /proc/sys/user/max_net_namespaces\n\
+         exec unshare -U --map-user={user} --map-group={group} \"$0\" test --workspace --test serves --json"
+    );
+    let out = Command::new("unshare")
+        .args(["-Ur", "sh", "-c", &script, BIN])
+        .current_dir(&worktree)
+        .env("XQUA_HOME", &home)
+        .env_remove("XQUA_IN_SUITE")
+        .env_remove("XQUA_IN_ACTION")
+        .output()
+        .expect("unshare");
+    assert_eq!(out.status.code(), Some(101), "{out:?}");
+    let tests = json_stdout(&out)["data"]["tests"].clone();
+    assert!(tests["own_loopback"].is_null(), "{tests}");
+    if NAMES_PATHS {
+        let note = tests["sandbox_note"].as_str().unwrap_or_default();
+        assert!(
+            note.contains("Connections inside the run are refused too"),
+            "{note}"
+        );
+        assert!(note.contains("(unshare: No space left"), "{note}");
     }
 }
 

@@ -1390,6 +1390,7 @@ fn build_sandbox_policy(inputs: &SandboxInputs<'_>) -> Result<SandboxPolicy> {
         ro_override_paths: Vec::new(),
         rw_files: vec![dev_null()],
         network: false,
+        own_loopback: false,
         held_dirs: Vec::new(),
     })
 }

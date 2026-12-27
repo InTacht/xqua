@@ -93,6 +93,10 @@ impl ProcessTree {
 
     /// Spawn `cmd` under `sandbox`. `tool_path` is the file the child executes.
     ///
+    /// Where an own loopback fails after a good probe, this and the other functions
+    /// that take a `Command` return the error, because the hooks of a `Command`
+    /// cannot be taken back for a second start.
+    ///
     /// Callers needing piped stdio or `env_clear()` isolation on Windows must
     /// use [`ProcessTree::spawn_direct`] or [`ProcessTree::spawn_supervised_traced`].
     pub fn spawn_with_sandbox(
@@ -100,7 +104,7 @@ impl ProcessTree {
         tool_path: &Path,
         sandbox: Option<&crate::sandbox::SandboxPolicy>,
     ) -> io::Result<Self> {
-        Self::spawn_inner(cmd, tool_path, sandbox, None, &[], false)
+        Self::spawn_inner(cmd, tool_path, sandbox, None, &[], false, None)
     }
 
     /// Spawn `cmd` under `sandbox`, letting the child inherit `inherit`.
@@ -115,7 +119,7 @@ impl ProcessTree {
         sandbox: Option<&crate::sandbox::SandboxPolicy>,
         inherit: &[&std::fs::File],
     ) -> io::Result<Self> {
-        Self::spawn_inner(cmd, tool_path, sandbox, None, inherit, false)
+        Self::spawn_inner(cmd, tool_path, sandbox, None, inherit, false, None)
     }
 
     /// Spawn `cmd` in the caller's foreground process group under `sandbox`,
@@ -129,7 +133,7 @@ impl ProcessTree {
         tool_path: &Path,
         sandbox: Option<&crate::sandbox::SandboxPolicy>,
     ) -> io::Result<Self> {
-        Self::spawn_inner(cmd, tool_path, sandbox, None, &[], true)
+        Self::spawn_inner(cmd, tool_path, sandbox, None, &[], true, None)
     }
 
     /// Spawn `cmd` in the caller's foreground process group under `sandbox`,
@@ -143,7 +147,7 @@ impl ProcessTree {
         sandbox: Option<&crate::sandbox::SandboxPolicy>,
         inherit: &[&std::fs::File],
     ) -> io::Result<Self> {
-        Self::spawn_inner(cmd, tool_path, sandbox, None, inherit, true)
+        Self::spawn_inner(cmd, tool_path, sandbox, None, inherit, true, None)
     }
 
     fn spawn_inner(
@@ -153,9 +157,10 @@ impl ProcessTree {
         grants: Option<&crate::PathGrants>,
         inherit: &[&std::fs::File],
         foreground: bool,
+        failed: Option<crate::sandbox::LoopbackError>,
     ) -> io::Result<Self> {
         let prepared = match sandbox {
-            Some(policy) => crate::sys::prepare_sandbox(policy, grants, tool_path, None)?,
+            Some(policy) => crate::sys::prepare_sandbox(policy, grants, tool_path, None, failed)?,
             None if grants.is_some() => return Err(crate::sys::grants_without_sandbox()),
             None => crate::sys::PreparedSandbox::inactive(),
         };
@@ -170,7 +175,8 @@ impl ProcessTree {
             inherit,
             foreground,
             prepared.restrict_job(),
-        )?;
+        )
+        .map_err(|error| prepared.start_error(error))?;
         #[allow(clippy::drop_non_drop)]
         drop(prepared);
         Ok(Self {
@@ -193,9 +199,10 @@ impl ProcessTree {
             ));
         }
         #[cfg(unix)]
-        {
+        return crate::sys::or_without_loopback(|failed| {
             use std::{os::unix::process::CommandExt, process::Stdio};
 
+            // A new command for each start: the hooks of the first stay in it.
             let mut cmd = Command::new(spec.tool_path);
             let arg0 = if spec.invoked.is_empty() {
                 &spec.argv[0]
@@ -233,13 +240,14 @@ impl ProcessTree {
                 spec.grants,
                 spec.inherit,
                 spec.stdio == SupervisedStdio::InheritForeground,
+                failed,
             )
-        }
+        });
         #[cfg(windows)]
         {
             let prepared = match spec.sandbox {
                 Some(policy) => {
-                    crate::sys::prepare_sandbox(policy, spec.grants, spec.tool_path, None)?
+                    crate::sys::prepare_sandbox(policy, spec.grants, spec.tool_path, None, None)?
                 }
                 None if spec.grants.is_some() => return Err(crate::sys::grants_without_sandbox()),
                 None => crate::sys::PreparedSandbox::inactive(),

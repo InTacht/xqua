@@ -82,10 +82,10 @@ pub use real::{
     simplify_windows_verbatim, sync_file_path, touch_mtime,
 };
 pub use sandbox::{
-    SandboxBackend, SandboxMode, SandboxPolicy, SandboxStatus, dev_null, go_modcache_root,
-    go_store_root, is_enforced_sandbox_label, is_wide_go_mount, js_nm_root, js_store_root,
-    py_envs_root, py_store_root, reject_wide_go_mount, staged_scratch_root, system_optional_ro,
-    toolchain_link_root, toolchain_root,
+    ClosedNet, LoopbackError, LoopbackStep, NetState, SandboxBackend, SandboxMode, SandboxPolicy,
+    SandboxStatus, dev_null, go_modcache_root, go_store_root, is_enforced_sandbox_label,
+    is_wide_go_mount, js_nm_root, js_store_root, py_envs_root, py_store_root, reject_wide_go_mount,
+    staged_scratch_root, system_optional_ro, toolchain_link_root, toolchain_root,
 };
 pub use seam::{
     Clock, DirEntry, Failpoints, Fault, FileMode, Fs, FsKind, Host, LockHandle, LockMode, Meta,

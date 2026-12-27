@@ -1928,6 +1928,7 @@ fn execute_single_task(
             "evidence": evidence_id,
             "duration_ms": record.duration_ms,
             "sandbox": sandbox_label,
+            "own_loopback": record.own_loopback,
             "read_patch_status": record.read_patch_status,
             "read_patch_backend": record.read_patch_backend,
             "read_patch_blob": record.read_patch_blob,
@@ -2073,6 +2074,7 @@ fn finish_uncached_task(
     entry.insert("output_tree".to_string(), json!(output_tree_hex));
     entry.insert("duration_ms".to_string(), json!(eph.duration_ms));
     entry.insert("sandbox".to_string(), json!(eph.sandbox));
+    entry.insert("own_loopback".to_string(), json!(eph.own_loopback));
     if exit != 0 {
         let stdout_lossy = String::from_utf8_lossy(&redacted_stdout);
         let (out_ex, _) = truncate_utf8(&stdout_lossy, req.excerpt_budget);
@@ -2378,6 +2380,7 @@ fn staged_action_sandbox(
         ro_override_paths: Vec::new(),
         rw_files: vec![xqua_os::dev_null()],
         network,
+        own_loopback: true,
         held_dirs: Vec::new(),
     })
 }

@@ -13,6 +13,10 @@ mod common;
 /// on macOS and Windows in CI.
 #[path = "native/sandbox.rs"]
 mod native;
+/// The own loopback of a run with the network off.
+#[cfg(target_os = "linux")]
+#[path = "native/own_loopback.rs"]
+mod own_loopback;
 
 const BIN: &str = env!("CARGO_BIN_EXE_xqua");
 
@@ -247,6 +251,24 @@ fn test_run_tcp_policy() {
         &denied_json,
     );
     drop(listener);
+}
+
+/// Seatbelt cannot tell the servers of a run from others, so there is no loopback.
+#[cfg(target_os = "macos")]
+#[test]
+fn localhost_stays_closed() {
+    let fx = fixture("mac-loopback");
+    let script = "import socket; socket.socket().bind(('127.0.0.1', 0)); open('bound', 'w')";
+    for (network, bound) in [(&["--network"][..], true), (&[][..], false)] {
+        let mut args = vec!["--sandbox", "require"];
+        args.extend(network);
+        args.extend(["--", "python3", "-S", "-c", script]);
+        let (output, value) = run_json(&fx, &args);
+        assert_eq!(output.status.success(), bound, "{value}");
+        assert_eq!(value["data"]["own_loopback"], false, "{value}");
+        assert_eq!(fx.worktree.join("bound").exists(), bound, "{value}");
+        let _ = fs::remove_file(fx.worktree.join("bound"));
+    }
 }
 
 /// Runs in the task that `run_daemon_client` starts, and does nothing in a
@@ -2206,6 +2228,34 @@ mod windows_sandbox {
         assert!(closed_out.status.success(), "{closed_json}");
         assert_eq!(closed_json["data"]["replayed"], false, "{closed_json}");
         assert_eq!(closed_json["data"]["network"], false, "{closed_json}");
+    }
+
+    /// `network = false` limits nothing here, so loopback works, and no result says
+    /// that the run had its own.
+    #[test]
+    fn test_windows_loopback_stays_open() {
+        let fx = fixture("win-loopback");
+        let script = "$l = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0); \
+                      $l.Start(); $c = [Net.Sockets.TcpClient]::new(); \
+                      $c.Connect('127.0.0.1', $l.LocalEndpoint.Port); \
+                      if (-not $c.Connected) { exit 9 }";
+        let powershell = [
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+        ];
+        let mut args = vec!["--sandbox", "auto", "--"];
+        args.extend(powershell);
+        args.push(script);
+        let (out, value) = run_json(&fx, &args);
+        assert!(
+            out.status.success(),
+            "{value} {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(value["data"]["network"], false, "{value}");
+        assert_eq!(value["data"]["own_loopback"], false, "{value}");
     }
 
     #[test]

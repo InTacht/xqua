@@ -734,13 +734,7 @@ pub(crate) fn run(
 
 /// What project code can do under `status` although the entry does not allow it.
 fn unlimited(status: &SandboxStatus, network: bool) -> Option<&'static str> {
-    let net_enforced = matches!(
-        status,
-        SandboxStatus::Enforced {
-            net_enforced: true,
-            ..
-        }
-    );
+    let net_enforced = status.net_enforced();
     match (!status.is_enforced(), !network && !net_enforced) {
         (true, true) => Some(
             "does not limit paths or the network on this system, so code of the project can change the xqua home and use the network",
@@ -1491,9 +1485,9 @@ mod tests {
 
     #[test]
     fn unlimited_names_paths_and_the_network() {
-        let landlock = |abi, net_enforced| SandboxStatus::Enforced {
+        let landlock = |abi, closed| SandboxStatus::Enforced {
             backend: SandboxBackend::Landlock { abi },
-            net_enforced,
+            net: xqua_os::NetState::without_loopback(closed),
         };
         let windows = SandboxStatus::Fallback {
             kind: xqua_os::WINDOWS_FALLBACK_LABEL,

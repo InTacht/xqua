@@ -9,7 +9,7 @@ use xqua_engine::{DEFAULT_TEST_NETWORK, PostureSource, TestPosture};
 use xqua_git::Git;
 use xqua_home::{HOME_VERSION, Home, RealEnv, TestConfig, TestSandboxMode};
 use xqua_intel::{IndexFreshness, index_status};
-use xqua_os::{FsKind, Host, LockMode, Result, lock_with, probe};
+use xqua_os::{FsKind, Host, LockMode, Result, SandboxPolicy, lock_with, probe};
 use xqua_record::{JournalUpgrade, Receipts, legacy_after_base};
 
 use crate::output::Output;
@@ -218,6 +218,7 @@ pub fn run_in(
         ),
     ));
     checks.push(check("test_sandbox", true, test_sandbox(&config.test)));
+    checks.push(check("closed_network", true, closed_network()));
     let auto_start = matches!(
         xqua_daemon::auto_start_policy(&config),
         DaemonPolicy::AutoStart
@@ -299,6 +300,31 @@ fn test_sandbox(config: &TestConfig) -> String {
             if posture.network { "open" } else { "denied" },
             source(posture.network_from)
         ),
+    }
+}
+
+/// What a sandboxed run with `network = false` can still do on this system.
+fn closed_network() -> String {
+    let policy = SandboxPolicy {
+        own_loopback: true,
+        ..SandboxPolicy::default()
+    };
+    let status = match xqua_os::predict_status(&policy) {
+        Ok(status) => status,
+        Err(error) => return error.to_string(),
+    };
+    if status.own_loopback() {
+        "own loopback; the processes of a sandboxed run reach each other, nothing outside it"
+            .to_string()
+    } else if let Some(error) = status.loopback_error() {
+        format!(
+            "TCP refused, loopback included, UDP open; this system or an outer sandbox allows \
+             no private network ({error})"
+        )
+    } else if cfg!(target_os = "macos") {
+        "refused, loopback included".to_string()
+    } else {
+        "not limited on this system".to_string()
     }
 }
 

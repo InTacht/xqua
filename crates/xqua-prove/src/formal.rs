@@ -21,7 +21,7 @@ use xqua_eco_rust::{RealProbe, check_lean_locked, read_lean_toolchain_file, reso
 use xqua_home::Home;
 use xqua_os::{
     Error, Fs, Host, ReadPatchBackend, ReadPatchMode, ReadPatchStatus, Result, SandboxMode,
-    SandboxStatus, is_enforced_sandbox_label, probe_read_patch,
+    is_enforced_sandbox_label, probe_read_patch,
 };
 use xqua_workspace::ProveFormalSpec;
 
@@ -791,19 +791,8 @@ fn merge_trace_outcomes(
         }
     }
     let sandbox = traced_build.outcome.sandbox.clone();
-    let net_enforced = matches!(
-        traced_build.sandbox_status,
-        SandboxStatus::Enforced {
-            net_enforced: true,
-            ..
-        }
-    ) && matches!(
-        traced_audit.sandbox_status,
-        SandboxStatus::Enforced {
-            net_enforced: true,
-            ..
-        }
-    );
+    let net_enforced =
+        traced_build.sandbox_status.net_enforced() && traced_audit.sandbox_status.net_enforced();
 
     let (status, backend, merged_patch) = if cap_build.status == ReadPatchStatus::Verified
         && cap_audit.status == ReadPatchStatus::Verified
@@ -1084,13 +1073,7 @@ pub fn run_lean_formal(
             read_patch_status: captured.status.as_str().to_string(),
             read_patch_backend: captured.backend.label().to_string(),
             sandbox: traced_build.outcome.sandbox,
-            net_enforced: matches!(
-                traced_build.sandbox_status,
-                SandboxStatus::Enforced {
-                    net_enforced: true,
-                    ..
-                }
-            ),
+            net_enforced: traced_build.sandbox_status.net_enforced(),
             goal_excerpts: excerpts,
             assumptions,
             duration_ms,

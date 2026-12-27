@@ -405,6 +405,7 @@ pub fn run(home: &Home, host: &Host<'_>, args: &ExecArgs) -> Result<(Value, i32)
         "bin_path": root_bin.path.to_string_lossy(),
         "sandbox": outcome.sandbox,
         "network": network,
+        "own_loopback": outcome.own_loopback,
         "duration_ms": outcome.duration_ms,
         "stdout": String::from_utf8_lossy(&outcome.stdout),
         "stderr": String::from_utf8_lossy(&outcome.stderr),
@@ -668,6 +669,7 @@ fn exec_sandbox(
         ro_override_paths: Vec::new(),
         rw_files: vec![xqua_os::dev_null()],
         network,
+        own_loopback: true,
         held_dirs: Vec::new(),
     }
 }
