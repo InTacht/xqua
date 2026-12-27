@@ -14,6 +14,8 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+#[cfg(target_os = "macos")]
+pub(crate) use xqua_os::Mount;
 use xqua_os::{Clock, EntryKind, Error, HeldDir, HeldEntry, RealClock, Result, Tool, ToolOutput};
 
 use crate::{UserIdentity, Xcode};
@@ -46,6 +48,8 @@ const ID: &str = "/usr/bin/id";
 const LAUNCHCTL: &str = "/bin/launchctl";
 const KILL: &str = "/bin/kill";
 const PS: &str = "/bin/ps";
+const UMOUNT: &str = "/sbin/umount";
+const HDIUTIL: &str = "/usr/bin/hdiutil";
 const CRONTAB: &str = "/usr/bin/crontab";
 const ATQ: &str = "/usr/bin/atq";
 const ATRM: &str = "/usr/bin/atrm";
@@ -71,6 +75,26 @@ const ENVIRONMENT: [(&str, &str); 3] = [
     ("LC_ALL", "C"),
     ("HOME", "/var/empty"),
 ];
+/// What `hdiutil info` says.
+#[derive(Deserialize)]
+struct Images {
+    images: Vec<Image>,
+}
+
+#[derive(Deserialize)]
+struct Image {
+    #[serde(rename = "owner-uid")]
+    owner: u32,
+    #[serde(rename = "system-entities", default)]
+    disks: Vec<Disk>,
+}
+
+#[derive(Deserialize)]
+struct Disk {
+    #[serde(rename = "dev-entry")]
+    name: String,
+}
+
 /// Longest time for one program.
 const CALL_LIMIT: Duration = Duration::from_secs(30);
 /// Longest time to end all processes of a user.
@@ -118,11 +142,25 @@ pub(crate) struct Call<'a> {
     pub(crate) input: &'a str,
     /// Longest time for it.
     pub(crate) limit: Duration,
+    /// End it when an administrator interrupts this program.
+    pub(crate) interrupt: bool,
+}
+
+/// A mounted file system.
+#[cfg(not(target_os = "macos"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Mount {
+    pub(crate) from: String,
+    pub(crate) path: PathBuf,
+    pub(crate) owner: u32,
 }
 
 /// The small operations that need a Mac or root.
 pub(crate) trait System: Clock + Send + Sync {
     fn run(&self, call: &Call<'_>) -> io::Result<ToolOutput>;
+
+    /// All mounted file systems.
+    fn mounts(&self) -> io::Result<Vec<Mount>>;
 
     /// The user and the group that own the files of a job user.
     fn owner(&self, id: JobId) -> (u32, u32);
@@ -161,7 +199,15 @@ impl System for RealSystem {
             user: call.user.map(|id| (id.0, GROUP_ID)),
             input: call.input,
             limit: call.limit,
+            interrupt: call.interrupt,
         })
+    }
+
+    fn mounts(&self) -> io::Result<Vec<Mount>> {
+        #[cfg(target_os = "macos")]
+        return xqua_os::mounts();
+        #[cfg(not(target_os = "macos"))]
+        Err(io::ErrorKind::Unsupported.into())
     }
 
     fn owner(&self, id: JobId) -> (u32, u32) {
@@ -289,7 +335,7 @@ pub(crate) struct Account {
     pub(crate) name: String,
     /// For people.
     label: String,
-    id: u32,
+    pub(crate) id: u32,
     pub(crate) group: u32,
     home: PathBuf,
     shell: &'static str,
@@ -321,6 +367,15 @@ impl Account {
     }
 }
 
+/// What a clean-up could not reach.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Kept {
+    /// Entries of the user that macOS does not let go.
+    pub(crate) left: u64,
+    /// Folders of others that macOS does not let anybody search.
+    pub(crate) closed: u64,
+}
+
 /// The operations on one Mac.
 #[derive(Clone, Copy)]
 pub(crate) struct Mac<'a> {
@@ -348,6 +403,7 @@ impl Mac<'_> {
             user: None,
             input: "",
             limit: CALL_LIMIT,
+            interrupt: false,
         })
     }
 
@@ -358,7 +414,15 @@ impl Mac<'_> {
             user: Some(id),
             input: "",
             limit: CALL_LIMIT,
+            interrupt: false,
         })
+    }
+
+    /// Whether there is a user or a group with this name, also one without an id, which
+    /// `dscl` leaves when it is interrupted.
+    fn exists(&self, path: &str, name: &str) -> Result<bool> {
+        let output = done(DSCL, self.root(DSCL, &[".", "-list", path])?)?;
+        Ok(output.stdout.lines().any(|line| line.trim() == name))
     }
 
     /// The names of all users or groups, with their ids.
@@ -405,9 +469,10 @@ impl Mac<'_> {
         done(DSEDITGROUP, self.root(DSEDITGROUP, &args)?).map(drop)
     }
 
-    /// Delete a group that [`Mac::make_group`] made, if it exists.
-    pub(crate) fn delete_group(&self, name: &str) -> Result<()> {
-        if !self.ids("/Groups", "PrimaryGroupID")?.contains_key(name) {
+    /// Delete a group that [`Mac::make_group`] made, if it exists. One with another id
+    /// belongs to somebody else and stays.
+    pub(crate) fn delete_group(&self, name: &str, id: u32) -> Result<()> {
+        if self.ids("/Groups", "PrimaryGroupID")?.get(name) != Some(&i64::from(id)) {
             return Ok(());
         }
         let args = ["-q", "-o", "delete", name];
@@ -431,17 +496,18 @@ impl Mac<'_> {
             home,
             shell,
         } = account;
-        for (other, used) in self.all_users()? {
-            if (other == *name) != (used == i64::from(*id)) {
-                let message = format!("the name {name} or the user id {id} is in use");
-                return Err(Error::operational("machine.foreign_name", message));
-            }
-        }
+        self.check_free(account)?;
         let path = format!("/Users/{name}");
         let home = home.display().to_string();
         let (number, group) = (id.to_string(), group.to_string());
-        let uuid = user_uuid(name);
-        done(DSCL, self.root(DSCL, &[".", "-create", &path])?)?;
+        let set = |key: &str, value: &str| {
+            let output = self.root(DSCL, &[".", "-create", &path, key, value])?;
+            done(&format!("{DSCL} with {key} of {name}"), output).map(drop)
+        };
+        if !self.exists("/Users", name)? {
+            // macOS accepts this one only while it makes the user.
+            set("GeneratedUID", &user_uuid(name))?;
+        }
         for (key, value) in [
             ("UniqueID", number.as_str()),
             ("PrimaryGroupID", &group),
@@ -450,11 +516,22 @@ impl Mac<'_> {
             ("NFSHomeDirectory", &home),
             ("IsHidden", "1"),
             ("Password", "*"),
-            ("GeneratedUID", &uuid),
         ] {
-            done(DSCL, self.root(DSCL, &[".", "-create", &path, key, value])?)?;
+            set(key, value)?;
         }
         self.check_account(account)
+    }
+
+    /// Fail if somebody else has the name or the id.
+    pub(crate) fn check_free(&self, account: &Account) -> Result<()> {
+        let Account { name, id, .. } = account;
+        for (other, used) in self.all_users()? {
+            if (other == *name) != (used == i64::from(*id)) {
+                let message = format!("the name {name} or the user id {id} is in use");
+                return Err(Error::operational("machine.foreign_name", message));
+            }
+        }
+        Ok(())
     }
 
     /// Fail unless the job user is as [`Mac::create_user`] makes it.
@@ -490,14 +567,18 @@ impl Mac<'_> {
         Ok(())
     }
 
-    /// Delete a user that has no process and no home any more. macOS allows this only
-    /// from a terminal, and can show a dialog.
-    pub(crate) fn delete_user(&self, name: &str) -> Result<()> {
-        if self.all_users()?.contains_key(name) {
-            let path = format!("/Users/{name}");
-            done(DSCL, self.root(DSCL, &[".", "-delete", &path])?)?;
+    /// Delete a user of our record that has no process and no home any more. One with
+    /// another id belongs to somebody else and stays. macOS allows this only from a
+    /// terminal, and can show a dialog.
+    pub(crate) fn delete_user(&self, name: &str, id: u32) -> Result<()> {
+        // It has no id if its creation was interrupted.
+        let known = self.all_users()?.get(name).copied();
+        if known.is_some_and(|known| known != i64::from(id)) || !self.exists("/Users", name)? {
+            return Ok(());
         }
-        if self.all_users()?.contains_key(name) {
+        let path = format!("/Users/{name}");
+        done(DSCL, self.root(DSCL, &[".", "-delete", &path])?)?;
+        if self.exists("/Users", name)? {
             let message = format!("macOS did not delete the user {name}");
             return Err(Error::operational("machine.host_command", message));
         }
@@ -606,16 +687,14 @@ impl Mac<'_> {
 
     /// Remove the entries for `cron` and `at`.
     fn remove_timers(&self, name: &str, id: JobId) -> Result<()> {
-        // Both programs end with 1 for a user who has no entries or may have none.
         let table = self.root(CRONTAB, &["-u", name, "-l"])?;
-        if table.code != Some(1) {
+        // It ends with 1 also when it could not look.
+        let none = format!("crontab: no crontab for {name}");
+        if table.code != Some(1) || table.stderr.trim() != none {
             done(CRONTAB, table)?;
             done(CRONTAB, self.root(CRONTAB, &["-u", name, "-r"])?)?;
         }
         let jobs = self.user(id, ATQ, &[])?;
-        if jobs.code == Some(1) {
-            return Ok(());
-        }
         for line in done(ATQ, jobs)?.stdout.lines() {
             let number = line.split_whitespace().next().unwrap_or("");
             if !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()) {
@@ -627,18 +706,22 @@ impl Mac<'_> {
 
     /// How many processes run as this user, or were started by it as another one.
     pub(crate) fn processes(&self, id: JobId) -> Result<usize> {
-        let args = ["-axo", "uid=,ruid=,stat="];
+        // In one option, `ps` would take all that follows the first `=` as a title.
+        let args = ["-ax", "-o", "uid=", "-o", "ruid=", "-o", "stat="];
         let output = done(PS, self.root(PS, &args)?)?;
         let number = id.0.to_string();
         let mut root = false;
         let mut count = 0;
         for line in output.stdout.lines() {
-            let mut fields = line.split_whitespace();
-            let (user, real) = (fields.next(), fields.next());
-            root |= user == Some("0");
+            let fields: Vec<_> = line.split_whitespace().collect();
+            let [user, real, stat] = fields[..] else {
+                let message = format!("{PS} wrote a line that is not understood: {line:?}");
+                return Err(Error::operational("machine.host_command", message));
+            };
+            root |= user == "0";
             // A process that has ended waits for its parent as `Z`.
-            let ended = fields.next().is_some_and(|stat| stat.starts_with('Z'));
-            count += usize::from(!ended && [user, real].contains(&Some(&number)));
+            let ended = stat.starts_with('Z');
+            count += usize::from(!ended && [user, real].contains(&number.as_str()));
         }
         if !root {
             let message = "macOS did not list its processes";
@@ -647,13 +730,81 @@ impl Mac<'_> {
         Ok(count)
     }
 
-    /// Remove all files of a user without processes. Returns how many entries macOS did
-    /// not let go, or the step that failed.
-    pub(crate) fn wipe(&self, name: &str, id: JobId) -> std::result::Result<u64, (String, Error)> {
+    /// The disks of the images that a user has attached, by image. A service of macOS can
+    /// keep them attached after all processes of the user have ended.
+    fn images(&self, id: JobId) -> Result<Vec<Vec<String>>> {
+        let list = done(HDIUTIL, self.root(HDIUTIL, &["info", "-plist"])?)?.stdout;
+        let json = self.run(Call {
+            program: PLUTIL,
+            args: &["-convert", "json", "-o", "-", "-"],
+            user: None,
+            input: &list,
+            limit: CALL_LIMIT,
+            interrupt: false,
+        })?;
+        let list: Images = serde_json::from_str(&done(PLUTIL, json)?.stdout).map_err(|error| {
+            let message = format!("macOS did not list its disk images: {error}");
+            Error::operational("machine.host_command", message)
+        })?;
+        let own = list.images.into_iter().filter(|image| image.owner == id.0);
+        let disks = own.map(|image| image.disks.into_iter().map(|disk| disk.name).collect());
+        Ok(disks.collect())
+    }
+
+    /// Detach what a user without processes has mounted. A mount of anybody else stays, but
+    /// not in the home of this user or on its image: it is not known what is in it.
+    fn unmount(&self, name: &str, id: JobId) -> Result<()> {
+        let failed = |message: String| Error::operational("machine.mounts_left", message);
+        let foreign = |mount: &Mount| {
+            let (path, owner) = (mount.path.display(), mount.owner);
+            Err(failed(format!(
+                "the user {owner} mounted something at {path}"
+            )))
+        };
+        let home = self.places.home(name);
+        let mut tries = 3;
+        loop {
+            let images = self.images(id)?;
+            let mounts = self.system.mounts();
+            let mounts = mounts.map_err(|error| Error::from_io("machine.mounts_left", error))?;
+            let (own, others): (Vec<_>, Vec<_>) =
+                mounts.iter().partition(|mount| mount.owner == id.0);
+            let on_image = |mount: &&&Mount| images.iter().flatten().any(|d| *d == mount.from);
+            if let Some(mount) = others.iter().find(on_image) {
+                return foreign(mount);
+            }
+            if own.is_empty() && images.is_empty() {
+                let inside = others.iter().find(|mount| mount.path.starts_with(&home));
+                return inside.map_or(Ok(()), |mount| foreign(mount));
+            }
+            if tries == 0 {
+                let mount = own.first().map(|mount| mount.path.display().to_string());
+                let image = || images.concat().join(", ");
+                let what = mount.unwrap_or_else(|| format!("the disk image {}", image()));
+                return Err(failed(format!("{what} is still attached")));
+            }
+            tries -= 1;
+            // By what is mounted, because another mount can lie on the same path.
+            for mount in own.iter().rev() {
+                self.root(UMOUNT, &["-f", &mount.from])?;
+            }
+            // Any of its disks stands for the whole image.
+            for disk in images.iter().filter_map(|disks| disks.first()) {
+                self.root(HDIUTIL, &["detach", disk, "-force"])?;
+            }
+            self.system.pause(Duration::from_millis(500));
+        }
+    }
+
+    /// Detach the mounts of a user without processes and remove all its files, or name the step that
+    /// failed.
+    pub(crate) fn wipe(&self, name: &str, id: JobId) -> std::result::Result<Kept, (String, Error)> {
         let step = |what: &str| {
             let what = what.to_string();
             |error: io::Error| (what, Error::from_io("machine.clean", error))
         };
+        let unmounted = self.unmount(name, id);
+        unmounted.map_err(|error| ("mounts".to_string(), error))?;
         let (owner, _) = self.system.owner(id);
         let mut tries = 3;
         loop {
@@ -665,12 +816,13 @@ impl Mac<'_> {
             }
             self.system.pause(Duration::from_millis(500));
         }
+        let mut closed = 0;
         for path in &self.places.temporary {
             let removed = existing(path).and_then(|dir| match dir {
                 Some(dir) => dir.remove_owned(owner),
-                None => Ok(()),
+                None => Ok(0),
             });
-            removed.map_err(step(&path.display().to_string()))?;
+            closed += removed.map_err(step(&path.display().to_string()))?;
         }
         let left = self.wipe_user_folders(owner);
         let left = left.map_err(step(&self.places.user_folders.display().to_string()))?;
@@ -679,7 +831,7 @@ impl Mac<'_> {
             None => Ok(()),
         });
         messages.map_err(step(&self.places.messages.display().to_string()))?;
-        Ok(left)
+        Ok(Kept { left, closed })
     }
 
     /// Empty the folders of a user below `/var/folders`. The folders themselves stay,

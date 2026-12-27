@@ -142,6 +142,7 @@ fn kill_as_user_is_never_run_as_root() {
         user: Some(id(61001)),
         input: "",
         limit: Duration::from_secs(5),
+        interrupt: false,
     };
     // The tests are not root, so they cannot become another user either.
     RealSystem.run(&call).expect_err("another user");
@@ -192,6 +193,143 @@ fn a_list_that_failed_does_not_count_as_empty() {
 }
 
 #[test]
+fn only_what_is_understood_counts_as_no_process() {
+    let (system, places) = (FakeMac::new(me()), places("mac-ps"));
+    let mac = Mac {
+        system: &system,
+        places: &places,
+    };
+    let count = |ps: &[&str]| {
+        system.state().more_ps = ps.iter().map(|line| format!("{line}\n")).collect();
+        mac.processes(id(61001))
+    };
+    assert_eq!(count(&["61001 61001 Z", "61001 61001 Z+"]).expect("ps"), 0);
+    // A program with setuid that the user started.
+    assert_eq!(count(&["  0 61001 S", "61001 0 R"]).expect("ps"), 2);
+    for odd in ["61001", "61001 61001", "61001 61001 S x", ""] {
+        count(&[odd]).expect_err(odd);
+    }
+}
+
+#[test]
+fn only_the_known_text_means_no_timers() {
+    let (system, places) = (FakeMac::new(me()), places("mac-timers"));
+    let mac = Mac {
+        system: &system,
+        places: &places,
+    };
+    let name = "xq7bcf0a0978227a03";
+    mac.stop(name, id(61001)).expect("no timers");
+    for program in [CRONTAB, ATQ] {
+        // Both end with 1 for many reasons.
+        system.state().refuse = vec![program];
+        let error = mac.stop(name, id(61001)).expect_err(program);
+        assert!(error.message.contains("not allowed"), "{error}");
+    }
+}
+
+#[test]
+fn only_our_own_users_and_groups_are_deleted() {
+    let (system, places) = (FakeMac::new(me()), places("mac-delete"));
+    let mac = Mac {
+        system: &system,
+        places: &places,
+    };
+    let user = |id: &str| BTreeMap::from([("UniqueID".to_string(), id.to_string())]);
+    let users = [
+        ("a", user("501")),
+        ("b", user("61002")),
+        ("c", BTreeMap::new()),
+    ];
+    let users = users.map(|(name, user)| (name.to_string(), user));
+    system.state().users.extend(users);
+    system
+        .state()
+        .groups
+        .extend([("a".to_string(), 501), ("b".to_string(), 61002)]);
+    for name in ["a", "b", "c", "d"] {
+        mac.delete_user(name, 61002).expect("user");
+        mac.delete_group(name, 61002).expect("group");
+    }
+    let state = system.state();
+    // The creation of `c` was interrupted, before it had an id.
+    assert_eq!(state.users.keys().collect::<Vec<_>>(), ["a", "root"]);
+    assert_eq!(
+        state.groups.keys().collect::<Vec<_>>(),
+        ["a", "staff", "wheel"]
+    );
+}
+
+#[test]
+fn wipe_detaches_the_mounts_of_the_user_and_no_others() {
+    let (system, places) = (FakeMac::new(me()), places("mac-mounts"));
+    let mac = Mac {
+        system: &system,
+        places: &places,
+    };
+    let name = "xq7bcf0a0978227a03";
+    let home = places.home(name);
+    let mount = |from: &str, path: &Path, owner| Mount {
+        from: from.to_string(),
+        path: path.to_path_buf(),
+        owner,
+    };
+    let kept = home.join("kept");
+    std::fs::create_dir(&home).expect("home");
+    std::fs::write(&kept, "").expect("file");
+    let shared = Path::new("/Volumes/x");
+    let own = [
+        mount("/dev/disk4s1", shared, 61001),
+        mount("/dev/disk5s1", &home, 61001),
+        mount("/dev/disk6s1", &home.join("a/b"), 61001),
+    ];
+    // At the same path, below a name that starts the same, and of the system.
+    let others = [
+        mount("/dev/disk7s1", shared, 501),
+        mount("/dev/disk8s1", &places.home(&format!("{name}0")), 61002),
+        mount("/dev/disk1s1", Path::new("/"), 0),
+    ];
+    let set = |mounts: &[&[Mount]]| system.state().mounts = mounts.concat();
+    set(&[&own, &others]);
+    system.state().refuse = vec![UMOUNT];
+    let (step, error) = mac.wipe(name, id(61001)).expect_err("it stays mounted");
+    assert_eq!(
+        (step.as_str(), error.code.as_str()),
+        ("mounts", "machine.mounts_left")
+    );
+    assert!(kept.exists(), "nothing is removed before");
+    system.state().refuse.clear();
+    // Whose files are these?
+    set(&[&own, &others, &[mount("/dev/disk9s1", &home.join("c"), 0)]]);
+    let (step, _) = mac.wipe(name, id(61001)).expect_err("unclear");
+    assert_eq!(step, "mounts");
+    assert!(kept.exists());
+    // An image can stay attached without a mount.
+    let image = |owner, disk: &str| (owner, vec![disk.to_string(), format!("{disk}s1")]);
+    set(&[&own, &others]);
+    system.state().images = vec![image(61001, "/dev/disk4"), image(501, "/dev/disk7")];
+    system.state().refuse = vec![HDIUTIL];
+    let (step, _) = mac.wipe(name, id(61001)).expect_err("it stays attached");
+    assert_eq!(step, "mounts");
+    system.state().refuse.clear();
+    // Somebody else uses this image of the user.
+    set(&[
+        &own,
+        &others,
+        &[mount("/dev/disk4s1", Path::new("/y"), 501)],
+    ]);
+    let (step, _) = mac.wipe(name, id(61001)).expect_err("in use");
+    assert_eq!(step, "mounts");
+    assert_eq!(system.state().images.len(), 2);
+    assert!(kept.exists());
+    set(&[&own, &others]);
+    mac.wipe(name, id(61001)).expect("wipe");
+    assert_eq!(system.state().mounts, others);
+    assert_eq!(system.state().images, [image(501, "/dev/disk7")]);
+    assert!(!home.exists());
+}
+
+#[test]
 fn wipe_removes_what_the_user_owns_everywhere() {
     let (system, places) = (FakeMac::new(me()), places("mac-wipe"));
     let mac = Mac {
@@ -212,7 +350,7 @@ fn wipe_removes_what_the_user_owns_everywhere() {
     write(places.messages.join("61001/file"));
     write(places.messages.join("61002/file"));
     let left = mac.wipe(name, id(61001)).expect("wipe");
-    assert_eq!(left, 0);
+    assert_eq!(left, Kept::default());
     assert!(!places.home(name).exists());
     assert!(places.home("someone").join("file").exists());
     assert!(!places.temporary[0].join("left").exists());
@@ -223,7 +361,7 @@ fn wipe_removes_what_the_user_owns_everywhere() {
     }
     assert!(!places.messages.join("61001").exists());
     assert!(places.messages.join("61002/file").exists());
-    assert_eq!(mac.wipe(name, id(61001)).expect("again"), 0);
+    assert_eq!(mac.wipe(name, id(61001)).expect("again"), Kept::default());
 }
 
 #[test]

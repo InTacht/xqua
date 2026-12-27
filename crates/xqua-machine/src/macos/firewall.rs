@@ -58,6 +58,7 @@ impl Mac<'_> {
             user: None,
             input: rules,
             limit: CALL_LIMIT,
+            interrupt: false,
         };
         done(PFCTL, self.run(load)?)?;
         let info = done(PFCTL, self.root(PFCTL, &["-s", "info"])?)?;
@@ -108,7 +109,8 @@ impl Mac<'_> {
         let (port, listener) =
             port.map_err(|error| failed(format!("the check at {own} failed: {error}")))?;
         let own = own.to_string();
-        let inside = self.user(id, NC, &["-z", "-w", "5", &own, &port])?;
+        // `-w` does not limit the time to connect, and the firewall drops without a word.
+        let inside = self.user(id, NC, &["-z", "-G", "5", "-w", "5", &own, &port])?;
         drop(listener);
         // Any other failure says nothing about the firewall.
         if inside.code != Some(1) {
@@ -117,7 +119,8 @@ impl Mac<'_> {
                 "a job user was not refused at {own} (nc ended with {code:?})"
             )));
         }
-        let outside = self.user(id, NC, &["-z", "-w", "10", OUTSIDE[0], OUTSIDE[1]])?;
+        let outside = ["-z", "-G", "10", "-w", "10", OUTSIDE[0], OUTSIDE[1]];
+        let outside = self.user(id, NC, &outside)?;
         if outside.code != Some(0) {
             let message = format!("a job user does not reach {}", OUTSIDE[0]);
             return Err(failed(message));

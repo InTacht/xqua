@@ -148,11 +148,11 @@ Two things stay: the installed versions of Xcode, and the Apps at GitHub. `remov
 ## What is protected
 
 - **Files**: a job cannot read the home of another job or the homes of other users that are closed to others. Its own home is deleted after it.
-- **Processes**: all processes of a job end with it, also those in the background. If that fails, the slot takes no jobs until its clean-up works.
+- **Processes**: all processes of a job end with it, also those in the background. Disk images that it attached are detached. If that fails, the slot takes no jobs until its clean-up works. That is also so if somebody else has mounted something in the home of the job, because its files must not be deleted.
 - **Organizations and classes**: users, homes, and build caches are never shared between two organizations, or between public and private repositories.
 - **Build caches**: a job gets a copy. Changes are kept only after a successful `push`, `schedule` or `workflow_dispatch` job on the default branch.
 - **Forks**: jobs of pull requests from forks are refused, and so are jobs whose origin GitHub does not name.
-- **Local network**: over TCP and UDP, jobs reach the internet and the name servers of the Mac, but no private IPv4 and IPv6 addresses and not the network addresses of the Mac itself. The limits of this are [below](#what-is-not-protected). If the firewall rules cannot be loaded or checked, no job starts.
+- **Local network**: over TCP and UDP, jobs reach the internet and the name servers of the Mac, but no private IPv4 and IPv6 addresses and not the network addresses of the Mac itself. The limits of this are [below](#what-is-not-protected). If the firewall rules cannot be loaded or checked, no job starts. A connection to a closed address is not refused at once: a program waits until its own time limit.
 - **Keys**: no job user can read the key of an App. A job gets a registration that works for one job.
 - **Changes to the Mac**: job users are no administrators and are not in the group `staff`.
 

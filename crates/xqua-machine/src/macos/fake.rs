@@ -23,7 +23,12 @@ pub(crate) struct MacState {
     pub(crate) processes: Vec<Process>,
     /// The launchd jobs by name, and whether they run.
     pub(crate) jobs: BTreeMap<String, bool>,
+    /// More lines of `ps`.
+    pub(crate) more_ps: String,
     pub(crate) crontabs: BTreeSet<String>,
+    pub(crate) mounts: Vec<Mount>,
+    /// The owner and the disks of each attached image.
+    pub(crate) images: Vec<(u32, Vec<String>)>,
     /// The user and the number of each entry.
     pub(crate) at: Vec<(u32, u32)>,
     /// What every runner got.
@@ -38,6 +43,8 @@ pub(crate) struct MacState {
     pub(crate) outside_closed: bool,
     /// The services of xqua that launchd knows.
     pub(crate) services: BTreeSet<String>,
+    /// One of them that does not end.
+    pub(crate) stuck_service: Option<&'static str>,
     /// The script that installs Rust fails.
     pub(crate) fail_rust: bool,
     /// Where an installed Rust puts one more link.
@@ -115,6 +122,10 @@ impl System for FakeMac {
         self.state().run(call)
     }
 
+    fn mounts(&self) -> io::Result<Vec<Mount>> {
+        Ok(self.state().mounts.clone())
+    }
+
     fn owner(&self, _id: JobId) -> (u32, u32) {
         self.owner
     }
@@ -175,12 +186,19 @@ impl MacState {
                 }
                 answer(0, text)
             }
+            (DSCL, None, [".", "-list", "/Users"]) => {
+                let lines = self.users.keys().map(|name| format!("{name}\n"));
+                answer(0, lines.collect::<String>())
+            }
             (DSCL, None, [".", "-list", "/Groups", "PrimaryGroupID"]) => {
                 let lines = self.groups.iter().map(|(n, id)| format!("{n}   {id}\n"));
                 answer(0, lines.collect::<String>())
             }
             (DSCL, None, [".", "-create", path, rest @ ..]) => {
                 let name = path.strip_prefix("/Users/").expect("a user");
+                if self.users.contains_key(name) && rest.first() == Some(&"GeneratedUID") {
+                    return answer(40, "attribute status: eDSPermissionError");
+                }
                 let user = self.users.entry(name.to_string()).or_default();
                 match rest {
                     [] => {}
@@ -254,6 +272,9 @@ impl MacState {
                     .any(|l| target.ends_with(l)) =>
             {
                 let label = target.strip_prefix("system/").expect("a service");
+                if self.stuck_service == Some(label) {
+                    return answer(0, "");
+                }
                 let known = self.services.remove(label);
                 answer(if known { 0 } else { 3 }, "")
             }
@@ -302,14 +323,48 @@ impl MacState {
                 });
                 answer(0, "")
             }
-            (PS, None, ["-axo", "uid=,ruid=,stat="]) => {
+            (PS, None, ["-ax", "-o", "uid=", "-o", "ruid=", "-o", "stat="]) => {
                 let lines = self.processes.iter();
                 let lines = lines.map(|p| format!("{0:>5} {0:>5} S\n", p.user));
-                answer(0, format!("    0     0 Ss\n{}", lines.collect::<String>()))
+                let (lines, more) = (lines.collect::<String>(), &self.more_ps);
+                answer(0, format!("    0     0 Ss\n{lines}{more}"))
             }
-            (CRONTAB, None, ["-u", name, "-l"]) => {
-                answer(i32::from(!self.crontabs.contains(*name)), "")
+            (UMOUNT, None, ["-f", from]) => {
+                if !self.refuse.contains(&UMOUNT) {
+                    self.mounts.retain(|mount| mount.from != *from);
+                }
+                answer(0, "")
             }
+            (HDIUTIL, None, ["info", "-plist"]) => {
+                let images = self.images.iter().map(|(owner, disks)| {
+                    let disk = |disk| serde_json::json!({"dev-entry": disk, "content-hint": ""});
+                    let disks: Vec<_> = disks.iter().map(disk).collect();
+                    serde_json::json!({"owner-uid": owner, "system-entities": disks})
+                });
+                let images: Vec<_> = images.collect();
+                answer(0, serde_json::json!({ "images": images }).to_string())
+            }
+            (PLUTIL, None, ["-convert", "json", "-o", "-", "-"]) => answer(0, call.input),
+            (HDIUTIL, None, ["detach", disk, "-force"]) => {
+                if !self.refuse.contains(&HDIUTIL) {
+                    self.images
+                        .retain(|(_, disks)| !disks.iter().any(|own| own == disk));
+                }
+                answer(0, "")
+            }
+            (CRONTAB | ATQ, ..) if self.refuse.contains(&call.program) => Ok(ToolOutput {
+                code: Some(1),
+                stdout: String::new(),
+                stderr: "you are not allowed to use this program\n".to_string(),
+            }),
+            (CRONTAB, None, ["-u", name, "-l"]) if !self.crontabs.contains(*name) => {
+                Ok(ToolOutput {
+                    code: Some(1),
+                    stdout: String::new(),
+                    stderr: format!("crontab: no crontab for {name}\n"),
+                })
+            }
+            (CRONTAB, None, ["-u", _, "-l"]) => answer(0, "* * * * * true\n"),
             (CRONTAB, None, ["-u", name, "-r"]) => {
                 assert!(self.crontabs.remove(*name));
                 answer(0, "")
@@ -360,7 +415,7 @@ impl MacState {
                 self.firewall_on = !self.tokens.is_empty();
                 answer(0, "")
             }
-            (NC, Some(_), ["-z", "-w", _, host, _]) => {
+            (NC, Some(_), ["-z", "-G", _, "-w", _, host, _]) => {
                 let open = if *host == "192.0.2.7" {
                     self.inside_open
                 } else {

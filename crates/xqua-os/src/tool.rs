@@ -30,6 +30,8 @@ pub struct Tool<'a> {
     pub input: &'a str,
     /// After this time it is killed, which is an error.
     pub limit: Duration,
+    /// Kill it also when [`crate::termination_requested`] says so, which is an error too.
+    pub interrupt: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -63,18 +65,22 @@ pub fn run_tool(tool: &Tool<'_>) -> io::Result<ToolOutput> {
     drop(command);
     let stdout = collect(child.take_stdout());
     let stderr = collect(child.take_stderr());
-    let late = |child: &mut ProcessTree| {
+    let ended = |child: &mut ProcessTree, kind, why| {
         let _ = child.kill();
         let _ = child.wait();
-        let message = format!("{} did not end in time", tool.program.display());
-        io::Error::new(io::ErrorKind::TimedOut, message)
+        io::Error::new(kind, format!("{} {why}", tool.program.display()))
     };
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
         }
         if Instant::now() >= end {
-            return Err(late(&mut child));
+            let kind = io::ErrorKind::TimedOut;
+            return Err(ended(&mut child, kind, "did not end in time"));
+        }
+        if tool.interrupt && crate::termination_requested() {
+            let kind = io::ErrorKind::Interrupted;
+            return Err(ended(&mut child, kind, "was interrupted"));
         }
         std::thread::sleep(Duration::from_millis(5));
     };
@@ -167,6 +173,7 @@ mod tests {
             user: None,
             input: "",
             limit: Duration::from_secs(20),
+            interrupt: false,
         }
     }
 

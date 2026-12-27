@@ -58,6 +58,33 @@ mod unix {
         open_at(dir, name, libc::O_RDONLY | libc::O_DIRECTORY, 0)
     }
 
+    fn dev(dir: &File) -> io::Result<libc::dev_t> {
+        let stat = stat_at(dir, OsStr::new("."))?;
+        Ok(stat.ok_or(io::ErrorKind::NotFound)?.dev)
+    }
+
+    /// Open the folder `name` of `dir` to empty it. It fails if another file system is
+    /// mounted there, whose files are not the ones of this folder.
+    fn open_same(dir: &File, name: &OsStr) -> io::Result<File> {
+        let inner = open_dir(dir, name)?;
+        if dev(&inner)? == dev(dir)? {
+            return Ok(inner);
+        }
+        let message = format!(
+            "another file system is mounted at {}",
+            Path::new(name).display()
+        );
+        Err(io::Error::other(message))
+    }
+
+    /// Whether `error` says that somebody else removed or replaced the entry meanwhile.
+    fn is_gone(error: &io::Error) -> bool {
+        matches!(
+            error.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+        )
+    }
+
     fn kind(stat: &EntryStat) -> EntryKind {
         match stat.kind {
             libc::S_IFREG => EntryKind::File,
@@ -79,19 +106,28 @@ mod unix {
     }
 
     /// Do `change` to the entry `name` of `dir`. If a flag of its owner forbids it, take
-    /// the flags away and try again. What is gone already is fine.
-    fn force(dir: &File, name: &OsStr, change: impl Fn() -> io::Result<()>) -> io::Result<()> {
+    /// the flags away and try again, also those of the folders `inside`. These are parts
+    /// of the tree that is removed: a flag of any other folder is not ours to take. What
+    /// is gone already is fine.
+    fn force(
+        dir: &File,
+        name: &OsStr,
+        inside: &[&File],
+        change: impl Fn() -> io::Result<()>,
+    ) -> io::Result<()> {
         let mut result = change();
         #[cfg(target_os = "macos")]
         if let Err(error) = &result
             && error.kind() == io::ErrorKind::PermissionDenied
         {
             let _ = sys::clear_flags_at(dir, name);
-            let _ = sys::clear_flags_at(dir, OsStr::new("."));
+            for dir in inside {
+                let _ = sys::clear_flags_at(dir, OsStr::new("."));
+            }
             result = change();
         }
         #[cfg(not(target_os = "macos"))]
-        let _ = (dir, name);
+        let _ = (dir, name, inside);
         if let Err(error) = &result
             && error.kind() == io::ErrorKind::NotFound
         {
@@ -100,18 +136,20 @@ mod unix {
         result
     }
 
-    fn remove(dir: &File, name: &OsStr, stat: &EntryStat) -> io::Result<()> {
+    /// Remove the entry `name` of `dir`. `inside` is `dir` if it is a part of the tree
+    /// itself, see [`force`].
+    fn remove(dir: &File, name: &OsStr, stat: &EntryStat, inside: &[&File]) -> io::Result<()> {
         if !stat.is(libc::S_IFDIR) {
-            return force(dir, name, || unlink_at(dir, name));
+            return force(dir, name, inside, || unlink_at(dir, name));
         }
-        let top = open_dir(dir, name)?;
-        empty(&top, &top, stat.dev, DEPTH)?;
-        force(dir, name, || rmdir_at(dir, name))
+        let top = open_same(dir, name)?;
+        empty(&top, &top, DEPTH)?;
+        force(dir, name, inside, || rmdir_at(dir, name))
     }
 
     /// Remove everything in `dir`, which is `top` or a folder in it. Folders that are too
     /// deep move up to `top` first.
-    fn empty(top: &File, dir: &File, dev: libc::dev_t, depth: usize) -> io::Result<()> {
+    fn empty(top: &File, dir: &File, depth: usize) -> io::Result<()> {
         loop {
             let names = names_at(dir, BATCH)?;
             if names.is_empty() {
@@ -122,62 +160,61 @@ mod unix {
                     continue;
                 };
                 if !stat.is(libc::S_IFDIR) {
-                    force(dir, name, || unlink_at(dir, name))?;
-                } else if stat.dev != dev {
-                    let name = Path::new(name).display();
-                    let message = format!("another file system is mounted at {name}");
-                    return Err(io::Error::other(message));
+                    force(dir, name, &[dir], || unlink_at(dir, name))?;
                 } else if depth == 0 {
                     let new = OsString::from(crate::random_16_hex()?);
-                    force(dir, name, || move_at(dir, name, top, &new))?;
+                    force(dir, name, &[dir, top], || move_at(dir, name, top, &new))?;
                 } else {
-                    empty(top, &open_dir(dir, name)?, dev, depth - 1)?;
-                    force(dir, name, || rmdir_at(dir, name))?;
+                    empty(top, &open_same(dir, name)?, depth - 1)?;
+                    force(dir, name, &[dir], || rmdir_at(dir, name))?;
                 }
             }
         }
     }
 
-    fn remove_owned(dir: &File, dev: libc::dev_t, user: u32, depth: usize) -> io::Result<()> {
-        for name in names_at(dir, usize::MAX)? {
+    /// Returns how many folders of others could not be searched.
+    fn remove_owned(dir: &File, user: u32, depth: usize) -> io::Result<u64> {
+        let names = match names_at(dir, usize::MAX) {
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return Ok(1),
+            names => names?,
+        };
+        let mut closed = 0;
+        let own = dev(dir)?;
+        for name in names {
             let Some(stat) = stat_at(dir, &name)? else {
                 continue;
             };
             if stat.owner == user {
-                remove(dir, &name, &stat)?;
-            } else if stat.is(libc::S_IFDIR) && stat.dev == dev && depth > 0 {
-                // Another user may remove it at the same time, and the system keeps
-                // some folders closed even to root, which no job can use either.
-                let inner = match open_dir(dir, &name) {
-                    Ok(inner) => remove_owned(&inner, dev, user, depth - 1),
-                    Err(error) => Err(error),
-                };
-                match inner {
-                    Err(error)
-                        if !matches!(
-                            error.kind(),
-                            io::ErrorKind::NotFound
-                                | io::ErrorKind::NotADirectory
-                                | io::ErrorKind::PermissionDenied
-                        ) =>
-                    {
-                        return Err(error);
-                    }
-                    _ => {}
+                match remove(dir, &name, &stat, &[]) {
+                    Err(error) if is_gone(&error) => {}
+                    result => result?,
+                }
+            } else if stat.is(libc::S_IFDIR) && stat.dev == own {
+                if depth == 0 {
+                    closed += 1;
+                    continue;
+                }
+                // Another user may remove it at the same time, and the system keeps some
+                // folders closed even to root.
+                match open_same(dir, &name) {
+                    Ok(inner) => closed += remove_owned(&inner, user, depth - 1)?,
+                    Err(error) if is_gone(&error) => {}
+                    Err(error) if error.kind() == io::ErrorKind::PermissionDenied => closed += 1,
+                    Err(error) => return Err(error),
                 }
             }
         }
-        Ok(())
+        Ok(closed)
     }
 
-    fn remove_allowed(dir: &File, dev: libc::dev_t, depth: usize) -> io::Result<u64> {
+    fn remove_allowed(dir: &File, depth: usize) -> io::Result<u64> {
         let mut left = 0;
         for name in names_at(dir, usize::MAX)? {
             let Some(stat) = stat_at(dir, &name)? else {
                 continue;
             };
-            if stat.is(libc::S_IFDIR) && stat.dev == dev && depth > 0 {
-                match open_dir(dir, &name).and_then(|dir| remove_allowed(&dir, dev, depth - 1)) {
+            if stat.is(libc::S_IFDIR) && depth > 0 {
+                match open_same(dir, &name).and_then(|dir| remove_allowed(&dir, depth - 1)) {
                     Ok(0) => {}
                     Ok(inner) => {
                         left += inner;
@@ -190,7 +227,7 @@ mod unix {
                     Err(error) => return Err(error),
                 }
             }
-            match remove(dir, &name, &stat) {
+            match remove(dir, &name, &stat, &[dir]) {
                 Err(error) if error.kind() == io::ErrorKind::PermissionDenied => left += 1,
                 result => result?,
             }
@@ -225,30 +262,27 @@ mod unix {
         pub fn remove_tree(&self, name: &OsStr) -> io::Result<()> {
             self.entry(name)?;
             match stat_at(&self.dir, name)? {
-                Some(stat) => remove(&self.dir, name, &stat),
+                Some(stat) => remove(&self.dir, name, &stat, &[]),
                 None => Ok(()),
             }
         }
 
         /// Remove everything that belongs to `user` in here and in the folders of others
-        /// below. A folder of `user` goes with all its content.
+        /// below. A folder of `user` goes with all its content. Returns how many folders
+        /// of others were not searched, because the system keeps them closed or because
+        /// they are too deep. Mounted file systems of others are not searched and do not
+        /// count.
         ///
         /// `ceiling: 64 folders of others inside each other, revisit: when a job is
         /// found to leave something deeper`.
-        pub fn remove_owned(&self, user: u32) -> io::Result<()> {
-            let dev = self.dev()?;
-            remove_owned(&self.dir, dev, user, DEPTH)
+        pub fn remove_owned(&self, user: u32) -> io::Result<u64> {
+            remove_owned(&self.dir, user, DEPTH)
         }
 
         /// Remove everything in here, except what the system does not let even root
         /// remove. Returns how many entries stayed.
         pub fn remove_allowed(&self) -> io::Result<u64> {
-            remove_allowed(&self.dir, self.dev()?, DEPTH)
-        }
-
-        fn dev(&self) -> io::Result<libc::dev_t> {
-            let stat = stat_at(&self.dir, OsStr::new("."))?;
-            Ok(stat.ok_or(io::ErrorKind::NotFound)?.dev)
+            remove_allowed(&self.dir, DEPTH)
         }
 
         /// Give the entry `name` with everything in it to another user, itself last.
@@ -521,13 +555,29 @@ mod tests {
         let (dir, held, user) = scratch("tree-owned");
         fs::create_dir_all(dir.join("a/b")).expect("dir");
         fs::write(dir.join("a/b/f"), "f").expect("file");
-        held.remove_owned(user + 1).expect("other user");
+        assert_eq!(held.remove_owned(user + 1).expect("other user"), 0);
         assert!(dir.join("a/b/f").exists());
         held.remove_owned(user).expect("own user");
         assert_eq!(fs::read_dir(&dir).expect("list").count(), 0);
         fs::create_dir_all(dir.join("a/b")).expect("dir");
         assert_eq!(held.remove_allowed().expect("all"), 0);
         assert_eq!(fs::read_dir(&dir).expect("list").count(), 0);
+    }
+
+    #[test]
+    fn closed_folders_of_others_are_counted() {
+        let (dir, held, user) = scratch("tree-closed");
+        fs::create_dir_all(dir.join("closed/in")).expect("dir");
+        fs::set_permissions(dir.join("closed"), fs::Permissions::from_mode(0o000)).expect("mode");
+        let found = held.remove_owned(user + 1).expect("search");
+        fs::set_permissions(dir.join("closed"), fs::Permissions::from_mode(0o700)).expect("mode");
+        // Nothing is closed to root.
+        assert_eq!(found, u64::from(user != 0));
+        // It did not find everything of the user, so it must not look like a success.
+        fs::set_permissions(dir.join("closed"), fs::Permissions::from_mode(0o500)).expect("mode");
+        let removed = held.remove_owned(user);
+        fs::set_permissions(dir.join("closed"), fs::Permissions::from_mode(0o700)).expect("mode");
+        assert_eq!(removed.is_err(), user != 0);
     }
 
     #[test]

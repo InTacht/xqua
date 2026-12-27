@@ -319,6 +319,55 @@ fn remove_undoes_setup() {
 }
 
 #[test]
+fn services_run_again_after_every_error() {
+    let world = World::new("se-again");
+    world.set_up(&["ExampleOrg"], 1);
+    // The second service does not end, when the first one has already.
+    world.mac.state().stuck_service = Some(HELPER_LABEL);
+    let error = world.service.setup(b"new").expect_err("stuck");
+    assert_eq!(error.code, "machine.service");
+    assert_eq!(world.running(), [HELPER_LABEL, SUPERVISOR_LABEL]);
+    world.mac.state().stuck_service = None;
+    world.mac.state().fail_rust = true;
+    world.service.add_rust().expect_err("rustup");
+    assert_eq!(world.running(), [HELPER_LABEL, SUPERVISOR_LABEL]);
+}
+
+#[test]
+fn remove_leaves_what_somebody_else_made() {
+    let world = World::new("se-remove-foreign");
+    world.set_up(&["ExampleOrg"], 1);
+    {
+        let mut state = world.mac.state();
+        let user = state.users.get_mut(SUPERVISOR).expect("user");
+        user.insert("UniqueID".to_string(), "777".to_string());
+        state.groups.insert(SUPERVISOR.to_string(), 777);
+        // The next restart of the Mac must not start a half of it.
+        state.broken = vec!["/sbin/pfctl"];
+    }
+    world.service.remove().expect_err("not complete");
+    assert_eq!(world.names("services"), [""; 0]);
+    world.mac.state().broken.clear();
+    world.service.remove().expect("remove");
+    let state = world.mac.state();
+    assert_eq!(state.users.keys().collect::<Vec<_>>(), ["root", SUPERVISOR]);
+    assert_eq!(state.groups[SUPERVISOR], 777);
+    drop(state);
+
+    // Without a record nothing is ours.
+    let world = World::new("se-remove-foreign2");
+    let user = |id: &str| BTreeMap::from([("UniqueID".to_string(), id.to_string())]);
+    world
+        .mac
+        .state()
+        .users
+        .insert(SUPERVISOR.to_string(), user("60990"));
+    let error = world.service.remove().expect_err("not set up");
+    assert_eq!(error.code, "machine.not_set_up");
+    assert!(world.mac.state().users.contains_key(SUPERVISOR));
+}
+
+#[test]
 fn rust_is_installed_by_a_job_user_and_published_by_the_helper() {
     let world = World::new("se-rust");
     let error = world.service.add_rust().expect_err("no setup");

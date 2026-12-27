@@ -143,6 +143,7 @@ impl Mac<'_> {
             user: None,
             input: "",
             limit: LIMIT,
+            interrupt: false,
         })
     }
 }

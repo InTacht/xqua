@@ -32,8 +32,8 @@ use crate::{
     helper::{Helper, check_closed, known_users},
     host::check_system,
     macos::{
-        Account, HELPER_LABEL, Mac, Places, RealSystem, SUPERVISOR, SUPERVISOR_LABEL, System,
-        xml_text,
+        Account, GROUP, GROUP_ID, HELPER_LABEL, Mac, Places, RealSystem, SUPERVISOR,
+        SUPERVISOR_LABEL, System, xml_text,
     },
     refresh_program,
 };
@@ -154,19 +154,20 @@ impl Service {
         let failed = |error| Error::from_io("machine.setup", error);
         let mac = self.mac();
         let account = Account::supervisor(&self.places);
-        mac.make_group(SUPERVISOR, account.group)?;
-        mac.make_account(&account)?;
+        // Before the record, which says that this name and this id are ours.
+        mac.check_free(&account)?;
         let (user, group) = self.system.supervisor();
-        let home = &self.places.supervisor;
-        make_dir(home, 0o700)
-            .and_then(|()| lchown(home, Some(user), Some(group)))
-            .map_err(failed)?;
-
         let archives = self.xqua_home().join("machine/program");
         let helper = self.when_free(|| {
             let system = Arc::clone(&self.system);
             Helper::install_with(system, self.places.clone(), user, &archives)
         })?;
+        mac.make_group(SUPERVISOR, account.group)?;
+        mac.make_account(&account)?;
+        let home = &self.places.supervisor;
+        make_dir(home, 0o700)
+            .and_then(|()| lchown(home, Some(user), Some(group)))
+            .map_err(failed)?;
         let state = &self.places.state;
         HeldDir::open(&state.join("bin"))
             .and_then(|dir| dir.write(OsStr::new("xqua"), program, 0o755))
@@ -231,25 +232,28 @@ impl Service {
         let failed = |error| Error::from_io("machine.remove", error);
         let mac = self.mac();
         let is_set_up = self.places.is_set_up();
-        // Without a record, an earlier `remove` could have stopped half way.
-        if !is_set_up && !mac.all_users()?.contains_key(SUPERVISOR) {
+        // The record goes with the last folder, and before that everything else is gone.
+        let folders = [&self.places.supervisor, &self.places.state];
+        if !is_set_up && !folders.iter().any(|path| path.exists()) {
             return Err(not_set_up());
         }
         let config = self.config().ok().flatten();
         let orgs = config.map_or(Vec::new(), |config| config.github);
-        self.stop()?;
-        if is_set_up {
-            self.open_helper()?.remove_users()?;
-        }
-        mac.delete_group(crate::macos::GROUP)?;
-        mac.delete_user(SUPERVISOR)?;
-        mac.delete_group(SUPERVISOR)?;
+        // First, so that nothing starts again after a restart of the Mac in between.
         let services = HeldDir::open(&self.places.services).map_err(failed)?;
         for label in LABELS {
             let name = format!("{label}.plist");
             services.remove_tree(OsStr::new(&name)).map_err(failed)?;
         }
-        for path in [&self.places.supervisor, &self.places.state] {
+        self.stop()?;
+        if is_set_up {
+            self.open_helper()?.remove_users()?;
+            let account = Account::supervisor(&self.places);
+            mac.delete_group(GROUP, GROUP_ID)?;
+            mac.delete_user(SUPERVISOR, account.id)?;
+            mac.delete_group(SUPERVISOR, account.group)?;
+        }
+        for path in folders {
             let (dir, name) = split(path).map_err(failed)?;
             dir.remove_tree(name).map_err(failed)?;
         }
@@ -282,6 +286,7 @@ impl Service {
             user: Some((user, group)),
             input: "",
             limit: Duration::from_secs(10),
+            interrupt: false,
         });
     }
 
@@ -292,10 +297,14 @@ impl Service {
         Err(not_set_up())
     }
 
-    /// Do `work` while no service runs, and start them again, also after an error.
+    /// Do `work` while no service runs, and start them again, also after an error. The
+    /// caller turns signals into a flag, so that an interruption is an error too.
+    ///
+    /// `ceiling: after SIGKILL the services stay ended until the next setup or restart of
+    /// the Mac, revisit: when somebody is found to do that`.
     fn pause(&self, work: impl FnOnce() -> Result<()>) -> Result<()> {
-        self.stop()?;
-        let result = work();
+        // One can have ended already when the other one does not.
+        let result = self.stop().and_then(|()| work());
         let started = self.start();
         result.and(started)
     }
@@ -321,7 +330,7 @@ impl Service {
     fn start(&self) -> Result<()> {
         for label in LABELS.into_iter().rev() {
             let list = self.places.services.join(format!("{label}.plist"));
-            if list.exists() {
+            if list.exists() && !self.mac().has_service(label)? {
                 self.mac().start_service(&list)?;
             }
         }
@@ -539,6 +548,7 @@ pub fn host_name() -> String {
         user: None,
         input: "",
         limit: Duration::from_secs(10),
+        interrupt: false,
     });
     output.map_or(String::new(), |output| output.stdout.trim().to_string())
 }

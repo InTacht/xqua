@@ -469,6 +469,8 @@ mod imp {
             .and_then(std::fs::read)
             .map_err(failed)?;
         confirm("This installs or renews", &service.setup_plan()?, agree.yes)?;
+        // An interruption must not leave the services ended.
+        install_termination_flag();
         service.setup(&program)?;
         let human = "this Mac is set up; see `xqua machine check`";
         Ok(Output::new(json!({ "set_up": true }), human))
@@ -512,6 +514,7 @@ mod imp {
         let service = Service::real()?;
         match tool {
             Tool::Rust(_) => {
+                install_termination_flag();
                 service.add_rust()?;
                 let human = "Rust is installed; jobs that start from now on use it";
                 Ok(Output::new(json!({ "tool": "rust" }), human))

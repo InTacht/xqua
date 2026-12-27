@@ -30,8 +30,8 @@ use crate::{
     config::is_org_name,
     host::check_system,
     macos::{
-        Enabled, FIREWALL_AGE, GROUP, GROUP_ID, JobId, Mac, Places, RECORD, RealSystem, Start,
-        System, take_start,
+        Enabled, FIREWALL_AGE, GROUP, GROUP_ID, JobId, Kept, Mac, Places, RECORD, RealSystem,
+        Start, System, take_start,
     },
     program::install_program,
 };
@@ -195,6 +195,7 @@ impl Helper {
         let only = only_helper(&places)?;
         // Jobs reach their script through it.
         dir.set_mode(0o755).map_err(failed)?;
+        rust::restore(&dir).map_err(failed)?;
         for (name, mode) in DIRS {
             let made = match dir.create_dir(OsStr::new(name)) {
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
@@ -236,6 +237,9 @@ impl Helper {
     }
 
     fn open_locked(system: Arc<dyn System>, places: Places, only: File) -> Result<Self> {
+        HeldDir::open(&places.state)
+            .and_then(|state| rust::restore(&state))
+            .map_err(|error| Error::from_io("machine.helper_state", error))?;
         let mut record = read_record(&places)?.ok_or_else(|| {
             let message = "this machine is not set up; run `sudo xqua machine setup`";
             Error::operational("machine.not_set_up", message)
@@ -343,7 +347,8 @@ impl Helper {
                 return Err(Error::operational("machine.clean", message));
             }
             drop(state);
-            self.mac().delete_user(&name)?;
+            let (id, _) = self.id(&name)?;
+            self.mac().delete_user(&name, id.into())?;
             let mut state = lock(&self.state);
             state.record.users.remove(&name);
             self.save(&state)?;
@@ -789,11 +794,16 @@ impl Helper {
         let mut state = lock(&self.state);
         let entry = entry_of(&mut state, name);
         let note = match result {
-            Ok(left) => {
+            Ok(Kept { left, closed }) => {
                 entry.stage = Stage::Empty;
                 entry.tries = 0;
                 entry.problem = problem;
-                (left > 0).then(|| format!("{name}: macOS keeps {left} entries in /var/folders"))
+                (left + closed > 0).then(|| {
+                    format!(
+                        "{name}: macOS keeps {left} of its entries in /var/folders, and {closed} \
+                         folders of others were not searched"
+                    )
+                })
             }
             Err((step, error)) => {
                 let wait = RETRIES[(entry.tries as usize).min(RETRIES.len() - 1)];
@@ -809,7 +819,7 @@ impl Helper {
         self.save_or_note(&mut state);
     }
 
-    fn try_clean(&self, name: &str) -> std::result::Result<u64, (String, Error)> {
+    fn try_clean(&self, name: &str) -> std::result::Result<Kept, (String, Error)> {
         let step = |step: &str| {
             let step = step.to_string();
             |error| (step, error)
@@ -818,10 +828,10 @@ impl Helper {
         let mac = self.mac();
         mac.stop(name, id).map_err(step("processes"))?;
         self.remove_job_files(name).map_err(step("verdict"))?;
-        let left = mac.wipe(name, id)?;
+        let kept = mac.wipe(name, id)?;
         // Something could have started from a file that was still there.
         match mac.processes(id).map_err(step("processes"))? {
-            0 => Ok(left),
+            0 => Ok(kept),
             n => {
                 let message = format!("{n} came back");
                 let error = Error::operational("machine.processes_left", message);
