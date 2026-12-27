@@ -9,7 +9,8 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 12
     steps:
-      - run: |
+      - timeout-minutes: 7
+        run: |
           set +e
           [ "$RUNNER_ENVIRONMENT" = github-hosted ] || exit 1
           S=$(xcrun --show-sdk-path)
@@ -46,8 +47,8 @@ jobs:
           hdiutil attach -nobrowse m1.dmg
           cat > root.sh <<'R'
           cd /private/var/p; P=/private/var/p
-          t() { echo "\$ $*"; perl -e 'alarm 25; exec @ARGV' "$@" 2>&1 < /dev/null; echo "  -> $?"; }
-          j() { echo "job\$ $*"; perl -MPOSIX -e 'alarm 25; $( = $) = "61000 61000"; POSIX::setgid(61000); POSIX::setuid(61001); $ENV{HOME}="/var/empty"; exec @ARGV' "$@" 2>&1 < /dev/null; echo "  -> $?"; }
+          t() { echo "\$ $*"; perl -e 'alarm 10; exec @ARGV' "$@" 2>&1 < /dev/null; echo "  -> $?"; }
+          j() { echo "job\$ $*"; perl -MPOSIX -e 'alarm 10; $( = $) = "61000 61000"; POSIX::setgid(61000); POSIX::setuid(61001); die "ids" unless $< == 61001 && $> == 61001 && $( == 61000 && $) == 61000; $ENV{HOME}="/var/empty"; exec @ARGV' "$@" 2>&1 < /dev/null; echo "  -> $?"; }
           m() { mount | grep -E "same|xqprobe|tmpfs|devfs|/p/"; echo ...; hdiutil info -plist | plutil -convert json -o - - | python3 -c 'import json,sys
           for i in json.load(sys.stdin)["images"]: print("   image", i["owner-uid"], i.get("image-path","")[-20:], [(d["dev-entry"],d.get("mount-point")) for d in i["system-entities"]])'; }
           own() { hdiutil info | awk -v p="image-path.*/$1.dmg" '$0 ~ p {f=1} f && /^\/dev\/disk/ {print $1; exit}'; }
@@ -55,11 +56,11 @@ jobs:
           for n in r1 r2 r3; do t hdiutil attach -nobrowse $P/$n.dmg; done; t diskutil image attach $P/r4.dmg
           for n in a c; do j hdiutil attach -nobrowse $P/$n.dmg; done
           j diskutil image attach $P/b.dmg; j diskutil image attach $P/d.dmg
-          mkdir -m 777 tj tr dj dr; chown 61001:61000 tj dj
-          j mount_tmpfs $P/tj; t mount_tmpfs $P/tr; j mount -t devfs devfs $P/dj; t mount -t devfs devfs $P/dr
+          mkdir -m 777 tj tr; chown 61001:61000 tj
+          j mount_tmpfs $P/tj; t mount_tmpfs $P/tr
           j id
           m
-          echo "== end its processes"; j kill -9 -1; sleep 2; m
+          echo "== end its processes"; pkill -9 -u 61001; sleep 2; m
           echo "== foreign ones, as the job user"
           j /sbin/umount -f "$(vol r1)"; j $P/u path "$(vol r1)"; j $P/u fsid "$(vol r1)"; j $P/u fd "$(vol r1)"
           j hdiutil detach $(own r1) -force; j hdiutil detach $(own r4) -force; j hdiutil detach $(own m1) -force; j diskutil eject $(own r2); j diskutil unmount force "$(vol r3)"; j diskutil image detach $(own r4)
@@ -73,4 +74,4 @@ jobs:
           touch finished; launchctl remove xqprobe
           R
           sudo launchctl submit -l xqprobe -o /private/var/p/out -e /private/var/p/out -- /bin/bash /private/var/p/root.sh
-          for i in $(seq 200); do [ -e finished ] && break; sleep 2; done; cat out
+          for i in $(seq 330); do [ -e finished ] && break; sleep 1; cat out > new; tail -c +$((${N:-0} + 1)) new; N=$(wc -c < new); done; tail -c +$((${N:-0} + 1)) out
