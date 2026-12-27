@@ -2394,7 +2394,7 @@ fn test_directive_reach() {
 #[test]
 fn test_link_search_folder_inputs() {
     let fx = fixture("e2d-link-search");
-    let (libs, real) = (fx.dir.join("libs"), fx.dir.join("real"));
+    let (libs, real) = (fx.ws.join("libs"), fx.ws.join("real"));
     let put = |path: PathBuf, body: &str| {
         write(&path, body);
         settle();
@@ -2451,6 +2451,31 @@ fn test_link_search_folder_inputs() {
     put(libs.join("sub/libb.a"), "verbatim");
     assert!(relinks("check"), "a library name with a folder");
     assert!(!relinks("check"));
+
+    // The caller can name such a library too. A comment is a valid linker script.
+    search("    println!(\"cargo:rustc-link-search=native={libs}\");\n");
+    put(libs.join("sub/libb.a"), "/* one */");
+    for flags in [
+        &["-ldylib:+verbatim=sub/libb.a"][..],
+        &["-l", "dylib:+verbatim=sub/libb.a"],
+    ] {
+        let mut args = vec!["rustc", "-p", "app", "--bin", "app", "--"];
+        args.extend(flags);
+        let relinks = || executed(&engine_ok(&fx, &args), APP_BIN);
+        assert!(relinks(), "{flags:?}");
+        assert!(!relinks(), "{flags:?}: nothing changed");
+        put(libs.join("sub/libb.a"), &format!("/* {} */", flags.len()));
+        assert!(relinks(), "{flags:?}: a library name with a folder");
+    }
+
+    // The objects of a thin archive lie elsewhere, often in a subfolder.
+    put(libs.join("libthin.a"), "!<thin>\n/");
+    assert!(relinks("build"));
+    assert!(!relinks("build"));
+    put(libs.join("sub/libb.a"), "member");
+    assert!(relinks("build"), "a member of a thin archive");
+    assert!(!relinks("build"));
+    std::fs::remove_file(libs.join("libthin.a")).expect("remove");
 
     // `OUT_DIR` and its subfolders are inputs as a whole.
     for (dir, file) in [

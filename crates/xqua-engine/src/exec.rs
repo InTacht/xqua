@@ -4536,14 +4536,16 @@ impl Coordinator<'_> {
         }
         // A -L directory outside the engine dir and the shared run roots is
         // digested, also when a link in `OUT_DIR` leads there. Libraries lie
-        // directly in it, except frameworks and a verbatim library name with
-        // a folder, which rustc joins to the directory.
+        // directly in it, except frameworks and a library name with a folder,
+        // which rustc or the linker joins to the directory.
         let to_link = &self.map.to_link[unit];
         let nested_name = to_link
             .iter()
             .filter_map(|&run| self.directives[run].as_ref())
             .flat_map(|directives| &directives.link_libs)
-            .any(|lib| lib.contains(['/', '\\']));
+            .any(|lib| lib.contains(['/', '\\']))
+            || flags::names_nested_lib(&u.key.extra_rustc_args)
+            || flags::names_nested_lib(self.plan.rustflags_for(u.key.kind));
         for &run in to_link {
             if let Some(directives) = &self.directives[run] {
                 for value in &directives.link_search {
