@@ -72,6 +72,14 @@ pub(crate) struct Stats {
 pub(crate) struct Clock {
     pub(crate) dev: u64,
     pub(crate) mtime_ns: i128,
+    pub(crate) ctime_ns: i128,
+}
+
+impl Clock {
+    /// No change after the clock was read gets an older time.
+    pub(crate) fn oldest_ns(&self) -> i128 {
+        self.mtime_ns.min(self.ctime_ns)
+    }
 }
 
 fn dir(home: &Home) -> PathBuf {
@@ -82,7 +90,7 @@ pub(crate) fn entry_path(home: &Home, vendor_id: &str) -> PathBuf {
     dir(home).join(format!("{vendor_id}.json"))
 }
 
-fn tuple_of(stat: &xqua_os::FileStat) -> Tuple {
+pub(crate) fn tuple_of(stat: &xqua_os::FileStat) -> Tuple {
     (stat.size, stat.mtime_ns, stat.ctime_ns, stat.ino, stat.mode)
 }
 
@@ -284,6 +292,7 @@ pub(crate) fn touch_clock(home: &Home) -> Option<Clock> {
     Some(Clock {
         dev: stat.dev,
         mtime_ns: stat.mtime_ns,
+        ctime_ns: stat.ctime_ns,
     })
 }
 
@@ -969,6 +978,7 @@ pub(crate) mod tests {
         let clock = Clock {
             dev: stats.dev,
             mtime_ns: i128::MAX / 2,
+            ctime_ns: i128::MAX / 2,
         };
         let id = "0123456789abcdef0123456789abcdef";
         std::fs::write(

@@ -100,6 +100,14 @@ fn hold_repaired(
     panic!("the crates did not settle");
 }
 
+/// Hold the crates until they have records. New ones get theirs from the first
+/// run that finds them a second old.
+fn hold_recorded(home: &Home, id: &str, trees: &[LockedTree], run: (Purpose, Option<Validity>)) {
+    drop(held(hold_in(home, id, trees, run)));
+    std::thread::sleep(Duration::from_millis(1100));
+    drop(held(hold_in(home, id, trees, run)));
+}
+
 /// Every file below `top` with its bytes.
 fn files_below(top: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     let mut files = BTreeMap::new();
@@ -131,6 +139,7 @@ fn forge_records(home: &Home, crates: &[CrateDir], validity: Validity) {
         let clock = Clock {
             dev: top.dev,
             mtime_ns: i128::from(i64::MAX),
+            ctime_ns: i128::from(i64::MAX),
         };
         records
             .crates
@@ -191,12 +200,7 @@ fn test_torn_crate_with_equal_stat_is_found() {
     let trees = many(&cas, 3);
     let all = dirs(&home, &trees);
     let set = CrateSet::new(crates_root(&home), &trees).expect("names");
-    drop(held(hold_in(
-        &home,
-        SET_A,
-        &trees,
-        (Purpose::Dev, Some(boot(1))),
-    )));
+    hold_recorded(&home, SET_A, &trees, (Purpose::Dev, Some(boot(1))));
     let good = files_below(&crates_root(&home));
     for (at, (name, damage)) in DAMAGES.iter().enumerate() {
         let last = boot(at as u8 + 1);
@@ -242,7 +246,7 @@ fn test_torn_crate_with_equal_stat_is_found() {
         let notes = repair_inner(&host, &home, &cas, &set, &ids, None).expect("repair");
         assert_eq!(kinds(&notes), ["vendor.repaired"], "{name}");
         let run = (Purpose::Dev, Some(next));
-        assert_eq!(verify_of(&home, SET_A, &trees, run), VendorVerify::Full);
+        hold_recorded(&home, SET_A, &trees, run);
         assert_eq!(verify_of(&home, SET_A, &trees, run), VendorVerify::Stat);
         assert_eq!(files_below(&crates_root(&home)), good, "{name}");
     }
@@ -253,6 +257,8 @@ fn test_crate_stat_record_of_another_boot_is_ignored() {
     let dir = scratch("boot-other");
     let home = home_at(&dir.join("home"), NO_GRACE);
     let trees = trees(&Cas::new(&home, &real_host()));
+    drop(held(hold_in(&home, SET_A, &trees, (Purpose::Gate, None))));
+    std::thread::sleep(Duration::from_millis(1100));
     for (validity, want) in [
         (Some(boot(1)), VendorVerify::Full),
         (Some(boot(1)), VendorVerify::Stat),
@@ -276,7 +282,7 @@ fn test_v2_crate_records_are_not_trusted() {
     let home = home_at(&dir.join("home"), NO_GRACE);
     let trees = trees(&Cas::new(&home, &real_host()));
     let run = (Purpose::Dev, Some(boot(1)));
-    drop(held(hold_in(&home, SET_A, &trees, run)));
+    hold_recorded(&home, SET_A, &trees, run);
     let ours = crate_stat::path(&home, SET_A);
     let old = crate_stat::path_v2(&home, SET_A);
     let text = std::fs::read_to_string(&ours).expect("records");
@@ -394,6 +400,7 @@ fn test_no_boot_id_keeps_fsyncs() {
             assert!(at("rename", stage) < at("sync_dir", &staging));
             assert!(at("rename", stage) < at("sync_dir", &crates_root(&home)));
         }
+        hold_recorded(&home, SET_A, &trees, run);
         assert_eq!(verify_of(&home, SET_A, &trees, run), again, "{validity:?}");
         let recorded = crate_stat::path(&home, SET_A).exists();
         assert_eq!(recorded, validity.is_some());
@@ -491,6 +498,9 @@ fn test_crate_lost_after_power_loss_is_rewritten() {
         let outcome = hold_as(&host, &home, SET_A, &trees, run, &mut Vec::new());
         assert_eq!(outcome.is_err(), point != "none", "{point}");
         drop(outcome);
+        if point == "none" {
+            hold_recorded(&home, SET_A, &trees, run);
+        }
         for path in files_below(&home.path("build/vendor/c")).into_keys() {
             let len = std::fs::metadata(&path).expect("meta").len();
             let file = || std::fs::OpenOptions::new().write(true).open(&path);

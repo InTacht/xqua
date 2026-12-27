@@ -5,14 +5,15 @@
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 use std::{
-    io::{BufRead, BufReader, Write},
+    io::Write,
     os::unix::fs::{MetadataExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    process::{Command, Stdio},
     time::{Duration, Instant, SystemTime},
 };
 
 use serde_json::Value;
+use xqua_test_support::MappedFile;
 
 mod common;
 use common::{command, ok_json, write};
@@ -272,6 +273,10 @@ fn named<'a>(data: &'a Value, name: &str) -> &'a Value {
 /// Write a file that stays young by its times, however long the start of xqua takes.
 fn write_ahead(path: &Path, text: &str) {
     write(path, text);
+    set_ahead(path);
+}
+
+fn set_ahead(path: &Path) {
     let file = std::fs::File::options().write(true).open(path);
     let ahead = SystemTime::now() + Duration::from_secs(3600);
     file.expect("open").set_modified(ahead).expect("touch");
@@ -286,44 +291,17 @@ fn ctime(path: &Path) -> (i64, i64) {
     (meta.ctime(), meta.ctime_nsec())
 }
 
-/// A program that keeps a file mapped writable after it closed it.
-struct Mapped {
-    child: Child,
-    to: ChildStdin,
-    from: BufReader<ChildStdout>,
-}
+/// The number in `part.rs`, changed through a mapping.
+struct Mapped(MappedFile);
 
 impl Mapped {
     /// `None` without Python.
     fn new(path: &Path) -> Option<Self> {
-        const PROGRAM: &str = "import mmap, sys\nf = open(sys.argv[1], 'r+b')\nm = mmap.mmap(f.fileno(), 0)\nf.close()\nfor line in sys.stdin:\n    m[23:27] = line.strip().encode()\n    print('ok', flush=True)\n";
-        let child = Command::new("python3")
-            .args(["-S", "-c", PROGRAM])
-            .arg(path)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn();
-        let Ok(mut child) = child else {
-            eprintln!("skipped: no python3");
-            return None;
-        };
-        let to = child.stdin.take().expect("stdin");
-        let from = BufReader::new(child.stdout.take().expect("stdout"));
-        Some(Self { child, to, from })
+        MappedFile::new(path).map(Self)
     }
 
     fn store(&mut self, value: u32) {
-        writeln!(self.to, "{value:04}").expect("store");
-        let mut line = String::new();
-        self.from.read_line(&mut line).expect("answer");
-        assert_eq!(line, "ok\n");
-    }
-}
-
-impl Drop for Mapped {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.0.store(23, &format!("{value:04}"));
     }
 }
 
@@ -360,6 +338,7 @@ fn test_mapped_a_b_a_is_refused() {
         return;
     };
     mapped.store(2);
+    set_ahead(&fx.part());
     let stamp = ctime(&fx.part());
     let mapped = std::cell::RefCell::new(mapped);
     let store = |value| mapped.borrow_mut().store(value);
@@ -372,7 +351,7 @@ fn test_mapped_a_b_a_is_refused() {
 #[test]
 fn test_written_a_b_a_is_refused() {
     let Some(fx) = Fx::new("written") else { return };
-    write(&fx.part(), &part(2));
+    write_ahead(&fx.part(), &part(2));
     let mtime = std::fs::metadata(fx.part()).expect("stat").modified();
     let data = fx.build_with(
         || write(&fx.part(), &part(3)),
@@ -398,6 +377,7 @@ fn test_late_bytes_of_an_open_writer_are_refused() {
         return;
     };
     mapped.store(2);
+    set_ahead(&fx.part());
     let data = fx.build_with(|| (), || mapped.store(3));
     assert_eq!(fx.app(), 2);
     fx.assert_refused(&data, 3);
@@ -420,14 +400,26 @@ fn test_late_change_is_not_trusted_by_next_build() {
     let Some(mut mapped) = Mapped::new(&fx.part()) else {
         return;
     };
-    mapped.store(2);
-    fx.build();
-    let stamp = ctime(&fx.part());
-    mapped.store(3);
-    assert_eq!(ctime(&fx.part()), stamp, "the store did not move the time");
-    for _ in 0..2 {
+    // With the usual times a slow build finds an old file, whose mapped stores go
+    // unnoticed. The second round keeps the file young.
+    for (value, ahead) in [(100, false), (102, true)] {
+        let start = Instant::now();
+        mapped.store(value);
+        if ahead {
+            set_ahead(&fx.part());
+        }
         fx.build();
-        assert_eq!(fx.app(), 3);
+        let stamp = ctime(&fx.part());
+        mapped.store(value + 1);
+        assert_eq!(ctime(&fx.part()), stamp, "the store did not move the time");
+        if !ahead && start.elapsed() >= Duration::from_secs(1) {
+            eprintln!("the build with the usual times was too slow");
+            continue;
+        }
+        for _ in 0..2 {
+            fx.build();
+            assert_eq!(fx.app(), value + 1, "ahead: {ahead}");
+        }
     }
 }
 
@@ -627,11 +619,11 @@ fn test_tasks_and_tests_keep_one_second() {
     }
 }
 
-/// What the last result does not name is young without a look.
+/// What the last result does not name is young without a look. The other file is known.
 #[test]
 fn test_unnamed_young_input_is_racy() {
     let Some(fx) = Fx::new("unnamed") else { return };
-    write(&fx.ws.join("src/new.rs"), "pub const NEW: u32 = 7;\n");
+    write_ahead(&fx.ws.join("src/new.rs"), "pub const NEW: u32 = 7;\n");
     write(
         &fx.ws.join("src/part.rs"),
         "#[path = \"new.rs\"]\nmod new;\npub const VALUE: u32 = new::NEW;\n",

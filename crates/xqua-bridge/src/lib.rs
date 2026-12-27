@@ -45,6 +45,8 @@ mod vendor_stat;
 
 #[cfg(test)]
 mod crate_boot_tests;
+#[cfg(all(test, target_os = "linux"))]
+mod crate_quiet_tests;
 #[cfg(test)]
 mod crate_tests;
 #[cfg(test)]

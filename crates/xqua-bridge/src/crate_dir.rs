@@ -22,14 +22,28 @@
 //!
 //! A gate compares every byte with the CAS tree manifest. A dev run may accept
 //! a crate through [`crate::crate_stat`] instead.
+//!
+//! Edits after the comparison must show in the times of a file. A gate waits
+//! for that until new crates are a second old. A dev run on ext4 does not: it
+//! writes the clock file until that is newer than the crates, and takes a read
+//! lease on each young file before it reads it. The kernel refuses the lease
+//! while anybody can write to the file, and whoever opens it later leaves a
+//! change time that is not older than the clock. This rests on the lease and
+//! the change time alone. A crate that is not proven in this way is compared
+//! again after the wait.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    io::Read,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
 };
 
 use serde_json::{Value, json};
+use xqua_build::{CrateLook, CrateLooks};
 use xqua_cas::{
     Cas, RootConfirm, TreeHash, canonical_json,
     hash::{blob_key, hash, hex_encode, hex_trunc},
@@ -44,6 +58,7 @@ use crate::{
     crate_stat::{self, CrateStats, Record, Validity},
     trash, vendor,
     vendor::{DIR_MODE, Durability, FILE_MODE, step},
+    vendor_stat::{Clock, MARGIN_NS, Tuple, tuple_of},
 };
 
 /// The marker file name beside the package directory.
@@ -337,14 +352,29 @@ fn elapsed_ms(host: &Host<'_>, start_ns: u64) -> u64 {
 struct Held {
     top: PathBuf,
     stats: CrateStats,
-    /// Every change time was outside the clock window, so a later edit shows.
+    /// Every change time was outside the clock window, or the crate stood still
+    /// during the check, so a later edit shows.
     settled: bool,
+}
+
+/// What [`verify_crate`] found.
+#[derive(Debug)]
+pub(crate) enum Checked {
+    /// Something differs from the CAS.
+    Damaged,
+    /// Everything is as in the CAS. The tuples are from before the comparison.
+    Same(CrateStats),
+    /// As [`Checked::Same`], and nobody could write to it.
+    Still(CrateStats, Vec<(PathBuf, CrateLook)>),
+    /// It is not proven that nobody writes to it.
+    Unproven,
 }
 
 /// The verified crates of one lock, with their locks. Dropping it releases
 /// them.
 pub struct CrateHold {
     crates: BTreeMap<CrateId, Held>,
+    looks: Arc<CrateLooks>,
     files_digest: String,
     bytes: u64,
     verify_ms: u64,
@@ -388,8 +418,16 @@ impl CrateHold {
     /// was verified.
     pub fn unchanged(&self, id: &CrateId) -> bool {
         self.crates.get(id).is_some_and(|held| {
-            held.settled && crate_stat::walk(&held.top).as_ref() == Some(&held.stats)
+            held.settled
+                && crate_stat::walk(&held.top).as_ref() == Some(&held.stats)
+                && self.looks.stood_still(&held.top, None) != Some(false)
         })
+    }
+
+    /// The crates that are too young for their times to tell, and that stood
+    /// still while they were verified. Empty for a gate.
+    pub fn looks(&self) -> Arc<CrateLooks> {
+        Arc::clone(&self.looks)
     }
 
     /// Record this use for eviction.
@@ -455,18 +493,44 @@ fn worker_failed() -> Error {
 }
 
 /// Compare one crate directory with its CAS tree: the exact set of files and
-/// directories, every byte, every mode, and the marker. Returns the tuples
-/// from before the comparison, or `None` when anything differs.
-fn verify_crate(
+/// directories, every byte, every mode, and the marker. With a `clock` from
+/// [`crate_stat::tick`] it also proves that nobody writes to the crate.
+pub(crate) fn verify_crate(
     host: &Host<'_>,
     cas: &Cas<'_>,
     krate: &CrateDir,
+    clock: Option<&Clock>,
     on_file: &(dyn Fn() + Sync),
-) -> Result<Option<CrateStats>> {
+) -> Result<Checked> {
     let entries = vendor::tree_entries(cas, &krate.tree)?;
     let top = krate.top();
+    let top_stat = xqua_os::file_stat(top).ok().flatten();
     let Some(stats) = crate_stat::walk(top) else {
-        return Ok(None);
+        return Ok(Checked::Damaged);
+    };
+    let still = match (clock, top_stat) {
+        (None, _) => None,
+        (Some(clock), Some(top_stat))
+            if top_stat.ctime_ns < clock.oldest_ns() && stats.older_than(clock) =>
+        {
+            Some((clock, top_stat))
+        }
+        (Some(_), _) => return Ok(Checked::Unproven),
+    };
+    let tuples: BTreeMap<&str, &Tuple> = stats
+        .files()
+        .iter()
+        .map(|(rel, tuple)| (rel.as_str(), tuple))
+        .collect();
+    // `None` when it is not proven that nobody writes to the file.
+    let read = |rel: &str| -> Option<std::io::Result<Vec<u8>>> {
+        let path = top.join(rel);
+        match (still, tuples.get(rel)) {
+            (Some((clock, _)), Some(tuple)) if is_young(tuple, clock) => {
+                read_leased(&path, tuple, clock.dev).map(Ok)
+            }
+            _ => Some(host.fs.read(&path)),
+        }
     };
     let package = krate.pkg_name();
     let mut files: BTreeMap<String, &vendor::TreeEntry> = BTreeMap::new();
@@ -487,31 +551,61 @@ fn verify_crate(
     let same_dirs =
         stats.dirs().len() == dirs.len() && stats.dirs().iter().all(|(rel, _)| dirs.contains(rel));
     if !same_files || !same_dirs {
-        return Ok(None);
+        return Ok(Checked::Damaged);
     }
     let mode_is = |path: &Path, want: u32| match host.fs.file_mode(path) {
         Ok(mode) => mode.is_none_or(|mode| mode == want),
         Err(_) => false,
     };
     if !dirs.iter().all(|rel| mode_is(&top.join(rel), DIR_MODE)) {
-        return Ok(None);
+        return Ok(Checked::Damaged);
     }
     let mut bytes = 0u64;
     for (rel, entry) in &files {
-        let path = top.join(rel);
-        let Ok(data) = host.fs.read(&path) else {
-            return Ok(None);
+        let Some(data) = read(rel) else {
+            return Ok(Checked::Unproven);
         };
-        if blob_key(&data) != entry.blob.as_str() || !mode_is(&path, entry.mode()) {
-            return Ok(None);
+        let same = data.is_ok_and(|data| {
+            bytes += data.len() as u64;
+            blob_key(&data) == entry.blob.as_str()
+        });
+        if !same || !mode_is(&top.join(rel), entry.mode()) {
+            return Ok(Checked::Damaged);
         }
-        bytes += data.len() as u64;
         on_file();
     }
-    let marker = top.join(CRATE_MARKER);
-    let good =
-        host.fs.read(&marker).ok() == Some(krate.marker(bytes)?) && mode_is(&marker, FILE_MODE);
-    Ok(good.then_some(stats))
+    let Some(marker) = read(CRATE_MARKER) else {
+        return Ok(Checked::Unproven);
+    };
+    if marker.ok() != Some(krate.marker(bytes)?) || !mode_is(&top.join(CRATE_MARKER), FILE_MODE) {
+        return Ok(Checked::Damaged);
+    }
+    let Some((_, top_stat)) = still else {
+        return Ok(Checked::Same(stats));
+    };
+    let blobs = files
+        .into_iter()
+        .map(|(rel, entry)| (rel, entry.blob.as_str().to_string()))
+        .collect();
+    let looks = stats.looks(top, top_stat, blobs);
+    Ok(Checked::Still(stats, looks))
+}
+
+/// Whether the times of a file are inside the window of a unit that starts now.
+fn is_young((_, mtime_ns, ctime_ns, ..): &Tuple, clock: &Clock) -> bool {
+    (*mtime_ns).max(*ctime_ns) >= clock.oldest_ns() - MARGIN_NS
+}
+
+/// The bytes of the file that has `tuple`, read while nobody could write to it.
+fn read_leased(path: &Path, tuple: &Tuple, dev: u64) -> Option<Vec<u8>> {
+    let mut file = xqua_os::open_read_nonblocking(path).ok()?;
+    let stat = xqua_os::quiet_file(&file).ok()??;
+    if stat.dev != dev || tuple_of(&stat) != *tuple {
+        return None;
+    }
+    let mut data = Vec::new();
+    file.read_to_end(&mut data).ok()?;
+    Some(data)
 }
 
 /// Verify the crates of `inputs`, writing the missing ones, and hold them.
@@ -612,6 +706,7 @@ pub(crate) fn hold_set(
             }
         }
         let mut held: BTreeMap<CrateId, Held> = BTreeMap::new();
+        let mut looks = Vec::new();
         if let Some(records) = &records
             && let Some(live) = pooled(&crates, |krate| {
                 records.crates.get(krate.id.as_str())?.matches(krate.top())
@@ -652,17 +747,22 @@ pub(crate) fn hold_set(
                 notes,
                 on_progress,
             )?;
-            // One wait for the whole batch, before the check, so the tuples
-            // below are final and one full read serves the stat cache, too.
-            let clock = crate_stat::settle(&home, &check);
-            let verified = verify_all(host, cas, &check, on_progress)?;
             let mut bad = Vec::new();
-            for (krate, stats) in check.iter().zip(verified) {
-                let Some(stats) = stats else {
-                    bad.push(krate.id.clone());
-                    continue;
+            for (krate, checked, clock) in check_all(host, &home, cas, &check, dev, on_progress)? {
+                let (stats, settled) = match checked {
+                    Checked::Same(stats) => {
+                        let settled = clock.is_some_and(|clock| stats.settled(&clock));
+                        (stats, settled)
+                    }
+                    Checked::Still(stats, seen) => {
+                        looks.extend(seen);
+                        (stats, true)
+                    }
+                    Checked::Damaged | Checked::Unproven => {
+                        bad.push(krate.id.clone());
+                        continue;
+                    }
                 };
-                let settled = clock.is_some_and(|clock| stats.settled(&clock));
                 if let Some(records) = &mut records {
                     rewrite = true;
                     match clock {
@@ -701,6 +801,7 @@ pub(crate) fn hold_set(
         return Ok(HoldOutcome::Held(
             CrateHold {
                 crates: held,
+                looks: Arc::new(CrateLooks::new(set.root(), looks)),
                 files_digest: set.files_digest(),
                 bytes,
                 verify_ms: elapsed_ms(host, started),
@@ -722,12 +823,46 @@ pub fn crates_contended(vendor_id: &str) -> Error {
     )
 }
 
+/// Verify the crates of `check`, each with the clock written before. A dev run
+/// first tries it without a wait. Only a gate, and crates that this does not
+/// prove, wait until the crates are old enough.
+fn check_all<'a>(
+    host: &Host<'_>,
+    home: &Home,
+    cas: &Cas<'_>,
+    check: &[&'a CrateDir],
+    dev: bool,
+    on_progress: Option<VendorProgressCb<'_>>,
+) -> Result<Vec<(&'a CrateDir, Checked, Option<Clock>)>> {
+    let mut done = Vec::with_capacity(check.len());
+    let mut rest = check.to_vec();
+    if dev && let Some(clock) = crate_stat::tick(home, check) {
+        let checked = verify_all(host, cas, check, Some(&clock), on_progress)?;
+        rest.clear();
+        for (krate, checked) in check.iter().zip(checked) {
+            match checked {
+                Checked::Unproven => rest.push(*krate),
+                checked => done.push((*krate, checked, Some(clock))),
+            }
+        }
+    }
+    if !rest.is_empty() {
+        // One wait for the whole batch, before the check, so the tuples below
+        // are final and one full read serves the stat cache, too.
+        let clock = crate_stat::settle(home, &rest);
+        let checked = verify_all(host, cas, &rest, None, on_progress)?;
+        done.extend(rest.into_iter().zip(checked).map(|(k, c)| (k, c, clock)));
+    }
+    Ok(done)
+}
+
 fn verify_all(
     host: &Host<'_>,
     cas: &Cas<'_>,
     check: &[&CrateDir],
+    clock: Option<&Clock>,
     on_progress: Option<VendorProgressCb<'_>>,
-) -> Result<Vec<Option<CrateStats>>> {
+) -> Result<Vec<Checked>> {
     let started = host.clock.mono_ns();
     let total: usize = check
         .iter()
@@ -752,8 +887,10 @@ fn verify_all(
             report(n, false);
         }
     };
-    let verified = pooled(check, |krate| verify_crate(host, cas, krate, &on_file))
-        .ok_or_else(worker_failed)?;
+    let verified = pooled(check, |krate| {
+        verify_crate(host, cas, krate, clock, &on_file)
+    })
+    .ok_or_else(worker_failed)?;
     if total > 0 {
         report(total, true);
     }
@@ -939,7 +1076,10 @@ pub(crate) fn repair_inner(
     let mut notes = Vec::new();
     for krate in damaged {
         if host.fs.metadata(krate.top()).is_err()
-            || verify_crate(host, cas, krate, &|| ())?.is_some()
+            || !matches!(
+                verify_crate(host, cas, krate, None, &|| ())?,
+                Checked::Damaged
+            )
         {
             continue;
         }
