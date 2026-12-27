@@ -2178,7 +2178,7 @@ fn run_job(
         }
         Job::Fetch { unit, entry, dest } => Event::Fetched {
             unit,
-            result: Box::new(store.fetch(&entry, &dest)),
+            result: Box::new(store.fetch(host.fs, &entry, &dest)),
         },
         Job::Publish { unit, claim, work } => {
             let started_ns = host.clock.mono_ns();
@@ -2324,7 +2324,7 @@ fn run_job(
                     store.stage_and_publish_remote_compile(host, remote, *entry)?;
                 let corrupt = match published {
                     Published::New | Published::Discarded | Published::Traced => {
-                        store.fetch(&entry_clone, &dest)?
+                        store.fetch(host.fs, &entry_clone, &dest)?
                     }
                     Published::Divergent { .. } => None,
                 };

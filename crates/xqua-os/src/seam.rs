@@ -226,6 +226,24 @@ pub trait Fs: Send + Sync {
     fn sync_file(&self, p: &Path) -> io::Result<()>;
     /// Flush a directory entry change durably where the platform supports it.
     fn sync_dir(&self, p: &Path) -> io::Result<()>;
+    /// Put a file before everything that follows: after a crash the drive holds a later
+    /// change only if it also holds this file. The file is durable after the next
+    /// [`Fs::sync_file`] or [`Fs::sync_dir`] on its device, so a caller that reports
+    /// success ends with one of these. The default makes it durable at once.
+    fn sync_file_ordered(&self, p: &Path) -> io::Result<()> {
+        self.sync_file(p)
+    }
+    /// The first step for several files of one directory, which promises nothing yet:
+    /// [`Fs::sync_dir_ordered`] of the directory then orders all of them. The default
+    /// makes the file durable at once.
+    fn sync_file_written(&self, p: &Path) -> io::Result<()> {
+        self.sync_file(p)
+    }
+    /// As [`Fs::sync_file_ordered`], for the entries of a directory and its files that
+    /// went through [`Fs::sync_file_written`].
+    fn sync_dir_ordered(&self, p: &Path) -> io::Result<()> {
+        self.sync_dir(p)
+    }
     /// Start a directory fsync and return the rest of it as an owned closure
     /// a helper thread can run. The real seam opens the directory
     /// now and fsyncs the handle later; the default syncs now and returns a
