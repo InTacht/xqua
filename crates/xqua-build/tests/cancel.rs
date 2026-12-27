@@ -132,6 +132,48 @@ fn test_scheduler_cancel_tree() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn test_cancel_still_kills_within_100_ms() {
+    let (dir, home) = fixture("cancel-fast");
+    let host = Host::real();
+    let budget = Budget {
+        cpu: 1,
+        mem_bytes: 4 * 1024 * 1024 * 1024,
+        mem_per_job: 1024 * 1024 * 1024,
+        output_bytes: 1024 * 1024,
+    };
+    let scheduler = Scheduler::new(&home, &host, budget);
+    let fastest = (0..5)
+        .map(|_| {
+            let token = CancelToken::new();
+            let canceller = token.clone();
+            let handle = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(50));
+                canceller.cancel();
+                std::time::Instant::now()
+            });
+            let run = scheduler
+                .run_ephemeral(xqua_build::EphemeralRequest {
+                    program: spec(&["sleep"]).tool.tool_path,
+                    argv: vec!["sleep".to_string(), "30".to_string()],
+                    workdir: dir.clone(),
+                    env: default_env(&BTreeMap::new()),
+                    cancel: Some(token),
+                    sink: Box::new(NullSink),
+                    sandbox: None,
+                    stdio: xqua_build::EphemeralStdio::PipedNullStdin,
+                })
+                .expect("run");
+            assert_eq!(run.outcome, ProcessOutcome::Cancelled);
+            let ended = std::time::Instant::now();
+            ended.duration_since(handle.join().expect("canceller"))
+        })
+        .min()
+        .expect("runs");
+    assert!(fastest < Duration::from_millis(100), "{fastest:?}");
+}
+
 /// Real files; at the first write under `cas/` (the stdout blob, the first
 /// store step after the group is reaped) a fresh thread, with no ranks held,
 /// probes the job slot and the action lock and records which were free.

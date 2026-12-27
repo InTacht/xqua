@@ -69,7 +69,7 @@ pub(crate) fn hold_as(
         home,
         &cas,
         (vendor_id, trees, &set),
-        run,
+        (run.0.into(), run.1),
         notes,
         None,
     )

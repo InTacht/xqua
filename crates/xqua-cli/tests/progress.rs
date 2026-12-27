@@ -230,6 +230,13 @@ fn write_progress_workspace(ws: &Path, alpha: &RegCrate) {
     std::fs::write(ws.join("Cargo.lock"), canonical).expect("write lock");
 }
 
+/// A plain `fetch` also writes the crate folders. This leaves them to the build,
+/// which then prints the `Vendoring` lines.
+fn fetch_for_cold_build(home: &Path, ws: &Path, server: &RegistryServer) -> Output {
+    let url = server.url();
+    xqua(home, ws, &["fetch", "--no-retain", "--registry", &url])
+}
+
 fn setup_workspace(tag: &str) -> WorkspaceFixture {
     let dir = xqua_test_support::scratch(tag);
     let home = fresh_home(&dir, "home");
@@ -239,8 +246,7 @@ fn setup_workspace(tag: &str) -> WorkspaceFixture {
     git(&ws, &["init", "-q", "-b", "main"]);
     commit_all(&ws, "init");
     let server = registry(&[&alpha]);
-    let fetched = xqua(&home, &ws, &["fetch", "--registry", &server.url()]);
-    ok(&fetched, "xqua fetch");
+    ok(&fetch_for_cold_build(&home, &ws, &server), "xqua fetch");
     settle();
     WorkspaceFixture {
         dir,
@@ -482,11 +488,7 @@ fn test_quiet_and_progress_off_suppress_progress_keep_diagnostics() {
     // 2. Cold `xqua build --progress=off` in a fresh home: zero progress, keeps summary.
     let off_home = fresh_home(&fx.dir, "home-off");
     ok(
-        &xqua(
-            &off_home,
-            &fx.ws,
-            &["fetch", "--registry", &fx.server.url()],
-        ),
+        &fetch_for_cold_build(&off_home, &fx.ws, &fx.server),
         "fetch for progress=off",
     );
     let off_build = xqua(&off_home, &fx.ws, &["build", "--progress=off"]);
@@ -556,11 +558,7 @@ fn test_json_purity_and_explicit_progress_plain() {
     // 2. Cold `xqua build --json --progress=plain`: stdout still pure JSON, stderr has progress.
     let plain_home = fresh_home(&fx.dir, "home-json-plain");
     ok(
-        &xqua(
-            &plain_home,
-            &fx.ws,
-            &["fetch", "--registry", &fx.server.url()],
-        ),
+        &fetch_for_cold_build(&plain_home, &fx.ws, &fx.server),
         "fetch for json+plain",
     );
     let json_plain = xqua(
@@ -584,11 +582,7 @@ fn test_json_purity_and_explicit_progress_plain() {
     // 3. `xqua mcp`: rejects `--progress` in `extra_args` and emits zero progress on default calls.
     let mcp_home = fresh_home(&fx.dir, "home-mcp");
     ok(
-        &xqua(
-            &mcp_home,
-            &fx.ws,
-            &["fetch", "--registry", &fx.server.url()],
-        ),
+        &fetch_for_cold_build(&mcp_home, &fx.ws, &fx.server),
         "fetch for mcp",
     );
     let mut client = McpClient::spawn(&mcp_home, &fx.ws);

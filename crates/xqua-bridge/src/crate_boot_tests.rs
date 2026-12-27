@@ -31,7 +31,7 @@ use crate::{
 };
 
 /// `count` crates of five files each.
-fn many(cas: &Cas<'_>, count: usize) -> Vec<LockedTree> {
+pub(crate) fn many(cas: &Cas<'_>, count: usize) -> Vec<LockedTree> {
     (0..count)
         .map(|number| {
             let inputs: Vec<TreeInput> = ["Cargo.toml", "src/a.rs", "src/b.rs", "x/y/z.rs", "run"]
@@ -55,7 +55,7 @@ fn many(cas: &Cas<'_>, count: usize) -> Vec<LockedTree> {
         .collect()
 }
 
-fn hold_in(
+pub(crate) fn hold_in(
     home: &Home,
     id: &str,
     trees: &[LockedTree],
@@ -76,7 +76,7 @@ fn verify_of(
 
 /// What the engine does: hold, and repair what is damaged. Returns the hold
 /// and how many crates were damaged.
-fn hold_repaired(
+pub(crate) fn hold_repaired(
     home: &Home,
     trees: &[LockedTree],
     run: (Purpose, Option<Validity>),
@@ -109,7 +109,7 @@ fn hold_recorded(home: &Home, id: &str, trees: &[LockedTree], run: (Purpose, Opt
 }
 
 /// Every file below `top` with its bytes.
-fn files_below(top: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+pub(crate) fn files_below(top: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     let mut files = BTreeMap::new();
     let mut stack = vec![top.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -309,7 +309,7 @@ fn test_v2_crate_records_are_not_trusted() {
     assert!(!old.exists() && !ours.exists());
 }
 
-fn syncs_in_vendor(home: &Home, log: &[(String, PathBuf)]) -> usize {
+pub(crate) fn syncs_in_vendor(home: &Home, log: &[(String, PathBuf)]) -> usize {
     let below = [crates_root(home), home.path("build/vendor/staging")];
     log.iter()
         .filter(|(op, path)| {

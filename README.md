@@ -80,7 +80,7 @@ xqua sim --suite all --json
 
 ```sh
 xqua lock --check                         # verify Cargo.lock: canonical v3/v4 form, every member locked
-xqua fetch                                # fetch locked crates.io sources into CAS
+xqua fetch                                # fetch locked crates.io sources and write their folders
 xqua toolchain resolve --channel stable   # adopt an installed toolchain and pin it in xqua.lock
 xqua fmt --toolchain nightly --all --check # check formatting under toolchain and Landlock isolation
 xqua lint --workspace --all-targets -- -D warnings # native lint via clippy-driver (`clippy` alias supported)

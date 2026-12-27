@@ -7,7 +7,7 @@ use std::{
 
 use clap::Args;
 use serde_json::json;
-use xqua_fetch::{FetchOptions, FetchProgress, fetch};
+use xqua_fetch::{FetchOptions, FetchProgress, FetchReport, fetch};
 use xqua_home::Home;
 use xqua_os::{Error, Host, Result};
 use xqua_record::{Actor, EventLog, Subject};
@@ -26,7 +26,8 @@ pub struct FetchArgs {
     /// Worker bound, defaulting to `[jobs].cpu` and capped at 8.
     #[arg(long, value_name = "N")]
     pub jobs: Option<u32>,
-    /// Publish without a fetch root; GC may collect the result.
+    /// Publish without a fetch root; GC may collect the result. Leaves writing
+    /// the crate folders to the first build.
     #[arg(long)]
     pub no_retain: bool,
     /// Directory or Cargo.toml to discover the workspace from.
@@ -59,6 +60,29 @@ fn subject(_manifest_path: &std::path::Path) -> Subject {
     Subject {
         session: "cli".to_string(),
         repos: Vec::new(),
+    }
+}
+
+/// Write the crate folders for the next build. Every problem is a warning: the
+/// sources are in the store, which is what a fetch promises.
+fn write_crates(home: &Home, host: &Host<'_>, events: &EventLog<'_>, report: &FetchReport) {
+    let (notes, written) =
+        xqua_bridge::write_crates(host, home, &report.lock_bytes, &report.locked);
+    if let Err(error) = written {
+        eprintln!(
+            "warning[{}]: the crate folders are not complete, the next build tries again: {}",
+            error.code, error.message
+        );
+    }
+    for note in notes {
+        let subject = subject(&report.manifest_path);
+        if let Err(error) = events.append(note.kind, actor(), subject, note.data) {
+            eprintln!(
+                "warning[{}]: the event {} is not recorded: {}",
+                error.code, note.kind, error.message
+            );
+            return;
+        }
     }
 }
 
@@ -167,7 +191,7 @@ pub fn run(home: &Home, host: &Host<'_>, args: &FetchArgs) -> Result<Output> {
         fetch::run_tracked_with_progress(host, home, &options, progress_cb)
     } else {
         (
-            Ok(xqua_fetch::FetchReport {
+            Ok(FetchReport {
                 packages: 0,
                 downloaded: 0,
                 records: 0,
@@ -180,6 +204,8 @@ pub fn run(home: &Home, host: &Host<'_>, args: &FetchArgs) -> Result<Output> {
                 manifest_path: PathBuf::new(),
                 lock_path: PathBuf::new(),
                 jobs: args.jobs.unwrap_or(1),
+                lock_bytes: Vec::new(),
+                locked: Vec::new(),
             }),
             false,
         )
@@ -335,6 +361,12 @@ pub fn run(home: &Home, host: &Host<'_>, args: &FetchArgs) -> Result<Output> {
     } else {
         None
     };
+    // The folders can fill the disk, so everything that the fetch must do comes
+    // before them, and nothing from here on can fail it. A folder without a root
+    // would stay until the next collection.
+    if want_rust && !args.no_retain {
+        write_crates(home, host, &events, &report);
+    }
     let data = json!({
         "packages": report.packages,
         "downloaded": report.downloaded,
@@ -380,4 +412,136 @@ pub fn run(home: &Home, host: &Host<'_>, args: &FetchArgs) -> Result<Output> {
         )
     };
     Ok(Output::new(data, human))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        io::ErrorKind,
+        path::Path,
+        sync::atomic::{AtomicBool, Ordering},
+    };
+
+    use flate2::{Compression, write::GzEncoder};
+    use sha2::{Digest, Sha256};
+    use xqua_os::{Failpoints, Fault};
+    use xqua_test_support::registry::{RegistryEntry, RegistryServer};
+
+    use super::*;
+
+    /// A disk that a step of the crate folders fills, for good. The step itself
+    /// still succeeds when `last` is set.
+    struct Filled {
+        at: &'static str,
+        last: bool,
+        full: AtomicBool,
+    }
+
+    impl Failpoints for Filled {
+        fn check(&self, point: &str) -> std::result::Result<(), Fault> {
+            let full = self.full.load(Ordering::SeqCst);
+            let now = point == self.at;
+            if now {
+                self.full.store(true, Ordering::SeqCst);
+            }
+            if full || (now && !self.last) {
+                return Err(Fault::Io(ErrorKind::StorageFull));
+            }
+            Ok(())
+        }
+    }
+
+    /// A registry with `names`, and a workspace in `ws` that locks all of them.
+    fn registry(ws: &Path, names: &[&str]) -> RegistryServer {
+        let mut entries = Vec::new();
+        let mut depends = String::new();
+        let mut locked = String::new();
+        for name in names {
+            let mut archive = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::default()));
+            let mut header = tar::Header::new_gnu();
+            header.set_mode(0o644);
+            header.set_size(0);
+            let path = format!("{name}-0.1.0/src/lib.rs");
+            archive
+                .append_data(&mut header, path, std::io::empty())
+                .expect("append");
+            let gzip = archive.into_inner().expect("tar");
+            let krate = gzip.finish().expect("gzip");
+            let sum = hex::encode(Sha256::digest(&krate));
+            entries.push(RegistryEntry::new(
+                format!("/{}", xqua_fetch::index::index_path(name)),
+                format!(
+                    "{{\"name\":\"{name}\",\"vers\":\"0.1.0\",\"deps\":[],\"cksum\":\"{sum}\",\"features\":{{}},\"yanked\":false}}\n"
+                ),
+            ));
+            let path = format!("/crates/{name}/0.1.0/download");
+            entries.push(RegistryEntry::new(path, krate));
+            depends += &format!("{name} = \"=0.1.0\"\n");
+            locked += &format!(
+                "\n[[package]]\nname = \"{name}\"\nversion = \"0.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"{sum}\"\n"
+            );
+        }
+        std::fs::create_dir_all(ws.join("src")).expect("ws");
+        let write = |name: &str, text: String| std::fs::write(ws.join(name), text).expect(name);
+        let app = "name = \"app\"\nversion = \"0.1.0\"\n";
+        write("src/lib.rs", String::new());
+        write(
+            "Cargo.toml",
+            format!("[package]\n{app}edition = \"2021\"\n[dependencies]\n{depends}"),
+        );
+        write(
+            "Cargo.lock",
+            format!("version = 4\n\n[[package]]\n{app}{locked}"),
+        );
+        let server = RegistryServer::start(entries).expect("registry");
+        let config = format!("{{\"dl\":\"{}crates\"}}", server.url());
+        server.set_entry(RegistryEntry::new("/config.json", config));
+        server
+    }
+
+    /// The crate folders fill the disk, at their first step or with their last
+    /// one. The fetch has everything it needs by then, so it still succeeds.
+    #[test]
+    fn test_folders_that_fill_the_disk_do_not_fail_the_fetch() {
+        for (at, last) in [("vendor.marker", false), ("vendor.parents_sync", true)] {
+            let dir = xqua_test_support::scratch("fetch-fills-disk");
+            let ws = dir.join("ws");
+            let server = registry(&ws, &["one", "three", "two"]);
+            let real = Host::real();
+            let env = xqua_home::MapEnv::new()
+                .with_var("XQUA_HOME", dir.join("home").to_str().expect("utf8"));
+            let home = Home::resolve(&env, &real).expect("home");
+            home.ensure(&real).expect("ensure");
+            let args = FetchArgs {
+                offline: false,
+                refresh: false,
+                jobs: Some(1),
+                no_retain: false,
+                manifest_path: Some(ws.join("Cargo.toml")),
+                registry: Some(server.url()),
+                progress: ProgressArg::Off,
+                quiet: true,
+                json: true,
+            };
+            let disk = Filled {
+                at,
+                last,
+                full: AtomicBool::new(false),
+            };
+            let host = Host {
+                fs: real.fs,
+                clock: real.clock,
+                fp: &disk,
+            };
+            let output = run(&home, &host, &args).expect("fetch");
+            assert!(disk.full.load(Ordering::SeqCst), "{at} was never reached");
+            assert_eq!(output.data["downloaded"], 3, "{at}");
+
+            // With space again, the next one has only the folders to write.
+            let output = run(&home, &real, &args).expect("again");
+            assert_eq!(output.data["downloaded"], 0, "{at}");
+            let folders = std::fs::read_dir(xqua_bridge::crates_root(&home)).expect("folders");
+            assert_eq!(folders.count(), 3, "{at}");
+        }
+    }
 }

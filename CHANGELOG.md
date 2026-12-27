@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+### Changed
+
+- `xqua-build`: a finished compile or test no longer waits for the next look of the thread that watches for Ctrl-C, which looks every 20 ms. This saves about 10 ms per process on all systems.
+- `xqua-cli`, `xqua-fetch`, and `xqua-bridge`: `xqua fetch` writes the folders of the registry crates in `build/vendor/c`, as its last step. Before, the first build did that. If a second passes between the two, the first build no longer waits until its crates are a second old, which it did on macOS and Windows. On Linux with ext4 it did not wait before, and the first build of ripgrep takes about as long as in 0.11.1. See [Registry Crates](docs/build-engine.md#registry-crates).
+  - `xqua fetch` now uses the disk space that the first build used before, also in a CI job that only fetches. A cache that is saved after only a fetch gets about twice as large: with 119 crates the home grew from 165 to 325 MB, and its `tar.gz` from 24.7 to 47.7 MB. `xqua fetch --no-retain` writes no folders. It also sets no root, so a later garbage collection may remove the fetched sources.
+  - The folders never make a fetch fail that would succeed without them. They are written when everything else is fetched, also the npm, Python, and Go packages, and not at all while less than `build.low_disk_bytes` (2 GiB by default) is free. A problem with them is a warning, and the next build tries again.
+  - What is checked, and when a gate compares every byte, has not changed. Earlier versions can use the same home in turns.
+- `xqua-bridge`: the check of the registry crates lists each crate once instead of three times, and twice if it had to wait.
+- `xqua-engine`, `xqua-bridge`, `xqua-build`, and `xqua-os`: the build receipt says where the time went. `crates_write_ms`, `crates_wait_ms`, and `crates_check_ms` split `vendor_verify_ms`, `coordinator_ms` is the work of the thread that starts all units, `io` has `flushes` and `flush_ms`, and each unit that ran has `setup_ms`, `finish_ms`, and `publish_ms`. See [Times in the receipt](docs/build-engine.md#times-in-the-receipt).
+
 ## [0.11.2] - 2026-12-27
 
 ### Fixed

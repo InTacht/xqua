@@ -86,7 +86,7 @@ pub fn trash_dir(host: &Host<'_>, home: &Home, path: &Path, label: &str) -> Resu
     trash::trash(host, home, path, label)
 }
 
-fn free_bytes(home: &Home) -> Option<u64> {
+pub(crate) fn free_bytes(home: &Home) -> Option<u64> {
     xqua_os::free_bytes(home.root()).ok().flatten()
 }
 

@@ -173,6 +173,38 @@ pub struct RunRequest {
     pub looks: Option<Arc<Looks>>,
 }
 
+/// How often a [`CancelWatch`] looks at its token.
+const CANCEL_POLL: Duration = Duration::from_millis(20);
+
+/// A thread that acts once when a token is cancelled, until it is stopped.
+struct CancelWatch {
+    stopped: Arc<AtomicBool>,
+    thread: thread::JoinHandle<()>,
+}
+
+impl CancelWatch {
+    fn start(token: CancelToken, on_cancel: impl FnOnce() + Send + 'static) -> Self {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&stopped);
+        let thread = thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                if token.is_cancelled() {
+                    return on_cancel();
+                }
+                thread::park_timeout(CANCEL_POLL);
+            }
+        });
+        CancelWatch { stopped, thread }
+    }
+
+    /// Wakes the thread and waits for its end, so it does not act any more.
+    fn stop(self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        self.thread.thread().unpark();
+        let _ = self.thread.join();
+    }
+}
+
 /// Standard I/O and process-group wiring for an ephemeral child process.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum EphemeralStdio {
@@ -280,6 +312,8 @@ struct Collected {
     outcome: EphemeralOutcome,
     sandbox: SandboxStatus,
     trace: TraceOutcome,
+    /// How long it took to start the process.
+    spawn_ns: u64,
 }
 
 /// What an execution did.
@@ -579,6 +613,7 @@ impl<'a> Scheduler<'a> {
         request: RunRequest,
         hold_lock: bool,
     ) -> Result<(Outcome, Option<RankedFile>)> {
+        let entered_ns = self.host.clock.mono_ns();
         self.host.barrier()?;
         let RunRequest {
             spec,
@@ -710,6 +745,7 @@ impl<'a> Scheduler<'a> {
                 .write_all(started_at.to_string().as_bytes())
                 .map_err(|e| Error::from_io("run.marker", e))?;
         }
+        let slot_asked_ns = clock.mono_ns();
         let slot = match slot_wait {
             SlotWait::Deadline => self.acquire_slot(deadline).map(Some),
             SlotWait::UntilCancelled => self.acquire_slot_until(cancel.as_ref()),
@@ -728,6 +764,8 @@ impl<'a> Scheduler<'a> {
                 return Err(error);
             }
         };
+
+        let slot_wait_ns = clock.mono_ns().saturating_sub(slot_asked_ns);
 
         // TMPDIR is key-derived, or fixed by the caller, and never enters the
         // key. Reads in there are not recorded, so what another run left must be
@@ -787,6 +825,10 @@ impl<'a> Scheduler<'a> {
         let mut inherited: Vec<&std::fs::File> = vec![lock_file.file()];
         inherited.extend(inherit.iter());
         let cwd = workdir.join(spec.cwd.as_str());
+        let prepared_ns = clock
+            .mono_ns()
+            .saturating_sub(entered_ns)
+            .saturating_sub(slot_wait_ns);
         let run = self.spawn_and_collect(
             SpawnParams {
                 tool_path: &spec.tool.tool_path,
@@ -811,6 +853,7 @@ impl<'a> Scheduler<'a> {
             let _ = self.host.fs.remove_dir_all(&dir);
         }
         let run = run?;
+        let setup_ms = prepared_ns.saturating_add(run.spawn_ns) / 1_000_000;
         // The group is reaped and both pipes reached EOF,
         // so the CPU slot (rank 35) is released before the result is stored.
         // The action lock (rank 28) stays held until the record is durable
@@ -963,6 +1006,7 @@ impl<'a> Scheduler<'a> {
             started_at,
             ended_at,
             duration_ms: run.outcome.duration_ms,
+            setup_ms,
             session,
             checkout,
             host: spec.host.clone(),
@@ -1526,6 +1570,7 @@ impl<'a> Scheduler<'a> {
                 (tree, handle)
             }
         };
+        let spawn_ns = self.host.clock.mono_ns().saturating_sub(started_ns);
         let sandbox_status = tree.sandbox_status().clone();
         let pid = tree.id();
 
@@ -1540,27 +1585,19 @@ impl<'a> Scheduler<'a> {
         let trace_thread = thread::spawn(move || trace_handle.collect());
 
         let killed = Arc::new(AtomicBool::new(false));
-        let done = Arc::new(AtomicBool::new(false));
-        let watcher = cancel.map(|token| {
+        let watch = cancel.map(|token| {
             let killed = Arc::clone(&killed);
-            let done = Arc::clone(&done);
-            thread::spawn(move || {
-                while !done.load(Ordering::SeqCst) {
-                    if token.is_cancelled() {
-                        if foreground {
-                            if supervised_spawn {
-                                let _ = xqua_os::terminate_pid(pid);
-                            } else {
-                                let _ = xqua_os::kill_pid(pid);
-                            }
-                        } else {
-                            let _ = xqua_os::kill_group(pid);
-                        }
-                        killed.store(true, Ordering::SeqCst);
-                        break;
+            CancelWatch::start(token, move || {
+                if foreground {
+                    if supervised_spawn {
+                        let _ = xqua_os::terminate_pid(pid);
+                    } else {
+                        let _ = xqua_os::kill_pid(pid);
                     }
-                    thread::sleep(Duration::from_millis(20));
+                } else {
+                    let _ = xqua_os::kill_group(pid);
                 }
+                killed.store(true, Ordering::SeqCst);
             })
         });
 
@@ -1568,12 +1605,11 @@ impl<'a> Scheduler<'a> {
             tree.wait_killing_leftovers()
         } else {
             tree.wait()
+        };
+        if let Some(watch) = watch {
+            watch.stop();
         }
-        .map_err(|e| Error::operational("run.wait", e.to_string()))?;
-        done.store(true, Ordering::SeqCst);
-        if let Some(handle) = watcher {
-            let _ = handle.join();
-        }
+        let status = status.map_err(|e| Error::operational("run.wait", e.to_string()))?;
         // A cancel that arrived just before the child exited may still have
         // left descendants alive; never let them outlive a cancelled result.
         // Terminate the whole tree (Job Object on Windows) and drop `tree`
@@ -1620,6 +1656,7 @@ impl<'a> Scheduler<'a> {
             },
             sandbox: sandbox_status,
             trace,
+            spawn_ns,
         })
     }
 
@@ -2333,6 +2370,22 @@ mod tests {
     };
     use crate::action::ToolId;
 
+    /// Every run ends with this, so it must not wait for the next poll.
+    #[test]
+    fn test_cancel_watch_stops_at_once() {
+        let fastest = (0..20)
+            .map(|_| {
+                let watch = CancelWatch::start(CancelToken::new(), || panic!("not cancelled"));
+                thread::sleep(CANCEL_POLL / 4);
+                let started = std::time::Instant::now();
+                watch.stop();
+                started.elapsed()
+            })
+            .min()
+            .expect("runs");
+        assert!(fastest < CANCEL_POLL / 4, "{fastest:?}");
+    }
+
     #[test]
     fn test_transient_msvc_lnk1104_matches_rustc_only() {
         let rustc = Path::new("/toolchain/bin/rustc");
@@ -2392,6 +2445,7 @@ mod tests {
             started_at,
             ended_at: started_at,
             duration_ms: 0,
+            setup_ms: 0,
             session: "s".to_string(),
             checkout: "c".to_string(),
             host: "h".to_string(),

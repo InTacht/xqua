@@ -55,6 +55,10 @@ pub struct ResultRecord {
     pub ended_at: u64,
     /// Duration in milliseconds.
     pub duration_ms: u64,
+    /// Milliseconds from the request until the process was started, without the
+    /// wait for a job slot. Part of no stored record: 0 for one that is loaded.
+    #[serde(skip)]
+    pub setup_ms: u64,
     /// Session that requested the action.
     pub session: String,
     /// Checkout used.

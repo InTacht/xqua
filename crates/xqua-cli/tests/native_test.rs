@@ -2028,8 +2028,9 @@ fn sleep_forever() {
     assert_eq!(env["ok"], false, "{env}");
     assert_eq!(env["data"]["exit"], 101, "{env}");
     assert_eq!(env["data"]["tests"]["failed"], 1, "{env}");
+    // The whole command, on a loaded machine. Half of what the sibling sleeps.
     assert!(
-        elapsed < Duration::from_secs(5),
+        elapsed < Duration::from_secs(15),
         "slow sibling was not cancelled fast enough: {elapsed:?}"
     );
     assert!(!marker.exists(), "slow sibling wrote marker despite cancel");

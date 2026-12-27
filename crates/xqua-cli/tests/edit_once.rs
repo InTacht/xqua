@@ -402,23 +402,30 @@ fn test_late_change_is_not_trusted_by_next_build() {
     };
     // With the usual times a slow build finds an old file, whose mapped stores go
     // unnoticed. The second round keeps the file young.
-    for (value, ahead) in [(100, false), (102, true)] {
-        let start = Instant::now();
-        mapped.store(value);
-        if ahead {
-            set_ahead(&fx.part());
-        }
-        fx.build();
-        let stamp = ctime(&fx.part());
-        mapped.store(value + 1);
-        assert_eq!(ctime(&fx.part()), stamp, "the store did not move the time");
+    for (first, ahead) in [(100, false), (200, true)] {
+        // The kernel may write the page back between the two stores. The second one
+        // then moves the time and proves nothing, so it starts over with new values.
+        let unmoved = (0..10)
+            .map(|attempt| first + 2 * attempt)
+            .find_map(|value| {
+                let start = Instant::now();
+                mapped.store(value);
+                if ahead {
+                    set_ahead(&fx.part());
+                }
+                fx.build();
+                let stamp = ctime(&fx.part());
+                mapped.store(value + 1);
+                (ctime(&fx.part()) == stamp).then_some((value + 1, start))
+            });
+        let (value, start) = unmoved.expect("every second store moved the time");
         if !ahead && start.elapsed() >= Duration::from_secs(1) {
             eprintln!("the build with the usual times was too slow");
             continue;
         }
         for _ in 0..2 {
             fx.build();
-            assert_eq!(fx.app(), value + 1, "ahead: {ahead}");
+            assert_eq!(fx.app(), value, "ahead: {ahead}");
         }
     }
 }

@@ -7,7 +7,7 @@ use std::{
 };
 
 use flate2::{Compression, write::GzEncoder};
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use xqua_eco_rust::lock::CargoLock;
 use xqua_test_support::registry::{RegistryEntry, RegistryServer};
@@ -289,6 +289,54 @@ fn test_events_fetch_failed_only_after_change() {
     assert_eq!(failed.status.code(), Some(4), "{}", stderr(&failed));
     assert!(stderr(&failed).contains("registry.checksum_mismatch"));
     assert_eq!(kinds(&home), ["fetch.failed"]);
+}
+
+/// The crate folders come last, also after the packages of other ecosystems, so
+/// they never take the space that one of those needs.
+#[test]
+fn test_no_crate_folders_before_the_npm_packages() {
+    let crates = [("alpha", "1.0.0")];
+    let (home, ws) = fixture("cli-fetch-folders-last", &crates);
+    let server = registry(&crates, 0);
+    let url = server.url();
+    let fetch = |more: &[&str]| {
+        let args = [&["fetch", "--registry", url.as_str()], more].concat();
+        xqua(&home, &ws, &args)
+    };
+    // With two ecosystems `--registry` is for npm only, so the crate is there before.
+    let fetched = fetch(&["--no-retain"]);
+    assert!(fetched.status.success(), "{}", stderr(&fetched));
+    let integrity = format!("sha512-{}==", "A".repeat(86));
+    let dependencies = json!({"left": "1.0.0"});
+    let package = json!({"name": "app", "version": "1.0.0", "dependencies": dependencies});
+    let lock = json!({
+        "name": "app",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "requires": true,
+        "packages": {
+            "": package,
+            "node_modules/left": {
+                "version": "1.0.0",
+                "resolved": format!("{url}left/-/left-1.0.0.tgz"),
+                "integrity": integrity,
+            },
+        },
+    });
+    std::fs::write(ws.join("package.json"), package.to_string()).expect("package.json");
+    std::fs::write(ws.join("package-lock.json"), lock.to_string()).expect("package-lock.json");
+    let failed = fetch(&[]);
+    assert!(!failed.status.success(), "the registry has no `left`");
+    assert_eq!(server.count("/left/-/"), 1, "{}", stderr(&failed));
+    let folders = std::fs::read_dir(home.join("build/vendor/c"));
+    assert_eq!(folders.map_or(0, Iterator::count), 0);
+
+    std::fs::remove_file(ws.join("package.json")).expect("remove");
+    std::fs::remove_file(ws.join("package-lock.json")).expect("remove");
+    let fetched = fetch(&[]);
+    assert!(fetched.status.success(), "{}", stderr(&fetched));
+    let folders = std::fs::read_dir(home.join("build/vendor/c")).expect("folders");
+    assert_eq!(folders.count(), 1);
 }
 
 #[test]

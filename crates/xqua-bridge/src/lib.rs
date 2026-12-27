@@ -32,6 +32,7 @@ mod argv;
 mod build_dir;
 mod config;
 mod crate_dir;
+mod crate_fetch;
 mod crate_gc;
 mod crate_stat;
 mod gc;
@@ -45,6 +46,8 @@ mod vendor_stat;
 
 #[cfg(test)]
 mod crate_boot_tests;
+#[cfg(test)]
+mod crate_fetch_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod crate_quiet_tests;
 #[cfg(test)]
@@ -58,10 +61,11 @@ pub use config::{
     scan_bounded, scan_cargo_home, scan_for_dir,
 };
 pub use crate_dir::{
-    CRATE_ROUNDS, CRATES_HELD_ENV, CrateDir, CrateHold, CrateId, CrateSet, CratesGuard,
+    CRATE_ROUNDS, CRATES_HELD_ENV, CrateDir, CrateHold, CrateId, CrateSet, CrateTimes, CratesGuard,
     HoldOutcome, VendorPhase, VendorProgress, crates_contended, crates_held_value, crates_root,
     enter_crates, hold_crates, hold_crates_repairing, repair_crates,
 };
+pub use crate_fetch::write_crates;
 pub use gc::{
     BridgeCleanArea, BridgeCleanReport, Keep, build_dir_bytes, clean_bridge,
     preflight as gc_preflight, preflight_gc, trash_dir,

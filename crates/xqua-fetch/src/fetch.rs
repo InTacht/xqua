@@ -3,7 +3,7 @@
 //! one fetch root.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::{
@@ -73,6 +73,10 @@ pub struct FetchReport {
     pub lock_path: PathBuf,
     /// The worker bound accepted from `--jobs`.
     pub jobs: u32,
+    /// The bytes of the lockfile that this run read.
+    pub lock_bytes: Vec<u8>,
+    /// Every registry package of it, in the order of [`locked_registry_trees`].
+    pub locked: Vec<LockedTree>,
 }
 
 const DEFAULT_REGISTRY: &str = "https://index.crates.io/";
@@ -179,7 +183,8 @@ fn execute(
     let (root_dir, manifest_path) =
         manifest::discover_root(host, options.manifest_path.as_deref())?;
     let lock_path = root_dir.join("Cargo.lock");
-    let lock = CargoLock::load(host, &lock_path)?;
+    let lock_bytes = CargoLock::read(host, &lock_path)?;
+    let lock = CargoLock::parse(&lock_bytes)?;
     let workspace = manifest::load_workspace(host, &manifest_path)?;
     for warning in &workspace.warnings {
         eprintln!("warning: {warning}");
@@ -217,6 +222,7 @@ fn execute(
 
     // Know whether anything needs the network before fetching config.json.
     let mut desired_trees = BTreeSet::new();
+    let mut locked = BTreeMap::new();
     let mut work: Vec<PlanItem> = Vec::new();
     for package in &packages {
         let package = (*package).clone();
@@ -224,9 +230,11 @@ fn execute(
         let record_path = record_path(home, &key);
         match record_hit(host, &cas, &record_path, &package)? {
             Some(tree) => {
+                locked.insert(key.clone(), locked_tree(&package, &tree)?);
                 desired_trees.insert(tree);
             }
             None => work.push(PlanItem {
+                key,
                 package,
                 record_path,
             }),
@@ -247,6 +255,8 @@ fn execute(
         manifest_path: manifest_path.clone(),
         lock_path: lock_path.clone(),
         jobs,
+        lock_bytes,
+        locked: Vec::new(),
     };
 
     // `config.json` is fetched before the first index or crate request and
@@ -339,6 +349,8 @@ fn execute(
                             changed_flag,
                         ) {
                             Ok(outcome) => {
+                                let locked = locked_tree(&item.package, &outcome.tree)?;
+                                partial.locked.push((item.key.clone(), locked));
                                 partial.merge(outcome);
                                 if let Some(cb) = on_progress {
                                     let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
@@ -376,6 +388,7 @@ fn execute(
             report.yanked.extend(partial.yanked);
             report.changed |= partial.changed;
             desired_trees.extend(partial.trees);
+            locked.extend(partial.locked);
         }
     }
 
@@ -428,11 +441,15 @@ fn execute(
     }
 
     report.trees = report.records;
+    for package in &packages {
+        report.locked.extend(locked.remove(&package_key(package)?));
+    }
     Ok(report)
 }
 
 /// One package that still needs a crate download.
 struct PlanItem {
+    key: String,
     package: LockPackage,
     record_path: PathBuf,
 }
@@ -483,6 +500,7 @@ struct Partial {
     bytes: u64,
     yanked: Vec<(String, String)>,
     trees: Vec<String>,
+    locked: Vec<(String, LockedTree)>,
     changed: bool,
 }
 
@@ -901,18 +919,24 @@ fn locked_trees(
                 ),
             )
         };
-        let checksum = package.checksum.clone().ok_or_else(missing)?;
+        if package.checksum.is_none() {
+            return Err(missing());
+        }
         let key = package_key(package)?;
         let tree = record_hit(host, cas, &record_path(home, &key), package)?.ok_or_else(missing)?;
-        out.push(LockedTree {
-            name: package.name.clone(),
-            version: package.version.to_string(),
-            source: source_wire(package),
-            checksum,
-            tree: TreeHash::parse(tree)?,
-        });
+        out.push(locked_tree(package, &tree)?);
     }
     Ok(out)
+}
+
+fn locked_tree(package: &LockPackage, tree: &str) -> Result<LockedTree> {
+    Ok(LockedTree {
+        name: package.name.clone(),
+        version: package.version.to_string(),
+        source: source_wire(package),
+        checksum: package.checksum.clone().unwrap_or_default(),
+        tree: TreeHash::parse(tree.to_string())?,
+    })
 }
 
 /// A record hit needs the tree and every blob it names to exist.

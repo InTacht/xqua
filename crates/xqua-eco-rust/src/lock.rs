@@ -408,14 +408,18 @@ impl CargoLock {
     /// Read and parse a lockfile. Missing `version`, v1, and v2 are refused;
     /// v5 and above are refused as future.
     pub fn load(host: &Host<'_>, path: &Path) -> Result<Self> {
-        let bytes = host.fs.read(path).map_err(|e| {
+        Self::parse(&Self::read(host, path)?)
+    }
+
+    /// The bytes of a `Cargo.lock`, for [`CargoLock::parse`].
+    pub fn read(host: &Host<'_>, path: &Path) -> Result<Vec<u8>> {
+        host.fs.read(path).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 Error::operational("lock.missing", format!("{} does not exist", path.display()))
             } else {
                 Error::from_io("lock.read", e)
             }
-        })?;
-        Self::parse(&bytes)
+        })
     }
 
     /// Parse lock bytes.

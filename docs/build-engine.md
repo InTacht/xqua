@@ -21,7 +21,8 @@
 - **Network trust boundary**: HTTPS only (except literal loopback test registries), index host must equal registry host, download host must equal registry host or `static.crates.io` (loopback download allowed only for loopback registries). Credentials, proxies, `file:`, `ext::`, and HTTP redirects are refused.
 - **Bounded worker pool**: `min(--jobs or [jobs].cpu, 8)` workers run index fetches, streaming downloads (100 MiB cap), dual checksum checks (index SHA-256 `registry.checksum_mismatch`, then lock SHA-256 `registry.lock_index_mismatch`), and extraction in parallel under rank `15` (`registry/locks/crate/<name>-<version>.lock`), then enter the parallel publish gate (`20s -> 29s -> drop 20s` across `state/roots.lock` and `state/roots-publish.lock`) so workers publish CAS blobs, trees, and `pkgs/<k[..2]>/<k>` concurrently before updating `state/roots/fetch-<lock_root_id>` under per-root rank `40` (`registry/locks/root/fetch-<lock_root_id>.lock`).
 - **Safe tar extraction**: Extracts into `<32 hex>@<name>@<version>` staging dirs (stale dirs older than 1 h cleaned under rank-15 `try_lock`). Accepts regular files and directories only. Refuses symlinks, hardlinks, devices, FIFOs, GNU sparse files, absolute/traversal paths, backslashes, NUL bytes, drive/UNC prefixes, Windows reserved device names, trailing dots/spaces, setuid/setgid/sticky bits, duplicate or case-colliding paths, file/directory conflicts, malformed/duplicate PAX headers, or files exceeding 256 MiB per file, 1 GiB total, 100,000 entries, 4096-byte paths, or depth 64.
-- **Events**: Emits `fetch.requested`, `fetch.completed`, `fetch.failed`, and `fetch.yanked` (when a locked version is marked yanked in the index).
+- **Crate folders**: as its last step, after the packages of all ecosystems, `xqua fetch` sets the root of the `Cargo.lock`, writes the missing folders in `build/vendor/c` on up to 8 threads, and compares those that are a second old with the CAS. See [Registry Crates](#registry-crates). The folders need about as much space as the sources. Nothing that a fetch needs is written after them, so they cannot make it fail on a nearly full disk. With less than `build.low_disk_bytes` free, no folder is written. A failure in this step is a warning, because the sources are fetched and the next build tries again. `--no-retain` sets no root, so it writes no folders either.
+- **Events**: Emits `fetch.requested`, `fetch.completed`, `fetch.failed`, and `fetch.yanked` (when a locked version is marked yanked in the index), and at the end `vendor.materialized` and `vendor.repaired` when it wrote or repaired crate folders.
 
 ## Toolchain Adoption (`xqua.lock`)
 
@@ -155,6 +156,26 @@ The sandbox has limits that some tests cannot work with: they get no terminal, c
 - Pipelining starts library consumers on the producer's `--json` metadata artifact message; link units wait for all closure libraries; script runs wait for their script binary and `links` dependencies' runs.
 - Compiled root binaries and root `cdylib`/`staticlib` libraries are uplifted to `<root>/target/[<triple>/]<profile-dir>/<artifact>` (`debug`, `release`, or custom `<name>`) via temp file, fsync, and rename when digests differ (never hardlinked). Binary test suites execute via `Scheduler::run_ephemeral` (bounded parallel by default up to `-j`/CPU count, or sequentially with `--sequential` or `-j 1`, followed by sequential doctests) with `CARGO_TARGET_TMPDIR` and `CARGO_BIN_EXE_*` populated; `xqua test` strips `XQUA_IN_ACTION` for ephemeral test processes so tests invoking `xqua` succeed.
 
+### Times in the Receipt
+
+The `receipt` of `--json` splits the time of a build. All values are milliseconds:
+
+| Field | Meaning |
+|---|---|
+| `vendor_verify_ms` | Making sure that the registry crates are there and unchanged. The sum of the next three. |
+| `crates_write_ms` | Writing crates that had no directory yet. |
+| `crates_wait_ms` | Sleeping until new crates are old enough for the check. |
+| `crates_check_ms` | The rest: stat records, listings, and the comparison with the content store. |
+| `noop_ms` | From the first freshness check to the last unit. |
+| `coordinator_ms` | The part of `noop_ms` in which the one thread that starts all units was busy. |
+| `io.flush_ms` | The time of all `io.flushes`, summed over the threads, so it can be more than the time that passed. |
+| `units[].duration_ms` | The process, with its start. |
+| `units[].setup_ms` | From the request until the process was started, without the wait for a job slot. This contains the wait for the lock of the action, which another run may hold, and a remote pull that did not find a usable result. |
+| `units[].finish_ms` | Checking the inputs and outputs of the unit and storing the result. This is part of `coordinator_ms`. |
+| `units[].publish_ms` | Copying the outputs to the shared store. |
+
+A unit leaves out its last three fields where they are 0.
+
 ### Registry Crates
 
 - **One directory per crate**: the native engine compiles a registry crate from `<home>/build/vendor/c/<crate_id>/<name>-<version>/`. `crate_id` covers source, name, version, checksum, and content. All projects and all versions of a `Cargo.lock` share these directories. After an edit of `Cargo.lock`, only the changed crates, new crates, and the units that depend on them run again.
@@ -168,6 +189,7 @@ The sandbox has limits that some tests cannot work with: they get no terminal, c
   - A crate whose lease was refused, or that changed in that moment, is checked again after the wait. The wait also stays on macOS, Windows, all other file systems (as in containers on overlay), and for crates of another user.
   - Without the wait, the files of the workspace do not get older before the build either. In a build right after a checkout, a workspace crate that starts to compile less than a second after its files were written is `withheld:racy`: its result is used, but neither stored nor shared, and the next build compiles it once more. See the [compile-window rule](#compile-window-rule-and-stat-caches).
   - Until the crates are a second old they get no stat record, so the next run after the first build compares them once more.
+  - **`xqua fetch` writes the crates** and records those that are a second old at its end. It does not wait for the others. If at least a second passes until the build, that build only compares the crates without a record, and waits on no system.
   - `ceiling: a crate that a build script or macro reads although its unit only depends on it, not through DEP_* values, is not looked at again after the unit ended, as in 0.11.0, revisit: when the trace records reads of other crates`
 - **What a crate's code may read**: a build script or macro of a registry crate may read its own crate, the crates it depends on, their artifacts, and the `OUT_DIR`s it is given. On Linux the reads are traced. A read of anything else in the home gives `withheld:outside_root`, and the unit runs every time. Examples are another crate, a `Cargo.lock` in a session worktree, a listing of `build/vendor/c`, and a listing of a `deps` directory, which holds the artifacts of every unit. If the trace is missing or incomplete, it is `withheld:untraced` or `withheld:readpatch_truncated`.
   - rustc lists its `-L dependency` directories itself. A traced registry compile therefore gets one directory of its own, `<engine dir>/links/<unit>`, with links to the artifacts of its dependencies and nothing else. It is removed after the run.

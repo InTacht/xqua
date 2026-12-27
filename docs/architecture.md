@@ -88,7 +88,7 @@ pub struct Host<'a> {
 
 - **Production**: `Host::real()` binds `RealFs`, `RealClock`, and `NoFailpoints`.
 - **Simulation**: tests inject `SimFs`, `SimClock`, and `SimFaults` from `xqua-os-sim` to exercise crash failpoints (`Fault::Crash`), I/O errors (`Fault::Io`), and directory-entry durability ledgers deterministically.
-- **I/O counters**: `xqua_os::io_stats()` tracks process-wide fsyncs (`sync_handle`, `sync_dir_path`, and `Fs` sync methods) and directory reads (`read_dir_counted`). Every fsync in production crates must go through `xqua-os`.
+- **I/O counters**: `xqua_os::io_stats()` tracks process-wide fsyncs (`sync_handle`, `sync_dir_path`, and `Fs` sync methods) and directory reads (`read_dir_counted`). `flushes` and `flush_ms` are the count and the summed time of the fsyncs that wait for the medium of the drive, today all of them. Every fsync in production crates must go through `xqua-os`.
 - **Probe spawns**: read-only tool probes (`rustc -vV`, `rustc --print=cfg`, `rustup which`, linker version checks, and `git ls-files`) go through `xqua_os::spawn_probe` (or `GIT_OPTIONAL_LOCKS=0`), keeping all process creation auditable.
 - **Process supervision**: `xqua_os::ProcessTree` and `SupervisedCommand` manage process-group isolation on Unix (via a hidden supervisor re-execution of the running `xqua` or `xquad` binary connected by a death pipe) and Job Objects with kill-on-close on Windows. The supervisor starts with an empty environment and reads the tool's environment from a pipe. `/proc/self/exe` (Linux) or a device and inode check (macOS) keeps a replaced binary from becoming the supervisor.
 
@@ -251,7 +251,7 @@ Additional rules:
 - **Worker rank floor**: Engine worker threads set `xqua_os::rank_floor(28)`, ensuring a worker can never take any coordinator or store lock below rank `28`.
 - **Canonical lock chains**:
   - CAS GC: `(20x, 29x, 30x, 50, 60)`
-  - Package fetch: `(15, 24)` released, then `(15, 20s -> 29s -> drop 20s)` -> `(15, 29s, 50, 60)` -> `(15, 29s, 40x)`
+  - Package fetch: `(15, 24)` released, then `(15, 20s -> 29s -> drop 20s)` -> `(15, 29s, 50, 60)` -> `(15, 29s, 40x)`; at the end, with all of them released, `(16s, 20x)` -> `(16s, 21s)` for the crate folders and their root
   - Home migration: `(10, 80, 90)`
   - Native engine run: `(19s)` -> `(20)` released -> `(21s, 23s)` -> release `19` -> `(26x)` -> per unit `(28, 35)` then `(28, 50, 60)` -> optional test coordinator `(37)` -> release `26, 23, 21` -> seal `(80, 90)`
   - `xqua prove` corpus/formal root commit: `(18x, 50, 60)` -> `(18x, 20x)` -> release `18x` -> seal `(80, 90)`
