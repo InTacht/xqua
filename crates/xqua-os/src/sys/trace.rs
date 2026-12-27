@@ -751,6 +751,14 @@ mod imp {
             }
         }
 
+        /// What the call names is unknown, so the record would have a gap.
+        fn mark_unreadable(&mut self, err: ProcReadError) {
+            match err {
+                ProcReadError::PathTooLong => self.mark_truncated("path_too_long"),
+                ProcReadError::Refused(errno) => self.mark_untraced(errno, "read_refused"),
+            }
+        }
+
         fn active(&self) -> bool {
             self.truncated_reason.is_none() && self.untraced_reason.is_none()
         }
@@ -1037,7 +1045,8 @@ mod imp {
                     true => next,
                     false => match readlink_proc_path(&format!("/proc/{tid}/cwd")) {
                         Ok(Some(cwd)) => [&cwd[..], b"/", &next].concat(),
-                        _ => return,
+                        Ok(None) => return,
+                        Err(err) => return self.mark_unreadable(err),
                     },
                 };
                 self.observe(tid, RawTraceKind::Content, next.clone());
@@ -1797,7 +1806,8 @@ mod imp {
                     Ok(Some(exe)) if !exe.starts_with(b"/memfd:") => {
                         stream.observe(pid, RawTraceKind::Content, exe);
                     }
-                    _ => {}
+                    Ok(_) => {}
+                    Err(err) => stream.mark_unreadable(err),
                 }
                 unsafe {
                     libc::ptrace(libc::PTRACE_CONT, pid, 0, 0);
@@ -1895,6 +1905,8 @@ mod imp {
     struct SyscallArgs {
         nr: u64,
         a: [u64; 6],
+        /// Address behind the instruction that made the call.
+        pc: u64,
     }
 
     fn read_syscall_args(tid: libc::pid_t) -> Option<SyscallArgs> {
@@ -1919,6 +1931,7 @@ mod imp {
             Some(SyscallArgs {
                 nr: regs.orig_rax,
                 a: [regs.rdi, regs.rsi, regs.rdx, regs.r10, regs.r8, regs.r9],
+                pc: regs.rip,
             })
         }
         #[cfg(target_arch = "aarch64")]
@@ -1933,12 +1946,9 @@ mod imp {
                     regs.regs[4],
                     regs.regs[5],
                 ],
+                pc: regs.pc,
             })
         }
-    }
-
-    enum CstrError {
-        PathTooLong,
     }
 
     fn peek_tracee_bytes(tid: libc::pid_t, addr: u64, out: &mut [u8]) -> usize {
@@ -1964,10 +1974,26 @@ mod imp {
         copied
     }
 
-    fn read_tracee_bytes(tid: libc::pid_t, addr: u64, out: &mut [u8]) -> bool {
-        if addr == 0 {
-            return false;
+    /// `PTRACE_PEEKDATA` gives `EIO` for a bad address and for a refusal. The
+    /// instruction that made the call is mapped, so only a refusal keeps that
+    /// one from being read, too.
+    fn peek_tracee(tid: libc::pid_t, addr: u64, out: &mut [u8]) -> Result<usize, ProcReadError> {
+        let copied = peek_tracee_bytes(tid, addr, out);
+        if copied == 0
+            && let Some(args) = read_syscall_args(tid)
+            && peek_tracee_bytes(tid, args.pc - 1, &mut [0u8]) == 0
+        {
+            let err = last_errno();
+            if err != libc::ESRCH {
+                return Err(ProcReadError::Refused(err));
+            }
         }
+        Ok(copied)
+    }
+
+    /// How much of `out` could be read. Nothing is an answer only where the
+    /// call fails too (`EFAULT`), or is not made because the thread is gone.
+    fn read_tracee(tid: libc::pid_t, addr: u64, out: &mut [u8]) -> Result<usize, ProcReadError> {
         let local = libc::iovec {
             iov_base: out.as_mut_ptr().cast(),
             iov_len: out.len(),
@@ -1978,70 +2004,53 @@ mod imp {
         };
         let n = unsafe { libc::process_vm_readv(tid, &local, 1, &remote, 1, 0) };
         if n >= 0 {
-            return n as usize == out.len();
+            return Ok(n as usize);
         }
-        let err = last_errno();
-        if err == libc::ENOSYS || err == libc::EPERM {
-            return peek_tracee_bytes(tid, addr, out) == out.len();
+        match last_errno() {
+            libc::EFAULT | libc::ESRCH => Ok(0),
+            _ => peek_tracee(tid, addr, out),
         }
-        false
     }
 
-    fn read_tracee_cstr(tid: libc::pid_t, addr: u64) -> Result<Option<Vec<u8>>, CstrError> {
+    fn read_tracee_bytes(
+        tid: libc::pid_t,
+        addr: u64,
+        out: &mut [u8],
+    ) -> Result<bool, ProcReadError> {
+        Ok(addr != 0 && read_tracee(tid, addr, out)? == out.len())
+    }
+
+    fn read_tracee_cstr(tid: libc::pid_t, addr: u64) -> Result<Option<Vec<u8>>, ProcReadError> {
         if addr == 0 {
             return Ok(None);
         }
         let mut out = Vec::with_capacity(256);
         let mut cur = addr;
-        let mut use_peek = false;
         while out.len() <= MAX_TRACE_PATH_BYTES {
             let remaining = (MAX_TRACE_PATH_BYTES + 1) - out.len();
             let page_rem = 4096usize - ((cur as usize) & 4095);
-            let chunk_len = remaining.min(page_rem);
-            let mut buf = vec![0u8; chunk_len];
-            let got = if !use_peek {
-                let local = libc::iovec {
-                    iov_base: buf.as_mut_ptr().cast(),
-                    iov_len: chunk_len,
-                };
-                let remote = libc::iovec {
-                    iov_base: cur as usize as *mut libc::c_void,
-                    iov_len: chunk_len,
-                };
-                let n = unsafe { libc::process_vm_readv(tid, &local, 1, &remote, 1, 0) };
-                if n < 0 {
-                    let err = last_errno();
-                    if err == libc::ENOSYS || err == libc::EPERM {
-                        use_peek = true;
-                        peek_tracee_bytes(tid, cur, &mut buf)
-                    } else {
-                        return Ok(None);
-                    }
-                } else {
-                    n as usize
-                }
-            } else {
-                peek_tracee_bytes(tid, cur, &mut buf)
-            };
+            let mut buf = vec![0u8; remaining.min(page_rem)];
+            let got = read_tracee(tid, cur, &mut buf)?;
             if got == 0 {
                 return Ok(None);
             }
             if let Some(nul) = buf[..got].iter().position(|&b| b == 0) {
                 out.extend_from_slice(&buf[..nul]);
                 if out.len() > MAX_TRACE_PATH_BYTES {
-                    return Err(CstrError::PathTooLong);
+                    return Err(ProcReadError::PathTooLong);
                 }
                 return Ok(Some(out));
             }
             out.extend_from_slice(&buf[..got]);
             cur = cur.saturating_add(got as u64);
         }
-        Err(CstrError::PathTooLong)
+        Err(ProcReadError::PathTooLong)
     }
 
     enum ProcReadError {
         PathTooLong,
-        AccessDenied(i32),
+        /// The kernel does not let the tracer look, though the call may work.
+        Refused(i32),
     }
 
     /// The kernel appends the suffix to the name of a deleted file. A name may
@@ -2060,11 +2069,11 @@ mod imp {
         let mut buf = [0u8; MAX_TRACE_PATH_BYTES + 64];
         let n = unsafe { libc::readlink(c_path.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
         if n < 0 {
-            let err = last_errno();
-            if err == libc::EACCES || err == libc::EPERM {
-                return Err(ProcReadError::AccessDenied(err));
-            }
-            return Ok(None);
+            // Without the descriptor or the thread there is no call.
+            return match last_errno() {
+                libc::ENOENT | libc::ESRCH => Ok(None),
+                err => Err(ProcReadError::Refused(err)),
+            };
         }
         let n = n as usize;
         if n >= buf.len() {
@@ -2099,10 +2108,8 @@ mod imp {
         path_addr: u64,
         allow_empty_path: bool,
     ) -> Result<Option<Vec<u8>>, ProcReadError> {
-        let path = match read_tracee_cstr(tid, path_addr) {
-            Ok(Some(p)) => p,
-            Ok(None) => return Ok(None),
-            Err(CstrError::PathTooLong) => return Err(ProcReadError::PathTooLong),
+        let Some(path) = read_tracee_cstr(tid, path_addr)? else {
+            return Ok(None);
         };
         if path.is_empty() {
             if allow_empty_path {
@@ -2182,10 +2189,7 @@ mod imp {
                 }
             }
             Ok(None) => {}
-            Err(ProcReadError::PathTooLong) => stream.mark_truncated("path_too_long"),
-            Err(ProcReadError::AccessDenied(err)) => {
-                stream.mark_untraced(err, "procfs_access_denied");
-            }
+            Err(err) => stream.mark_unreadable(err),
         }
     }
 
@@ -2199,10 +2203,7 @@ mod imp {
         match resolve_at(tid, dirfd, path_addr, allow_empty) {
             Ok(Some(abs)) => stream.observe(tid, RawTraceKind::WriteMutation, abs),
             Ok(None) => {}
-            Err(ProcReadError::PathTooLong) => stream.mark_truncated("path_too_long"),
-            Err(ProcReadError::AccessDenied(err)) => {
-                stream.mark_untraced(err, "procfs_access_denied");
-            }
+            Err(err) => stream.mark_unreadable(err),
         }
     }
 
@@ -2222,10 +2223,7 @@ mod imp {
                     );
                 }
                 Ok(None) => {}
-                Err(ProcReadError::PathTooLong) => stream.mark_truncated("path_too_long"),
-                Err(ProcReadError::AccessDenied(err)) => {
-                    stream.mark_untraced(err, "procfs_access_denied");
-                }
+                Err(err) => stream.mark_unreadable(err),
             }
         } else {
             record_mutation(tid, dirfd, path_addr, false, stream);
@@ -2272,8 +2270,10 @@ mod imp {
         let cap = std::mem::size_of::<libc::sockaddr_un>();
         let read_len = (addrlen as usize).min(cap);
         let mut buf = [0u8; std::mem::size_of::<libc::sockaddr_un>()];
-        if !read_tracee_bytes(tid, addr, &mut buf[..read_len]) {
-            return;
+        match read_tracee_bytes(tid, addr, &mut buf[..read_len]) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(err) => return stream.mark_unreadable(err),
         }
         let family = u16::from_ne_bytes([buf[0], buf[1]]) as libc::c_int;
         if family != libc::AF_UNIX {
@@ -2302,10 +2302,7 @@ mod imp {
                 payload.extend_from_slice(&resolved);
                 stream.emit(RawTraceKind::NetAttempt, payload);
             }
-            Err(ProcReadError::PathTooLong) => stream.mark_truncated("path_too_long"),
-            Err(ProcReadError::AccessDenied(err)) => {
-                stream.mark_untraced(err, "procfs_access_denied");
-            }
+            Err(err) => stream.mark_unreadable(err),
         }
     }
 
@@ -2320,8 +2317,10 @@ mod imp {
                 std::mem::size_of::<libc::msghdr>(),
             )
         };
-        if !read_tracee_bytes(tid, msg_ptr, msg_bytes) {
-            return;
+        match read_tracee_bytes(tid, msg_ptr, msg_bytes) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(err) => return stream.mark_unreadable(err),
         }
         if !msg.msg_name.is_null() && msg.msg_namelen > 0 {
             record_sockaddr(
@@ -2405,10 +2404,7 @@ mod imp {
         match resolve_at(tid, dirfd, path_addr, allow_empty) {
             Ok(Some(abs)) => stream.observe(tid, RawTraceKind::Path, abs),
             Ok(None) => {}
-            Err(ProcReadError::PathTooLong) => stream.mark_truncated("path_too_long"),
-            Err(ProcReadError::AccessDenied(err)) => {
-                stream.mark_untraced(err, "procfs_access_denied");
-            }
+            Err(err) => stream.mark_unreadable(err),
         }
     }
 
@@ -2425,10 +2421,7 @@ mod imp {
                 stream.observe_interpreters(tid, abs);
             }
             Ok(None) => {}
-            Err(ProcReadError::PathTooLong) => stream.mark_truncated("path_too_long"),
-            Err(ProcReadError::AccessDenied(err)) => {
-                stream.mark_untraced(err, "procfs_access_denied");
-            }
+            Err(err) => stream.mark_unreadable(err),
         }
     }
 
@@ -2452,10 +2445,7 @@ mod imp {
             match resolve_at(tid, dir as libc::c_int, path, empty) {
                 Ok(Some(abs)) => stream.observe_source(tid, kind, abs, follow, moved),
                 Ok(None) => {}
-                Err(ProcReadError::PathTooLong) => stream.mark_truncated("path_too_long"),
-                Err(ProcReadError::AccessDenied(err)) => {
-                    stream.mark_untraced(err, "procfs_access_denied");
-                }
+                Err(err) => stream.mark_unreadable(err),
             }
         };
         if let Some((_, dir, path)) = existence {
@@ -2497,7 +2487,7 @@ mod imp {
     fn observe_io_uring(tid: libc::pid_t, args: &SyscallArgs, stream: &mut TraceStream) {
         let opaque = if args.nr == u64::from(NR_IO_URING_SETUP) {
             let mut flags = [0u8; 4];
-            !read_tracee_bytes(tid, args.a[1] + 8, &mut flags)
+            !matches!(read_tracee_bytes(tid, args.a[1] + 8, &mut flags), Ok(true))
                 || u32::from_ne_bytes(flags) & (IORING_SETUP_SQPOLL | IORING_SETUP_NO_MMAP) != 0
         } else {
             args.nr == u64::from(NR_IO_URING_ENTER)
@@ -2531,7 +2521,7 @@ mod imp {
             }
             found = true;
             let mut entries = vec![0u8; (to - from) as usize];
-            if !read_tracee_bytes(tid, from, &mut entries)
+            if !matches!(read_tracee_bytes(tid, from, &mut entries), Ok(true))
                 || entries
                     .chunks(64)
                     .any(|entry| IORING_PATH_OPS.contains(&entry[0]))
@@ -2549,10 +2539,7 @@ mod imp {
         match resolve_proc_fd(tid, fd) {
             Ok(Some(abs)) => stream.observe(tid, kind, abs),
             Ok(None) => {}
-            Err(ProcReadError::PathTooLong) => stream.mark_truncated("path_too_long"),
-            Err(ProcReadError::AccessDenied(err)) => {
-                stream.mark_untraced(err, "procfs_access_denied");
-            }
+            Err(err) => stream.mark_unreadable(err),
         }
     }
 
@@ -2742,7 +2729,7 @@ mod imp {
             return None;
         }
         let mut buf = [0u8; 8];
-        if read_tracee_bytes(tid, how_addr, &mut buf) {
+        if matches!(read_tracee_bytes(tid, how_addr, &mut buf), Ok(true)) {
             Some(u64::from_le_bytes(buf))
         } else {
             None
@@ -2878,23 +2865,9 @@ mod imp {
             assert!(!probe.detail.is_empty());
         }
 
-        #[test]
-        fn live_seccomp_impurity_sensing_roundtrip() {
-            if probe_read_patch().backend != ReadPatchBackend::SeccompTraceV1 {
-                return;
-            }
+        /// The trace of `sh -c <script>` with impurity sensing.
+        fn trace_sh(script: String) -> crate::readpatch::TraceOutcome {
             use std::os::unix::{io::AsRawFd, process::CommandExt};
-
-            let dir = xqua_test_support::scratch("trace-impurity-live");
-            let write_target = dir.join("mutated.txt");
-            let link_src = dir.join("src.txt");
-            let link_dst = dir.join("hardlink.txt");
-            let sym_dst = dir.join("symlink.txt");
-            let renamed_dst = dir.join("renamed.txt");
-            let trunc_file = dir.join("trunc.txt");
-            let sock_path = dir.join("local.sock");
-            std::fs::write(&link_src, b"hello").expect("write src");
-            std::fs::write(&trunc_file, b"0123456789").expect("write trunc");
 
             let (death_r_fd, death_w_fd) = raw_pipe_cloexec().expect("death pipe");
             let (trace_r_fd, trace_w_fd) = raw_pipe_cloexec().expect("trace pipe");
@@ -2903,29 +2876,6 @@ mod imp {
             let trace_r = unsafe { File::from_raw_fd(trace_r_fd) };
             let trace_w = unsafe { File::from_raw_fd(trace_w_fd) };
 
-            let script = format!(
-                concat!(
-                    "printf hi > '{wt}'; ",
-                    "ln '{ls}' '{ld}'; ",
-                    "ln -s '{ls}' '{sd}'; ",
-                    "mv '{ld}' '{rd}'; ",
-                    "rm -f '{sd}' '{rd}'; ",
-                    "truncate -s 2 '{tf}'; ",
-                    "python3 -c \"import socket; ",
-                    "s=socket.socket(socket.AF_INET,socket.SOCK_STREAM); s.close(); ",
-                    "u=socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM); ",
-                    "u.bind(b'\\\\0xqua-abs'); u.close(); ",
-                    "u2=socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM); ",
-                    "u2.bind('{sp}'); u2.close()\" >/dev/null 2>&1 || true"
-                ),
-                wt = write_target.display(),
-                ls = link_src.display(),
-                ld = link_dst.display(),
-                sd = sym_dst.display(),
-                rd = renamed_dst.display(),
-                tf = trunc_file.display(),
-                sp = sock_path.display(),
-            );
             let trace_args = [
                 death_r.as_raw_fd().to_string(),
                 trace_w.as_raw_fd().to_string(),
@@ -2975,7 +2925,123 @@ mod imp {
             let status = child.wait().expect("wait helper");
             drop(death_w);
             assert!(status.success(), "helper exit status: {status}");
+            outcome
+        }
 
+        #[test]
+        fn unreadable_socket_address_is_untraced() {
+            if probe_read_patch().backend != ReadPatchBackend::SeccompTraceV1 {
+                return;
+            }
+            for call in ["u.connect(name)", "u.sendmsg([b'x'],[],0,name)"] {
+                let script = format!(
+                    "python3 -I -c \"import ctypes, os, socket; \
+                     r,u=[socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM) for _ in 'ru']; \
+                     name=b'\\0xqua-%d' % os.getpid(); r.bind(name); \
+                     assert ctypes.CDLL(None).prctl(4,0,0,0,0) == 0; {call}; \
+                     ctypes.CDLL(None).prctl(4,1,0,0,0)\""
+                );
+                let outcome = trace_sh(script);
+                assert!(
+                    matches!(&outcome, crate::readpatch::TraceOutcome::Untraced { reason, .. }
+                        if reason.contains("read_refused")),
+                    "{call}: {outcome:?}"
+                );
+            }
+        }
+
+        /// The fallback cannot tell a bad address from a refusal by its errno.
+        #[test]
+        fn peek_tells_a_refusal_from_a_bad_address() {
+            if probe_read_patch().backend != ReadPatchBackend::SeccompTraceV1 {
+                return;
+            }
+            const LEN: usize = 65536;
+            let base = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    2 * LEN,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            assert_ne!(base, libc::MAP_FAILED);
+            let end = base as u64 + LEN as u64;
+            for dumpable in [1, 0] {
+                let pid = unsafe { libc::fork() };
+                assert!(pid >= 0);
+                if pid == 0 {
+                    unsafe {
+                        libc::munmap(base.byte_add(LEN), LEN);
+                        libc::ptrace(libc::PTRACE_TRACEME, 0, 0, 0);
+                        libc::prctl(libc::PR_SET_DUMPABLE, dumpable, 0, 0, 0);
+                        libc::raise(libc::SIGSTOP);
+                        libc::_exit(0);
+                    }
+                }
+                let mut status = 0;
+                assert_eq!(waitpid_eintr(pid, &mut status, 0), pid);
+                assert!(libc::WIFSTOPPED(status), "{status:#x}");
+                let peek = |addr| peek_tracee(pid, addr, &mut [0u8; 4]).ok();
+                let seen = [peek(end - 4), peek(end), peek(1)];
+                let refused = dumpable == 0;
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+                assert_eq!(waitpid_eintr(pid, &mut status, 0), pid);
+                assert_eq!(
+                    seen,
+                    if refused {
+                        [None; 3]
+                    } else {
+                        [Some(4), Some(0), Some(0)]
+                    }
+                );
+                assert_eq!(peek(end - 4), Some(0), "the thread is gone");
+            }
+            unsafe { libc::munmap(base, 2 * LEN) };
+        }
+
+        #[test]
+        fn live_seccomp_impurity_sensing_roundtrip() {
+            if probe_read_patch().backend != ReadPatchBackend::SeccompTraceV1 {
+                return;
+            }
+            let dir = xqua_test_support::scratch("trace-impurity-live");
+            let write_target = dir.join("mutated.txt");
+            let link_src = dir.join("src.txt");
+            let link_dst = dir.join("hardlink.txt");
+            let sym_dst = dir.join("symlink.txt");
+            let renamed_dst = dir.join("renamed.txt");
+            let trunc_file = dir.join("trunc.txt");
+            let sock_path = dir.join("local.sock");
+            std::fs::write(&link_src, b"hello").expect("write src");
+            std::fs::write(&trunc_file, b"0123456789").expect("write trunc");
+
+            let script = format!(
+                concat!(
+                    "printf hi > '{wt}'; ",
+                    "ln '{ls}' '{ld}'; ",
+                    "ln -s '{ls}' '{sd}'; ",
+                    "mv '{ld}' '{rd}'; ",
+                    "rm -f '{sd}' '{rd}'; ",
+                    "truncate -s 2 '{tf}'; ",
+                    "python3 -c \"import socket; ",
+                    "s=socket.socket(socket.AF_INET,socket.SOCK_STREAM); s.close(); ",
+                    "u=socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM); ",
+                    "u.bind(b'\\\\0xqua-abs'); u.close(); ",
+                    "u2=socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM); ",
+                    "u2.bind('{sp}'); u2.close()\" >/dev/null 2>&1 || true"
+                ),
+                wt = write_target.display(),
+                ls = link_src.display(),
+                ld = link_dst.display(),
+                sd = sym_dst.display(),
+                rd = renamed_dst.display(),
+                tf = trunc_file.display(),
+                sp = sock_path.display(),
+            );
+            let outcome = trace_sh(script);
             let crate::readpatch::TraceOutcome::Captured { events, .. } = outcome else {
                 panic!("expected Captured outcome, got {outcome:?}");
             };

@@ -1647,6 +1647,69 @@ thread.join()
         assert_untraced(&fx, hide);
     }
 
+    /// Runs `argv[1]` with `p` as the absolute path of `in`, before or after
+    /// the kernel stops other processes from reading its memory.
+    const UNREADABLE: &str = r#"
+import ctypes, mmap, os, sys
+libc = ctypes.CDLL(None, use_errno=True)
+p = os.path.abspath("in").encode()
+def lock(): assert libc.prctl(4, 0, 0, 0, 0) == 0
+def cat(name): os.write(1, os.read(libc.open(name, 0), 99))
+exec(sys.argv[1])
+sys.stdout.flush()
+os._exit(0)
+"#;
+
+    /// A path argument that the kernel can read and the tracer cannot leaves
+    /// a gap. One that neither can read is no read at all.
+    #[test]
+    fn test_unreadable_path_arguments_are_untraced() {
+        require_live_seccomp();
+        let fx = session_fixture("rp-unreadable", "", "");
+        let ws = &fx.worktree;
+        put_old(&ws.join("call.py"), UNREADABLE);
+        let python = |body: &str| format!("python3 -I call.py '{body}'");
+        for body in [
+            "lock(); cat(p)",
+            "lock(); cat(b\"in\")",
+            "lock(); libc.rename(p, b\"moved\"); libc.prctl(4, 1); cat(b\"moved\")",
+            "lock(); libc.link(p, b\"linked\"); libc.prctl(4, 1); cat(b\"linked\"); os.remove(\"linked\")",
+            "lock(); os.execv(\"/bin/cat\", [\"cat\", \"in\"])",
+        ] {
+            assert_untraced(&fx, &python(body));
+        }
+        for body in [
+            "cat(p); lock()",
+            "lock(); libc.prctl(4, 1); cat(p)",
+            "[libc.open(ctypes.c_void_p(a), 0) for a in (0, 1, 4096, 2**63, 2**64 - 1)]; cat(p)",
+            // An unterminated path up to the end of the readable memory.
+            "m = mmap.mmap(-1, 3 * 65536); a = ctypes.addressof(ctypes.c_char.from_buffer(m)); \
+             m[:] = b\"x\" * len(m); assert libc.mprotect(ctypes.c_void_p(a + 65536), 65536, 0) == 0; \
+             assert libc.open(ctypes.c_void_p(a + 65536 - 9), 0) < 0; cat(p)",
+        ] {
+            assert_traced(&fx, &python(body));
+        }
+    }
+
+    /// The kernel lets nobody read the memory of a program whose file is not
+    /// readable.
+    #[test]
+    fn test_execute_only_program_is_untraced() {
+        use std::os::unix::fs::PermissionsExt;
+        require_live_seccomp();
+        let fx = session_fixture("rp-exec-only", "", "");
+        let tool = fx.worktree.join("only/cat");
+        fs::create_dir_all(tool.parent().unwrap()).expect("mkdir");
+        fs::copy("/bin/cat", &tool).expect("copy cat");
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o111)).expect("chmod");
+        touch_old(&tool);
+        if fs::File::open(&tool).is_ok() {
+            eprintln!("skipped: root reads every file");
+            return;
+        }
+        assert_untraced(&fx, "only/cat in");
+    }
+
     /// The kernel opens interpreters and loaders without a system call.
     #[test]
     fn test_interpreter_and_loader_changes_are_revalidated() {
