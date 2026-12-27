@@ -2230,30 +2230,41 @@ mod windows_sandbox {
         assert_eq!(closed_json["data"]["network"], false, "{closed_json}");
     }
 
+    /// Runs in the program that `test_windows_loopback_stays_open` starts, and does
+    /// nothing in a normal test run.
+    #[test]
+    fn helper_use_loopback() {
+        if std::env::var_os("XQUA_USE_LOOPBACK").is_some() {
+            let server = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let addr = server.local_addr().expect("addr");
+            std::net::TcpStream::connect(addr).expect("connect");
+            fs::write("connected", "").expect("result");
+        }
+    }
+
     /// `network = false` limits nothing here, so loopback works, and no result says
     /// that the run had its own.
     #[test]
     fn test_windows_loopback_stays_open() {
         let fx = fixture("win-loopback");
-        let script = "$l = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0); \
-                      $l.Start(); $c = [Net.Sockets.TcpClient]::new(); \
-                      $c.Connect('127.0.0.1', $l.LocalEndpoint.Port); \
-                      if (-not $c.Connected) { exit 9 }";
-        let powershell = [
-            "powershell.exe",
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
+        let test = std::env::current_exe().expect("this test");
+        // Windows finds its socket library through this variable.
+        let root = std::env::var("SystemRoot").expect("SystemRoot");
+        let args = [
+            "--sandbox",
+            "auto",
+            "--env",
+            "XQUA_USE_LOOPBACK=1",
+            "--env",
+            &format!("SystemRoot={root}"),
+            "--",
+            test.to_str().expect("utf-8"),
+            "--exact",
+            "windows_sandbox::helper_use_loopback",
         ];
-        let mut args = vec!["--sandbox", "auto", "--"];
-        args.extend(powershell);
-        args.push(script);
         let (out, value) = run_json(&fx, &args);
-        assert!(
-            out.status.success(),
-            "{value} {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        assert!(out.status.success(), "{value} {out:?}");
+        assert!(fx.worktree.join("connected").exists(), "{value}");
         assert_eq!(value["data"]["network"], false, "{value}");
         assert_eq!(value["data"]["own_loopback"], false, "{value}");
     }
