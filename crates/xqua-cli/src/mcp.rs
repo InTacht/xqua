@@ -34,6 +34,7 @@ use crate::{
     build::{self, BridgeCli},
     doctor::{self, DoctorArgs},
     evidence::{self, EvidenceArgs, EvidenceCmd},
+    failure_output::shorten_failed_test,
     fix::{self, FixArgs},
     fmt::{self, FmtArgs},
     intel::{self, IntelArgs, IntelCmd},
@@ -1587,7 +1588,9 @@ fn project_build_data(
                     out.insert("stderr_excerpt_omitted_bytes".to_string(), json!(omitted));
                 }
             }
-            Value::Object(out)
+            let mut out = Value::Object(out);
+            shorten_failed_test(&mut out);
+            out
         } else {
             if let Some(map) = raw.as_object_mut() {
                 if !failed_units.is_empty() {

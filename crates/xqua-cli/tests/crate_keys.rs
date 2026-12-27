@@ -1571,7 +1571,10 @@ fn test_crate_test_temp_dir_is_empty_after_lock_edit() {
         );
         assert!(!out.status.success() && all.contains("XQ_EMPTY"), "{all}");
         let data = json_out(&out)["data"].clone();
-        let key = data["tests"]["suite_reports"][0]["test_key"].clone();
+        // The output of a failed test has no key.
+        let receipt = fs::read(data["receipt_path"].as_str().expect("path")).expect("receipt");
+        let receipt: Value = serde_json::from_slice(&receipt).expect("JSON");
+        let key = receipt["tests"]["suite_reports"][0]["test_key"].clone();
         (data, key.as_str().expect("key").to_string())
     };
     let (_, key) = test();

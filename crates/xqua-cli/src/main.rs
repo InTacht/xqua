@@ -18,6 +18,7 @@ mod doctor;
 mod events;
 mod evidence;
 mod exec;
+mod failure_output;
 mod fetch;
 mod fix;
 mod fmt;
@@ -805,8 +806,9 @@ fn run_bridge_cli(bridge: &build::BridgeCli) -> ! {
     let result =
         open_home(&host, timeout_ns).and_then(|home| build::run_bridge(&home, &host, bridge));
     match result {
-        Ok((data, exit)) => {
+        Ok((mut data, exit)) => {
             if bridge.json {
+                failure_output::shorten_failed_test(&mut data);
                 output::print_data(&command, exit == 0, data);
             } else {
                 print_bridge_human_summary(bridge, &data, exit);

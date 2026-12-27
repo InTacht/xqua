@@ -1280,6 +1280,8 @@ fn test_mcp_failure_context_and_fix_eco_forwarding() {
     let context = &failed["result"]["structuredContent"]["data"]["failure_context"];
     assert_eq!(context["status"], "ok", "failed: {failed}");
     assert_eq!(context["budget_bytes"], 4096);
+    let len = failed["result"]["structuredContent"].to_string().len();
+    assert!(len <= 1_750, "{len}: {failed}");
     assert!(
         context["frames"]
             .as_array()

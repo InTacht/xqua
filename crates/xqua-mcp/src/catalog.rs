@@ -2564,7 +2564,11 @@ fn fit_prefix(
 }
 
 fn frames_used_bytes(frames: &[Value]) -> u64 {
-    let content = |v: &Value| v.get("content_bytes").and_then(Value::as_u64).unwrap_or(0);
+    let content = |v: &Value| {
+        v.get("content")
+            .and_then(Value::as_str)
+            .map_or(0, |text| text.len() as u64)
+    };
     frames
         .iter()
         .map(|frame| {
