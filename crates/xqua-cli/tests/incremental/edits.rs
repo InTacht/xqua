@@ -91,7 +91,7 @@ impl Random {
 #[derive(Debug, PartialEq)]
 struct Seen {
     exits: Vec<Option<i32>>,
-    diagnostics: BTreeSet<String>,
+    diagnostics: BTreeSet<[String; 3]>,
     program: Option<String>,
     tests: Vec<String>,
 }
@@ -117,10 +117,11 @@ fn look(fx: &Fx, state: &State, mark: &str) -> (Seen, Vec<Value>) {
         let out = out.expect("run xqua");
         seen.exits.push(out.status.code());
         let data = common::first_json(&out)["data"].clone();
-        for found in data["diagnostics"].as_array().into_iter().flatten() {
-            let text = |name: &str| found[name].to_string();
-            let line = ["level", "code", "message"].map(text).join(" ");
-            seen.diagnostics.insert(line);
+        if data["diagnostics"]["total_raw"] != 0 {
+            let items = data["diagnostics"]["items"].as_array().expect("items");
+            seen.diagnostics.extend(items.iter().map(|item| {
+                ["level", "code", "primary_message"].map(|name| item[name].to_string())
+            }));
         }
         for suite in data["tests"]["suite_reports"]
             .as_array()
@@ -154,7 +155,13 @@ fn damage(dir: &Path) {
     }
 }
 
-fn random_edits(seed: u64, steps: usize) {
+/// Before this step the objects are damaged, and the step edits `base` beside its module
+/// `say`, so that a link needs a damaged object. The first three steps edit that
+/// module, so that there is one.
+const DAMAGE: usize = 4;
+
+/// Returns how many repeats there were.
+fn random_edits(seed: u64, steps: usize) -> usize {
     println!("seed {seed}, {steps} steps");
     let auto = Fx::empty(&format!("incr-random-{seed}"));
     let clean = Fx::empty(&format!("incr-random-{seed}-clean"));
@@ -174,13 +181,18 @@ fn random_edits(seed: u64, steps: usize) {
     }
     let mut random = Random(seed | 1);
     let mut older = vec![state.clone()];
-    let (mut incremental, mut repeats) = (0, 0);
+    let (mut incremental, mut repeats, mut compared) = (0, 0, 0);
     // A damaged object can show several steps later, when a link needs it.
     let mut damaged = false;
     for step in 0..steps {
         let mut act = "";
         // Mostly small edits, as at work.
-        match random.below(16) {
+        let kind = match step {
+            0..=2 => 0,
+            DAMAGE => 15,
+            _ => random.below(16),
+        };
+        match kind {
             0..=2 => {
                 let length = 1 + random.below(9) as usize;
                 let letter = char::from(b'a' + random.below(26) as u8);
@@ -222,9 +234,10 @@ fn random_edits(seed: u64, steps: usize) {
                 damaged = true;
                 damage(&auto.home.join("build/engine/dirs"));
                 state.functions[0].1 += 1;
+                state.unused = !state.unused;
             }
         }
-        if random.below(10) == 0 {
+        if step != DAMAGE && random.below(10) == 0 {
             // It is repaired in the next step.
             act = "an error";
             state.broken = true;
@@ -233,9 +246,15 @@ fn random_edits(seed: u64, steps: usize) {
             state.write(&fx.ws);
         }
         let what = format!("seed {seed}, step {step} {act}: {state:?}");
-        let (ours, receipts) = look(&auto, &state, compile::AUTO);
-        let (expected, _) = look(&clean, &state, "");
+        let ((ours, receipts), (expected, _)) = std::thread::scope(|scope| {
+            let clean = scope.spawn(|| look(&clean, &state, ""));
+            (
+                look(&auto, &state, compile::AUTO),
+                clean.join().expect("clean"),
+            )
+        });
         assert_eq!(ours, expected, "{what}");
+        compared += ours.diagnostics.len();
         for receipt in &receipts {
             let units = receipt["units"].as_array().into_iter().flatten();
             incremental += units
@@ -250,16 +269,32 @@ fn random_edits(seed: u64, steps: usize) {
         state.broken = false;
         older.push(state.clone());
     }
-    println!("seed {seed}: {incremental} incremental compiles, {repeats} repeats");
-    assert!(incremental >= steps, "too few compiles were incremental");
+    println!(
+        "seed {seed}: {incremental} incremental compiles, {repeats} repeats, {compared} diagnostics"
+    );
+    assert!(
+        incremental >= steps,
+        "seed {seed}: too few were incremental"
+    );
+    assert!(compared > 0, "seed {seed}: no diagnostics were compared");
+    repeats
 }
 
-/// `XQUA_TEST_EDIT_SEED` and `XQUA_TEST_EDIT_STEPS` say which steps, and how many.
+/// The steps of this seed also have an older state, a feature, an environment variable, a
+/// compile error, and a kill.
 #[test]
 fn test_random_edits_match_clean_builds() {
+    assert!(random_edits(3911, 8) > 0, "the damage made no repeat");
+}
+
+/// `XQUA_TEST_EDIT_SEED` and `XQUA_TEST_EDIT_STEPS` say which steps, and how many. Without
+/// them the clock gives the seed.
+#[test]
+#[ignore = "takes minutes, for before a release"]
+fn test_long_random_edits_match_clean_builds() {
     let number = |name: &str| std::env::var(name).ok().and_then(|text| text.parse().ok());
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
     let seed = number("XQUA_TEST_EDIT_SEED").unwrap_or(now.expect("time").as_secs() % 100_000);
-    let steps = number("XQUA_TEST_EDIT_STEPS").unwrap_or(20);
+    let steps = number("XQUA_TEST_EDIT_STEPS").unwrap_or(200);
     random_edits(seed, steps as usize);
 }
