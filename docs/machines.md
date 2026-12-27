@@ -2,7 +2,7 @@
 
 A Mac of your own can run the GitHub Actions jobs of several organizations. Each job gets an operating system user that serves only its organization and its class (public or private repository), and a new home. After the job, its processes and files are removed.
 
-This is a preview. It has not been tried on many Macs yet, so begin with a Mac and with repositories that can wait.
+This is a preview. So far it was tried on one kind of Mac only: a throwaway one with macOS 26, with a script in place of GitHub's runner program. `setup`, the start and the clean-up of jobs, the firewall, and `remove` work there. These have not been tried on a real Mac yet: a real job from GitHub, `connect`, `tools add`, a restart of the Mac, and macOS 27. Begin with a Mac and with repositories that can wait.
 
 This needs a Mac with Apple silicon, and an administrator. Other systems answer `machine.unsupported_os`.
 
@@ -119,6 +119,8 @@ A waiting job that is not accepted stays in the queue at GitHub, and `ls` names 
 | `sudo xqua machine tools add xcode --from <FILE>` | Adds a version of Xcode. |
 | `xqua machine tools ls` | Lists the labels of the installed tools. |
 
+Do not copy `/private/var/db/xqua-supervisor` to another Mac, for example with a backup or Migration Assistant. Both Macs would then use the same machine id, and each would remove the runners of the other one. Set up the other Mac by itself.
+
 After an upgrade of `xqua`, run `sudo xqua machine setup` again. The services use their own copy of the program. Running jobs go on.
 
 A job is stopped after 120 minutes, unless `join --job-minutes` says something else.
@@ -143,12 +145,16 @@ sudo xqua machine remove
 
 `remove` stops running jobs. It deletes all users that `setup` made, their files, both services, the firewall rules, the caches, and the keys. macOS can show a dialog that asks whether Terminal may administer this computer. Allow it, otherwise macOS does not delete the users. Through SSH nobody sees the dialog, so run `remove` at the Mac. If it fails, run it again.
 
-Two things stay: the installed versions of Xcode, and the Apps at GitHub. `remove` prints the pages where you delete the Apps.
+Three things stay:
+
+- The installed versions of Xcode.
+- The Apps at GitHub. `remove` prints the pages where you delete them.
+- The small file `/private/var/db/xqua-machine-ids.json`. It has the user id of every job user that this Mac had. A file that a job left somewhere still has that id, so no other user must get it: only the same organization, class, and slot gets it again. Keep the file if you may set up this Mac again.
 
 ## What is protected
 
 - **Files**: a job cannot read the home of another job or the homes of other users that are closed to others. Its own home is deleted after it.
-- **Processes**: all processes of a job end with it, also those in the background. Disk images that it attached are detached. If that fails, the slot takes no jobs until its clean-up works. That is also so if somebody else has mounted something in the home of the job, because its files must not be deleted.
+- **Processes**: all processes of a job end with it, also those in the background. Disk images that it attached are detached, as the user of the job, so that macOS refuses it for those of others. If that fails, the slot takes no jobs until its clean-up works. That is also so if somebody else has mounted something in the home of the job, or if a volume of the job cannot be detached. `ls` then names what to detach by hand.
 - **Organizations and classes**: users, homes, and build caches are never shared between two organizations, or between public and private repositories.
 - **Build caches**: a job gets a copy. Changes are kept only after a successful `push`, `schedule` or `workflow_dispatch` job on the default branch.
 - **Forks**: jobs of pull requests from forks are refused, and so are jobs whose origin GitHub does not name.
@@ -163,8 +169,9 @@ All jobs share one macOS and its kernel. Users separate people who make mistakes
 - **Loopback** (`127.0.0.1`, `::1`): open, because tests use local ports. A job reaches the local ports of other jobs and of the services of this Mac. Protect such services with a password.
 - **`fe80` addresses, ping, and Bonjour**: the firewall of macOS does not limit them reliably for single users. A job can find devices in the local network with them.
 - **Devices with a public address**: with IPv6, most devices in a home or office have a public address. To the firewall of the Mac they are a part of the internet, so a job can reach them. Close them in your router and on the devices.
+- **Names of the organizations**: every job can see the names of all organizations that are connected to this Mac, because they are in the list of the users.
 - **Command lines**: every user of a Mac sees the arguments of all running programs. Do not pass secrets as arguments in a workflow. Use environment variables or standard input.
 - **Files that everyone may read**: a job can read them, for example in `/Applications`, `/opt/homebrew` or `/Users/Shared`.
-- **Places that everyone may write to**: a job can also write there, for example in `/Users/Shared`, `/tmp`, or a folder with too open permissions. Its files in `/tmp`, `/var/tmp`, `/Users/Shared`, and `/Library/Caches` are removed after it. A change to a file of somebody else stays.
+- **Places that everyone may write to**: a job can also write there, for example in `/Users/Shared`, `/tmp`, or a folder with too open permissions. Its files in `/tmp`, `/var/tmp`, `/Users/Shared`, and `/Library/Caches` are removed after it. A folder of a job goes with everything in it, also with files that somebody else put there. A change to a file of somebody else stays.
 - **Shared load**: jobs share processors, memory, and disk. One job can slow others down.
 - **The internet**: a job can send everything that it can read.
