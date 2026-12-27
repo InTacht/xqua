@@ -2169,7 +2169,9 @@ fn check_env_and_noise() {
         println!("NOISY_LINE_{i}");
     }
     let val = std::env::var("RUST_TEST_THREADS").unwrap_or_else(|_| "unset".to_string());
-    eprintln!("THREADS={val}");
+    // One write, so that lines of the other stream cannot split it.
+    let line = format!("THREADS={val}\n");
+    eprint!("{line}");
 }
 "#;
     let (_dir, home, ws) = local_ws_fixture("native-par-json", &[("p1", src), ("p2", src)]);

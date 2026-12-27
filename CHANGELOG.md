@@ -7,26 +7,28 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
-### Fixed
-
-- `xqua task run`: several tasks that run `xqua`, such as a check, a lint, and a test task, no longer fail with `engine.busy` (JS, Python, and Go: `lock.timeout`) when one of them builds or tests for more than 120 seconds. In a task that is not cached, an `xqua` now waits up to one hour for the build lock of the checkout, also when a script or the `cargo` shim starts it. An explicit `--lock-timeout` still wins. Cached tasks and `--via cargo` keep 120 seconds. See [Typed Tasks](docs/workspaces-and-sessions.md#typed-tasks-tasks-and-xqua-task).
-  - On Linux, the note about the wait names the command that holds the lock, and a command that would wait for its own parent, such as `xqua check` inside a test of the same checkout, fails at once instead of after 120 seconds. Both need the two in the same PID namespace.
-  - Ctrl-C now also ends an `xqua fix` that waits for the lock.
-  - The tools of JS, Python, and Go commands get `XQUA_IN_SUITE=1`, as Rust tests already do. Only an `xqua` that they start reads it.
-- `xqua-os`: on Linux, a program that installs a seccomp filter with a listener of its own, as container runtimes do, is no longer replayed. Such a filter can hide file accesses from the trace. Before, the result was stored without them and replayed after one of these files had changed. Now the run counts as `untraced` and runs every time; with `--read-patch require` it fails with `readpatch.unsupported`. Programs that only ask whether the kernel supports such a listener, as `man` does, are replayed as before.
-- `xqua-os`: on Linux, a program whose memory xqua may not read is no longer replayed. That is a program that calls `prctl(PR_SET_DUMPABLE, 0)`, as `ssh-agent` does. Before, the files that it opened after that were missing in the record, and the old result was replayed after one of them had changed. Now the run counts as `untraced`, as above. The same holds for a program whose file can be executed but not read; if that file was not part of the system, the run failed before with `readpatch.open`. A program that passes an invalid path to the kernel is replayed as before.
-  - Results that earlier versions stored for the programs of these two entries cannot be told apart from complete ones, so they stay until another input changes. If you use such a program, replace its result once: `xqua run --no-cache` or `xqua task run <name> --no-cache` for a run or task, and `xqua clean --all` for builds. `xqua test --no-test-cache` runs tests without their stored results. Nothing else has to run again after the upgrade.
-- `xqua-engine`: with clang as `cc`, a workspace crate whose compile is traced, such as a program that uses a procedural macro, is now shared between checkouts. Before, clang's lookups of `/include` and `/opt/rh` kept its result in the checkout (`withheld:outside_pkg`), so an edit that was taken back compiled and linked again. The absence of the two directories is still checked before each reuse. 0.11.0 and 0.11.1 use the new entries, too; older versions have entries of their own.
-
 ### Changed
 
 - `xqua-build`: a finished compile or test no longer waits for the next look of the thread that watches for Ctrl-C, which looks every 20 ms. This saves about 10 ms per process on all systems.
 - `xqua-cli`, `xqua-fetch`, and `xqua-bridge`: `xqua fetch` writes the folders of the registry crates in `build/vendor/c`, while other crates still download. Before, the first build did that. If a second passes between the two, the first build waits for no crate on any system, which saves most on macOS and Windows. See [Registry Crates](docs/build-engine.md#registry-crates).
   - `xqua fetch` now uses the disk space that the first build used before, also in a CI job that only fetches. `xqua fetch --no-retain` writes no folders.
   - A problem with these folders is a warning, because the sources themselves are fetched. The next build writes or repairs them.
-  - What is checked, and when a gate compares every byte, has not changed. 0.11.1 can use the same home in turns.
+  - What is checked, and when a gate compares every byte, has not changed. Earlier versions can use the same home in turns.
 - `xqua-bridge`: the check of the registry crates lists each crate once instead of three times, and twice if it had to wait.
 - `xqua-engine`, `xqua-bridge`, `xqua-build`, and `xqua-os`: the build receipt says where the time went. `crates_write_ms`, `crates_wait_ms`, and `crates_check_ms` split `vendor_verify_ms`, `coordinator_ms` is the work of the thread that starts all units, `io` has `flushes` and `flush_ms`, and each unit that ran has `setup_ms`, `finish_ms`, and `publish_ms`. See [Times in the receipt](docs/build-engine.md#times-in-the-receipt).
+
+## [0.11.2] - 2026-12-27
+
+### Fixed
+
+- `xqua task run`: several tasks that run `xqua`, such as a check, a lint, and a test task, no longer fail with `engine.busy` (JS, Python, and Go: `lock.timeout`) when one of them builds or tests for more than 120 seconds. In a task that is not cached, an `xqua` now waits up to one hour for the build lock of the checkout, also when a script or the `cargo` shim starts it. An explicit `--lock-timeout` still wins. Cached tasks and `--via cargo` keep 120 seconds. See [Typed Tasks](docs/workspaces-and-sessions.md#typed-tasks-tasks-and-xqua-task).
+  - On Linux, the note about the wait names the command that holds the lock, and a command that would wait for its own parent, such as `xqua check` inside a test of the same checkout, fails at once instead of after 120 seconds. Both need the two in the same PID namespace.
+  - Ctrl-C now also ends an `xqua fix` that waits for the lock.
+  - The tools of JS, Python, and Go commands get `XQUA_IN_SUITE=1`, as Rust tests already do. Only an `xqua` that they start reads it.
+- `xqua-os`: on Linux, a program that installs a seccomp filter with a listener of its own, as container runtimes do, is no longer replayed. Such a filter can hide file accesses from the trace. Before, the result was stored without them and replayed after one of these files had changed. Now the run counts as `untraced` and runs every time; with `--read-patch require` it fails with `readpatch.trace_failed`. Programs that only ask whether the kernel supports such a listener, as `man` does, are replayed as before.
+- `xqua-os`: on Linux, a program whose memory xqua may not read is no longer replayed. That is a program that calls `prctl(PR_SET_DUMPABLE, 0)`, as `ssh-agent` does. Before, the files that it opened after that were missing in the record, and the old result was replayed after one of them had changed. Now the run counts as `untraced` and runs every time; with `--read-patch require` it fails with `readpatch.unsupported`. The same holds for a program whose file can be executed but not read; if that file was not part of the system, the run failed before with `readpatch.open`. A program that passes an invalid path to the kernel is replayed as before.
+  - Results that earlier versions stored for the programs of these two entries cannot be told apart from complete ones, so they stay until another input changes. If you use such a program, replace its result once: `xqua run --no-cache` or `xqua task run <name> --no-cache` for a run or task, and `xqua clean --all` for builds. `xqua test --no-test-cache` runs tests without their stored results. Nothing else has to run again after the upgrade.
+- `xqua-engine`: with clang as `cc`, a workspace crate whose compile is traced, such as a program that uses a procedural macro, is now shared between checkouts. Before, clang's lookups of `/include` and `/opt/rh` kept its result in the checkout (`withheld:outside_pkg`), so an edit that was taken back compiled and linked again. The absence of the two directories is still checked before each reuse. 0.11.0 and 0.11.1 use the new entries, too; older versions have entries of their own.
 
 ## [0.11.1] - 2026-12-27
 

@@ -2996,6 +2996,8 @@ mod tests {
             0
         );
         // Busy: a run holding 23s makes the try skip and count.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
         let held = {
             let root = store.root().to_path_buf();
             std::thread::spawn(move || {
@@ -3003,11 +3005,13 @@ mod tests {
                 let host = Host::real();
                 let t = s.turnstile(None, host.clock).unwrap();
                 let hold = s.enter(t, None, host.clock).unwrap();
-                std::thread::sleep(std::time::Duration::from_millis(600));
+                tx.send(()).unwrap();
+                // Held until the try is over, or the test has failed.
+                let _ = released.recv();
                 drop(hold);
             })
         };
-        std::thread::sleep(std::time::Duration::from_millis(150));
+        rx.recv().unwrap();
         notes.clear();
         // The pass just ran, so only a pending marker makes the next one due.
         store.mark_pending();
@@ -3018,6 +3022,7 @@ mod tests {
         );
         assert_eq!(notes[0].data["shared_gc"], "busy");
         assert_eq!(read_skips(&store), 1);
+        drop(release);
         held.join().unwrap();
     }
 
