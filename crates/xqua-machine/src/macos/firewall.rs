@@ -93,7 +93,7 @@ impl Mac<'_> {
 
     /// Fail unless a job user is kept from an address of this Mac and reaches the
     /// internet.
-    pub(crate) fn probe_network(&self, id: JobId) -> Result<()> {
+    pub(crate) fn probe_network(&self, name: &str, id: JobId) -> Result<()> {
         let failed = |message: String| Error::operational("machine.network_open", message);
         let own = self.own_addresses()?.into_iter().find_map(|ip| match ip {
             IpAddr::V4(ip) => Some(ip),
@@ -110,7 +110,7 @@ impl Mac<'_> {
             port.map_err(|error| failed(format!("the check at {own} failed: {error}")))?;
         let own = own.to_string();
         // `-w` does not limit the time to connect, and the firewall drops without a word.
-        let inside = self.user(id, NC, &["-z", "-G", "5", "-w", "5", &own, &port])?;
+        let inside = self.user(name, id, NC, &["-z", "-G", "5", "-w", "5", &own, &port])?;
         drop(listener);
         // Any other failure says nothing about the firewall.
         if inside.code != Some(1) {
@@ -120,7 +120,7 @@ impl Mac<'_> {
             )));
         }
         let outside = ["-z", "-G", "10", "-w", "10", OUTSIDE[0], OUTSIDE[1]];
-        let outside = self.user(id, NC, &outside)?;
+        let outside = self.user(name, id, NC, &outside)?;
         if outside.code != Some(0) {
             let message = format!("a job user does not reach {}", OUTSIDE[0]);
             return Err(failed(message));

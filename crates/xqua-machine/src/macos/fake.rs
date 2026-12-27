@@ -165,7 +165,7 @@ impl MacState {
     }
 
     fn run(&mut self, call: &Call<'_>) -> io::Result<ToolOutput> {
-        let user = call.user.map(u32::from);
+        let user = call.user.map(|(_, id)| u32::from(id));
         let who = user.map_or("root".to_string(), |id| id.to_string());
         let line = format!("{who} {} {}", call.program, call.args.join(" "));
         assert!(

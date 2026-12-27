@@ -84,7 +84,7 @@ impl Helper {
         let output = mac.run(Call {
             program: SH,
             args: &["-s"],
-            user: Some(id),
+            user: Some((name, id)),
             input: &script(&home),
             limit: LIMIT,
             interrupt: true,

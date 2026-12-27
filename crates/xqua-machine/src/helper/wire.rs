@@ -40,6 +40,9 @@ pub(crate) enum Request {
     Clean {
         name: String,
     },
+    Forget {
+        org: String,
+    },
     Status,
 }
 
@@ -122,6 +125,12 @@ impl HelperClient {
                 format!("the helper does not answer: {error}; run `sudo xqua machine setup`"),
             )),
         }
+    }
+
+    /// Use the caches of `org` no more, see [`crate::Caches::forget`].
+    pub fn forget(&self, org: &str) -> Result<()> {
+        let org = org.to_string();
+        self.done(&Request::Forget { org })
     }
 
     fn done(&self, request: &Request) -> Result<()> {

@@ -726,6 +726,10 @@ fn failed_cleanup_blocks_the_slot() {
     assert_eq!(states(&report), [State::Blocked]);
     let reason = report.jobs[0].reason.clone().unwrap_or_default();
     assert!(reason.contains("delete the home"), "{reason}");
+    assert!(
+        reason.contains(&format!("unblock {user}`")),
+        "what a person can do: {reason}"
+    );
     // The host tries again by itself. The other slot works, one after another.
     world.machine.state().stuck = None;
     let other = world.run(&mut supervisor, 2, "a");

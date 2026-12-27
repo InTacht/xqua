@@ -528,7 +528,8 @@ impl<'a> Supervisor<'a> {
                 return Ok(false);
             }
             Phase::Blocked(step) if job.state != State::Blocked => {
-                job.reason = Some(format!("clean-up failed: {step}"));
+                let problem = user.and_then(|user| user.problem.as_deref());
+                job.reason = Some(blocked(name, step, problem));
                 self.force(name, job, State::Blocked);
                 return Ok(false);
             }
@@ -874,12 +875,11 @@ impl<'a> Supervisor<'a> {
             if clean && let Err(error) = self.machine.clean(name) {
                 self.problems.push(format!("{name}: {error}"));
             }
-            if let Some(problem) = &user.problem {
-                self.problems.push(format!("{name}: {problem}"));
-            }
             if let Phase::Blocked(step) = &user.phase {
-                self.problems
-                    .push(format!("{name} is blocked: clean-up failed: {step}"));
+                let why = blocked(name, step, user.problem.as_deref());
+                self.problems.push(format!("{name} is blocked: {why}"));
+            } else if let Some(problem) = &user.problem {
+                self.problems.push(format!("{name}: {problem}"));
             }
         }
         busy
@@ -1109,6 +1109,15 @@ impl<'a> Supervisor<'a> {
             notes: std::mem::take(&mut self.notes),
         }
     }
+}
+
+/// Why the slot of the user `name` is blocked, and what a person can do.
+fn blocked(name: &str, step: &str, problem: Option<&str>) -> String {
+    let problem = problem.unwrap_or("no reason is known");
+    format!(
+        "the clean-up failed at {step}: {problem}. When that is solved, run `sudo xqua machine \
+         unblock {name}`"
+    )
 }
 
 /// Finish the present jobs and start no new ones, until this is called with `false`.

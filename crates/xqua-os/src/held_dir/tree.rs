@@ -70,11 +70,39 @@ mod unix {
         if dev(&inner)? == dev(dir)? {
             return Ok(inner);
         }
-        let message = format!(
-            "another file system is mounted at {}",
-            Path::new(name).display()
-        );
-        Err(io::Error::other(message))
+        Err(io::Error::other("another file system is mounted there"))
+    }
+
+    /// An error at an entry. `path` grows on the way up to the held directory.
+    #[derive(Debug)]
+    struct At {
+        path: PathBuf,
+        error: io::Error,
+    }
+
+    impl std::fmt::Display for At {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            // Quoted, because a job can give any name to its files.
+            write!(f, "{:?}: {}", self.path, self.error)
+        }
+    }
+
+    impl std::error::Error for At {}
+
+    /// `error`, which came up at `name`, or below it if it has a path already.
+    fn at(name: impl AsRef<Path>, error: io::Error) -> io::Error {
+        let (kind, name) = (error.kind(), name.as_ref());
+        let at = match error.downcast::<At>() {
+            Ok(At { path, error }) => At {
+                path: name.join(path),
+                error,
+            },
+            Err(error) => At {
+                path: name.to_path_buf(),
+                error,
+            },
+        };
+        io::Error::new(kind, at)
     }
 
     /// Whether `error` says that somebody else removed or replaced the entry meanwhile.
@@ -133,11 +161,7 @@ mod unix {
             for dir in inside {
                 let _ = sys::clear_flags_at(dir, OsStr::new("."), owner);
             }
-            result = change().map_err(|error| {
-                let error = cleared.err().unwrap_or(error);
-                let name = Path::new(name).display();
-                io::Error::new(error.kind(), format!("{name}: {error}"))
-            });
+            result = change().map_err(|error| cleared.err().unwrap_or(error));
         }
         #[cfg(not(target_os = "macos"))]
         let _ = (dir, name, owner, inside);
@@ -158,12 +182,14 @@ mod unix {
         owner: u32,
         inside: &[&File],
     ) -> io::Result<()> {
-        if !stat.is(libc::S_IFDIR) {
-            return force(dir, name, owner, inside, || unlink_at(dir, name));
-        }
-        let top = &open_same(dir, name)?;
-        empty(&Tree { top, owner }, top, DEPTH)?;
-        force(dir, name, owner, inside, || rmdir_at(dir, name))
+        let removed = if stat.is(libc::S_IFDIR) {
+            open_same(dir, name)
+                .and_then(|top| empty(&Tree { top: &top, owner }, &top, DEPTH))
+                .and_then(|()| force(dir, name, owner, inside, || rmdir_at(dir, name)))
+        } else {
+            force(dir, name, owner, inside, || unlink_at(dir, name))
+        };
+        removed.map_err(|error| at(name, error))
     }
 
     /// Remove everything in `dir`, which is the top of `tree` or a folder in it.
@@ -178,17 +204,18 @@ mod unix {
                 let Some(stat) = stat_at(dir, name)? else {
                     continue;
                 };
-                if !stat.is(libc::S_IFDIR) {
-                    force(dir, name, owner, &[dir], || unlink_at(dir, name))?;
+                let removed = if !stat.is(libc::S_IFDIR) {
+                    force(dir, name, owner, &[dir], || unlink_at(dir, name))
                 } else if depth == 0 {
                     let new = OsString::from(crate::random_16_hex()?);
-                    force(dir, name, owner, &[dir, top], || {
-                        move_at(dir, name, top, &new)
-                    })?;
+                    let change = || move_at(dir, name, top, &new);
+                    force(dir, name, owner, &[dir, top], change)
                 } else {
-                    empty(tree, &open_same(dir, name)?, depth - 1)?;
-                    force(dir, name, owner, &[dir], || rmdir_at(dir, name))?;
-                }
+                    open_same(dir, name)
+                        .and_then(|inner| empty(tree, &inner, depth - 1))
+                        .and_then(|()| force(dir, name, owner, &[dir], || rmdir_at(dir, name)))
+                };
+                removed.map_err(|error| at(name, error))?;
             }
         }
     }
@@ -218,10 +245,13 @@ mod unix {
                 // Another user may remove it at the same time, and the system keeps some
                 // folders closed even to root.
                 match open_same(dir, &name) {
-                    Ok(inner) => closed += remove_owned(&inner, user, depth - 1)?,
+                    Ok(inner) => {
+                        let found = remove_owned(&inner, user, depth - 1);
+                        closed += found.map_err(|error| at(&name, error))?;
+                    }
                     Err(error) if is_gone(&error) => {}
                     Err(error) if error.kind() == io::ErrorKind::PermissionDenied => closed += 1,
-                    Err(error) => return Err(error),
+                    Err(error) => return Err(at(&name, error)),
                 }
             }
         }
@@ -235,7 +265,9 @@ mod unix {
                 continue;
             };
             if stat.is(libc::S_IFDIR) && depth > 0 {
-                match open_same(dir, &name).and_then(|dir| remove_allowed(&dir, owner, depth - 1)) {
+                let removed =
+                    open_same(dir, &name).and_then(|dir| remove_allowed(&dir, owner, depth - 1));
+                match removed.map_err(|error| at(&name, error)) {
                     Ok(0) => {}
                     Ok(inner) => {
                         left += inner;
@@ -279,12 +311,14 @@ mod unix {
 
     impl HeldDir {
         /// Remove the entry `name` with everything in it, if it exists. Links are
-        /// removed and not followed. It fails at a mounted file system. On macOS it takes
+        /// removed and not followed. It fails at a mounted file system, and the error has
+        /// the whole path. On macOS it takes
         /// flags away only from what the owner of `name` has, if it has no second name.
         pub fn remove_tree(&self, name: &OsStr) -> io::Result<()> {
             self.entry(name)?;
             match stat_at(&self.dir, name)? {
-                Some(stat) => remove(&self.dir, name, &stat, stat.owner, &[]),
+                Some(stat) => remove(&self.dir, name, &stat, stat.owner, &[])
+                    .map_err(|error| at(&self.path, error)),
                 None => Ok(()),
             }
         }
@@ -298,14 +332,14 @@ mod unix {
         /// `ceiling: 64 folders of others inside each other, revisit: when a job is
         /// found to leave something deeper`.
         pub fn remove_owned(&self, user: u32) -> io::Result<u64> {
-            remove_owned(&self.dir, user, DEPTH)
+            remove_owned(&self.dir, user, DEPTH).map_err(|error| at(&self.path, error))
         }
 
         /// Remove everything in here, except what the system does not let even root
         /// remove. Returns how many entries stayed.
         pub fn remove_allowed(&self) -> io::Result<u64> {
             let own = stat_at(&self.dir, OsStr::new("."))?.ok_or(io::ErrorKind::NotFound)?;
-            remove_allowed(&self.dir, own.owner, DEPTH)
+            remove_allowed(&self.dir, own.owner, DEPTH).map_err(|error| at(&self.path, error))
         }
 
         /// Give the entry `name` with everything in it to another user, itself last.
@@ -620,14 +654,15 @@ mod tests {
         let locked = ["home/link", "home/s", "home/sub/f", "home/sub", "home"];
         flags(&[&["-h", "uchg"], &locked[..]].concat());
         held.remove_tree(OsStr::new("home")).expect("own flags");
-        fs::create_dir(dir.join("home")).expect("dir");
+        fs::create_dir_all(dir.join("home/in")).expect("dir");
         fs::write(dir.join("elsewhere"), "f").expect("file");
-        fs::hard_link(dir.join("elsewhere"), dir.join("home/f")).expect("hard link");
+        fs::hard_link(dir.join("elsewhere"), dir.join("home/in/f")).expect("hard link");
         flags(&["uchg", "elsewhere"]);
         let error = held
             .remove_tree(OsStr::new("home"))
             .expect_err("a second name");
-        assert!(error.to_string().starts_with("f: "), "{error}");
+        let path = format!("{:?}: it is locked", dir.join("home/in/f"));
+        assert!(error.to_string().starts_with(&path), "{error}");
         fs::remove_file(dir.join("elsewhere")).expect_err("the flag stays");
         flags(&["nouchg", "elsewhere"]);
         held.remove_tree(OsStr::new("home")).expect("no flag");
@@ -648,6 +683,11 @@ mod tests {
         let removed = held.remove_owned(user);
         fs::set_permissions(dir.join("closed"), fs::Permissions::from_mode(0o700)).expect("mode");
         assert_eq!(removed.is_err(), user != 0);
+        if let Err(error) = removed {
+            let path = format!("{:?}: ", dir.join("closed/in"));
+            assert!(error.to_string().starts_with(&path), "{error}");
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        }
     }
 
     #[test]

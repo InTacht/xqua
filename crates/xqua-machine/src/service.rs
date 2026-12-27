@@ -87,6 +87,8 @@ pub struct Removed {
     pub orgs: Vec<String>,
     /// Versions of Xcode, which stay.
     pub xcodes: Vec<PathBuf>,
+    /// What else stays, for people.
+    pub kept: Vec<String>,
 }
 
 impl Service {
@@ -251,8 +253,9 @@ impl Service {
             services.remove_tree(OsStr::new(&name)).map_err(failed)?;
         }
         self.stop()?;
+        let mut kept = Vec::new();
         if is_set_up {
-            self.open_helper()?.remove_users()?;
+            kept = self.open_helper()?.remove_users()?;
             let account = Account::supervisor(&self.places);
             mac.delete_group(GROUP, GROUP_ID)?;
             mac.delete_user(SUPERVISOR, account.id)?;
@@ -266,6 +269,7 @@ impl Service {
         Ok(Removed {
             orgs: orgs.into_iter().map(|org| org.org).collect(),
             xcodes: xcodes.into_iter().map(|xcode| xcode.app).collect(),
+            kept,
         })
     }
 

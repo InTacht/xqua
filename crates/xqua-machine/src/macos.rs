@@ -152,8 +152,9 @@ impl From<JobId> for u32 {
 pub(crate) struct Call<'a> {
     pub(crate) program: &'a str,
     pub(crate) args: &'a [&'a str],
-    /// `None`: as root.
-    pub(crate) user: Option<JobId>,
+    /// `None`: as root. Otherwise a job user with the id of our record. [`Mac::run`]
+    /// looks whether it still has that id.
+    pub(crate) user: Option<(&'a str, JobId)>,
     pub(crate) input: &'a str,
     /// Longest time for it.
     pub(crate) limit: Duration,
@@ -211,7 +212,7 @@ impl System for RealSystem {
             program: Path::new(call.program),
             args: call.args,
             env: &ENVIRONMENT,
-            user: call.user.map(|id| (id.0, GROUP_ID)),
+            user: call.user.map(|(_, id)| (id.0, GROUP_ID)),
             input: call.input,
             limit: call.limit,
             interrupt: call.interrupt,
@@ -385,6 +386,19 @@ impl Account {
     }
 }
 
+/// Who has an id of our record now. The record alone does not say it: after `remove`, or
+/// by hand, another user can get the id.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Holder {
+    /// The job user of the record.
+    Own,
+    /// The job user does not exist, or its creation was interrupted.
+    Nobody,
+    /// The name of an account that is not ours. It is the name of the job user if that
+    /// one has another id now.
+    Other(String),
+}
+
 /// What a clean-up could not reach.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Kept {
@@ -408,6 +422,9 @@ impl Mac<'_> {
             let message = "processes are ended as their own user only";
             return Err(Error::invariant("machine.kill_as_root", message));
         }
+        if let Some((name, id)) = call.user {
+            self.check_holder(name, id)?;
+        }
         self.system.run(&call).map_err(|error| {
             let message = format!("{}: {error}", call.program);
             Error::operational("machine.host_command", message)
@@ -425,11 +442,11 @@ impl Mac<'_> {
         })
     }
 
-    fn user(&self, id: JobId, program: &str, args: &[&str]) -> Result<ToolOutput> {
+    fn user(&self, name: &str, id: JobId, program: &str, args: &[&str]) -> Result<ToolOutput> {
         self.run(Call {
             program,
             args,
-            user: Some(id),
+            user: Some((name, id)),
             input: "",
             limit: CALL_LIMIT,
             interrupt: false,
@@ -462,8 +479,41 @@ impl Mac<'_> {
         Ok(users)
     }
 
+    /// Who has the id `id` of the job user `name` at this moment.
+    pub(crate) fn holder(&self, name: &str, id: JobId) -> Result<Holder> {
+        let users = self.all_users()?;
+        let mut others = users.iter().filter(|(other, _)| *other != name);
+        if let Some((other, _)) = others.find(|(_, used)| **used == i64::from(id.0)) {
+            return Ok(Holder::Other(other.clone()));
+        }
+        Ok(match users.get(name) {
+            None => Holder::Nobody,
+            Some(used) if *used == i64::from(id.0) => Holder::Own,
+            Some(_) => Holder::Other(name.to_string()),
+        })
+    }
+
+    /// Whether the job user `name` exists with the id `id`. Everything that is done by id
+    /// needs this right before it. It fails if somebody else has the id.
+    fn is_own(&self, name: &str, id: JobId) -> Result<bool> {
+        match self.holder(name, id)? {
+            Holder::Own => Ok(true),
+            Holder::Nobody => Ok(false),
+            Holder::Other(other) => Err(foreign_id(name, id, &other)),
+        }
+    }
+
+    pub(crate) fn check_holder(&self, name: &str, id: JobId) -> Result<()> {
+        if self.is_own(name, id)? {
+            return Ok(());
+        }
+        let message = format!("the user {name} does not exist; run `sudo xqua machine setup`");
+        Err(Error::operational("machine.job_user", message))
+    }
+
     /// The id for the user `name`: the one that it had before, or one that no user ever
-    /// had. `known` are the users of the record. It is on the disk when this returns.
+    /// had. `known` are the users of the record. It is on the disk when this returns. It
+    /// fails if another account has the id now.
     pub(crate) fn id_for(&self, name: &str, known: &BTreeMap<String, JobId>) -> Result<JobId> {
         let failed = |error| {
             let error = Error::from_io("machine.ids", error);
@@ -492,6 +542,10 @@ impl Mac<'_> {
         });
         let id =
             id.ok_or_else(|| Error::operational("machine.no_free_id", "no user id is free"))?;
+        let mut others = used.iter().filter(|(other, _)| *other != name);
+        if let Some((other, _)) = others.find(|(_, used)| **used == i64::from(id.0)) {
+            return Err(foreign_id(name, id, other));
+        }
         ids.users.insert(name.to_string(), id);
         let text = serde_json::to_vec(&ids).map_err(|error| failed(error.into()))?;
         dir.write(file, &text, 0o600).map_err(failed)?;
@@ -572,7 +626,10 @@ impl Mac<'_> {
         let Account { name, id, .. } = account;
         for (other, used) in self.all_users()? {
             if (other == *name) != (used == i64::from(*id)) {
-                let message = format!("the name {name} or the user id {id} is in use");
+                let message = format!(
+                    "the account {other:?} has the name {name} or the user id {id}, which xqua \
+                     needs"
+                );
                 return Err(Error::operational("machine.foreign_name", message));
             }
         }
@@ -581,6 +638,7 @@ impl Mac<'_> {
 
     /// Fail unless the job user is as [`Mac::create_user`] makes it.
     pub(crate) fn check_user(&self, name: &str, id: JobId) -> Result<()> {
+        self.check_holder(name, id)?;
         self.check(name, id.0, GROUP_ID, &self.places.home(name))
     }
 
@@ -654,6 +712,11 @@ impl Mac<'_> {
             .map(drop)
     }
 
+    /// The same for the runner of the job user `name`.
+    pub(crate) fn stop_job(&self, name: &str) -> Result<()> {
+        self.stop_service(&format!("{JOB_LABEL}{name}"))
+    }
+
     pub(crate) fn start_service(&self, list: &Path) -> Result<()> {
         let list = list.display().to_string();
         let args = ["bootstrap", "system", &list];
@@ -703,20 +766,21 @@ impl Mac<'_> {
     }
 
     /// End all processes of a user and what could start new ones. Succeeds only when
-    /// none is left.
+    /// none is left. If the user does not exist, there must be none.
     pub(crate) fn stop(&self, name: &str, id: JobId) -> Result<()> {
         let end = self.end(STOP_LIMIT);
-        let job = format!("system/{JOB_LABEL}{name}");
         let user = format!("user/{}", id.0);
         let mut problem = None;
         loop {
             // Neither exists in most rounds, and only what is left at the end counts.
-            for target in [&job, &user] {
-                problem = self.root(LAUNCHCTL, &["bootout", target]).err();
+            let _ = self.stop_job(name);
+            if self.is_own(name, id)? {
+                let problem_of_user = self.root(LAUNCHCTL, &["bootout", &user]).err();
+                self.remove_timers(name, id)?;
+                // This also ends what cron started since the last round.
+                let killed = self.user(name, id, KILL, &["-9", "-1"]);
+                problem = killed.err().or(problem_of_user);
             }
-            self.remove_timers(name, id)?;
-            // This also ends what cron started since the last round.
-            problem = self.user(id, KILL, &["-9", "-1"]).err().or(problem);
             let left = self.processes(id)?;
             if left == 0 && !self.jobs()?.contains_key(name) {
                 return Ok(());
@@ -739,11 +803,11 @@ impl Mac<'_> {
             done(CRONTAB, table)?;
             done(CRONTAB, self.root(CRONTAB, &["-u", name, "-r"])?)?;
         }
-        let jobs = self.user(id, ATQ, &[])?;
+        let jobs = self.user(name, id, ATQ, &[])?;
         for line in done(ATQ, jobs)?.stdout.lines() {
             let number = line.split_whitespace().next().unwrap_or("");
             if !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()) {
-                done(ATRM, self.user(id, ATRM, &[number])?)?;
+                done(ATRM, self.user(name, id, ATRM, &[number])?)?;
             }
         }
         Ok(())
@@ -839,12 +903,12 @@ impl Mac<'_> {
             tries -= 1;
             // What stays is seen in the next round. The last mount can lie in another one.
             for path in own.iter().rev().filter_map(|mount| mount.path.to_str()) {
-                self.user(id, UMOUNT, &["-f", path])?;
+                self.user(name, id, UMOUNT, &["-f", path])?;
             }
             // Not with `hdiutil`: it asks a service, which lets a user of a login session
             // detach the images of others too, and `remove` runs in one.
             for disk in images.iter().flatten().filter(|disk| is_whole(disk)) {
-                self.user(id, &program, &[EJECT[0], EJECT[1], disk])?;
+                self.user(name, id, &program, &[EJECT[0], EJECT[1], disk])?;
             }
             self.system.pause(Duration::from_millis(500));
             // These programs can start services of the user.
@@ -852,33 +916,36 @@ impl Mac<'_> {
         }
     }
 
-    /// Detach the mounts of a user without processes and remove all its files, or name the step that
-    /// failed.
+    /// Detach the mounts of a user without processes and remove all its files, or name the
+    /// step that failed.
     pub(crate) fn wipe(&self, name: &str, id: JobId) -> std::result::Result<Kept, (String, Error)> {
         let step = |what: &str| {
             let what = what.to_string();
             |error: io::Error| (what, Error::from_io("machine.clean", error))
         };
+        // Without its user, nothing is known to belong to this id.
+        let is_own = || {
+            self.is_own(name, id)
+                .map_err(|error| ("user".to_string(), error))
+        };
+        is_own()?;
         let unmounted = self.unmount(name, id);
         unmounted.map_err(|error| ("mounts".to_string(), error))?;
         let (owner, _) = self.system.owner(id);
-        let mut tries = 3;
-        loop {
-            let home = HeldDir::open(&self.places.users);
-            match home.and_then(|users| users.remove_tree(OsStr::new(name))) {
-                Ok(()) => break,
-                Err(error) if tries == 0 => return Err(step("home")(error)),
-                Err(_) => tries -= 1,
-            }
-            self.system.pause(Duration::from_millis(500));
-        }
+        self.remove_home(name).map_err(step("home"))?;
         let mut closed = 0;
         for path in &self.places.temporary {
+            if !is_own()? {
+                return Ok(Kept::default());
+            }
             let removed = existing(path).and_then(|dir| match dir {
                 Some(dir) => dir.remove_owned(owner),
                 None => Ok(0),
             });
             closed += removed.map_err(step(&path.display().to_string()))?;
+        }
+        if !is_own()? {
+            return Ok(Kept::default());
         }
         let left = self.wipe_user_folders(owner);
         let left = left.map_err(step(&self.places.user_folders.display().to_string()))?;
@@ -888,6 +955,19 @@ impl Mac<'_> {
         });
         messages.map_err(step(&self.places.messages.display().to_string()))?;
         Ok(Kept { left, closed })
+    }
+
+    /// Remove the home of the job user `name`.
+    pub(crate) fn remove_home(&self, name: &str) -> io::Result<()> {
+        let mut tries = 3;
+        loop {
+            let users = HeldDir::open(&self.places.users);
+            match users.and_then(|users| users.remove_tree(OsStr::new(name))) {
+                Err(_) if tries > 0 => tries -= 1,
+                result => return result,
+            }
+            self.system.pause(Duration::from_millis(500));
+        }
     }
 
     /// Empty the folders of a user below `/var/folders`. The folders themselves stay,
@@ -915,6 +995,20 @@ impl Mac<'_> {
         }
         Ok(left)
     }
+}
+
+fn foreign_id(name: &str, id: JobId, other: &str) -> Error {
+    let id = id.0;
+    let message = if other == name {
+        format!("the user {name} does not have its id {id} any more")
+    } else {
+        format!(
+            "the account {other:?} has the user id {id}, which belongs to the job user {name}; \
+             nothing is done to it. Give that account another id, or delete it if nobody \
+             needs it"
+        )
+    };
+    Error::operational("machine.foreign_id", message)
 }
 
 /// Whether this is a disk, such as `/dev/disk4`, and not a part of one.

@@ -1540,6 +1540,8 @@ pub(crate) struct EntryStat {
     pub(crate) links: u64,
     pub(crate) size: u64,
     pub(crate) dev: libc::dev_t,
+    #[cfg(target_os = "macos")]
+    ino: u64,
 }
 
 impl EntryStat {
@@ -1564,6 +1566,8 @@ pub(crate) fn stat_at(dir: &File, name: &OsStr) -> io::Result<Option<EntryStat>>
             links: stat.st_nlink as u64,
             size: stat.st_size as u64,
             dev: stat.st_dev,
+            #[cfg(target_os = "macos")]
+            ino: stat.st_ino,
         })),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
@@ -1724,6 +1728,24 @@ pub(crate) fn copy_at(from: &File, dir: &File, name: &OsStr, mode: u32) -> io::R
 /// followed.
 #[cfg(target_os = "macos")]
 pub(crate) fn clear_flags_at(dir: &File, name: &OsStr, owner: u32) -> io::Result<()> {
+    let ours = |user, is_dir, links| {
+        if user == owner && (is_dir || links == 1) {
+            return Ok(());
+        }
+        let message = "it is locked, and it belongs to somebody else or has a second name; \
+                       unlock it";
+        Err(io::Error::new(io::ErrorKind::PermissionDenied, message))
+    };
+    let stat = stat_at(dir, name)?.ok_or(io::ErrorKind::NotFound)?;
+    if stat.is(libc::S_IFSOCK) {
+        // macOS opens no socket. This path names the file by its number, so it stays the
+        // same one too: what is locked cannot be deleted or get another name.
+        ours(stat.owner, false, stat.links)?;
+        let path = format!("/.vol/{}/{}", stat.dev, stat.ino);
+        let path = c_name(OsStr::new(&path))?;
+        // SAFETY: `path` is a valid C string.
+        return check(unsafe { libc::chflags(path.as_ptr(), 0) });
+    }
     let name = c_name(name)?;
     // Not with `O_NOFOLLOW`, which refuses a link. `O_SYMLINK` opens the link itself.
     let mode = libc::O_EVTONLY | libc::O_SYMLINK | libc::O_NONBLOCK | libc::O_CLOEXEC;
@@ -1735,10 +1757,7 @@ pub(crate) fn clear_flags_at(dir: &File, name: &OsStr, owner: u32) -> io::Result
     // SAFETY: the call succeeded, so `file` is open and owned by nobody else.
     let file = unsafe { File::from_raw_fd(file) };
     let meta = file.metadata()?;
-    if meta.uid() != owner || !(meta.is_dir() || meta.nlink() == 1) {
-        let message = "it is locked, and it belongs to somebody else or has a second name";
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, message));
-    }
+    ours(meta.uid(), meta.is_dir(), meta.nlink())?;
     // SAFETY: `file` is open during the call.
     check(unsafe { libc::fchflags(file.as_raw_fd(), 0) })
 }

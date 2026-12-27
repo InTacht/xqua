@@ -529,6 +529,12 @@ fn caches_are_kept_only_after_an_allowed_job_and_reach_only_its_class() {
     }
     assert_eq!(found(&private).as_deref(), Some("warm"));
     assert_eq!(found(&public), None);
+    // The organization left, and can have another owner when it comes back.
+    let org = "Org".to_string();
+    world.ask(Request::Forget { org }).expect("forget");
+    world.clean(&private).expect("clean");
+    world.prepare(&private).expect("prepare");
+    assert_eq!(found(&private), None);
 }
 
 #[test]
@@ -570,8 +576,8 @@ fn nothing_starts_without_firewall_rules() {
     let user = identity(Trust::Private, "org", 1);
     let world = World::new("mh-firewall", std::slice::from_ref(&user));
     let probe = || {
-        let id = world.helper.due_probe()?;
-        world.helper.probe(id);
+        let (name, id) = world.helper.due_probe()?;
+        world.helper.probe(&name, id);
         world
             .helper
             .status()

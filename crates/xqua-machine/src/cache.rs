@@ -32,6 +32,9 @@ const KEPT: &[&str] = &[
     ".xqua/registry",
 ];
 
+/// The classes that have caches.
+const CLASSES: [Trust; 2] = [Trust::Private, Trust::Public];
+
 /// Names the folder with the present cache.
 const CURRENT: &str = "current";
 
@@ -110,6 +113,40 @@ impl Caches {
         for entry in fs.read_dir(&dir).unwrap_or_default() {
             if entry.is_dir && entry.name != name {
                 let _ = fs.remove_dir_all(&dir.join(entry.name));
+            }
+        }
+        Ok(())
+    }
+
+    /// No home gets the present caches of `org` from now on. They are deleted by
+    /// [`Caches::remove_forgotten`], because that can take long.
+    pub fn forget(&self, org: &str) -> Result<()> {
+        for trust in CLASSES {
+            match std::fs::remove_file(self.dir(trust, org)?.join(CURRENT)) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                    return Err(Error::from_io("machine.cache_forget", error));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Delete the caches that no home can get. Nothing else may use the caches meanwhile.
+    pub fn remove_forgotten(&self) -> Result<()> {
+        let failed = |error| Error::from_io("machine.cache_forget", error);
+        for trust in CLASSES {
+            let orgs = match HeldDir::open(&self.root.join(trust.name())) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                orgs => orgs.map_err(failed)?,
+            };
+            for org in orgs.entries().map_err(failed)? {
+                let name = OsStr::new(&org.name);
+                let dir = orgs.open_dir(name).map_err(failed)?;
+                let mut entries = dir.entries().map_err(failed)?.into_iter();
+                if !entries.any(|entry| entry.name == CURRENT) {
+                    orgs.remove_tree(name).map_err(failed)?;
+                }
             }
         }
         Ok(())

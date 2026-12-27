@@ -33,6 +33,12 @@ fn id(id: u32) -> JobId {
     JobId::try_from(id).expect("a job user")
 }
 
+/// Let the job user exist whose clean-up is tested.
+fn add_user(system: &FakeMac, name: &str) {
+    let user = BTreeMap::from([("UniqueID".to_string(), "61001".to_string())]);
+    system.state().users.insert(name.to_string(), user);
+}
+
 /// The user and group of the tests.
 fn me() -> (u32, u32) {
     use std::os::unix::fs::MetadataExt as _;
@@ -109,6 +115,12 @@ fn id_is_never_given_to_another_name() {
     let known = BTreeMap::from([("old".to_string(), id(61004))]);
     assert_eq!(mac.id_for("c", &known).expect("id"), id(61005));
     assert_eq!((get("old"), get("d")), (id(61004), id(61006)));
+    // Somebody else got the id of `a`.
+    let other = BTreeMap::from([("UniqueID".to_string(), "61001".to_string())]);
+    system.state().users.insert("kim".to_string(), other);
+    let error = mac.id_for("a", &none).expect_err("taken");
+    assert_eq!(error.code, "machine.foreign_id");
+    assert!(error.message.contains("\"kim\""), "{}", error.message);
     // Without the file it is not known which ids are free.
     std::fs::write(&places.ids, "{").expect("damage");
     let error = mac.id_for("e", &none).expect_err("damaged");
@@ -152,6 +164,7 @@ fn kill_as_user_is_never_run_as_root() {
     let error = mac.root(KILL, &["-9", "-1"]).expect_err("as root");
     assert_eq!(error.code, "machine.kill_as_root");
     assert!(system.state().calls.is_empty());
+    add_user(&system, "xq7bcf0a0978227a03");
     mac.stop("xq7bcf0a0978227a03", id(61001)).expect("stop");
     let state = system.state();
     let mut kills = state.calls.iter().filter(|call| call.contains(KILL));
@@ -164,7 +177,7 @@ fn kill_as_user_is_never_run_as_root() {
     let call = Call {
         program: "/bin/sh",
         args: &["-c", "exit 0"],
-        user: Some(id(61001)),
+        user: Some(("xq7bcf0a0978227a03", id(61001))),
         input: "",
         limit: Duration::from_secs(5),
         interrupt: false,
@@ -181,6 +194,7 @@ fn process_starter_is_stopped_within_the_limit() {
         places: &places,
     };
     let name = "xq7bcf0a0978227a03";
+    add_user(&system, name);
     {
         let mut state = system.state();
         for (user, lives) in [(61001, 0), (61001, 50), (61002, 0), (501, 0)] {
@@ -210,6 +224,7 @@ fn a_list_that_failed_does_not_count_as_empty() {
         system: &system,
         places: &places,
     };
+    add_user(&system, "xq7bcf0a0978227a03");
     for program in [PS, LAUNCHCTL, CRONTAB, ATQ] {
         system.state().broken = vec![program];
         mac.stop("xq7bcf0a0978227a03", id(61001))
@@ -244,6 +259,7 @@ fn only_the_known_text_means_no_timers() {
         places: &places,
     };
     let name = "xq7bcf0a0978227a03";
+    add_user(&system, name);
     mac.stop(name, id(61001)).expect("no timers");
     for program in [CRONTAB, ATQ] {
         // Both end with 1 for many reasons.
@@ -293,6 +309,7 @@ fn wipe_detaches_the_mounts_of_the_user_and_no_others() {
         places: &places,
     };
     let name = "xq7bcf0a0978227a03";
+    add_user(&system, name);
     let home = places.home(name);
     let mount = |from: &str, path: &Path, owner| Mount {
         from: from.to_string(),
@@ -392,6 +409,7 @@ fn wipe_removes_what_the_user_owns_everywhere() {
         places: &places,
     };
     let name = "xq7bcf0a0978227a03";
+    add_user(&system, name);
     let write = |path: PathBuf| {
         std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
         std::fs::write(path, "x").expect("write");
@@ -426,7 +444,8 @@ fn network_check_needs_a_refusal_and_the_internet() {
         system: &system,
         places: &places,
     };
-    let check = || mac.probe_network(id(61001));
+    add_user(&system, "xq7bcf0a0978227a03");
+    let check = || mac.probe_network("xq7bcf0a0978227a03", id(61001));
     check().expect("closed inside, open outside");
     system.state().inside_open = true;
     assert_eq!(check().expect_err("open").code, "machine.network_open");

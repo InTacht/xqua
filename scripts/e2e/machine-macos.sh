@@ -370,7 +370,7 @@ check "its slot is empty" wait_for "$B" Empty 240
 step "a job has a link to a locked file of somebody else"
 echo kept > linked && chmod 666 linked
 cat > link.sh <<'SH'
-ln /private/var/xqua-e2e/linked "$HOME/linked"
+mkdir -p "$HOME/deep/er" && ln /private/var/xqua-e2e/linked "$HOME/deep/er/linked"
 echo "exit $?" > "$HOME/ready"
 mkdir "$HOME/own" && touch "$HOME/own/f" && chflags uchg "$HOME/own/f" "$HOME/own"
 sleep 9999
@@ -383,8 +383,11 @@ check "clean" clean "$B"
 check "its slot is blocked" wait_for "$B" Blocked 240
 printf '      %s\n' "$(phase "$B")"
 equal "the file is still locked" uchg "$(stat -f %Sf linked)"
-chflags nouchg linked
-check "clean again" clean "$B"
+check "the whole path is named" grep -qF "/Users/$B/deep/er/linked" <<< "$(phase "$B")"
+# What the guide says, on the name in the home.
+check "unlock" sudo chflags -R nouchg,noschg "/Users/$B"
+SLOT=$(identity "$B" | python3 -c 'import json,sys; u=json.load(sys.stdin); print("gh-ci-%s--%s--slot%s" % (u["trust"], u["org"], u["slot"]))')
+check "xqua machine unblock $SLOT" sudo "$XQUA" machine unblock "$SLOT"
 check "its slot is empty" wait_for "$B" Empty 240
 equal "the file is as before" kept "$(cat linked)"
 
@@ -445,7 +448,42 @@ check "setup with both" sudo "$XQUA" machine setup --yes > /dev/null
 equal "a user of the first one has its id again" "$IDA" "$(uid "$A")"
 LOWEST=$(dscl . -list /Users UniqueID | awk '$1 ~ /^xq/ && $2 > 61000 && $2 < 62000 {print $2}' | sort -n | sed -n '5p')
 equal "the users of the other one have new ids" 61005 "$LOWEST"
+CACHE="$STATE/caches/private/exampleorg"
+sudo mkdir -p "$CACHE/aa" && echo aa | sudo tee "$CACHE/current" > /dev/null
+check "leave" sudo "$XQUA" machine leave ExampleOrg
+check "its caches are not used any more" sudo test ! -e "$CACHE/current"
+check "setup" sudo "$XQUA" machine setup --yes > /dev/null
+check "its caches are deleted" sudo test ! -e "$CACHE"
 check "remove" sudo "$XQUA" machine remove --yes > /dev/null
+equal "everything is as before" "$BEFORE" "$(state)"
+
+step "a person has the id of an old job user"
+sudo dscl . -create /Users/xqe2e-kim UniqueID "$IDA"
+sudo dscl . -create /Users/xqe2e-kim PrimaryGroupID 20
+sudo dscl . -create /Users/xqe2e-kim UserShell /bin/sh
+sudo dscl . -create /Users/xqe2e-kim NFSHomeDirectory /var/empty
+sudo -u xqe2e-kim sleep 9999 &
+sleep 1
+equal "a program of this person runs" 1 "$(alive "$IDA")"
+check "setup" sudo "$XQUA" machine setup --yes > /dev/null
+check "join" sudo "$XQUA" machine join --runner github --pool mini --jobs 2
+sudo tee -a "$KEEPER/xqua/machine/machine.toml" > /dev/null <<'TOML'
+
+[[github]]
+org = "ExampleOrg"
+app_id = 1
+installation_id = 1
+group = "Default"
+TOML
+ANSWER=$(sudo "$XQUA" machine setup --yes 2>&1)
+check "setup is refused" [ $? -ne 0 ]
+printf '%s\n' "$ANSWER" | tail -1
+check "it names the account" grep -q 'xqe2e-kim' <<< "$ANSWER"
+check "the id is not in the record" no grep -q "$IDA" <<< "$(record)"
+check "remove" sudo "$XQUA" machine remove --yes > /dev/null
+equal "the program of this person runs" 1 "$(alive "$IDA")"
+sudo pkill -9 -u xqe2e-kim sleep
+sudo dscl . -delete /Users/xqe2e-kim
 equal "everything is as before" "$BEFORE" "$(state)"
 
 printf '\n%s checks failed\n' "$FAILED"

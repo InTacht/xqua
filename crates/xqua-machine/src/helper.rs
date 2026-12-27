@@ -30,8 +30,8 @@ use crate::{
     config::is_org_name,
     host::check_system,
     macos::{
-        Enabled, FIREWALL_AGE, GROUP, GROUP_ID, JobId, Kept, Mac, Places, RECORD, RealSystem,
-        Start, System, take_start,
+        Enabled, FIREWALL_AGE, GROUP, GROUP_ID, Holder, JobId, Kept, Mac, Places, RECORD,
+        RealSystem, Start, System, take_start,
     },
     program::install_program,
 };
@@ -217,6 +217,7 @@ impl Helper {
         };
         write_json(&places, RECORD, &record)?;
         let helper = Self::open_locked(system, places, only)?;
+        helper.caches().remove_forgotten()?;
         helper.mac().make_group(GROUP, GROUP_ID)?;
         Ok(helper)
     }
@@ -339,28 +340,64 @@ impl Helper {
     }
 
     /// End everything that all users of the record do, and delete them with their files.
-    /// For `remove`. Then take the firewall rules away.
-    pub fn remove_users(&self) -> Result<()> {
+    /// For `remove`. Then take the firewall rules away. Returns what was left alone,
+    /// because somebody else has the id of a job user now.
+    pub fn remove_users(&self) -> Result<Vec<String>> {
+        let mut kept = Vec::new();
         for name in self.users().into_keys() {
+            let (id, _) = self.id(&name)?;
+            if let Holder::Other(other) = self.mac().holder(&name, id)? {
+                kept.push(self.forget_user(&name, id, &other)?);
+                continue;
+            }
             self.set_stage(&name, Stage::Cleaning)?;
             self.run(Work::Clean(name.clone()));
             let mut state = lock(&self.state);
-            if let Stage::Blocked { step, .. } = &entry(&mut state, &name)?.stage {
-                let message = format!("{name} cannot be cleaned: {step}");
+            let entry = entry(&mut state, &name)?;
+            if let Stage::Blocked { step, .. } = &entry.stage {
+                let why = entry.problem.as_deref().unwrap_or_default();
+                let message = format!("{name} cannot be cleaned: {step}: {why}");
                 return Err(Error::operational("machine.clean", message));
             }
             drop(state);
-            let (id, _) = self.id(&name)?;
             self.mac().delete_user(&name, id.into())?;
-            let mut state = lock(&self.state);
-            state.record.users.remove(&name);
-            self.save(&state)?;
+            self.drop_entry(&name)?;
         }
         let mut network = lock(&self.network);
         let enabled = network.enabled.take();
         self.mac().unload_firewall(enabled.as_ref(), &boot())?;
         *network = Network::default();
-        self.remove_file(&self.places.state, FIREWALL)
+        self.remove_file(&self.places.state, FIREWALL)?;
+        Ok(kept)
+    }
+
+    fn drop_entry(&self, name: &str) -> Result<()> {
+        let mut state = lock(&self.state);
+        state.record.users.remove(name);
+        self.save(&state)
+    }
+
+    /// Take the user `name` out of the record. The account `other` has its id `id`, so
+    /// nothing is done by id: it would be done to that account.
+    fn forget_user(&self, name: &str, id: JobId, other: &str) -> Result<String> {
+        let id = u32::from(id);
+        let mac = self.mac();
+        mac.stop_job(name)?;
+        let note = if other == name {
+            // The account is another one now, and so are its files.
+            format!("the user {name} stays, because it does not have its id {id} any more")
+        } else {
+            let failed = |error| Error::from_io("machine.clean", error);
+            mac.remove_home(name).map_err(failed)?;
+            mac.delete_user(name, id)?;
+            format!(
+                "the account {other:?} has the id {id} of the job user {name}; its files and \
+                 programs were left alone, also those that a job left outside its home"
+            )
+        };
+        self.remove_job_files(name)?;
+        self.drop_entry(name)?;
+        Ok(note)
     }
 
     /// Answer the supervisor until this process is asked to end. Runners go on without
@@ -447,6 +484,10 @@ impl Helper {
             }
             Request::Promote { name } => self.promote(&name)?,
             Request::Clean { name } => self.clean(&name)?,
+            Request::Forget { org } => {
+                self.caches().forget(&org)?;
+                None
+            }
         };
         Ok((Answer::Done, work))
     }
@@ -634,6 +675,7 @@ impl Helper {
         self.caches()
             .clone_into(&host, identity.trust, &identity.org, &home)?;
         self.write_hook(name)?;
+        mac.check_holder(name, id)?;
         let (user, group) = self.system.owner(id);
         users
             .set_owner(OsStr::new(name), user, group)
@@ -901,9 +943,9 @@ impl Helper {
             self.spawn(work);
         }
         self.keep_firewall();
-        if let Some(id) = self.due_probe() {
+        if let Some((name, id)) = self.due_probe() {
             let helper = Arc::clone(self);
-            std::thread::spawn(move || helper.probe(id));
+            std::thread::spawn(move || helper.probe(&name, id));
         }
     }
 
@@ -960,25 +1002,26 @@ impl Helper {
     }
 
     /// The user for a check of the network, if one is due. It has no job at the moment.
-    fn due_probe(&self) -> Option<JobId> {
+    fn due_probe(&self) -> Option<(String, JobId)> {
         let now = self.now();
         let state = lock(&self.state);
         let mut users = state.record.users.iter();
         let free = users.find(|(name, entry)| {
             !state.busy.contains(*name) && matches!(entry.stage, Stage::Empty | Stage::Ready(_))
         });
-        let id = free?.1.id;
+        let (name, entry) = free?;
+        let user = (name.clone(), entry.id);
         drop(state);
         let mut network = lock(&self.network);
         if network.probing || network.rules.is_none() || now < network.probe_at {
             return None;
         }
         network.probing = true;
-        Some(id)
+        Some(user)
     }
 
-    fn probe(&self, id: JobId) {
-        let result = self.mac().probe_network(id);
+    fn probe(&self, name: &str, id: JobId) {
+        let result = self.mac().probe_network(name, id);
         let now = self.now();
         let mut network = lock(&self.network);
         network.probing = false;
@@ -1009,6 +1052,13 @@ pub fn run_job(name: &str) -> Error {
     });
     match start {
         Ok(start) => {
+            let mac = Mac {
+                system: &RealSystem,
+                places: &Places::real(),
+            };
+            if let Err(error) = mac.check_holder(name, start.id) {
+                return error;
+            }
             let user = RealSystem.owner(start.id);
             let error = xqua_os::exec_as(xqua_os::Exec {
                 program: &start.program,

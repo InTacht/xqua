@@ -15,7 +15,10 @@ use crate::{
         tests::{identity, places},
     },
     host::fake::FakeHost,
-    macos::{HELPER_LABEL, SUPERVISOR, SUPERVISOR_LABEL, fake::FakeMac},
+    macos::{
+        HELPER_LABEL, SUPERVISOR, SUPERVISOR_LABEL,
+        fake::{FakeMac, Process},
+    },
     program::tests::{archive, sha256},
 };
 
@@ -323,6 +326,99 @@ fn remove_undoes_setup() {
     let id = |org| state.users[&identity(Trust::Private, org, 1).system_name()]["UniqueID"].clone();
     assert_eq!(id("ExampleOrg"), old);
     assert!(id("OtherOrg").as_str() > "61002", "a new one");
+}
+
+/// Give an account of a person this id, with a program that runs.
+fn person_with(world: &World, id: &str) {
+    let mut state = world.mac.state();
+    let user = BTreeMap::from([("UniqueID".to_string(), id.to_string())]);
+    state.users.insert("kim".to_string(), user);
+    let user = id.parse().expect("id");
+    state.processes.push(Process { user, lives: 0 });
+    state.calls.clear();
+}
+
+/// Fail if anything was done as, or to, the user with this id.
+fn assert_untouched(world: &World, id: &str) {
+    let state = world.mac.state();
+    let (by, to) = (format!("{id} "), format!("user/{id}"));
+    let touched = |call: &&String| call.starts_with(&by) || call.ends_with(&to);
+    assert_eq!(state.calls.iter().find(touched), None);
+    assert_eq!(state.processes.len(), 1, "it still runs");
+    assert_eq!(state.users["kim"]["UniqueID"], id);
+}
+
+#[test]
+fn a_person_who_got_an_old_id_is_refused_and_left_alone() {
+    let world = World::new("se-person");
+    world.set_up(&["ExampleOrg"], 1);
+    let name = identity(Trust::Private, "ExampleOrg", 1).system_name();
+    let id = world.mac.id(&name).to_string();
+    world.service.remove().expect("remove");
+    person_with(&world, &id);
+    world.service.setup(b"program").expect("no users yet");
+    crate::store(&world.home(), &Host::real(), &config(&["ExampleOrg"], 1)).expect("config");
+    let error = world
+        .service
+        .setup(b"program")
+        .expect_err("the id is taken");
+    assert!(error.message.contains("\"kim\""), "{error}");
+    let record = fs::read_to_string(world.dir.join("state/record.json")).expect("record");
+    assert!(!record.contains(&id), "nothing is saved: {record}");
+    world.service.remove().expect("remove");
+    assert_untouched(&world, &id);
+    assert_eq!(
+        world.mac.state().users.keys().collect::<Vec<_>>(),
+        ["kim", "root"]
+    );
+}
+
+#[test]
+fn an_old_record_alone_does_nothing_to_a_person() {
+    let world = World::new("se-person2");
+    world.set_up(&["ExampleOrg"], 1);
+    let user = identity(Trust::Private, "ExampleOrg", 1);
+    let name = user.system_name();
+    let id = world.mac.id(&name).to_string();
+    let home = world.dir.join("Users").join(&name);
+    fs::create_dir(&home).expect("home");
+    fs::write(world.dir.join("tmp/of-kim"), "kept").expect("file");
+    world.mac.state().users.remove(&name);
+    person_with(&world, &id);
+    {
+        let helper = world.helper();
+        helper.keep_firewall();
+        let clean = crate::helper::Request::Clean { name: name.clone() };
+        helper.do_now(clean).expect("clean");
+        let status = helper.status().expect("status");
+        assert!(matches!(status.users[&name].phase, Phase::Blocked(_)));
+        let problem = status.users[&name].problem.clone().expect("problem");
+        assert!(problem.contains("\"kim\""), "{problem}");
+        let prepare = crate::helper::Request::Prepare { user };
+        helper.do_now(prepare).expect_err("blocked");
+    }
+    // The clean-up of the other user would remove it: here one person owns all files.
+    assert!(world.dir.join("tmp/of-kim").exists());
+    assert_untouched(&world, &id);
+    world.service.remove().expect("remove");
+    assert_untouched(&world, &id);
+    assert!(!home.exists(), "it has the name of the job user");
+}
+
+#[test]
+fn a_user_that_was_only_half_made_can_be_removed() {
+    let world = World::new("se-half");
+    world.set_up(&["ExampleOrg"], 1);
+    let [private, public] =
+        [Trust::Private, Trust::Public].map(|trust| identity(trust, "ExampleOrg", 1).system_name());
+    {
+        let mut state = world.mac.state();
+        state.users.remove(&private);
+        let half = state.users.get_mut(&public).expect("user");
+        half.remove("UniqueID");
+    }
+    world.service.remove().expect("remove");
+    assert_eq!(world.mac.state().users.keys().collect::<Vec<_>>(), ["root"]);
 }
 
 #[test]

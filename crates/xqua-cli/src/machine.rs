@@ -333,12 +333,40 @@ mod imp {
                 as_supervisor(None)?;
                 let host = Host::real();
                 let home = open_home(&host, timeout_ns)?;
-                let orgs = leave(&home, &host, org.as_deref())?;
+                let left = leave(&home, &host, org.as_deref());
+                let orgs = match (&left, org) {
+                    (Ok(orgs), _) => orgs.clone(),
+                    // The caches could not be reached the last time.
+                    (Err(error), Some(org)) if error.code == "machine.not_connected" => {
+                        vec![org.clone()]
+                    }
+                    _ => Vec::new(),
+                };
+                let helper = HelperClient::new();
+                let kept: Vec<_> = orgs
+                    .iter()
+                    .filter_map(|org| Some((org, helper.forget(org).err()?)))
+                    .collect();
+                if let (Err(_), Some((_, error))) = (&left, kept.first()) {
+                    return Err(error.clone());
+                }
+                left?;
                 let mut human = format!("disconnected {}", orgs.join(", "));
+                for (org, error) in &kept {
+                    let _ = write!(
+                        human,
+                        "\nThe build caches of {org} are not marked for deletion: {error}. Run \
+                         `sudo xqua machine leave {org}` again"
+                    );
+                }
                 for org in &orgs {
                     let _ = write!(human, "\n{}", delete_app(org));
                 }
-                Ok(Output::new(json!({ "left": orgs }), human))
+                let kept: Vec<_> = kept.iter().map(|(org, _)| org).collect();
+                Ok(Output::new(
+                    json!({ "left": orgs, "caches_kept": kept }),
+                    human,
+                ))
             }
             MachineCmd::Unblock { slot, .. } => {
                 as_supervisor(None)?;
@@ -498,6 +526,9 @@ mod imp {
         }
         for xcode in &removed.xcodes {
             let _ = write!(human, "\n{} stays", xcode.display());
+        }
+        for kept in &removed.kept {
+            let _ = write!(human, "\n{kept}");
         }
         Ok(Output::new(json!(removed), human))
     }

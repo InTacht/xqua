@@ -354,3 +354,26 @@ fn a_job_cannot_exhaust_the_helper_with_deep_folders() {
         Some("old")
     );
 }
+
+#[test]
+fn forgotten_caches_are_not_used_and_then_deleted() {
+    let (dir, caches) = setup("mc-forget");
+    caches.forget("o").expect("there is none");
+    caches.remove_forgotten().expect("there is none");
+    for (trust, org) in [
+        (Trust::Private, "o"),
+        (Trust::Public, "o"),
+        (Trust::Private, "p"),
+    ] {
+        promote(&caches, &dir, trust, org, "warm");
+    }
+    caches.forget("O").expect("forget");
+    assert_eq!(found(&caches, &dir, Trust::Private, "o"), None);
+    assert_eq!(found(&caches, &dir, Trust::Public, "o"), None);
+    caches.remove_forgotten().expect("delete");
+    assert!(!dir.join("caches/private/o").exists());
+    assert!(!dir.join("caches/public/o").exists());
+    let kept = found(&caches, &dir, Trust::Private, "p");
+    assert_eq!(kept.as_deref(), Some("warm"));
+    caches.forget("../p").expect_err("not a name");
+}

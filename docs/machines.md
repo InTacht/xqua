@@ -125,9 +125,21 @@ After an upgrade of `xqua`, run `sudo xqua machine setup` again. The services us
 
 A job is stopped after 120 minutes, unless `join --job-minutes` says something else.
 
-`leave` deletes the key of the organization on this Mac. The users of its jobs and its build caches stay until `remove`, so that you can connect it again. No job uses them meanwhile. The App at GitHub stays until you delete it there; `leave` prints the page.
+`leave` deletes the key of the organization on this Mac. Its build caches are not used any more, and the next `setup` deletes them. The users of its jobs stay until `remove`, and no job uses them meanwhile. If an organization with the same name is connected later, it gets the same users with the same ids, also if the name has another owner at GitHub by then. Their homes are empty. The App at GitHub stays until you delete it there; `leave` prints the page.
 
 The logs are `/private/var/db/xqua-machine/helper.log` and `/private/var/db/xqua-supervisor/supervisor.log`. Only root can read them.
+
+### A blocked slot
+
+If a clean-up fails, no job gets this slot until a later try works. `ls` says why, and the name of the slot. The machine tries again by itself. After you have solved the problem, do not wait for that:
+
+```sh
+sudo xqua machine unblock <SLOT>
+```
+
+- **A volume or a disk image is left.** `ls` names a folder, such as `/Volumes/Name`, or a disk, such as `/dev/disk7`. Look with `mount` and `hdiutil info` whose it is and whether somebody still needs it. Then type `sudo umount "/Volumes/Name"` for a folder, or `sudo hdiutil detach /dev/disk7` for a disk.
+- **A file is locked** and belongs to somebody else, or it has a second name outside the home or inside it (a hard link). `ls` shows its whole path. xqua does not unlock it, because it is the same file at every one of its names. If it may be unlocked, type `sudo chflags -R nouchg,noschg /Users/<USER>` with the folder of the job user from that path. The clean-up then deletes only the name in that folder. The file stays under its other name, now unlocked.
+- **Another account has the user id** of the job user. xqua does nothing to that account. Give it another id, or delete it if nobody needs it.
 
 ### Tools
 
@@ -149,7 +161,9 @@ Three things stay:
 
 - The installed versions of Xcode.
 - The Apps at GitHub. `remove` prints the pages where you delete them.
-- The small file `/private/var/db/xqua-machine-ids.json`. It has the user id of every job user that this Mac had. A file that a job left somewhere still has that id, so no other user must get it: only the same organization, class, and slot gets it again. Keep the file if you may set up this Mac again.
+- The small file `/private/var/db/xqua-machine-ids.json`. It has the user id of every job user that this Mac had. A file that a job left somewhere still has that id, so no other user must get it: only the same organization, class, and slot gets it again. If another account of this Mac has the id by then, `setup` stops and names that account. Keep the file if you may set up this Mac again.
+
+If `setup` says that this file is damaged, put it back from a backup. Without a backup, look for files of deleted users with `sudo find -x / -nouser`, delete those that jobs left, and then move the damaged file away. `setup` makes a new one from the job users that exist.
 
 ## What is protected
 
