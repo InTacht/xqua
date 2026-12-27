@@ -1718,27 +1718,22 @@ pub(crate) fn copy_at(from: &File, dir: &File, name: &OsStr, mode: u32) -> io::R
     new.set_permissions(std::fs::Permissions::from_mode(mode))
 }
 
-/// Take away the flags with which a user can lock the entry `name` of `dir`. They stop
-/// root too.
+/// Take the flags away that keep the entry `name` of `dir` from being removed, if it
+/// belongs to `owner` and has no second name, which can be in a place that is not to be
+/// changed. The entry is opened first, so that it stays the same one. A link is not
+/// followed.
 #[cfg(target_os = "macos")]
-pub(crate) fn clear_flags_at(dir: &File, name: &OsStr) -> io::Result<()> {
-    let name = c_name(name)?;
-    let mut list: libc::attrlist = unsafe { std::mem::zeroed() };
-    list.bitmapcount = 5; // ATTR_BIT_MAP_COUNT
-    list.commonattr = libc::ATTR_CMN_FLAGS;
-    let mut flags: u32 = 0;
-    // SAFETY: `name` is a valid C string, `list` and `flags` are valid during the call,
-    // and the size is the one of `flags`.
-    check(unsafe {
-        libc::setattrlistat(
-            dir.as_raw_fd(),
-            name.as_ptr(),
-            (&raw mut list).cast(),
-            (&raw mut flags).cast(),
-            std::mem::size_of::<u32>(),
-            libc::FSOPT_NOFOLLOW,
-        )
-    })
+pub(crate) fn clear_flags_at(dir: &File, name: &OsStr, owner: u32) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let mode = libc::O_EVTONLY | libc::O_SYMLINK | libc::O_NONBLOCK;
+    let file = open_at(dir, name, mode, 0)?;
+    let meta = file.metadata()?;
+    if meta.uid() != owner || !(meta.is_dir() || meta.nlink() == 1) {
+        let message = "it is locked, and it belongs to somebody else or has a second name";
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, message));
+    }
+    // SAFETY: `file` is open during the call.
+    check(unsafe { libc::fchflags(file.as_raw_fd(), 0) })
 }
 
 /// Open the directory `name` in `dir`, which must not be a link. Create it if it is
