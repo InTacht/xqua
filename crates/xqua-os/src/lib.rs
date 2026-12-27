@@ -151,9 +151,9 @@ pub fn fs_kind(path: &Path) -> io::Result<FsKind> {
     crate::sys::fs_kind_real(path)
 }
 
-/// Set by `xqua test` for the suites it runs. An `xqua` that a test starts does
-/// not ask the machine what would count as a read of the suite. Never part of
-/// a key.
+/// Set by `xqua test` for the suites it runs, and for every tool of a JS, Python, or
+/// Go command. An `xqua` that a test starts does not ask the machine what would
+/// count as a read of the suite. Never part of a key.
 pub const IN_SUITE_ENV: &str = "XQUA_IN_SUITE";
 
 /// Whether a test suite of an `xqua test` started this process.

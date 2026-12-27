@@ -549,8 +549,8 @@ fn native_wave_waits_for_the_build_lock() {
     assert!(text(&out).contains("engine.busy"), "{}", text(&out));
 }
 
-/// Each kind of task gets the wait, a program that runs under the lock does not, and it
-/// is part of no key.
+/// Each task that is not cached gets the wait, unless it sets its own. A program that
+/// runs under the lock does not, and it is part of no key.
 #[test]
 fn native_lock_wait_reaches_every_task() {
     let main = "fn main() { println!(\"exec={}\", std::env::var(\"XQUA_LOCK_WAIT\").unwrap()); }\n\
@@ -574,12 +574,17 @@ fn native_lock_wait_reaches_every_task() {
             &["sh", "-c", &show("cached")],
             "inputs = [\"src/**\"]",
         ),
+        task(
+            "own",
+            &["sh", "-c", &show("own")],
+            "cache = false\nenv = { XQUA_LOCK_WAIT = \"7\" }",
+        ),
         task("exec", EXEC, ""),
         task("test", &["xqua", "test"], ""),
         task(
             "all",
             &["true"],
-            "depends_on = [\"boxed\", \"off\", \"cached\", \"exec\", \"test\"]",
+            "depends_on = [\"boxed\", \"off\", \"cached\", \"own\", \"exec\", \"test\"]",
         ),
     ]);
     allow(&fx.home, &fx.ws, "sandbox_off = [\"off\"]");
@@ -596,11 +601,11 @@ fn native_lock_wait_reaches_every_task() {
         text(&out)
     };
     let first = run(&[], None);
-    for line in ["boxed=3600", "off=3600", "cached=3600", "exec=3600"] {
+    for line in ["boxed=3600", "off=3600", "cached=\n", "own=7", "exec=3600"] {
         assert!(first.contains(line), "{line}: {first}");
     }
     let explicit = run(&["--lock-timeout", "50"], None);
-    for line in ["boxed=50", "off=50", "exec=50"] {
+    for line in ["boxed=50", "off=50", "own=7", "exec=50"] {
         assert!(explicit.contains(line), "{line}: {explicit}");
     }
     // A replay prints nothing.

@@ -513,7 +513,9 @@ fn acquire_engine_lock(
     })
 }
 
-/// Take the build lock of a checkout (rank 26), and say who holds it before a wait.
+/// Take a lock that a command keeps until its tests have ended, and say who holds it
+/// before a wait: the build lock of a checkout (rank 26), and the lock of a Python
+/// environment, a `node_modules`, or a Go module cache (rank 21).
 /// `ceiling: only Linux names the holder; elsewhere a command that waits for the
 /// process that started it fails at the deadline, revisit: with [`xqua_os::lock_holder`]`.
 pub(crate) fn acquire_checkout_lock(
@@ -531,7 +533,7 @@ pub(crate) fn acquire_checkout_lock(
         return Err(Error::operational(
             "engine.busy",
             format!(
-                "{name} builds in this checkout and started this command, so waiting for it would never end; use another checkout or --target-dir"
+                "{name} holds a lock that this command needs, and started this command, so waiting for it would never end"
             ),
         ));
     }
@@ -560,6 +562,14 @@ pub(crate) fn acquire_checkout_lock(
             e
         }
     })
+}
+
+/// The environment of a tool that runs under the build lock, with the mark for an `xqua`
+/// that it starts. No key covers the mark.
+pub(crate) fn suite_env(env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut env = env.clone();
+    xqua_os::env_upsert(&mut env, xqua_os::IN_SUITE_ENV, "1".to_string());
+    env
 }
 
 /// `xqua test (process 7)`. Other words of the command line can be secret.

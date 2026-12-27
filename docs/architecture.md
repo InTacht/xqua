@@ -225,7 +225,7 @@ Contended blocking waits (`lock_with`) block in the kernel (on a duplicate file 
 | `23` | `build/shared/store.lock` and `build/js/store/locks/*` | Shared registry output store and per-package unpacked JS store |
 | `24` | `registry/locks/index/<host>[...].lock` | Sparse index `config.json` and per-crate index cache |
 | `25` | `state/registry.lock` | Workspace registration, checkout registry, and git repo metadata |
-| `26` | `build/engine/locks/<enginekey>.lock` and `build/js/locks/*` | Native engine and JS/TS build directory (waits up to `--lock-timeout`, default `120` s, or one hour below `xqua task run`; `0` fails fast, then `engine.busy`) |
+| `26` | `build/engine/locks/<enginekey>.lock` and `build/js/locks/*` | Native engine and JS/TS build directory (waits up to `--lock-timeout`, default `120` s, or up to one hour in a task of `xqua task run` that is not cached; `0` fails fast; then `engine.busy` for Rust and `lock.timeout` for JS/TS) |
 | `27` | `build/cargo/locks/<buildkey>.lock` | `--via cargo` per-checkout build directory |
 | `28` | `build/actions/<key>/lock` | Single action key execution and result publication (inherited by supervisor group) |
 | `29` | `state/roots-publish.lock` | Parallel fetch publish gate (`Shared`) vs CAS GC drain (`Exclusive`) |

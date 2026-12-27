@@ -2,6 +2,7 @@
 //! `cargo` shim pass-through exec and binary identity check.
 
 use std::{
+    collections::BTreeMap,
     ffi::OsString,
     io::{self, Read},
     path::{Component, Path, PathBuf},
@@ -93,13 +94,19 @@ fn trusted_under(dir: &Path, installed: &[PathBuf], listed: &[PathBuf]) -> Optio
 
 /// Replace the current process on Unix (`exec`) or run inheriting all stdio
 /// handles on Windows, forwarding `XQUA_SHIM_BYPASS=1` and incremented
-/// `XQUA_SHIM_DEPTH`. Used strictly by the `cargo` shim fallback path.
-pub fn exec_passthrough(program: &Path, argv: &[OsString], next_depth: u32) -> io::Error {
+/// `XQUA_SHIM_DEPTH`, and `extra_env`. Used strictly by the `cargo` shim fallback path.
+pub fn exec_passthrough(
+    program: &Path,
+    argv: &[OsString],
+    next_depth: u32,
+    extra_env: &BTreeMap<String, String>,
+) -> io::Error {
     let Some((_, rest)) = argv.split_first() else {
         return io::Error::new(io::ErrorKind::InvalidInput, "empty argv");
     };
     let mut cmd = Command::new(program);
     cmd.args(rest)
+        .envs(extra_env)
         .env("XQUA_SHIM_BYPASS", "1")
         .env("XQUA_SHIM_DEPTH", next_depth.to_string());
     #[cfg(unix)]
@@ -286,11 +293,11 @@ mod tests {
 
     #[test]
     fn test_exec_passthrough_error_paths() {
-        let err = exec_passthrough(Path::new("/bin/true"), &[], 1);
+        let err = exec_passthrough(Path::new("/bin/true"), &[], 1, &Default::default());
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
 
         let missing = xqua_test_support::scratch("exec-missing").join("no-such-cargo");
-        let err = exec_passthrough(&missing, &[OsString::from("cargo")], 2);
+        let err = exec_passthrough(&missing, &[OsString::from("cargo")], 2, &Default::default());
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
     }
 }

@@ -1620,11 +1620,9 @@ fn execute_single_task(
         // Bypass daemon IPC when staging inputs so the rank-28 lock stays held
         // through atomic output promotion and staged snapshots are verified in-process.
         let use_task_daemon = use_daemon && !task.stage_inputs;
-        // Beside the environment of the action, so that its key stays the same.
-        // `ceiling: the daemon does not pass it on, revisit: when a cached task that
-        // builds JS, Python, or Go has to wait longer than 120 s`.
-        let mut base_env = BTreeMap::new();
-        crate::lock_wait::hand_to_task(&mut base_env);
+        // `ceiling: a cached task gets no longer wait for the build lock, because it keeps a
+        // job slot meanwhile, revisit: when a cached task that builds JS, Python, or Go has
+        // to wait longer than 120 s`.
         let mut daemon_outcome: Option<Outcome> = None;
         if use_task_daemon {
             let mut daemon_sink = |stream: Stream, bytes: &[u8]| {
@@ -1684,6 +1682,7 @@ fn execute_single_task(
                     &task.outputs,
                     &rendered.output_rels,
                 )?;
+                let mut base_env = BTreeMap::new();
                 xqua_os::env_upsert(
                     &mut base_env,
                     "XQUA_STAGE_IN",
@@ -1736,7 +1735,7 @@ fn execute_single_task(
                 no_cache: effective_no_cache,
                 cancel: Some(cancel.clone()),
                 slot_wait: SlotWait::UntilCancelled,
-                base_env,
+                base_env: BTreeMap::new(),
                 scratch: None,
                 inherit: Vec::new(),
                 sink: sink_box,

@@ -185,6 +185,7 @@ fn main() -> anyhow::Result<()> {
     {
         std::process::exit(xqua_daemon::serve());
     }
+    lock_wait::take();
     let mut raw: Vec<std::ffi::OsString> = std::env::args_os().collect();
     if let Some(arg0) = raw.first()
         && shim::is_cargo_invocation(arg0)
@@ -196,7 +197,6 @@ fn main() -> anyhow::Result<()> {
         eprintln!("xqua: {}: {}", error.code, error.message);
         std::process::exit(error.exit);
     }
-    lock_wait::take();
     let ceiling = native::child().map(|child| child.ceiling);
     // The bridge subcommands pass their argv to cargo unchanged, including a
     // literal `--`, so they are split before clap sees them.

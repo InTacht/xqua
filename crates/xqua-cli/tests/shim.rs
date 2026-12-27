@@ -605,3 +605,104 @@ fn test_shim_native_dispatch_all_forwarded_subcommands() {
         );
     }
 }
+
+/// `cargo` through the shim waits for the build lock as `XQUA_LOCK_WAIT` says. What it
+/// builds and tests does not see the variable. The real cargo gets it, unless it builds.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_shim_lock_wait() {
+    use std::time::{Duration, Instant};
+    let Some(sysroot) = discover_real_sysroot() else {
+        return;
+    };
+    let dir = unique("shim-lock-wait");
+    let home = init_home(&dir);
+    let shim_dir = dir.join("shim-bin");
+    fs::create_dir_all(&shim_dir).expect("mkdir");
+    let install = ["shim", "install", "--copy", "--dir"];
+    let inst = xqua_cmd(&home, &dir)
+        .args(install)
+        .arg(&shim_dir)
+        .output()
+        .expect("install shim");
+    assert_eq!(inst.status.code(), Some(0));
+    let ws = dir.join("ws");
+    write_file(
+        &ws.join("Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(
+        &ws.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(
+        &ws.join("build.rs"),
+        "fn main() { println!(\"cargo:rerun-if-env-changed=XQUA_LOCK_WAIT\"); \
+         assert!(std::env::var_os(\"XQUA_LOCK_WAIT\").is_none()); }\n",
+    );
+    write_file(
+        &ws.join("src/lib.rs"),
+        "pub const SEEN: Option<&str> = option_env!(\"XQUA_LOCK_WAIT\");\n\
+         #[test]\nfn unset() { assert!(SEEN.is_none() && std::env::var_os(\"XQUA_LOCK_WAIT\").is_none()); }\n",
+    );
+    write_file(
+        &ws.join("rust-toolchain.toml"),
+        &format!("[toolchain]\npath = {:?}\n", sysroot.to_string_lossy()),
+    );
+    let real = dir.join("real");
+    write_exec(
+        &real.join("cargo"),
+        b"#!/bin/sh\necho real=$XQUA_LOCK_WAIT\n",
+    );
+    let path = format!("{}:{}:/usr/bin:/bin", shim_dir.display(), real.display());
+    let run = |wait: &str, args: &[&str]| {
+        let out = shim_cmd(&shim_dir.join("cargo"), &home, &ws, &path)
+            .env("XQUA_SHIM_FALLBACK", "0")
+            .env("XQUA_LOCK_WAIT", wait)
+            .args(args)
+            .output()
+            .expect("cargo");
+        let text = [out.stdout, out.stderr].concat();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&text).into_owned(),
+        )
+    };
+    let (code, text) = run("50", &["test"]);
+    assert_eq!(code, Some(0), "{text}");
+    let (code, text) = run("60", &["test"]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains(" executed=0 "), "nothing runs again: {text}");
+
+    let (_, text) = run("50", &["tree"]);
+    assert!(text.contains("real=50\n"), "{text}");
+    let (_, text) = run("9999", &["tree"]);
+    assert!(text.contains("real=3600\n"), "{text}");
+    let (_, text) = run("50", &["bench"]);
+    assert!(text.contains("real=\n"), "{text}");
+
+    let locks = fs::read_dir(home.join("build/engine/locks")).expect("locks");
+    let lock = locks
+        .map(|entry| entry.expect("entry").path())
+        .next()
+        .expect("one lock");
+    let ready = dir.join("held");
+    let mut holder = Command::new("flock")
+        .arg("-o")
+        .arg(lock)
+        .args(["sh", "-c", "touch \"$1\"; exec sleep 60", "sh"])
+        .arg(&ready)
+        .spawn()
+        .expect("flock");
+    while !ready.exists() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let start = Instant::now();
+    let (code, text) = run("1", &["check"]);
+    let took = start.elapsed();
+    holder.kill().expect("kill");
+    holder.wait().expect("wait");
+    assert_eq!(code, Some(2), "{text}");
+    assert!(text.contains("engine.busy"), "{text}");
+    assert!(took < Duration::from_secs(30), "{took:?}");
+}

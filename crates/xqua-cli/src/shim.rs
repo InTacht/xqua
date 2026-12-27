@@ -2,6 +2,7 @@
 //! `status`, and `argv[0] = cargo` dispatch with anti-recursion and fallback).
 
 use std::{
+    collections::BTreeMap,
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
 };
@@ -1134,10 +1135,25 @@ fn should_fallback(err: &Error) -> bool {
         )
 }
 
+/// Whether `arg` is a command with which cargo itself builds. Its tests and build
+/// scripts must not see the wait for the build lock. Others, such as an alias for
+/// `cargo run`, can start an `xqua` that needs it.
+fn cargo_builds(arg: &OsStr) -> bool {
+    const BUILDS: &[&str] = &[
+        "b", "bench", "build", "c", "check", "clippy", "d", "doc", "fix", "install", "package",
+        "publish", "r", "run", "rustc", "rustdoc", "t", "test",
+    ];
+    BUILDS.iter().any(|name| arg == *name)
+}
+
 fn fallback_to_real_cargo(raw: &[OsString], next_depth: u32) -> ! {
     match find_real_cargo() {
         Ok(program) => {
-            let err = xqua_os::exec_passthrough(&program, raw, next_depth);
+            let mut env = BTreeMap::new();
+            if !raw.iter().any(|arg| cargo_builds(arg)) {
+                crate::lock_wait::pass_on(&mut env);
+            }
+            let err = xqua_os::exec_passthrough(&program, raw, next_depth, &env);
             eprintln!("xqua-shim: failed to exec {}: {err}", program.display());
             std::process::exit(xqua_os::EXIT_OPERATIONAL);
         }
