@@ -1974,10 +1974,12 @@ mod tests {
         );
         assert!(online.network);
         assert_eq!(online.mode, SandboxMode::Auto);
-        assert!(
+        // Only Linux has this path.
+        assert_eq!(
             online
                 .optional_ro_paths
-                .contains(&PathBuf::from("/run/systemd/resolve"))
+                .contains(&PathBuf::from("/run/systemd/resolve")),
+            cfg!(target_os = "linux")
         );
     }
 }
