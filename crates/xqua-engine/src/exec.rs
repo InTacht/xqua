@@ -4636,18 +4636,15 @@ impl Coordinator<'_> {
         if let Some(known) = self.on_local[unit] {
             return known;
         }
-        let found = self.below(unit).into_iter().any(|dep| self.local(dep));
+        let found = {
+            let graph = &self.plan.graph;
+            graph.units[unit]
+                .deps
+                .iter()
+                .any(|dep| self.local(dep.unit))
+        };
         self.on_local[unit] = Some(found);
         found
-    }
-
-    /// Every unit that `unit` was built on directly.
-    fn below(&self, unit: usize) -> BTreeSet<usize> {
-        let deps = &self.graph().units[unit].deps;
-        let mut below: BTreeSet<usize> = deps.iter().map(|dep| dep.unit).collect();
-        below.extend(self.reads(unit));
-        below.remove(&unit);
-        below
     }
 
     /// Which units are local. The key of a finished one becomes a digest of its bytes,
@@ -4664,9 +4661,9 @@ impl Coordinator<'_> {
             if !local[unit] || self.states[unit] != State::Done {
                 continue;
             }
-            let below: BTreeSet<&str> = self
-                .below(unit)
-                .into_iter()
+            // The keys of these cover what is below them.
+            let deps = plan.graph.units[unit].deps.iter().map(|dep| dep.unit);
+            let below: BTreeSet<&str> = deps
                 .filter(|&dep| local[dep])
                 .map(|dep| self.key[dep].as_str())
                 .collect();
@@ -5754,7 +5751,6 @@ impl Coordinator<'_> {
                 details: Vec::new(),
             }));
         }
-        // Also in a gate, where the units of the registry use their slots.
         if slot.origin == Origin::Local && !self.incremental.is_on() {
             return Ok(Freshness::Stale(RerunReason {
                 code: "local_off".to_string(),
@@ -7214,7 +7210,7 @@ impl Coordinator<'_> {
                 // Its outputs serve this run only; its readers fall back.
                 self.unpublished[unit] = true;
                 let _ = std::fs::remove_file(self.slot_path(unit));
-                if absent && !local {
+                if absent {
                     self.store.mark_local(&self.pre[unit])?;
                 }
             } else if racy || untraced || crate_changed || moved_temp {

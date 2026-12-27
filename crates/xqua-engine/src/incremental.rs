@@ -435,14 +435,16 @@ impl Origin {
     }
 }
 
-/// The two places that keep a local result out of the shared store. Each is enough
-/// by itself.
+/// What keeps local results where they are, in pairs: each of the first two is enough by
+/// itself for a compile, and so is each of the last one and the graph for a suite.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Barrier {
     /// A local unit is never placed in the store.
     Place,
     /// The finished result of a local unit is withheld.
     Finish,
+    /// The result of a suite that read a local file is local.
+    Reads,
 }
 
 /// The units that a test marks as local, and the barriers that it takes out.
@@ -451,7 +453,7 @@ pub(crate) enum Barrier {
 /// `XQUA_TEST_LOCAL_UNITS=<crate>[=<word>],..` compiles the crate with
 /// `--cfg xqua_local="<word>"`, which is in no key, as `-C incremental` is. A
 /// source can so give a local result other bytes than the clean one.
-/// `XQUA_TEST_NO_BARRIER=place|finish|both` takes barriers out.
+/// `XQUA_TEST_NO_BARRIER=place|finish|both|reads` takes barriers out.
 #[derive(Debug, Default)]
 pub(crate) struct Marks {
     #[cfg(feature = "test-hooks")]
@@ -491,6 +493,7 @@ impl Marks {
         let name = match barrier {
             Barrier::Place => "place",
             Barrier::Finish => "finish",
+            Barrier::Reads => return self.no_barrier != "reads",
         };
         self.no_barrier != name && self.no_barrier != "both"
     }

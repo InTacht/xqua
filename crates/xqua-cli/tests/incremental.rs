@@ -625,6 +625,92 @@ mod hooked {
         }
     }
 
+    /// A gate takes the units of the registry from their slots in its own checkout, but
+    /// not those that a dev run made there with local results.
+    #[test]
+    fn test_gate_skips_local_slots_of_the_registry() {
+        let fx = Fx::empty("incr-gate-registry");
+        fx.configure("[build]\nincremental = \"auto\"\n");
+        let _registry = registry(&fx);
+        let (tree, session) = session(&fx, &fx.ws);
+        let build = |local: &str| {
+            let mut cmd = fx.hooked_command(&["build", "--json"], local, "");
+            ok_json(&cmd.current_dir(&tree).output().expect("run xqua"), local)["data"].clone()
+        };
+        let built = build("tool=one");
+        assert_eq!(origin(&built, "tool 0.1.0 (lib)"), "local", "{built}");
+        assert_eq!(fx.program(&tree), "one");
+        let (says, data) = gate(&fx, &tree, &session, "tool=one");
+        assert_eq!(says, "clean", "{data}");
+        assert_eq!(origin(&data, "tool 0.1.0 (lib)"), "clean", "{data}");
+    }
+
+    /// A suite can start the program by its path, and nothing in the graph says so.
+    #[test]
+    fn test_local_through_a_path() {
+        let by_path = |tag: &str| {
+            let fx = Fx::new(tag);
+            write(
+                &fx.ws.join("other/tests/path.rs"),
+                "#[test]\nfn runs() {\n    let app = concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/../target/debug/app\");\n    assert!(std::process::Command::new(app).output().unwrap().status.success());\n}\n",
+            );
+            fx
+        };
+        let label = "other 0.1.0 (test path)";
+        for (tag, local) in [("incr-path", "base=one"), ("incr-path-clean", "")] {
+            let fx = by_path(tag);
+            fx.run(&["build", "--workspace", "--json"], local, "");
+            let tested = fx.test(local, "");
+            assert_eq!(origin(&tested, label), "clean", "{tested}");
+            let status = &suite(&tested, "other::test:path")["cache_status"];
+            assert_eq!(*status, "cached", "{tested}");
+            ok(
+                &fx.hooked(&["remote", "push", "--all", "--json"], "", ""),
+                "push --all",
+            );
+            assert_eq!(fx.has(label).1, local.is_empty(), "{local}");
+            // A suite that touches nothing local is shared in both.
+            assert!(fx.has("other 0.1.0 (lib test)").1);
+            // The record serves this checkout again.
+            let again = fx.run(&["test", "--workspace", "--json"], local, "");
+            assert_eq!(again["tests"]["suites_executed"], 0, "{again}");
+        }
+    }
+
+    /// The library is clean, and only a dev-dependency of its doctest is not.
+    #[test]
+    fn test_local_through_dev_dependency() {
+        // The edges and the reads say it, each enough by itself. This is about the edges.
+        for local in ["base=one", ""] {
+            let fx = Fx::new(&format!("incr-dev-{}", local.len()));
+            write(
+                &fx.ws.join("other/Cargo.toml"),
+                &manifest(
+                    "other",
+                    "[dev-dependencies]\nbase = { path = \"../base\" }\n",
+                ),
+            );
+            write(
+                &fx.ws.join("other/src/lib.rs"),
+                "/// ```\n/// assert_eq!(other::n(), base::who().len().min(1) as u32);\n/// ```\npub fn n() -> u32 {\n    1\n}\n",
+            );
+            let packages: [(&str, &[&str]); 4] = [
+                ("app", &["mid"]),
+                ("base", &[]),
+                ("mid", &["base"]),
+                ("other", &["base"]),
+            ];
+            write(&fx.ws.join("Cargo.lock"), &lock(&packages));
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+            let tested = fx.test(local, "reads");
+            assert_eq!(origin(&tested, OTHER), "clean", "{tested}");
+            let doctest = suite(&tested, "other::doctest");
+            assert_eq!(doctest["cache_status"], "cached", "{tested}");
+            let shared = fx.has("other 0.1.0 (doctest)").1;
+            assert_eq!(shared, local.is_empty(), "{local}");
+        }
+    }
+
     /// An integration test is linked with the library of its package, but it starts the
     /// programs, and only the program is local here.
     #[test]
