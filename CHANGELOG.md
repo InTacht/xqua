@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
   - What is checked, and when a gate compares every byte, has not changed. Earlier versions can use the same home in turns.
 - `xqua-bridge`: the check of the registry crates lists each crate once instead of three times, and twice if it had to wait.
 - `xqua-engine`, `xqua-bridge`, `xqua-build`, and `xqua-os`: the build receipt says where the time went. `crates_write_ms`, `crates_wait_ms`, and `crates_check_ms` split `vendor_verify_ms`, `coordinator_ms` is the work of the thread that starts all units, `io` has `flushes` and `flush_ms`, and each unit that ran has `setup_ms`, `finish_ms`, and `publish_ms`. See [Times in the receipt](docs/build-engine.md#times-in-the-receipt).
+- `xqua-cli`: when a test fails, the output of `xqua test --json` is about a third as long as before, and the compact MCP result about two thirds. They leave out what they say twice and fields at their default value; MCP `detail: "full"`, the receipt file, and, for `failure_context`, the sealed evidence still have all fields. The test, its place, the message, both sides of the diff, and the code are still there. Passing runs and compile errors have not changed. A script that reads another field of a failed test run may have to read it from there. See "Short output of a failing test" under [Supported Surface](docs/build-engine.md#supported-surface).
 
 ## [0.11.2] - 2026-12-27
 

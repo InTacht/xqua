@@ -22,6 +22,19 @@ fn ok_data(output: &Output, what: &str) -> Value {
     ok_json(output, what)["data"].clone()
 }
 
+/// Whether every field of `part` has the same value in `full`.
+fn contains(full: &Value, part: &Value) -> bool {
+    match (full, part) {
+        (Value::Object(full), Value::Object(part)) => part
+            .iter()
+            .all(|(name, value)| full.get(name).is_some_and(|full| contains(full, value))),
+        (Value::Array(full), Value::Array(part)) => {
+            full.len() == part.len() && full.iter().zip(part).all(|(f, p)| contains(f, p))
+        }
+        _ => full == part,
+    }
+}
+
 fn settle() {
     std::thread::sleep(Duration::from_millis(1100));
 }
@@ -245,9 +258,12 @@ mod tests {
         &xqua(&home, &ws, &["evidence", "show", id, "--json"]),
         "show",
     );
+    // The evidence has all fields, the output leaves out what it says elsewhere.
+    let sealed = &shown["body"]["body"]["failure_context"];
+    assert!(contains(sealed, context), "{sealed} {context}");
     assert_eq!(
-        shown["body"]["body"]["failure_context"], *context,
-        "{shown}"
+        sealed["frames"][0]["message"],
+        data["diagnostics"]["items"][0]["primary_message"]
     );
 
     let quiet = xqua(
@@ -258,6 +274,130 @@ mod tests {
     assert_eq!(quiet.status.code(), Some(101));
     let quiet_data = json_out(&quiet)["data"].clone();
     assert!(quiet_data.get("failure_context").is_none(), "{quiet_data}");
+}
+
+/// A failing test in the unit tests, in `tests/`, and in the documentation:
+/// `--json` is short and has all that is needed to fix it.
+#[test]
+fn test_failing_test_output_is_short_and_complete() {
+    let dir = xqua_test_support::scratch("diag-short-failure");
+    let home = fresh_home(&dir, "home");
+    let ws = make_two_crate_repo(&dir, "ws");
+    let unit = "\
+pub fn alpha() -> i32 {
+    42
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn unit_fails() {
+        assert_eq!(super::alpha(), 99, \"wrong price\");
+    }
+}
+";
+    let integration = "\
+#[test]
+fn it_fails() {
+    assert_eq!(a::alpha(), 98);
+}
+";
+    let doc = "\
+/// The answer.
+///
+/// ```
+/// assert_eq!(a::alpha(), 97);
+/// ```
+pub fn alpha() -> i32 {
+    42
+}
+";
+    let plain = "pub fn alpha() -> i32 {\n    42\n}\n";
+    // The limits are for `data` without `receipt`, and for `receipt`.
+    for (lib, test, args, name, place, message, right, limits) in [
+        (
+            unit,
+            "",
+            "--lib",
+            "tests::unit_fails",
+            "a/src/lib.rs:9:9",
+            "assertion `left == right` failed: wrong price",
+            "99",
+            [1_550, 800],
+        ),
+        (
+            plain,
+            integration,
+            "--tests",
+            "it_fails",
+            "a/tests/it.rs:3:5",
+            "assertion `left == right` failed",
+            "98",
+            [1_700, 1_000],
+        ),
+        (
+            doc,
+            "",
+            "--doc",
+            "a/src/lib.rs - alpha (line 3)",
+            "a/src/lib.rs:",
+            "assertion `left == right` failed",
+            "97",
+            [1_550, 600],
+        ),
+    ] {
+        write(&ws.join("a/src/lib.rs"), lib);
+        write(&ws.join("a/tests/it.rs"), test);
+        let out = xqua(&home, &ws, &["test", "-p", "a", args, "--json"]);
+        assert_eq!(out.status.code(), Some(101), "{args}");
+        let mut data = json_out(&out)["data"].clone();
+
+        let item = &data["diagnostics"]["items"][0];
+        let diff = &item["test_diff"];
+        assert_eq!(item["primary_message"], message, "{data}");
+        assert_eq!(diff["test"], name, "{data}");
+        let at = diff["panic_location"].as_str().expect("place");
+        assert!(at.starts_with(place), "{at}");
+        assert_eq!([&diff["left"], &diff["right"]], ["42", right], "{data}");
+        let frame = &data["failure_context"]["frames"][0];
+        assert_eq!(frame["test"], name, "{data}");
+        assert_eq!([&frame["left"], &frame["right"]], ["42", right], "{data}");
+        if args != "--doc" {
+            let code = frame["content"].as_str().expect("code");
+            assert!(code.contains(right), "{code}");
+            assert_eq!(frame["callees"][0]["qualified_name"], "alpha", "{data}");
+        }
+
+        // The receipt file is complete.
+        let path = data["receipt_path"].as_str().expect("receipt path");
+        let stored: Value =
+            serde_json::from_slice(&std::fs::read(path).expect("receipt")).expect("JSON");
+        assert_eq!(
+            stored["diagnostics"]["items"][0]["test_diff"]["message"],
+            message
+        );
+        assert!(stored["units"][0]["key"].is_string(), "{stored}");
+
+        // Without the paths, whose length depends on the machine.
+        let mut receipt = data["receipt"].take();
+        for unit in receipt["units"].as_array_mut().expect("units") {
+            unit.as_object_mut().expect("unit").remove("shared_reject");
+        }
+        for name in ["receipt", "receipt_path", "target_dir"] {
+            data.as_object_mut().expect("data").remove(name);
+        }
+        for suite in data["tests"]["suite_reports"]
+            .as_array_mut()
+            .expect("suites")
+        {
+            let suite = suite.as_object_mut().expect("suite");
+            suite.remove("withheld_reason");
+        }
+        for (part, limit) in [&data, &receipt].into_iter().zip(limits) {
+            let len = part.to_string().len();
+            assert!(len <= limit, "{args}: {len} > {limit}: {part}");
+        }
+    }
 }
 
 #[test]
