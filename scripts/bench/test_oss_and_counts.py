@@ -651,6 +651,54 @@ class TestBenchCounts(unittest.TestCase):
             self.assertEqual(proc_bad_budget.returncode, 2)
 
 
+class TestWave0HarnessBugFixes(unittest.TestCase):
+    def test_oss_ensure_toolchain_pin_and_color_env(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "proj"
+            ws.mkdir()
+            self.assertTrue(bo.ensure_toolchain_pin(ws, "1.97.1-aarch64-apple-darwin"))
+            pin_text = (ws / "rust-toolchain.toml").read_text(encoding="utf-8")
+            self.assertIn('channel = "1.97.1-aarch64-apple-darwin"', pin_text)
+            # Existing pin must not be overwritten.
+            self.assertFalse(bo.ensure_toolchain_pin(ws, "nightly"))
+            self.assertIn('1.97.1-aarch64-apple-darwin', (ws / "rust-toolchain.toml").read_text(encoding="utf-8"))
+
+            base = {"NO_COLOR": "1", "FORCE_COLOR": "0", "TERM": "dumb", "PATH": "/usr/bin"}
+            c_env = bo.build_cargo_env(base, Path(tmp) / "ch", toolchain_channel="1.97.1-test")
+            s_env = bo.build_sccache_env(
+                base, Path(tmp) / "ch", Path(tmp) / "sc", toolchain_channel="1.97.1-test"
+            )
+            x_env = bo.build_xqua_env(base, Path(tmp) / "xh", toolchain_channel="1.97.1-test")
+            for env in (c_env, s_env, x_env):
+                self.assertNotIn("NO_COLOR", env)
+                self.assertNotIn("FORCE_COLOR", env)
+                self.assertEqual(env.get("RUSTUP_TOOLCHAIN"), "1.97.1-test")
+                if os.name != "nt":
+                    self.assertEqual(env.get("TERM"), "xterm-256color")
+
+    def test_oss_failure_excerpt_preserves_failed_line_before_long_tail(self):
+        long_tail = "\n".join(f"test ok_case_{i} ... ok" for i in range(150))
+        combined = f"test regression_target ... FAILED\nthread 'main' panicked at src/lib.rs:9:1\n{long_tail}"
+        excerpt = bo.extract_failure_excerpt(combined, max_tail_chars=800)
+        self.assertIn("test regression_target ... FAILED", excerpt)
+        self.assertIn("panicked at src/lib.rs:9:1", excerpt)
+        self.assertIn("[tail]", excerpt)
+
+    def test_oss_injected_edits_allow_missing_docs(self):
+        src = (SCRIPT_DIR / "bench_oss.py").read_text(encoding="utf-8")
+        self.assertNotIn("#[allow(dead_code)]\n", src)
+        self.assertIn("#[allow(dead_code, missing_docs)]", src)
+
+    def test_counts_synthetic_workspace_pins_toolchain(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "synthetic_ws"
+            bc.materialize_synthetic_workspace(ws)
+            bc._ensure_synthetic_toolchain_pin(ws, "1.97.1-x86_64-pc-windows-msvc")
+            pin = ws / "rust-toolchain.toml"
+            self.assertTrue(pin.is_file())
+            self.assertIn('channel = "1.97.1-x86_64-pc-windows-msvc"', pin.read_text(encoding="utf-8"))
+
+
 class TestZeroEmDashes(unittest.TestCase):
     def test_owned_files_contain_zero_em_dashes(self):
         owned = (

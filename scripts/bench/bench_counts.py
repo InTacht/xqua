@@ -1365,11 +1365,44 @@ def compute_break_even(standing_tax_tokens, mean_saved_tokens):
     }
 
 
-def run_failures_part(standing_ctx, *, dry_run=False, xqua_bin=None, scratch_root=None):
+DEFAULT_TOOLCHAIN_VERSION = "1.97.1"
+
+
+def resolve_default_toolchain(os_name=None, arch=None):
+    """Return pinned 1.97.1-<host_triple> matching bench_portable.py and bench_oss.py."""
+    sys_os = os_name if os_name is not None else platform.system()
+    m_low = (arch if arch is not None else platform.machine()).lower()
+    if sys_os == "Darwin":
+        return f"{DEFAULT_TOOLCHAIN_VERSION}-aarch64-apple-darwin"
+    if sys_os == "Windows":
+        return f"{DEFAULT_TOOLCHAIN_VERSION}-x86_64-pc-windows-msvc"
+    if m_low in ("aarch64", "arm64"):
+        return f"{DEFAULT_TOOLCHAIN_VERSION}-aarch64-unknown-linux-gnu"
+    return f"{DEFAULT_TOOLCHAIN_VERSION}-x86_64-unknown-linux-gnu"
+
+
+def _ensure_synthetic_toolchain_pin(ws_dir, channel):
+    """Write rust-toolchain.toml into synthetic_ws so xqua does not fail toolchain.no_channel."""
+    ws = Path(ws_dir)
+    pin_path = ws / "rust-toolchain.toml"
+    if not pin_path.is_file() and not (ws / "rust-toolchain").is_file():
+        pin_path.write_text(f'[toolchain]\nchannel = "{channel}"\n', encoding="utf-8")
+
+
+def run_failures_part(
+    standing_ctx,
+    *,
+    dry_run=False,
+    xqua_bin=None,
+    scratch_root=None,
+    toolchain_channel=None,
+):
     scenarios_out = []
+    effective_toolchain = toolchain_channel or resolve_default_toolchain()
     with tempfile.TemporaryDirectory(prefix="xqua-counts-ws-") as tmp_ws:
         ws_dir = Path(tmp_ws) / "synthetic_ws"
         materialize_synthetic_workspace(ws_dir)
+        _ensure_synthetic_toolchain_pin(ws_dir, effective_toolchain)
 
         xqua_home = None
         cargo_home = None
@@ -1386,10 +1419,12 @@ def run_failures_part(standing_ctx, *, dry_run=False, xqua_bin=None, scratch_roo
                 x_env.pop(k, None)
             x_env["XQUA_HOME"] = str(xqua_home)
             x_env["XQUA_NO_DAEMON"] = "1"
+            x_env["RUSTUP_TOOLCHAIN"] = effective_toolchain
             c_env = dict(os.environ)
             for k in ("XQUA_HOME", "RUSTC_WRAPPER", "RUSTC", "CARGO_TARGET_DIR"):
                 c_env.pop(k, None)
             c_env["CARGO_HOME"] = str(cargo_home)
+            c_env["RUSTUP_TOOLCHAIN"] = effective_toolchain
             subprocess.run(
                 ["git", "init", "-q"],
                 cwd=str(ws_dir),
@@ -2252,6 +2287,11 @@ def build_arg_parser():
         help="Optional JSON override for dated model USD / 1M input token pricing table",
     )
     parser.add_argument(
+        "--toolchain",
+        default=None,
+        help="Rustup toolchain channel pinned into synthetic workspace (default: 1.97.1-<host_triple>)",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Materialize and validate fixtures, standing context, pricing math, and report schema without requiring an installed xqua binary",
@@ -2304,6 +2344,7 @@ def run_bench_counts(argv=None):
                 dry_run=args.dry_run,
                 xqua_bin=xqua_bin,
                 scratch_root=scratch_root,
+                toolchain_channel=args.toolchain,
             )
 
         lookup_part = None

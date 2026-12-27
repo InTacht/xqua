@@ -196,7 +196,7 @@ cargo -V >/dev/null 2>&1 || die "missing cargo for toolchain $RUSTUP_TOOLCHAIN"
 clippy-driver -V >/dev/null 2>&1 || die "missing clippy-driver for toolchain $RUSTUP_TOOLCHAIN"
 
 H="$XQUA_HOME"
-P="$H/promote"
+P="${H}-promote-ws"
 S0_XQUA="$P/s0/xqua"
 S0_CARGO="$P/s0/cargo"
 S1_XQUA="$P/s1/xqua"
@@ -210,13 +210,13 @@ S4_CARGO="$P/s4/cargo"
 CARGO_HOME_PLAIN="$P/cargo-home"
 DISK_GATE_US=5000
 
-mkdir -p "$P" "$H/results"
-exec 9>"$P/promote.lock"
-flock -n 9 || die "promote.home_busy ($P/promote.lock)"
+mkdir -p "$P" "$H/promote" "$H/results"
+exec 9>"$H/promote/promote.lock"
+flock -n 9 || die "promote.home_busy ($H/promote/promote.lock)"
 
 STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 STAMP="$(date -u +%Y%m%dT%H%M%S%NZ)"
-RUN_DIR="$P/runs/$STAMP"
+RUN_DIR="$H/promote/runs/$STAMP"
 mkdir -p "$RUN_DIR"
 
 WIRE_REL="crates/xqua-sim-packs/src/wire.rs"

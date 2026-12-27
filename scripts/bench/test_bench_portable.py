@@ -940,5 +940,39 @@ class TestExtraScenariosDryRunAndCompareOs(unittest.TestCase):
             self.assertNotIn(EM_DASH, content, f"found forbidden U+2014 em dash in {fn}")
 
 
+class TestWave0HarnessBugFixes(unittest.TestCase):
+    def test_resolve_work_dir_is_outside_xqua_home(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = os.path.join(tmp, "xqua-home")
+            os.makedirs(home)
+            ws = bp.resolve_work_dir(home, suite_sub="promote")
+            self.assertTrue(ws.endswith("xqua-home-promote-ws"))
+            self.assertNotEqual(
+                os.path.commonpath([os.path.realpath(home), os.path.realpath(ws)]),
+                os.path.realpath(home),
+            )
+            # Explicit inside-home --work-dir must be rejected.
+            with self.assertRaises(bp.PortableBenchError):
+                bp.resolve_work_dir(home, os.path.join(home, "promote"), suite_sub="promote")
+            # Explicit sibling outside home is accepted.
+            sibling = os.path.join(tmp, "sibling-ws")
+            self.assertEqual(bp.resolve_work_dir(home, sibling), os.path.abspath(sibling))
+
+    def test_rmtree_force_handles_readonly_0555_dirs_and_0444_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.join(tmp, "ro_tree")
+            nested = os.path.join(root, "sub", "deep")
+            os.makedirs(nested)
+            f_path = os.path.join(nested, "artifact.rlib")
+            with open(f_path, "wb") as handle:
+                handle.write(b"readonly-bytes")
+            os.chmod(f_path, 0o444)
+            os.chmod(nested, 0o555)
+            os.chmod(os.path.join(root, "sub"), 0o555)
+            os.chmod(root, 0o555)
+            bp.rmtree_force(root)
+            self.assertFalse(os.path.exists(root))
+
+
 if __name__ == "__main__":
     unittest.main()

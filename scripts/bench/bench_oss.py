@@ -346,7 +346,45 @@ def write_exclusive_json(path, doc):
     write_exclusive_text(path, payload)
 
 
-def build_cargo_env(base_env, cargo_home):
+DEFAULT_TOOLCHAIN_VERSION = "1.97.1"
+
+
+def resolve_default_toolchain(os_name=None, arch=None):
+    """Return pinned 1.97.1-<host_triple> matching bench_portable.py."""
+    sys_os = os_name if os_name is not None else platform.system()
+    m_low = (arch if arch is not None else platform.machine()).lower()
+    if sys_os == "Darwin":
+        return f"{DEFAULT_TOOLCHAIN_VERSION}-aarch64-apple-darwin"
+    if sys_os == "Windows":
+        return f"{DEFAULT_TOOLCHAIN_VERSION}-x86_64-pc-windows-msvc"
+    if m_low in ("aarch64", "arm64"):
+        return f"{DEFAULT_TOOLCHAIN_VERSION}-aarch64-unknown-linux-gnu"
+    return f"{DEFAULT_TOOLCHAIN_VERSION}-x86_64-unknown-linux-gnu"
+
+
+def ensure_toolchain_pin(ws_dir, channel):
+    """Write rust-toolchain.toml only when the workspace lacks a toolchain pin."""
+    ws = Path(ws_dir)
+    if (ws / "rust-toolchain.toml").is_file() or (ws / "rust-toolchain").is_file():
+        return False
+    (ws / "rust-toolchain.toml").write_text(
+        f'[toolchain]\nchannel = "{channel}"\n',
+        encoding="utf-8",
+    )
+    return True
+
+
+def _normalize_color_env(env):
+    """Strip host NO_COLOR/FORCE_COLOR overrides that break color-asserting tests (e.g. hexyl)."""
+    env.pop("NO_COLOR", None)
+    env.pop("FORCE_COLOR", None)
+    if os.name != "nt":
+        term = env.get("TERM", "")
+        if not term or term.lower() == "dumb":
+            env["TERM"] = "xterm-256color"
+
+
+def build_cargo_env(base_env, cargo_home, *, toolchain_channel=None):
     env = dict(base_env)
     for forbidden in (
         "XQUA_HOME",
@@ -362,6 +400,9 @@ def build_cargo_env(base_env, cargo_home):
         "CARGO_BUILD_JOBS",
     ):
         env.pop(forbidden, None)
+    _normalize_color_env(env)
+    if toolchain_channel:
+        env["RUSTUP_TOOLCHAIN"] = str(toolchain_channel)
     env["CARGO_HOME"] = str(cargo_home)
     env["CARGO_TERM_COLOR"] = "never"
     return env
@@ -374,8 +415,9 @@ def build_sccache_env(
     *,
     sccache_bin="sccache",
     cache_size=SCCACHE_DEFAULT_CACHE_SIZE,
+    toolchain_channel=None,
 ):
-    env = build_cargo_env(base_env, cargo_home)
+    env = build_cargo_env(base_env, cargo_home, toolchain_channel=toolchain_channel)
     env["RUSTC_WRAPPER"] = str(sccache_bin)
     env["CARGO_INCREMENTAL"] = "0"
     env["SCCACHE_DIR"] = str(sccache_dir)
@@ -383,7 +425,7 @@ def build_sccache_env(
     return env
 
 
-def build_xqua_env(base_env, xqua_home, *, daemon_mode="off"):
+def build_xqua_env(base_env, xqua_home, *, daemon_mode="off", toolchain_channel=None):
     if daemon_mode not in VALID_DAEMON_MODES:
         raise BenchOssError(f"invalid daemon_mode: {daemon_mode}")
     env = dict(base_env)
@@ -400,6 +442,9 @@ def build_xqua_env(base_env, xqua_home, *, daemon_mode="off"):
         "CARGO_HOME",
     ):
         env.pop(forbidden, None)
+    _normalize_color_env(env)
+    if toolchain_channel:
+        env["RUSTUP_TOOLCHAIN"] = str(toolchain_channel)
     env["XQUA_HOME"] = str(xqua_home)
     if daemon_mode == "off":
         env["XQUA_NO_DAEMON"] = "1"
@@ -917,7 +962,27 @@ def extract_causal_telemetry(tool, case_name, raw_json_text):
     }
 
 
-def run_cmd_checked(argv, *, cwd, env, label):
+def extract_failure_excerpt(combined_text, *, max_tail_chars=1600, max_diag_lines=25):
+    """Preserve diagnostic lines (FAILED/panicked/error[) even when followed by long passing tails."""
+    text = (combined_text or "").strip()
+    if not text:
+        return ""
+    diag_lines = [
+        line
+        for line in text.splitlines()
+        if ("FAILED" in line or "panicked at" in line or "error[" in line)
+    ]
+    tail = text[-max_tail_chars:]
+    if not diag_lines:
+        return tail
+    selected = diag_lines[:max_diag_lines]
+    diag_block = "\n".join(selected)
+    if diag_block in tail:
+        return tail
+    return f"[diagnostic lines]\n{diag_block}\n[tail]\n{tail}"
+
+
+def run_cmd_checked(argv, *, cwd, env, label, fail_log_dir=None):
     t0 = time.monotonic_ns()
     proc = subprocess.run(
         argv,
@@ -928,9 +993,21 @@ def run_cmd_checked(argv, *, cwd, env, label):
     )
     elapsed_ms = (time.monotonic_ns() - t0) // 1_000_000
     if proc.returncode != 0:
-        tail = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()[-1600:]
+        combined = (proc.stderr or "") + "\n" + (proc.stdout or "")
+        log_note = ""
+        if fail_log_dir is not None:
+            try:
+                log_dir = Path(fail_log_dir)
+                log_dir.mkdir(parents=True, exist_ok=True)
+                safe_label = re.sub(r"[^A-Za-z0-9_.-]+", "_", label).strip("_") or "cmd"
+                log_path = log_dir / f"fail-{safe_label}.log"
+                log_path.write_text(combined, encoding="utf-8")
+                log_note = f" (full log: {log_path})"
+            except OSError:
+                pass
+        excerpt = extract_failure_excerpt(combined)
         raise BenchOssError(
-            f"{label} failed with exit {proc.returncode}: {' '.join(argv)}\n{tail}"
+            f"{label} failed with exit {proc.returncode}: {' '.join(argv)}{log_note}\n{excerpt}"
         )
     return int(elapsed_ms), proc
 
@@ -1080,12 +1157,25 @@ def tool_command_for_case(tool, case_name, jobs, xqua_bin, *, causal_json=False)
     return argv
 
 
-def execute_project_live(spec, *, tools, cases, reps, jobs, daemon_mode, work_root, xqua_info):
+def execute_project_live(
+    spec,
+    *,
+    tools,
+    cases,
+    reps,
+    jobs,
+    daemon_mode,
+    work_root,
+    xqua_info,
+    toolchain_channel=None,
+    fail_log_dir=None,
+):
     proj_name = spec["name"]
     proj_work = Path(work_root) / proj_name
     proj_work.mkdir(parents=True, exist_ok=True)
     xqua_bin = xqua_info["bin"]
     sccache_bin = shutil.which("sccache") or "sccache"
+    effective_toolchain = toolchain_channel or resolve_default_toolchain()
 
     if ("cargo" in tools or "sccache" in tools) and not shutil.which("cargo"):
         raise BenchOssError("cargo binary not found on PATH")
@@ -1094,6 +1184,7 @@ def execute_project_live(spec, *, tools, cases, reps, jobs, daemon_mode, work_ro
 
     template_src = proj_work / "template_src"
     resolved_commit = clone_or_copy_project(spec, template_src)
+    toolchain_pinned_by_harness = ensure_toolchain_pin(template_src, effective_toolchain)
 
     # Ensure Cargo.lock exists once before creating offline fetch snapshots.
     cargo_boot_home = proj_work / "cargo_boot_home"
@@ -1102,8 +1193,11 @@ def execute_project_live(spec, *, tools, cases, reps, jobs, daemon_mode, work_ro
         run_cmd_checked(
             ["cargo", "generate-lockfile"],
             cwd=template_src,
-            env=build_cargo_env(os.environ, cargo_boot_home),
+            env=build_cargo_env(
+                os.environ, cargo_boot_home, toolchain_channel=effective_toolchain
+            ),
             label=f"{proj_name} cargo generate-lockfile",
+            fail_log_dir=fail_log_dir,
         )
 
     edit_targets = discover_edit_targets(template_src)
@@ -1116,20 +1210,29 @@ def execute_project_live(spec, *, tools, cases, reps, jobs, daemon_mode, work_ro
         run_cmd_checked(
             ["cargo", "fetch", "--locked"],
             cwd=template_src,
-            env=build_cargo_env(os.environ, cargo_fetch_snap),
+            env=build_cargo_env(
+                os.environ, cargo_fetch_snap, toolchain_channel=effective_toolchain
+            ),
             label=f"{proj_name} cargo fetch",
+            fail_log_dir=fail_log_dir,
         )
         remove_tree_force(cargo_fetch_snap / "registry" / "src")
 
     xqua_fetch_snap = proj_work / "xqua_fetch_snapshot"
     if "xqua" in tools or "xqua-plain" in tools:
         xqua_fetch_snap.mkdir(parents=True, exist_ok=True)
-        fetch_env = build_xqua_env(os.environ, xqua_fetch_snap, daemon_mode="off")
+        fetch_env = build_xqua_env(
+            os.environ,
+            xqua_fetch_snap,
+            daemon_mode="off",
+            toolchain_channel=effective_toolchain,
+        )
         run_cmd_checked(
             [xqua_bin, "fetch", "--manifest-path", str(template_src / "Cargo.toml")],
             cwd=template_src,
             env=fetch_env,
             label=f"{proj_name} xqua fetch",
+            fail_log_dir=fail_log_dir,
         )
         remove_tree_force(xqua_fetch_snap / "build")
 
@@ -1154,7 +1257,9 @@ def execute_project_live(spec, *, tools, cases, reps, jobs, daemon_mode, work_ro
         }
         if tool == "cargo":
             ctx["cargo_home"] = t_root / "cargo_home"
-            ctx["env"] = build_cargo_env(os.environ, ctx["cargo_home"])
+            ctx["env"] = build_cargo_env(
+                os.environ, ctx["cargo_home"], toolchain_channel=effective_toolchain
+            )
         elif tool == "sccache":
             ctx["cargo_home"] = t_root / "cargo_home"
             ctx["sccache_dir"] = t_root / "sccache_dir"
@@ -1163,11 +1268,15 @@ def execute_project_live(spec, *, tools, cases, reps, jobs, daemon_mode, work_ro
                 ctx["cargo_home"],
                 ctx["sccache_dir"],
                 sccache_bin=sccache_bin,
+                toolchain_channel=effective_toolchain,
             )
         else:
             ctx["xqua_home"] = t_root / "xqua_home"
             ctx["env"] = build_xqua_env(
-                os.environ, ctx["xqua_home"], daemon_mode=daemon_mode
+                os.environ,
+                ctx["xqua_home"],
+                daemon_mode=daemon_mode,
+                toolchain_channel=effective_toolchain,
             )
         contexts[tool] = ctx
 
@@ -1252,7 +1361,7 @@ def execute_project_live(spec, *, tools, cases, reps, jobs, daemon_mode, work_ro
         if case_name == "edit_top":
             restore_ws1_sources(ctx)
             (ws1 / edit_targets["top_file"]).write_text(
-                f"{orig_top}\n#[allow(dead_code)]\nconst XQUA_OSS_TOP_EDIT: u64 = {rep_idx};\n",
+                f"{orig_top}\n/// bench edit\n#[allow(dead_code, missing_docs)]\nconst XQUA_OSS_TOP_EDIT: u64 = {rep_idx};\n",
                 encoding="utf-8",
             )
             return ws1
@@ -1265,9 +1374,10 @@ def execute_project_live(spec, *, tools, cases, reps, jobs, daemon_mode, work_ro
                 cwd=ws1,
                 env=ctx["env"],
                 label=f"{proj_name} {tool} immediate pre-build",
+                fail_log_dir=fail_log_dir,
             )
             (ws1 / edit_targets["top_file"]).write_text(
-                f"{orig_top}\n#[allow(dead_code)]\nconst XQUA_OSS_IMMEDIATE: u64 = {1000 + rep_idx};\n",
+                f"{orig_top}\n/// bench edit\n#[allow(dead_code, missing_docs)]\nconst XQUA_OSS_IMMEDIATE: u64 = {1000 + rep_idx};\n",
                 encoding="utf-8",
             )
             return ws1
@@ -1279,10 +1389,11 @@ def execute_project_live(spec, *, tools, cases, reps, jobs, daemon_mode, work_ro
                 cwd=ws1,
                 env=ctx["env"],
                 label=f"{proj_name} {tool} settled pre-build",
+                fail_log_dir=fail_log_dir,
             )
             time.sleep(1.2)
             (ws1 / edit_targets["top_file"]).write_text(
-                f"{orig_top}\n#[allow(dead_code)]\nconst XQUA_OSS_SETTLED: u64 = {2000 + rep_idx};\n",
+                f"{orig_top}\n/// bench edit\n#[allow(dead_code, missing_docs)]\nconst XQUA_OSS_SETTLED: u64 = {2000 + rep_idx};\n",
                 encoding="utf-8",
             )
             time.sleep(1.2)
@@ -1292,7 +1403,7 @@ def execute_project_live(spec, *, tools, cases, reps, jobs, daemon_mode, work_ro
             restore_ws1_sources(ctx)
             time.sleep(1.2)
             (ws1 / edit_targets["base_file"]).write_text(
-                f"{orig_base}\n#[allow(dead_code)]\npub const XQUA_OSS_BASE_EDIT: u64 = {3000 + rep_idx};\n",
+                f"{orig_base}\n/// bench edit\n#[allow(dead_code, missing_docs)]\npub const XQUA_OSS_BASE_EDIT: u64 = {3000 + rep_idx};\n",
                 encoding="utf-8",
             )
             time.sleep(1.2)
@@ -1306,10 +1417,11 @@ def execute_project_live(spec, *, tools, cases, reps, jobs, daemon_mode, work_ro
                 cwd=ws1,
                 env=ctx["env"],
                 label=f"{proj_name} {tool} undo state-A warm",
+                fail_log_dir=fail_log_dir,
             )
             time.sleep(1.2)
             (ws1 / edit_targets["top_file"]).write_text(
-                f"{orig_top}\n#[allow(dead_code)]\nconst XQUA_OSS_UNDO_MUT: u64 = {4000 + rep_idx};\n",
+                f"{orig_top}\n/// bench edit\n#[allow(dead_code, missing_docs)]\nconst XQUA_OSS_UNDO_MUT: u64 = {4000 + rep_idx};\n",
                 encoding="utf-8",
             )
             time.sleep(1.2)
@@ -1393,6 +1505,7 @@ def execute_project_live(spec, *, tools, cases, reps, jobs, daemon_mode, work_ro
                         cwd=run_cwd,
                         env=ctx["env"],
                         label=f"{proj_name} {case_name} {tool} rep {rep}",
+                        fail_log_dir=fail_log_dir,
                     )
                     per_tool_samples[tool].append(elapsed_ms)
 
@@ -1446,6 +1559,8 @@ def execute_project_live(spec, *, tools, cases, reps, jobs, daemon_mode, work_ro
         "url": spec["url"],
         "requested_rev": spec["rev"],
         "resolved_commit": resolved_commit,
+        "toolchain_channel": effective_toolchain,
+        "toolchain_pinned_by_harness": toolchain_pinned_by_harness,
         "skipped": False,
         "skipped_reason": None,
         "edit_targets": edit_targets,
@@ -1708,6 +1823,11 @@ def build_arg_parser():
         help="xquad daemon mode: off (default, sets XQUA_NO_DAEMON=1) or auto",
     )
     parser.add_argument(
+        "--toolchain",
+        default=None,
+        help="Rustup toolchain channel pinned into cloned repos lacking one (default: 1.97.1-<host_triple>)",
+    )
+    parser.add_argument(
         "--no-tests",
         action="store_true",
         help="Skip test_cold and test_replay cases",
@@ -1835,6 +1955,8 @@ def run_bench_oss(argv=None, *, free_disk_gb_override=None, emit_stdout=True):
                     daemon_mode=args.daemon,
                     work_root=work_root,
                     xqua_info=xqua_info,
+                    toolchain_channel=args.toolchain,
+                    fail_log_dir=args.out_dir,
                 )
                 report_item["required_free_gb"] = disk_gate["required_free_gb"]
                 report_item["available_free_gb"] = disk_gate["available_free_gb"]

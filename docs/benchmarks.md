@@ -334,7 +334,7 @@ nohup env XQUA_HOME="$PROMOTE_HOME" XQUA_BIN="$PWD/target/release/xqua" \
   >"$ARCHIVE/promote.log" 2>&1 </dev/null &
 wait $!
 cp "$PROMOTE_HOME"/results/promote-*.json "$ARCHIVE/"
-chmod -R u+w "$PROMOTE_HOME" 2>/dev/null || true && rm -rf "$PROMOTE_HOME"
+chmod -R u+w "$PROMOTE_HOME" "${PROMOTE_HOME}-promote-ws" 2>/dev/null || true && rm -rf "$PROMOTE_HOME" "${PROMOTE_HOME}-promote-ws"
 
 # Suite B: External OSS benchmark against cargo and cargo + sccache
 nohup env XQUA_BIN="$PWD/target/release/xqua" PYTHONDONTWRITEBYTECODE=1 \
@@ -394,7 +394,7 @@ nohup env XQUA_HOME="$PORTABLE_HOME" XQUA_BIN="$PWD/target/release/xqua" PYTHOND
   >"$ARCHIVE/portable.log" 2>&1 </dev/null &
 wait $!
 cp "$PORTABLE_HOME"/results/*.json "$ARCHIVE/"
-chmod -R u+w "$PORTABLE_HOME" 2>/dev/null || true && rm -rf "$PORTABLE_HOME"
+chmod -R u+w "$PORTABLE_HOME" "${PORTABLE_HOME}-promote-ws" 2>/dev/null || true && rm -rf "$PORTABLE_HOME" "${PORTABLE_HOME}-promote-ws"
 
 # Suite B: External OSS benchmark (flow auto-skips cleanly if free disk < 60 GB)
 nohup env XQUA_BIN="$PWD/target/release/xqua" PYTHONDONTWRITEBYTECODE=1 \
@@ -468,7 +468,7 @@ Get-ChildItem -Path $PortableHome -Recurse -Force -ErrorAction SilentlyContinue 
     $_.Attributes = $_.Attributes -bxor [IO.FileAttributes]::ReadOnly
   }
 }
-Remove-Item -Recurse -Force $PortableHome
+Remove-Item -Recurse -Force $PortableHome, "$PortableHome-promote-ws" -ErrorAction SilentlyContinue
 
 # Suite B: External OSS benchmark
 Start-Process -FilePath "python" -NoNewWindow -Wait `

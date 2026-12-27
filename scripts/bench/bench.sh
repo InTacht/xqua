@@ -104,7 +104,7 @@ trap 'cleanup_bench' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 H="$XQUA_HOME"
-B="$H/bench"
+B="${H}-bench-ws"
 CORPUS="$B/corpus/ws"
 COPY2="$B/corpus/copy2"
 PLAIN="$B/plain/ws"
@@ -113,8 +113,8 @@ TINY_PLAIN="$B/tiny/plain"
 CARGO_HOME_PLAIN="$B/plain/cargo-home"
 STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 STAMP="$(date -u +%Y%m%dT%H%M%S%NZ)"
-RUN_DIR="$B/runs/$STAMP"
-mkdir -p "$RUN_DIR" "$H/results"
+RUN_DIR="$H/bench/runs/$STAMP"
+mkdir -p "$B" "$RUN_DIR" "$H/results"
 
 pin() { printf '[toolchain]\nchannel = "%s"\n' "$RUSTUP_TOOLCHAIN" >"$1/rust-toolchain.toml"; }
 

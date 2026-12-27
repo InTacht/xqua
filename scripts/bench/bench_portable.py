@@ -917,17 +917,86 @@ def resolve_toolchain(explicit_channel, *, os_name=None, arch=None, runner=None)
 # --- Filesystem and git helpers ----------------------------------------------
 
 
+def _make_path_removable(path, is_dir=None):
+    """Ensure a path is writable (and executable for Unix directories) without following symlinks."""
+    if os.path.islink(path):
+        return
+    if os.name == "nt":
+        try:
+            os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+        except OSError:
+            pass
+        return
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return
+    if is_dir is None:
+        is_dir = stat.S_ISDIR(st.st_mode)
+    try:
+        if is_dir:
+            os.chmod(path, (st.st_mode & 0o777) | 0o700)
+        elif stat.S_ISREG(st.st_mode):
+            os.chmod(path, (st.st_mode & 0o777) | 0o600)
+    except OSError:
+        pass
+
+
 def _on_rm_error(func, path, _exc_info):
     try:
-        os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+        parent = os.path.dirname(path)
+        if parent:
+            _make_path_removable(parent, is_dir=True)
+        _make_path_removable(path)
         func(path)
     except OSError:
         pass
 
 
 def rmtree_force(path):
-    if os.path.exists(path) or os.path.islink(path):
-        shutil.rmtree(path, onerror=_on_rm_error)
+    if not (os.path.exists(path) or os.path.islink(path)):
+        return
+    if os.path.islink(path) or os.path.isfile(path):
+        _make_path_removable(path, is_dir=False)
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        return
+    # Pre-walk so read-only 0555 directories keep their execute bit on Unix
+    # and read-only attributes are cleared on Windows before deletion.
+    _make_path_removable(path, is_dir=True)
+    for root, dirs, files in os.walk(path, topdown=True, followlinks=False):
+        for d in dirs:
+            _make_path_removable(os.path.join(root, d), is_dir=True)
+        for f in files:
+            _make_path_removable(os.path.join(root, f), is_dir=False)
+    shutil.rmtree(path, onerror=_on_rm_error)
+
+
+def resolve_work_dir(xqua_home, explicit_work_dir=None, suite_sub="promote"):
+    """Resolve benchmark workspace root strictly outside XQUA_HOME.
+
+    xqua 0.11.0 refuses workspace `target/` directories inside XQUA_HOME
+    (`target_dir.unsafe_root`) unless they live under `<home>/sessions/`.
+    """
+    home_abs = os.path.abspath(xqua_home)
+    home_real = os.path.realpath(home_abs)
+    if explicit_work_dir:
+        work_abs = os.path.abspath(explicit_work_dir)
+    else:
+        work_abs = f"{home_abs}-{suite_sub}-ws"
+    work_real = os.path.realpath(work_abs)
+    try:
+        common = os.path.commonpath([home_real, work_real])
+    except ValueError:
+        common = ""
+    if common == home_real:
+        raise PortableBenchError(
+            f"--work-dir ({work_real}) must be strictly outside XQUA_HOME ({home_real}) "
+            "to avoid target_dir.unsafe_root"
+        )
+    return work_abs
 
 
 def dir_bytes(path):
@@ -1475,6 +1544,14 @@ def build_arg_parser():
         help="Rustup toolchain channel (auto-resolves 1.97.1-<host_triple> when omitted)",
     )
     parser.add_argument(
+        "--work-dir",
+        default=None,
+        help=(
+            "Sibling directory outside XQUA_HOME for extracted benchmark workspaces "
+            "(default: <XQUA_HOME>-<suite>-ws)"
+        ),
+    )
+    parser.add_argument(
         "--daemon",
         choices=("off", "auto"),
         default="off",
@@ -1563,6 +1640,7 @@ def resolve_and_validate_options(args, *, nproc=None):
         "jobs": args.jobs,
         "corpus_rev": args.corpus_rev,
         "toolchain": args.toolchain,
+        "work_dir": args.work_dir,
         "daemon": args.daemon,
         "ci_rate": ci_rate,
         "setup_only": bool(args.setup_only),
@@ -1732,14 +1810,15 @@ class PortableRunner:
         self.started_at = utc_iso()
 
         suite_sub = "promote" if opts["suite"] == "promote" else "bench"
-        self.base_dir = os.path.join(xqua_home, suite_sub)
-        self.run_dir = os.path.join(self.base_dir, "runs", self.stamp)
+        self.base_dir = resolve_work_dir(xqua_home, opts.get("work_dir"), suite_sub=suite_sub)
+        self.run_dir = os.path.join(xqua_home, suite_sub, "runs", self.stamp)
         self.results_dir = os.path.join(xqua_home, "results")
         self.cargo_home_plain = os.path.join(self.base_dir, "cargo-home")
         self.vendor_dir_file = os.path.join(self.base_dir, "vendor-dir")
         self.originals_dir = os.path.join(self.base_dir, "originals")
         self.engine_log = os.path.join(self.run_dir, "engine.log")
         self.cargo_log = os.path.join(self.run_dir, "cargo.log")
+        os.makedirs(self.base_dir, exist_ok=True)
         os.makedirs(self.run_dir, exist_ok=True)
         os.makedirs(self.results_dir, exist_ok=True)
         os.makedirs(self.cargo_home_plain, exist_ok=True)
