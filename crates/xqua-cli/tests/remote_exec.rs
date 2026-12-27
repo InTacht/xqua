@@ -11,7 +11,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde_json::{Value, json};
@@ -756,17 +756,32 @@ fn test_exec_concurrency_503_timeout_124_and_clean_tmp() {
     }))
     .unwrap();
     let slow_url = format!("{url}/v1/exec");
+    // Either request can take the only place first, so both try again until the
+    // slow one holds it and the short one is refused.
     let slow_handle = thread::spawn(move || {
-        ureq::post(&slow_url)
-            .set("Content-Type", "application/json")
-            .send_bytes(&slow_body)
-            .map(|r| r.status())
-            .map_err(|e| e.to_string())
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let res = ureq::post(&slow_url)
+                .set("Content-Type", "application/json")
+                .send_bytes(&slow_body);
+            match res {
+                Err(ureq::Error::Status(503, _)) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                res => return res.map(|r| r.status()).map_err(|e| e.to_string()),
+            }
+        }
     });
-    thread::sleep(Duration::from_millis(250));
-    let busy_res = ureq::post(&format!("{url}/v1/exec"))
-        .set("Content-Type", "application/json")
-        .send_bytes(br#"{"v":1,"argv":["echo","hi"],"sandbox":"auto","read_patch":"off"}"#);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let busy_res = loop {
+        thread::sleep(Duration::from_millis(250));
+        let res = ureq::post(&format!("{url}/v1/exec"))
+            .set("Content-Type", "application/json")
+            .send_bytes(br#"{"v":1,"argv":["echo","hi"],"sandbox":"auto","read_patch":"off"}"#);
+        if res.is_err() || Instant::now() >= deadline {
+            break res;
+        }
+    };
     match busy_res {
         Err(ureq::Error::Status(503, resp)) => {
             assert_eq!(resp.header("Retry-After"), Some("1"));

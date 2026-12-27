@@ -595,14 +595,16 @@ pub fn status(home: &Home) -> Result<DaemonStatus> {
     if !is_running(home) {
         return Ok(DaemonStatus::default());
     }
-    let (mut stream, welcome) = match connect(home) {
-        Ok(pair) => pair,
-        Err(err) if is_connection_error(&err) => {
-            // An idle-reaping or shutting-down daemon drops its listener before
-            // releasing `xquad.lock` (<= 500ms connection drain). Wait out the
-            // teardown window before reporting `daemon.connection`.
-            let deadline = Instant::now() + Duration::from_millis(600);
-            loop {
+    // An idle-reaping or shutting-down daemon drops its listener before
+    // releasing `xquad.lock` (<= 500ms connection drain, longer on a busy
+    // machine), and a starting one takes the lock before it listens. Try again
+    // until the lock is free or the daemon answers, before reporting
+    // `daemon.connection`.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let (mut stream, welcome) = loop {
+        match connect(home) {
+            Ok(pair) => break pair,
+            Err(err) if is_connection_error(&err) => {
                 if !is_running(home) {
                     return Ok(DaemonStatus::default());
                 }
@@ -611,8 +613,8 @@ pub fn status(home: &Home) -> Result<DaemonStatus> {
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
+            Err(err) => return Err(err),
         }
-        Err(err) => return Err(err),
     };
     if let Err(err) = write_frame(&mut stream, &json!({"type": "status"})).map_err(operational) {
         if !is_running(home) {
@@ -1488,6 +1490,63 @@ mod tests {
             "daemon.peer_mismatch",
             "mismatch"
         )));
+    }
+
+    #[test]
+    fn test_status_waits_for_a_slow_teardown() {
+        let (_dir, home) = test_home("status-slow-teardown");
+        // The lock is held and nothing listens, as in a daemon that ends on a
+        // busy machine.
+        let lock = xqua_os::try_lock(&lock_path(&home), LockMode::Exclusive)
+            .expect("lock")
+            .expect("free");
+        let releaser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(1000));
+            drop(lock);
+        });
+        let status = status(&home).expect("status");
+        releaser.join().expect("releaser");
+        assert!(!status.running);
+    }
+
+    #[test]
+    fn test_status_answers_as_soon_as_a_starting_daemon_listens() {
+        let (_dir, home) = test_home("status-slow-start");
+        // The lock is held before anything listens, as in a starting daemon.
+        let _lock = xqua_os::try_lock(&lock_path(&home), LockMode::Exclusive)
+            .expect("lock")
+            .expect("free");
+        let h = home.clone();
+        let server = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            let ep = endpoint(&h).expect("ep");
+            let mut listener = LocalIpcListener::bind(&ep).expect("bind");
+            let mut stream = listener
+                .accept_timeout(Duration::from_secs(10))
+                .expect("accept")
+                .expect("a client");
+            let _ = read_frame(&mut stream);
+            let _ = write_frame(
+                &mut stream,
+                &json!({
+                    "type": "welcome",
+                    "v": 1,
+                    "daemon_id": "new",
+                    "daemon_version": env!("CARGO_PKG_VERSION"),
+                    "transport": ep.transport_label(),
+                    "idle_timeout_secs": 900,
+                    "proto_min": 1,
+                    "proto_max": 1,
+                    "capabilities": []
+                }),
+            );
+            let _ = read_frame(&mut stream);
+            let _ = write_frame(&mut stream, &json!({"type": "status"}));
+        });
+        let status = status(&home).expect("status");
+        server.join().expect("server");
+        assert!(status.running);
+        assert_eq!(status.version, env!("CARGO_PKG_VERSION"));
     }
 
     #[test]
