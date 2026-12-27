@@ -581,6 +581,24 @@ mod tests {
         })
     }
 
+    /// Clients of 0.11.2 do not send the key, and TCP is refused in their runs.
+    #[test]
+    fn test_frame_carries_own_loopback() {
+        for own_loopback in [false, true] {
+            let policy = xqua_os::SandboxPolicy {
+                own_loopback,
+                ..xqua_os::SandboxPolicy::default()
+            };
+            let mut frame = sandbox_value(&policy);
+            assert_eq!(
+                parse_sandbox(&frame).expect("frame").own_loopback,
+                own_loopback
+            );
+            frame.as_object_mut().expect("map").remove("own_loopback");
+            assert!(!parse_sandbox(&frame).expect("older frame").own_loopback);
+        }
+    }
+
     #[test]
     fn test_parse_submit_read_patch_variants() {
         let absent = parse_request(&base_submit_frame()).expect("absent");

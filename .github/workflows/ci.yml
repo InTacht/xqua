@@ -279,12 +279,12 @@ jobs:
             hooks: ""
           - part: 3
             default: >-
-              sandbox cargo_bridge gate_settings native_clippy perf_budget
+              cargo_bridge gate_settings native_clippy perf_budget
               task shim warm_intel_daemon scope_gate js_ecosystem
               python_ecosystem init loops
             untraced: >-
-              untrusted_repo external_path_deps remote_cas remote_exec
-              edit_once
+              sandbox untrusted_repo external_path_deps remote_cas
+              remote_exec edit_once
             hooks: >-
               scheduler journal_wal capacity_bench native_test
     runs-on: ubuntu-24.04
