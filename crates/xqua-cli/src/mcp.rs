@@ -799,6 +799,7 @@ impl CliMcpHandler {
                 base,
                 parse_error: None,
                 read_patch,
+                incremental: None,
                 no_remote: false,
                 remote_require: false,
                 cwd: Some(call_cwd),

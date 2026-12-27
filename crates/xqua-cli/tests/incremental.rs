@@ -1,9 +1,10 @@
 //! A result that is local, or that was built on a local one, never gets into the shared
-//! store, a remote, a gate, or another checkout.
+//! store, a remote, a gate, or another checkout. And what makes one: the incremental
+//! compile, and the repeat after a failure that it may have caused.
 //!
-//! Nothing makes a local result yet, so the hook `XQUA_TEST_LOCAL_UNITS` marks crates. It
-//! compiles them with a `--cfg` that is in no key, as `-C incremental` will be: under one
-//! key, `base::who()` says `clean`, or the word that the test gave.
+//! The hook `XQUA_TEST_LOCAL_UNITS` marks crates as local. It compiles them with a `--cfg`
+//! that is in no key, as `-C incremental` is not: under one key, `base::who()` says
+//! `clean`, or the word that the test gave.
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 // Most of the helpers are for the tests that need the hooks.
@@ -17,12 +18,30 @@ use std::{
 use serde_json::Value;
 
 mod common;
+#[cfg(feature = "test-hooks")]
+#[path = "incremental/compile.rs"]
+mod compile;
+#[cfg(feature = "test-hooks")]
+#[path = "incremental/edits.rs"]
+mod edits;
 use common::{command, commit_all, git, ok_json, write};
 
 const TOOLCHAIN: &str = "1.97.1-x86_64-unknown-linux-gnu";
 const BASE: &str = "base 0.1.0 (lib)";
 const MID: &str = "mid 0.1.0 (lib)";
 const APP: &str = "app 0.1.0 (bin app)";
+/// What `xqua_daemon::is_ci` looks at.
+const CI: [&str; 7] = [
+    "CI",
+    "GITHUB_ACTIONS",
+    "BUILDKITE",
+    "GITLAB_CI",
+    "CIRCLECI",
+    "JENKINS_URL",
+    "TF_BUILD",
+];
+/// Stands in for the id of this boot, which a suite must not read.
+const BOOT: &str = "11111111-2222-4333-8444-555555555555";
 const OTHER: &str = "other 0.1.0 (lib)";
 
 /// One home with a remote, and one checkout of a workspace.
@@ -164,24 +183,49 @@ impl Fx {
         }
     }
 
+    /// Add `text` to the settings of the home.
+    fn configure(&self, text: &str) {
+        let path = self.home.join("config.toml");
+        let old = std::fs::read_to_string(&path).expect("config");
+        write(&path, &format!("{old}{text}"));
+    }
+
     /// `xqua` in `cwd`. A doctest looks its linker up in every folder of `PATH`, and its
     /// result is kept only if these all belong to the system. `PATH` is also in the keys.
     fn command(&self, cwd: &Path, args: &[&str]) -> Command {
         let mut cmd = command(&self.home, cwd);
         cmd.args(args)
             .env("PATH", "/usr/bin:/bin")
-            .env_remove("RUSTUP_TOOLCHAIN");
+            .env_remove("RUSTUP_TOOLCHAIN")
+            .env_remove("CARGO_INCREMENTAL");
+        // In CI nothing is compiled incrementally.
+        for name in CI {
+            cmd.env_remove(name);
+        }
         cmd
     }
 
-    /// `xqua` with units marked as local and barriers taken out.
-    fn hooked(&self, args: &[&str], local: &str, no_barrier: &str) -> Output {
-        self.command(&self.ws, args)
-            .env("XQUA_TEST_HOOKS", "1")
+    /// `xqua` with units marked as local and barriers taken out. With a mark, also one of
+    /// no crate, the run is incremental.
+    fn hooked_command(&self, args: &[&str], local: &str, no_barrier: &str) -> Command {
+        let mut args = args.to_vec();
+        let on = !local.is_empty() && matches!(args[0], "build" | "test");
+        if on {
+            args.splice(1..1, ["--incremental", "auto"]);
+        }
+        let mut cmd = self.command(&self.ws, &args);
+        if on {
+            cmd.env("XQUA_TEST_BOOT_ID", BOOT);
+        }
+        cmd.env("XQUA_TEST_HOOKS", "1")
             .env("XQUA_TEST_LOCAL_UNITS", local)
-            .env("XQUA_TEST_NO_BARRIER", no_barrier)
-            .output()
-            .expect("run xqua")
+            .env("XQUA_TEST_NO_BARRIER", no_barrier);
+        cmd
+    }
+
+    fn hooked(&self, args: &[&str], local: &str, no_barrier: &str) -> Output {
+        let mut cmd = self.hooked_command(args, local, no_barrier);
+        cmd.output().expect("run xqua")
     }
 
     fn run(&self, args: &[&str], local: &str, no_barrier: &str) -> Value {
@@ -356,15 +400,23 @@ mod hooked {
     /// sources. Returns what the program of the gate says.
     fn gate_after_local(tag: &str, no_barrier: &str) -> (String, Value) {
         let fx = Fx::new(tag);
+        fx.configure("[build]\nincremental = \"auto\"\n");
         let built = fx.run(&["build", "--workspace", "--json"], "base=one", no_barrier);
         assert_eq!(origin(&built, APP), "local", "{built}");
+        let origin_repo = fx.dir.join("origin");
+        workspace(&origin_repo);
+        let (tree, session) = session(&fx, &origin_repo);
+        gate(&fx, &tree, &session, "base=two")
+    }
+
+    /// A worktree of `origin_repo` in a workspace whose one gate builds it.
+    fn session(fx: &Fx, origin_repo: &Path) -> (PathBuf, String) {
         let xqua = |cwd: &Path, args: &[&str]| {
             let out = fx.command(cwd, args).output().expect("run xqua");
             ok(&out, &format!("{args:?}"));
             out
         };
-        let origin_repo = fx.dir.join("origin");
-        workspace(&origin_repo);
+        let name = origin_repo.file_name().expect("name").to_str();
         let path = origin_repo.to_str().expect("path");
         let added = xqua(&fx.dir, &["repo", "add", path, "--json"]);
         let repo = common::json_out(&added)["data"]["repo_id"]
@@ -388,7 +440,7 @@ mod hooked {
             "--workspace",
             "space",
             "--repo",
-            "origin",
+            name.expect("name"),
             "--slug",
             "s1",
             "--json",
@@ -399,14 +451,19 @@ mod hooked {
         let tree = PathBuf::from(tree.expect("worktree"));
         xqua(&tree, &["session", "open", session]);
         std::thread::sleep(std::time::Duration::from_millis(1100));
-        // The gate sees the hooks, too, and makes nothing local all the same.
+        (tree, session.to_string())
+    }
+
+    /// Run the gate, and say what its program says. It sees the hooks, too, and makes
+    /// nothing local all the same.
+    fn gate(fx: &Fx, tree: &Path, session: &str, local: &str) -> (String, Value) {
         let gate = fx
-            .command(&tree, &["run", "--gate", "build", "--in", session])
+            .command(tree, &["run", "--gate", "build", "--in", session])
             .arg("--json")
             .arg("--")
             .args(["xqua", "build", "--workspace"])
             .env("XQUA_TEST_HOOKS", "1")
-            .env("XQUA_TEST_LOCAL_UNITS", "base=two")
+            .env("XQUA_TEST_LOCAL_UNITS", local)
             .output()
             .expect("gate");
         ok(&gate, "gate");
@@ -416,7 +473,7 @@ mod hooked {
             .filter_map(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
             .find(|receipt| receipt["purpose"] == "gate" && receipt["engine"] == "native")
             .expect("gate receipt");
-        (fx.program(&tree), serde_json::json!({"receipt": receipt}))
+        (fx.program(tree), serde_json::json!({"receipt": receipt}))
     }
 
     #[test]
@@ -424,6 +481,9 @@ mod hooked {
         for (tag, no_barrier) in [("incr-gate-p", "place"), ("incr-gate-f", "finish")] {
             let (says, data) = gate_after_local(tag, no_barrier);
             assert_eq!(says, "clean", "{no_barrier}: {data}");
+            let incremental = &data["receipt"]["incremental"];
+            assert_eq!(incremental["on"], false, "{data}");
+            assert_eq!(incremental["why"], "gate", "{data}");
             for label in [BASE, MID, APP] {
                 assert_eq!(origin(&data, label), "clean", "{data}");
                 assert_eq!(unit(&data, label)["shared"], "published", "{data}");

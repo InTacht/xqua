@@ -240,6 +240,8 @@ pub enum TraceOutcome {
         backend: ReadPatchBackend,
         /// Deduplicated raw events in observation order.
         events: Vec<RawTraceEvent>,
+        /// How often the kernel stopped a traced process.
+        stops: u64,
     },
     /// Trace exceeded a cap (`MAX_TRACE_*`) and discarded completeness.
     Truncated {
@@ -487,6 +489,8 @@ pub(crate) fn decode_trace_reader<R: Read>(mut reader: R) -> TraceOutcome {
                 }
             }
             FOOTER_OK => {
+                let mut stops = [0u8; 8];
+                let counted = reader.read_exact(&mut stops).is_ok();
                 drain_to_eof(reader);
                 if let Some(reason) = local_truncated {
                     return TraceOutcome::Truncated {
@@ -497,6 +501,11 @@ pub(crate) fn decode_trace_reader<R: Read>(mut reader: R) -> TraceOutcome {
                 return TraceOutcome::Captured {
                     backend: ReadPatchBackend::SeccompTraceV1,
                     events,
+                    stops: if counted {
+                        u64::from_le_bytes(stops)
+                    } else {
+                        0
+                    },
                 };
             }
             FOOTER_TRUNCATED => {
@@ -638,10 +647,12 @@ mod tests {
         push_event(&mut stream, TAG_OPAQUE, b"mount");
         push_event(&mut stream, TAG_CONTENT, b"/work/out/old.txt");
         stream.push(FOOTER_OK);
+        stream.extend_from_slice(&7u64.to_le_bytes());
         assert_eq!(
             decode_trace_reader(Cursor::new(stream)),
             TraceOutcome::Captured {
                 backend: ReadPatchBackend::SeccompTraceV1,
+                stops: 7,
                 events: vec![
                     RawTraceEvent {
                         kind: RawTraceKind::Path,

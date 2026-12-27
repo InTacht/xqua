@@ -1201,13 +1201,16 @@ fn test_approval_requires_a_matching_review_subject() {
 #[test]
 fn test_release_build_ignores_result_window_hook() {
     let binary = fs::read(BIN).expect("read the xqua binary");
-    let names: [&[u8]; 6] = [
+    let names: [&[u8]; 9] = [
         b"XQUA_TEST_HOOKS",
         b"XQUA_TEST_RESULT_WINDOW_MS",
         b"XQUA_TEST_ATTACH_NOTIFY_DIR",
         b"XQUA_TEST_WORKER_PANIC",
         b"XQUA_TEST_LOCAL_UNITS",
         b"XQUA_TEST_NO_BARRIER",
+        b"XQUA_TEST_BOOT_ID",
+        b"XQUA_TEST_FAIL_UNIT",
+        b"XQUA_TEST_INCR_KILL",
     ];
     // One pass over the shared prefix keeps the scan fast in a debug build.
     let prefix = b"XQUA_TEST_";

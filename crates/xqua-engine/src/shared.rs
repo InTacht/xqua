@@ -67,6 +67,8 @@ pub(crate) enum FallbackWhy {
     Corrupt,
     /// `--read-patch off`: the result of a build script is not published.
     ReadPatchOff,
+    /// It is compiled incrementally.
+    Incremental,
 }
 
 impl FallbackWhy {
@@ -81,6 +83,7 @@ impl FallbackWhy {
             FallbackWhy::Reads => "reads",
             FallbackWhy::Corrupt => "corrupt",
             FallbackWhy::ReadPatchOff => "readpatch_off",
+            FallbackWhy::Incremental => "incremental",
         }
     }
 }

@@ -255,6 +255,7 @@ const ENGINE_FLAGS: &[Flag] = &[
     value("--eco"),
     value("--sandbox"),
     value("--read-patch"),
+    value("--incremental"),
     switch("--no-remote"),
     switch("--remote-require"),
     short(switch("--quiet"), "-q"),
@@ -449,6 +450,13 @@ pub(crate) fn check(
             ));
         }
     }
+    // Turning it on is the choice of the person, not of a repository.
+    if let Some(value) = values("--incremental").find(|value| *value != "off") {
+        return Err(refused(
+            "native.flag_refused",
+            format!("--incremental {value:?}: a task or gate can only turn it off"),
+        ));
+    }
     if has("--network") && !ceiling.network {
         return Err(refused(
             "native.network_conflict",
@@ -587,6 +595,9 @@ pub(crate) fn check(
         if let Ok(value) = std::env::var(name) {
             xqua_os::env_upsert(&mut env, name, value);
         }
+    }
+    if std::env::var("CARGO_INCREMENTAL").is_ok_and(|value| value == "0") {
+        xqua_os::env_upsert(&mut env, "CARGO_INCREMENTAL", "0".to_string());
     }
     if xqua_daemon::is_ci() {
         // The command must know too, or it would leave a daemon running there.
@@ -1418,6 +1429,7 @@ mod tests {
                     "--context-budget-bytes" => "2048",
                     "--eco" => "rust",
                     "--sandbox" | "--read-patch" => "auto",
+                    "--incremental" => "off",
                     "--progress" => "plain",
                     _ => "x",
                 };

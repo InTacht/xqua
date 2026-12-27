@@ -39,7 +39,7 @@ use crate::{
     diag::{self, FixCandidate},
     flags::{self, DroppedRoot},
     graph::{CompileKind, Target, UnitGraph, UnitMode},
-    incremental::{Barrier, Marks, Origin},
+    incremental::{self, Barrier, FailureKind, IncrDir, Incremental, Marks, OffWhy, Origin},
     keys::{
         self, ABSENT, BS_KEY, BsPre, ENV_UNKEYED, PreParts, RUSTC_KEY, RustcPre, SCRIPT_OUT,
         Tokens, UNSET,
@@ -240,6 +240,9 @@ pub struct UnitReport {
     /// True when satisfied from a remote shared-unit cache.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub remote_hit: bool,
+    /// How often a trace stopped the unit's processes, for a traced one that ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_stops: Option<u64>,
     /// `clean`, or `local` when this unit or something it was built on may differ from
     /// a clean result. A `local` unit is never shared, and its `key` covers its bytes.
     pub origin: &'static str,
@@ -830,6 +833,13 @@ struct Defer {
     backoff_ms: u64,
 }
 
+/// The pre key of a prepared unit, and where its result goes.
+struct Placed {
+    pre: String,
+    parts: PreParts,
+    placement: Option<Placement>,
+}
+
 /// Per-unit shared-store facts for the receipt.
 #[derive(Clone, Debug, Default)]
 struct SharedFacts {
@@ -958,7 +968,18 @@ struct Coordinator<'r> {
     remote_probed: Vec<bool>,
     remote_fetching_run: Vec<Option<RunEntry>>,
     lockfile_readers: BTreeSet<String>,
+    incremental: Incremental,
     marks: Marks,
+    /// Of each unit that this attempt may compile incrementally: its folder.
+    incr_dir: Vec<Option<IncrDir>>,
+    /// The pre key and its parts that such a unit has then.
+    pre_incr: Vec<Option<(String, PreParts)>>,
+    /// The units that this attempt compiles with their folders.
+    incr: Vec<bool>,
+    failures: Vec<FailureKind>,
+    /// What failed units with a local result below them have to say. It is printed only
+    /// if no second attempt follows.
+    held_output: Vec<Held>,
     /// Of each unit's own compile, or of the slot it was fresh from. It is final before
     /// a unit above is prepared.
     origin: Vec<Origin>,
@@ -1087,7 +1108,7 @@ impl PreparedEngine {
             sentinels.push(ws_sentinel);
             ws_clock_dir = Some(dir);
         }
-        let stat = StatCache::load(
+        let mut stat = StatCache::load(
             &layout.target_profile_dir.join("statcache"),
             sentinels,
             gate,
@@ -1101,6 +1122,13 @@ impl PreparedEngine {
                 .chain([home.root().to_path_buf()]),
         );
         layout.store_runs = store.root().join("r");
+        match plan.incremental {
+            Incremental::On { boot } => {
+                incremental::enter(host, home, &plan, &layout, boot, &mut stat)?;
+            }
+            Incremental::Off(OffWhy::LowDisk) => incremental::remove_all(host, &layout)?,
+            Incremental::Off(_) => {}
+        }
         let toolchain_root = plan
             .inputs
             .toolchain
@@ -1160,11 +1188,33 @@ impl PreparedEngine {
             progress,
             started_at,
         };
+        let carried = Carried {
+            stat,
+            notes: Vec::new(),
+            remote_stats,
+        };
+        let mut attempt = setting.attempt(carried, plan.incremental);
+        let mut repeat = None;
+        // Written out, and with a setting that is off, so there is never a third one.
+        if setting.may_repeat(&attempt) {
+            let co = attempt.co;
+            repeat = Some(co.repeat_facts());
+            // The failed attempt is over: its workers are joined and its claims are gone.
+            incremental::discard_local(host, &layout)?;
+            let carried = Carried {
+                stat: co.stat,
+                notes: co.notes,
+                remote_stats: co.remote_stats,
+            };
+            attempt = setting.attempt(carried, Incremental::Off(OffWhy::Repeat));
+        } else {
+            attempt.co.print_held();
+        }
         let Attempt {
             mut co,
             result: loop_result,
             driven_ns,
-        } = setting.attempt(stat, remote_stats);
+        } = attempt;
         let uplifted = if loop_result.is_ok()
             && co.failure.is_none()
             && matches!(plan.args.mode, Mode::Build | Mode::Test | Mode::Rustc)
@@ -1421,6 +1471,7 @@ impl PreparedEngine {
                 jobserver: co.capacity.kind(),
                 sandbox: &sandbox,
                 diagnostics: &diagnostics,
+                incremental: co.incremental.receipt(repeat),
                 read_patch_mode: &read_patch_mode_str,
                 read_patch_backend: &read_patch_backend,
                 read_patch_verified,
@@ -1537,6 +1588,20 @@ struct AttemptSetting<'a> {
     started_at: u64,
 }
 
+/// What one attempt passes on to the next.
+struct Carried {
+    stat: StatCache,
+    notes: Vec<Note>,
+    remote_stats: Option<RemoteRunStats>,
+}
+
+/// Output that waits for the decision about a second attempt.
+enum Held {
+    /// What a unit's process wrote.
+    Output(usize, Box<ResultRecord>),
+    Line(String),
+}
+
 /// One pass over the graph, with every worker joined.
 struct Attempt<'a> {
     co: Coordinator<'a>,
@@ -1545,8 +1610,21 @@ struct Attempt<'a> {
 }
 
 impl<'a> AttemptSetting<'a> {
+    /// Whether a clean attempt can succeed where this one failed.
+    fn may_repeat(&self, attempt: &Attempt<'_>) -> bool {
+        let co = &attempt.co;
+        let cancelled = self.cancel.is_cancelled()
+            || xqua_os::termination_requested()
+            || co.failure.as_ref().is_some_and(|(exit, ..)| *exit == 130);
+        co.incremental.is_on()
+            && attempt.result.is_ok()
+            && !cancelled
+            && !co.failures.contains(&FailureKind::Source)
+            && co.suspect().is_some()
+    }
+
     /// Build every unit that is not fresh.
-    fn attempt(&'a self, stat: StatCache, remote_stats: Option<RemoteRunStats>) -> Attempt<'a> {
+    fn attempt(&'a self, carried: Carried, incremental: Incremental) -> Attempt<'a> {
         let &AttemptSetting {
             host,
             home,
@@ -1570,7 +1648,7 @@ impl<'a> AttemptSetting<'a> {
             map: rustc_args::build_map(&plan.graph),
             tokens: self.tokens.clone(),
             gate,
-            stat,
+            stat: carried.stat,
             crates: self.vendor,
             states: vec![State::Waiting; n],
             produced: vec![None; n],
@@ -1612,6 +1690,7 @@ impl<'a> AttemptSetting<'a> {
                     sandbox_dropped_roots: Vec::new(),
                     rerun_reason: None,
                     remote_hit: false,
+                    trace_stops: None,
                     origin: Origin::Clean.as_str(),
                 })
                 .collect(),
@@ -1647,7 +1726,7 @@ impl<'a> AttemptSetting<'a> {
                 purpose: plan.ctx.purpose.as_str().to_string(),
                 run: format!("{}-{}", plan.enginekey, self.started_at),
             },
-            notes: Vec::new(),
+            notes: carried.notes,
             fetching: vec![None; n],
             pending_slot: vec![None; n],
             held_roots: self.held_roots.to_vec(),
@@ -1668,11 +1747,19 @@ impl<'a> AttemptSetting<'a> {
             observed_read_patch_backend: None,
             why_rerun: plan.args.why_rerun,
             remote: self.remote.cloned(),
-            remote_stats,
+            remote_stats: carried.remote_stats,
             remote_probed: vec![false; n],
             remote_fetching_run: vec![None; n],
             lockfile_readers: BTreeSet::new(),
-            marks: Marks::read(gate),
+            incremental,
+            marks: Marks::read(incremental.is_on()),
+            incr_dir: (0..n)
+                .map(|unit| incremental.dir_for(plan, self.layout, unit))
+                .collect(),
+            pre_incr: vec![None; n],
+            incr: vec![false; n],
+            failures: Vec::new(),
+            held_output: Vec::new(),
             origin: vec![Origin::Clean; n],
             on_local: vec![None; n],
             plan,
@@ -2587,7 +2674,7 @@ impl Coordinator<'_> {
                             })
                         }
                         Some(found) => self.resolve(unit, found)?,
-                        None => Some(self.job(unit)?),
+                        None => Some(self.start(unit)?),
                     };
                     match job {
                         Some(job) => {
@@ -2720,6 +2807,8 @@ impl Coordinator<'_> {
             } => {
                 self.worker_ranks.extend(ranks);
                 self.end_dispatch(unit)?;
+                #[cfg(feature = "test-hooks")]
+                let result = self.fail_hook(unit, result)?;
                 let record = match *result {
                     Ok(record) => record,
                     Err(error) if error.code == RUN_CANCELLED => {
@@ -2735,7 +2824,7 @@ impl Coordinator<'_> {
                             self.observed_read_patch_backend = Some("seccomp-trace-v1".to_string());
                         }
                         let code = error.code;
-                        self.fail(
+                        let kind = self.fail(
                             unit,
                             error.exit,
                             "exited",
@@ -2743,12 +2832,8 @@ impl Coordinator<'_> {
                             UnitOutcome::FailedCode(&code),
                             None,
                         )?;
-                        eprintln!(
-                            "error[{}]: {}: {}",
-                            code,
-                            self.graph().label(unit),
-                            error.message
-                        );
+                        let label = self.graph().label(unit);
+                        self.say(kind, format!("error[{code}]: {label}: {}", error.message));
                         return Ok(());
                     }
                 };
@@ -2769,6 +2854,7 @@ impl Coordinator<'_> {
                 } else if self.unit_needs_trace(unit) {
                     self.reports[unit].read_patch_status = record.read_patch_status.clone();
                     self.reports[unit].read_patch_entries = record.read_patch_entries;
+                    self.reports[unit].trace_stops = Some(record.trace_stops);
                     if !record.read_patch_backend.is_empty() {
                         self.observed_read_patch_backend = Some(record.read_patch_backend.clone());
                     }
@@ -2776,7 +2862,27 @@ impl Coordinator<'_> {
                 match record.outcome {
                     ProcessOutcome::Exited { exit: 0 } => {
                         let started_ns = self.host.clock.mono_ns();
-                        let publication = self.finish_ok(unit, &record, &t0, &looks)?;
+                        let publication = match self.finish_ok(unit, &record, &t0, &looks) {
+                            // Reading what an incremental compile left can fail because
+                            // of its folder.
+                            Err(error) if self.incr[unit] && self.running(unit) => {
+                                self.claims[unit] = None;
+                                let code = error.code;
+                                let kind = self.fail(
+                                    unit,
+                                    error.exit,
+                                    "exited",
+                                    Some(code.clone()),
+                                    UnitOutcome::FailedCode(&code),
+                                    Some(record.duration_ms),
+                                )?;
+                                let label = self.graph().label(unit);
+                                let line = format!("error[{code}]: {label}: {}", error.message);
+                                self.say(kind, line);
+                                None
+                            }
+                            finished => finished?,
+                        };
                         self.reports[unit].finish_ms = ms_since(self.host, started_ns);
                         if let Some(job) = publication {
                             self.publishing += 1;
@@ -2794,6 +2900,18 @@ impl Coordinator<'_> {
                     }
                     outcome => {
                         self.claims[unit] = None;
+                        // Without an incremental attempt nobody asks, and nothing is read.
+                        let blamed = self.local(unit)
+                            && self.kind(unit) == Kind::Compile
+                            && incremental::blames_source(
+                                &outcome,
+                                &String::from_utf8_lossy(&self.blob(&record.stderr_blob)),
+                            );
+                        let kind = if blamed {
+                            FailureKind::Source
+                        } else {
+                            self.failure_kind(unit, false)
+                        };
                         let (exit, state, unit_outcome) = match outcome {
                             ProcessOutcome::Signaled { signal } => {
                                 (128 + signal, "signaled", UnitOutcome::FailedSignal(signal))
@@ -2803,23 +2921,22 @@ impl Coordinator<'_> {
                                 (101, "exited", UnitOutcome::FailedExit(exit))
                             }
                         };
-                        self.fail(
-                            unit,
-                            exit,
-                            state,
-                            None,
-                            unit_outcome,
-                            Some(record.duration_ms),
-                        )?;
-                        self.print_output(unit, &record, true);
-                        for root in &self.reports[unit].sandbox_dropped_roots {
-                            eprintln!(
+                        let ms = Some(record.duration_ms);
+                        self.fail_as(kind, unit, exit, state, None, unit_outcome, ms)?;
+                        if matches!(kind, FailureKind::Suspect(_)) {
+                            self.held_output.push(Held::Output(unit, Box::new(record)));
+                        } else {
+                            self.print_output(unit, &record, true);
+                        }
+                        for root in self.reports[unit].sandbox_dropped_roots.clone() {
+                            let line = format!(
                                 "note: {}: the sandbox denies {} (from {}) because {}; move it elsewhere if the script needs it",
                                 self.reports[unit].unit,
                                 root.path.display(),
                                 root.variable,
                                 root.reason.describe(),
                             );
+                            self.say(kind, line);
                         }
                         Ok(())
                     }
@@ -4197,19 +4314,19 @@ impl Coordinator<'_> {
                     }
                     Lookup::Miss => {
                         self.claims[unit] = Some(claim);
-                        self.job(unit).map(Some)
+                        self.start(unit).map(Some)
                     }
                     Lookup::Poisoned => {
                         self.fall_back(unit, FallbackWhy::Poisoned)?;
-                        self.job(unit).map(Some)
+                        self.start(unit).map(Some)
                     }
                     Lookup::Local => {
                         self.fall_back(unit, FallbackWhy::Local)?;
-                        self.job(unit).map(Some)
+                        self.start(unit).map(Some)
                     }
                     Lookup::OtherKey => {
                         self.fall_back(unit, FallbackWhy::OtherKey)?;
-                        self.job(unit).map(Some)
+                        self.start(unit).map(Some)
                     }
                 }
             }
@@ -4508,8 +4625,8 @@ impl Coordinator<'_> {
     /// on is. Asked only when the origins of all units below are final, so when it is
     /// prepared or later.
     fn local(&mut self, unit: usize) -> bool {
-        // Only a run that may use local results can have one.
-        self.marks.any() && (self.origin[unit] == Origin::Local || self.on_local(unit))
+        // Only an attempt that is on can have one.
+        self.incremental.is_on() && (self.origin[unit] == Origin::Local || self.on_local(unit))
     }
 
     /// True when any unit below is local. This follows every edge, unlike `closure`,
@@ -4538,7 +4655,7 @@ impl Coordinator<'_> {
     /// a doctest is keyed by the keys of the libraries it links.
     fn seal_local(&mut self) -> Vec<bool> {
         let mut local = vec![false; self.states.len()];
-        if !self.marks.any() {
+        if !self.incremental.is_on() {
             return local;
         }
         let plan = self.plan;
@@ -4998,7 +5115,7 @@ impl Coordinator<'_> {
             None => b"none",
         };
         let effective_target = unit_target(self.plan, unit);
-        let pre_in = |scope: &str| {
+        let pre_in = |domain: &str, scope: &str| {
             let rp = RustcPre {
                 toolchain_id: &self.plan.inputs.toolchain.identity.id,
                 target: effective_target,
@@ -5014,10 +5131,12 @@ impl Coordinator<'_> {
                 vendor_pkg_dir: &vendor_key,
                 caller_reads: &caller_reads,
             };
-            (rp.key(), rp.parts())
+            (rp.key_in(domain), rp.parts())
         };
+        let incremental = self.incr_dir[unit].is_some();
+        self.pre_incr[unit] = incremental.then(|| pre_in(keys::RUSTC_PRE_INCR, &checkout));
         let (pre, parts, scope, placement) = if portable {
-            let (shared_pre, shared_parts) = pre_in(&shared_scope);
+            let (shared_pre, shared_parts) = pre_in(keys::RUSTC_PRE, &shared_scope);
             let placement = match force {
                 Some(why) => Placement::Fallback(why),
                 None => shared::place(
@@ -5032,11 +5151,11 @@ impl Coordinator<'_> {
             if placement == Placement::Shared {
                 (shared_pre, shared_parts, Scope::Portable, Some(placement))
             } else {
-                let (fb_pre, fb_parts) = pre_in(&checkout);
+                let (fb_pre, fb_parts) = pre_in(keys::RUSTC_PRE, &checkout);
                 (fb_pre, fb_parts, Scope::Portable, Some(placement))
             }
         } else {
-            let (co_pre, co_parts) = pre_in(&checkout);
+            let (co_pre, co_parts) = pre_in(keys::RUSTC_PRE, &checkout);
             (co_pre, co_parts, Scope::Checkout, None)
         };
         self.invocations[unit] = Some(invocation);
@@ -5636,12 +5755,29 @@ impl Coordinator<'_> {
             }));
         }
         // Also in a gate, where the units of the registry use their slots.
-        if slot.origin == Origin::Local && !self.marks.any() {
+        if slot.origin == Origin::Local && !self.incremental.is_on() {
             return Ok(Freshness::Stale(RerunReason {
                 code: "local_off".to_string(),
                 details: Vec::new(),
             }));
         }
+        let pre_incr = self.pre_incr[unit].as_ref();
+        if pre_incr.is_none_or(|(pre, _)| *pre != slot.pre) {
+            return self.check_slot(unit, slot);
+        }
+        let clean = self.place_incremental(unit);
+        let checked = self.check_slot(unit, slot);
+        if !matches!(checked, Ok(Freshness::Fresh)) {
+            // The store is asked with the clean key first.
+            self.restore(unit, clean);
+        }
+        checked
+    }
+
+    /// Whether what `slot` records still holds under the unit's present key.
+    fn check_slot(&mut self, unit: usize, slot: Slot) -> Result<Freshness> {
+        let graph = &self.plan.graph;
+        let is_run = graph.units[unit].key.target == Target::Run;
         if slot.pre != self.pre[unit] {
             let details = if self.why_rerun {
                 slot.pre_parts
@@ -5887,7 +6023,7 @@ impl Coordinator<'_> {
             .action_key
             .is_some()
             .then_some(self.reports[unit].duration_ms);
-        self.fail(
+        let kind = self.fail(
             unit,
             101,
             "exited",
@@ -5895,9 +6031,10 @@ impl Coordinator<'_> {
             UnitOutcome::FailedExit(101),
             duration_ms,
         )?;
-        let manifest = &self.graph().pkg(unit).manifest;
         for error in &directives.errors {
-            eprintln!("error: {}@{}: {error}", manifest.name, manifest.version);
+            let manifest = &self.graph().pkg(unit).manifest;
+            let line = format!("error: {}@{}: {error}", manifest.name, manifest.version);
+            self.say(kind, line);
         }
         Ok(true)
     }
@@ -5965,6 +6102,54 @@ impl Coordinator<'_> {
                     format!("{} is not a build directory of xqua", dir.display()),
                 )
             })
+    }
+
+    /// The job of a unit that nothing can give a result for. Once it is built again, it
+    /// gets an empty folder and is still compiled clean, so that a first edit is shared.
+    /// With a folder, it is compiled incrementally.
+    fn start(&mut self, unit: usize) -> Result<Job> {
+        if let Some(dir) = self.incr_dir[unit].clone() {
+            if dir.path().is_dir() {
+                self.claims[unit] = None;
+                self.deferred[unit] = None;
+                self.place_incremental(unit);
+                self.origin[unit] = Origin::Local;
+                self.incr[unit] = true;
+            } else if self.built_before(unit) {
+                let made = self.host.fs.create_dir_all(dir.path());
+                made.map_err(io("engine.incremental"))?;
+            }
+        }
+        self.job(unit)
+    }
+
+    /// Whether this checkout has a slot or an output of the unit. A racy result has no
+    /// slot.
+    fn built_before(&self, unit: usize) -> bool {
+        self.slot_path(unit).exists() || self.output_paths(unit).values().any(|path| path.exists())
+    }
+
+    /// Give a prepared unit the key and placement of an incremental compile. Returns
+    /// what it had.
+    fn place_incremental(&mut self, unit: usize) -> Placed {
+        let (pre, parts) = self.pre_incr[unit].clone().unwrap_or_default();
+        let placement = self.placement[unit];
+        let portable = placement.map(|_| Placement::Fallback(FallbackWhy::Incremental));
+        let new = Placed {
+            pre,
+            parts,
+            placement: portable,
+        };
+        self.restore(unit, new)
+    }
+
+    fn restore(&mut self, unit: usize, placed: Placed) -> Placed {
+        self.reports[unit].pre = placed.pre.clone();
+        Placed {
+            pre: std::mem::replace(&mut self.pre[unit], placed.pre),
+            parts: std::mem::replace(&mut self.pre_parts[unit], placed.parts),
+            placement: std::mem::replace(&mut self.placement[unit], placed.placement),
+        }
     }
 
     /// The action spec of a unit about to run. A shared unit gets its fixed
@@ -6035,6 +6220,11 @@ impl Coordinator<'_> {
             let art = rustc_args::artifacts(graph, &self.layout, unit);
             let root = self.require_owned(&art.out_dir)?;
             held.push(HeldDir::create_below(root, &art.out_dir).map_err(io("engine.out_dir"))?);
+            if let Some(dir) = self.incr_dir[unit].as_ref().filter(|_| self.incr[unit]) {
+                let root = self.require_owned(dir.path())?;
+                let dir = HeldDir::create_below(root, dir.path());
+                held.push(dir.map_err(io("engine.incremental"))?);
+            }
             #[cfg(windows)]
             unlink_stale_link_outputs(&art);
             // Only code that runs in the compiler can read them.
@@ -6074,6 +6264,9 @@ impl Coordinator<'_> {
             .map(|reads| reads.crates);
         let mut argv = invocation.argv.clone();
         argv.extend(self.marks.args(graph, unit).into_iter().flatten());
+        if let Some(dir) = self.incr_dir[unit].as_ref().filter(|_| self.incr[unit]) {
+            argv.extend(dir.args());
+        }
         let mut sandbox = self.unit_policy(unit, is_run);
         for dir in held {
             sandbox.hold(dir);
@@ -6156,6 +6349,9 @@ impl Coordinator<'_> {
             rw.push(self.run_out[unit].clone());
         } else {
             rw.push(rustc_args::artifacts(self.graph(), &self.layout, unit).out_dir);
+            if let Some(dir) = self.incr_dir[unit].as_ref().filter(|_| self.incr[unit]) {
+                rw.push(dir.path().to_path_buf());
+            }
             if self.graph().is_integration_test(unit) && self.plan.withheld_target_dir().is_none() {
                 rw.push(self.plan.target_dir().join("tmp"));
             }
@@ -6350,6 +6546,117 @@ impl Coordinator<'_> {
             .unwrap_or_default()
     }
 
+    /// Whether a local result can be why `unit` failed. An error of the engine itself is
+    /// about the local result only if the unit runs one or has a folder.
+    fn failure_kind(&mut self, unit: usize, engine: bool) -> FailureKind {
+        let touches = self.kind(unit) == Kind::Run || self.incr[unit];
+        if self.local(unit) && (touches || !engine) {
+            FailureKind::Suspect(unit)
+        } else {
+            FailureKind::Other
+        }
+    }
+
+    fn running(&self, unit: usize) -> bool {
+        matches!(self.states[unit], State::Running | State::MetaReady)
+    }
+
+    /// `XQUA_TEST_FAIL_UNIT=<crate>:<link|ice|signal|source|engine>` replaces how a
+    /// compile of the crate ended in an attempt that is on. The compile did run, so the
+    /// units above have used its early metadata.
+    #[cfg(feature = "test-hooks")]
+    fn fail_hook(
+        &self,
+        unit: usize,
+        result: Box<Result<ResultRecord>>,
+    ) -> Result<Box<Result<ResultRecord>>> {
+        let Some(hook) = incremental::hook("XQUA_TEST_FAIL_UNIT") else {
+            return Ok(result);
+        };
+        let (name, how) = hook.split_once(':').unwrap_or((&hook, ""));
+        let hit = self.incremental.is_on()
+            && self.kind(unit) == Kind::Compile
+            && self.graph().crate_name(unit) == name;
+        let mut record = match *result {
+            Ok(record) if hit => record,
+            other => return Ok(Box::new(other)),
+        };
+        let span = json!({"is_primary": true, "file_name": "src/lib.rs"});
+        let (exit, level, spans) = match how {
+            "engine" => return Ok(Box::new(Err(Error::invariant("engine.hook", "injected")))),
+            "source" => (1, "error", json!([span])),
+            "ice" => (101, "error: internal compiler error", json!([])),
+            _ => (1, "error", json!([])),
+        };
+        record.outcome = match how {
+            "signal" => ProcessOutcome::Signaled { signal: 11 },
+            _ => ProcessOutcome::Exited { exit },
+        };
+        let text = json!({
+            "$message_type": "diagnostic", "message": "injected", "code": null, "level": level,
+            "spans": spans, "children": [], "rendered": format!("{level}: injected {how}\n"),
+        });
+        record.stderr_blob = self.cas.put_blob(text.to_string().as_bytes())?.to_string();
+        Ok(Box::new(Ok(record)))
+    }
+
+    fn suspect(&self) -> Option<usize> {
+        self.failures.iter().find_map(|kind| match kind {
+            FailureKind::Suspect(unit) => Some(*unit),
+            _ => None,
+        })
+    }
+
+    /// Print a line about a failed unit, or hold it back while a repeat is possible.
+    fn say(&mut self, kind: FailureKind, line: String) {
+        match kind {
+            FailureKind::Suspect(_) => self.held_output.push(Held::Line(line)),
+            _ => eprintln!("{line}"),
+        }
+    }
+
+    /// Print what was held back.
+    fn print_held(&mut self) {
+        for held in std::mem::take(&mut self.held_output) {
+            match held {
+                Held::Output(unit, record) => self.print_output(unit, &record, true),
+                Held::Line(line) => eprintln!("{line}"),
+            }
+        }
+    }
+
+    /// Say that the build starts again, and why, for the receipt.
+    fn repeat_facts(&self) -> Value {
+        let unit = self.suspect().unwrap_or_default();
+        let label = self.graph().label(unit);
+        eprintln!("note: {label} failed in an incremental build; building once more without it");
+        let mut text = String::new();
+        for held in &self.held_output {
+            match held {
+                Held::Output(_, record) => {
+                    let stderr = self.blob(&record.stderr_blob);
+                    for line in String::from_utf8_lossy(&stderr).lines() {
+                        let value = serde_json::from_str::<Value>(line).unwrap_or_default();
+                        let diagnostic = value["$message_type"] == "diagnostic";
+                        match value["rendered"].as_str() {
+                            Some(rendered) if diagnostic => text.push_str(rendered),
+                            _ if value.is_object() => {}
+                            _ => text.push_str(line),
+                        }
+                        text.push('\n');
+                    }
+                }
+                Held::Line(line) => text.push_str(line),
+            }
+            text.push('\n');
+        }
+        let mut first_error = String::new();
+        diag::append_fallback_stderr(&mut first_error, &text);
+        let (exit, state, code) = self.failure.clone().unwrap_or_default();
+        let reason = code.unwrap_or_else(|| format!("{state} {exit}"));
+        json!({"unit": label, "reason": reason, "first_error": first_error})
+    }
+
     fn fail(
         &mut self,
         unit: usize,
@@ -6358,7 +6665,22 @@ impl Coordinator<'_> {
         code: Option<String>,
         outcome: UnitOutcome<'_>,
         duration_ms: Option<u64>,
-    ) -> Result<()> {
+    ) -> Result<FailureKind> {
+        let kind = self.failure_kind(unit, code.is_some());
+        self.fail_as(kind, unit, exit, state, code, outcome, duration_ms)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fail_as(
+        &mut self,
+        kind: FailureKind,
+        unit: usize,
+        exit: i32,
+        state: &'static str,
+        code: Option<String>,
+        outcome: UnitOutcome<'_>,
+        duration_ms: Option<u64>,
+    ) -> Result<FailureKind> {
         let prev = self.states[unit];
         self.set(unit, Ev::ExitFailed)?;
         let elapsed = self.take_elapsed_ms(unit);
@@ -6369,7 +6691,8 @@ impl Coordinator<'_> {
         if self.failure.is_none() {
             self.failure = Some((exit, state, code));
         }
-        Ok(())
+        self.failures.push(kind);
+        Ok(kind)
     }
 
     /// Exit 0: digest inputs under the compile-window rule, digest outputs,
@@ -6465,7 +6788,7 @@ impl Coordinator<'_> {
                 Err(error) => {
                     self.claims[unit] = None;
                     let code = error.code;
-                    self.fail(
+                    let kind = self.fail(
                         unit,
                         error.exit,
                         "exited",
@@ -6473,7 +6796,7 @@ impl Coordinator<'_> {
                         UnitOutcome::FailedCode(&code),
                         Some(record.duration_ms),
                     )?;
-                    eprintln!("error[{code}]: {}", error.message);
+                    self.say(kind, format!("error[{code}]: {}", error.message));
                     return Ok(None);
                 }
             };

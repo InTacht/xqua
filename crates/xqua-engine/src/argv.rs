@@ -8,10 +8,10 @@ use std::{
 };
 
 use xqua_bridge::Purpose;
-use xqua_home::TestSandboxMode;
+use xqua_home::{IncrementalMode, TestSandboxMode};
 use xqua_os::{Error, ReadPatchMode, Result, SandboxMode};
 
-use crate::{Mode, progress::ProgressMode, test_run::os_sandbox_rank};
+use crate::{Mode, incremental::OffWhy, progress::ProgressMode, test_run::os_sandbox_rank};
 
 /// The sandbox that the task or gate of a native `xqua` run declares. It has no
 /// `off`, because such an entry never runs natively.
@@ -234,6 +234,10 @@ pub struct EngineArgs {
     pub(crate) ceiling: Option<NativeCeiling>,
     /// `xqua test --sandbox trace`: only the test binaries run without a sandbox.
     trace_tests: bool,
+    /// `--incremental` of a dev run, in place of `[build] incremental`.
+    pub(crate) incremental: Option<IncrementalMode>,
+    /// Why this run may not compile incrementally, whatever the settings say.
+    pub(crate) incremental_off: Option<OffWhy>,
     /// Targets pruned by `-- <filter>` AST analysis (`xqua-intel`).
     pub pruned_targets: BTreeSet<AffectedTarget>,
     /// Package names whose doctests were pruned by `-- <filter>` AST analysis.
@@ -337,6 +341,8 @@ impl EngineArgs {
             sandbox_override: None,
             ceiling: None,
             trace_tests: false,
+            incremental: None,
+            incremental_off: None,
             pruned_targets: BTreeSet::new(),
             pruned_doctests: BTreeSet::new(),
         })
@@ -471,6 +477,8 @@ impl EngineArgs {
             sandbox_override: None,
             ceiling: None,
             trace_tests: false,
+            incremental: None,
+            incremental_off: None,
             pruned_targets: BTreeSet::new(),
             pruned_doctests: BTreeSet::new(),
         })
@@ -531,6 +539,17 @@ impl EngineArgs {
     /// Explicit CLI `--sandbox` override, when the caller set one.
     pub fn sandbox_override(&self) -> Option<SandboxMode> {
         self.sandbox_override
+    }
+
+    /// Set `--incremental`.
+    pub fn set_incremental(&mut self, mode: IncrementalMode) {
+        self.incremental = Some(mode);
+    }
+
+    /// Never compile incrementally in this run, and use no such result. The first reason
+    /// stays.
+    pub fn set_incremental_off(&mut self, why: OffWhy) {
+        self.incremental_off.get_or_insert(why);
     }
 
     /// Bound the sandbox of all project code in this run.
@@ -947,6 +966,8 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
         sandbox_override: None,
         ceiling: None,
         trace_tests: false,
+        incremental: None,
+        incremental_off: None,
         pruned_targets: BTreeSet::new(),
         pruned_doctests: BTreeSet::new(),
     };

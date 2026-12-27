@@ -729,6 +729,7 @@ mod tests {
         let trace = match events {
             Some(events) => TraceOutcome::Captured {
                 backend: ReadPatchBackend::SeccompTraceV1,
+                stops: 0,
                 events,
             },
             None => TraceOutcome::Off,

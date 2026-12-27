@@ -1513,6 +1513,7 @@ mod tests {
             ended_at: 2,
             duration_ms: 1,
             setup_ms: 0,
+            trace_stops: 0,
             session: "s".to_string(),
             checkout: "c".to_string(),
             host: "h".to_string(),

@@ -909,6 +909,10 @@ impl<'a> Scheduler<'a> {
             (None, None)
         };
 
+        let trace_stops = match &run.trace {
+            TraceOutcome::Captured { stops, .. } => *stops,
+            _ => 0,
+        };
         let (read_patch_status, read_patch_backend, read_patch_blob, read_patch_entries) =
             if matches!(run.outcome.outcome, ProcessOutcome::Exited { .. }) {
                 let exclude_under_root: Vec<PathBuf> = spec
@@ -1015,6 +1019,7 @@ impl<'a> Scheduler<'a> {
             ended_at,
             duration_ms: run.outcome.duration_ms,
             setup_ms,
+            trace_stops,
             session,
             checkout,
             host: spec.host.clone(),
@@ -2459,6 +2464,7 @@ mod tests {
             ended_at: started_at,
             duration_ms: 0,
             setup_ms: 0,
+            trace_stops: 0,
             session: "s".to_string(),
             checkout: "c".to_string(),
             host: "h".to_string(),

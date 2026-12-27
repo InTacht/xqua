@@ -298,6 +298,17 @@ impl StatCache {
         }
     }
 
+    /// Forget every file and folder below `dir`, so that the next use hashes them. The
+    /// caller saves.
+    pub(crate) fn forget_below(&mut self, dir: &Path) {
+        let below =
+            |name: &str| Path::new(name.strip_prefix(DIR_KEY).unwrap_or(name)).starts_with(dir);
+        let known = self.entries.len();
+        self.entries.retain(|name, _| !below(name));
+        self.foreign.retain(|name, _| !below(name));
+        self.dirty |= self.entries.len() != known;
+    }
+
     fn forget_dir(&mut self, path: &Path) {
         if self.entries.remove(&dir_cache_key(path)).is_some() {
             self.dirty = true;
@@ -743,8 +754,11 @@ fn resolved_fs_kind(path: &Path) -> io::Result<FsKind> {
     xqua_os::fs_kind(&path)
 }
 
+/// How the name of a directory starts among the entries.
+const DIR_KEY: &str = "dir\0";
+
 fn dir_cache_key(path: &Path) -> String {
-    format!("dir\0{}", path.to_string_lossy())
+    format!("{DIR_KEY}{}", path.to_string_lossy())
 }
 
 #[cfg(test)]

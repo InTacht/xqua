@@ -330,6 +330,9 @@ pub(crate) fn run_in_with_daemon(
         if let Some(mode) = sandbox_override {
             engine_args.set_sandbox_override(mode);
         }
+        if xqua_daemon::is_ci() {
+            engine_args.set_incremental_off(xqua_engine::OffWhy::Ci);
+        }
         let rust_manifest = if rust_only {
             canon_mp.clone()
         } else {

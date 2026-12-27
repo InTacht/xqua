@@ -4,7 +4,8 @@
 //! 19 and 23 released at its end, then its trash deleted); (2) the bridge GC
 //! for bridge build dirs and vendor dirs; (3) the joint ceiling over engine,
 //! bridge, and shared bytes, which leaves the shared store half of the limit;
-//! (4) low disk, then `build.disk_full`. Steps 3 and 4 evict engine dirs
+//! (4) low disk: the incremental folders of the pending engine dir (rank 26, released
+//! before the next step), then `build.disk_full`. Steps 3 and 4 evict engine dirs
 //! (rank 26 each) before shared entries (a `23x` try). Busy means skip; the
 //! pending enginekey is never a candidate.
 
@@ -231,6 +232,17 @@ pub(crate) fn collect(
     let low = config.build_low_disk_bytes;
     let free = || xqua_os::free_bytes(home.root()).ok().flatten();
     if free().is_some_and(|f| f < low) {
+        // The pending engine dir stays, but its incremental folders only save time.
+        let lock = home
+            .path("build/engine/locks")
+            .join(format!("{pending}.lock"));
+        let dir = home.path("build/engine/dirs").join(pending);
+        if dir.is_dir()
+            && let Some(guard) = xqua_os::try_lock_with(host.fs, &lock, LockMode::Exclusive)?
+        {
+            crate::generations::drop_incremental(host, &dir)?;
+            drop(guard);
+        }
         let hold = shared::gc_try(&store)?;
         evict_lru(
             &mut live,

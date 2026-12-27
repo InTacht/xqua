@@ -421,6 +421,10 @@ fn prove_fuzz_shrink_cas_corpus_gc_and_promote() {
     let home = dir.join("home");
     let ws = dir.join("ws");
     write_home_config(&home, "");
+    // Under `[build]`. The programs are evidence, so it does not apply to them.
+    let config = fs::read_to_string(home.join("config.toml")).expect("config");
+    let config = config.replace("[build]\n", "[build]\nincremental = \"auto\"\n");
+    write_file(&home.join("config.toml"), &config);
     create_fuzz_ws(&ws);
     adopt_toolchain(&home, &ws);
     settle();
@@ -433,6 +437,16 @@ fn prove_fuzz_shrink_cas_corpus_gc_and_promote() {
     let data = &fuzz_json["data"];
     assert_eq!(data["failure_code"], "prove.fuzz_crash");
     assert_eq!(data["summary"]["fuzz_crashes"], 1);
+    let mut receipts = 0;
+    for entry in fs::read_dir(home.join("build/receipts")).expect("receipts") {
+        let bytes = fs::read(entry.expect("entry").path()).expect("receipt");
+        let receipt: Value = serde_json::from_slice(&bytes).expect("receipt");
+        if receipt["engine"] == "native" {
+            assert_eq!(receipt["incremental"]["why"], "prove", "{receipt}");
+            receipts += 1;
+        }
+    }
+    assert!(receipts > 0);
     let crash = &data["fuzz"][0]["crashes"][0];
     assert_eq!(crash["raw_size"], 23);
     assert_eq!(crash["minimized_size"], 4);

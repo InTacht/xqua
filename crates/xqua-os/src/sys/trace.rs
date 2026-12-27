@@ -709,6 +709,8 @@ mod imp {
         input_links: HashSet<Vec<u8>>,
         executables: HashSet<Vec<u8>>,
         started: SystemTime,
+        /// How often the kernel stopped a traced process.
+        stops: u64,
         truncated_reason: Option<String>,
         untraced_reason: Option<(i32, String)>,
     }
@@ -728,6 +730,7 @@ mod imp {
                 input_links: HashSet::new(),
                 executables: HashSet::new(),
                 started: inode_clock_now(),
+                stops: 0,
                 truncated_reason: None,
                 untraced_reason: None,
             }
@@ -1079,6 +1082,7 @@ mod imp {
 
         fn write_footer_ok(&mut self) {
             let _ = self.file.write_all(&[FOOTER_OK]);
+            let _ = self.file.write_all(&self.stops.to_le_bytes());
         }
 
         fn write_footer_truncated(&mut self, reason: &str) {
@@ -1746,6 +1750,7 @@ mod imp {
             if !libc::WIFSTOPPED(status) {
                 continue;
             }
+            stream.stops += 1;
 
             let sig = libc::WSTOPSIG(status);
             let event = (status >> 16) as libc::c_int;
