@@ -106,7 +106,11 @@ until_file() { local i; for i in $(seq 240); do sudo test -e "$1" && return 0; s
 # image <name>: a small disk image with a file that must survive everything.
 image() {
   mkdir "src-$1" && echo "canary $1" > "src-$1/canary" && chmod 777 "src-$1" && chmod 666 "src-$1/canary"
-  limit hdiutil create -quiet -srcfolder "src-$1" -fs HFS+ -volname "xqe2e-$1" -format UDRW "$1.dmg"
+  # It fails now and then, which says nothing about the machine.
+  for _ in 1 2 3 4 5; do
+    limit hdiutil create -ov -srcfolder "src-$1" -fs HFS+ -volname "xqe2e-$1" -format UDRW "$1.dmg" && break
+    sleep 3
+  done
   chmod 666 "$1.dmg"
 }
 canary() {
