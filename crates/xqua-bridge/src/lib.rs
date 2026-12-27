@@ -65,7 +65,7 @@ pub use crate_dir::{
     HoldOutcome, VendorPhase, VendorProgress, crates_contended, crates_held_value, crates_root,
     enter_crates, hold_crates, hold_crates_repairing, repair_crates,
 };
-pub use crate_fetch::CrateWriter;
+pub use crate_fetch::write_crates;
 pub use gc::{
     BridgeCleanArea, BridgeCleanReport, Keep, build_dir_bytes, clean_bridge,
     preflight as gc_preflight, preflight_gc, trash_dir,

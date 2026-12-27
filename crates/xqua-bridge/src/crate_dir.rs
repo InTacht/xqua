@@ -777,8 +777,15 @@ pub(crate) fn hold_set(
         if !check.is_empty() {
             let durability = Validity::durability(validity);
             let write_started = host.clock.mono_ns();
-            let written = publish_missing(host, &home, cas, &check, durability, on_progress)?;
-            notes.extend(written.note(vendor_id));
+            publish_missing(
+                host,
+                &home,
+                cas,
+                (vendor_id, &check),
+                durability,
+                notes,
+                on_progress,
+            )?;
             times.write_ms = elapsed_ms(host, write_started);
             let mut bad = Vec::new();
             // Without records the next run compares every crate anyway.
@@ -967,44 +974,24 @@ fn verify_all(
     verified.into_iter().collect()
 }
 
-/// Crates that got their directory, and the bytes of their files.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Written {
-    pub(crate) crates: usize,
-    pub(crate) bytes: u64,
-}
-
-impl Written {
-    /// The event of a run that wrote crates.
-    pub(crate) fn note(self, vendor_id: &str) -> Option<Note> {
-        (self.crates > 0).then(|| Note {
-            kind: "vendor.materialized",
-            data: json!({
-                "vendor_id": vendor_id,
-                "bytes": self.bytes,
-                "packages": self.crates,
-            }),
-        })
-    }
-}
-
 /// Write every crate of `check` that has no directory yet, at most
-/// [`MAX_WORKERS`] at once. The caller holds rank 16 shared.
-pub(crate) fn publish_missing(
+/// [`MAX_WORKERS`] at once.
+fn publish_missing(
     host: &Host<'_>,
     home: &Home,
     cas: &Cas<'_>,
-    check: &[&CrateDir],
+    (vendor_id, check): (&str, &[&CrateDir]),
     durability: Durability,
+    notes: &mut Vec<Note>,
     on_progress: Option<VendorProgressCb<'_>>,
-) -> Result<Written> {
+) -> Result<()> {
     let absent: Vec<&CrateDir> = check
         .iter()
         .filter(|krate| host.fs.metadata(krate.top()).is_err())
         .copied()
         .collect();
     if absent.is_empty() {
-        return Ok(Written::default());
+        return Ok(());
     }
     // The journal tells of the run before its first crate, also when no fsync
     // below would see to that.
@@ -1051,10 +1038,15 @@ pub(crate) fn publish_missing(
     }
     step(host, "parents_sync")?;
     report(absent.len(), None, true);
-    Ok(Written {
-        crates: absent.len(),
-        bytes,
-    })
+    notes.push(Note {
+        kind: "vendor.materialized",
+        data: json!({
+            "vendor_id": vendor_id,
+            "bytes": bytes,
+            "packages": absent.len(),
+        }),
+    });
+    Ok(())
 }
 
 /// Stage one crate and rename it into place, synced if asked. When another

@@ -12,11 +12,10 @@ use crate::{
     Purpose, VendorVerify,
     crate_boot_tests::{files_below, hold_in, hold_repaired, many, syncs_in_vendor},
     crate_dir::{crates_lock_path, crates_root},
-    crate_fetch::CrateWriter,
-    crate_gc,
+    crate_fetch::write_crates_in,
     crate_stat::{self, Validity},
     crate_tests::{NO_GRACE, boot, dirs, held, staged},
-    tests::{CLOCK, REAL_FS, RecordingFs, home_at, kinds, on_thread, real_host, scratch},
+    tests::{CLOCK, REAL_FS, RecordingFs, home_at, kinds, real_host, scratch},
 };
 
 const LOCK: &[u8] = b"the bytes of a Cargo.lock";
@@ -26,19 +25,15 @@ fn set_id() -> String {
     crate::vendor_id(LOCK)
 }
 
-/// Fetch: write `during`, then finish with all of `trees`. Returns the kinds of
-/// the events.
+/// The end of a fetch of `trees`. Returns the kinds of the events.
 fn fetch(
     host: &Host<'_>,
     home: &Home,
-    during: &[LockedTree],
     trees: &[LockedTree],
     validity: Option<Validity>,
 ) -> Vec<&'static str> {
-    let writer = CrateWriter::with_validity(host, home, validity);
-    during.iter().for_each(|tree| writer.write(tree));
-    let (notes, done) = writer.finish(LOCK, trees);
-    done.expect("finish");
+    let (notes, done) = write_crates_in(host, home, LOCK, trees, validity);
+    done.expect("fetch");
     kinds(&notes)
 }
 
@@ -55,8 +50,7 @@ fn test_fetch_writes_crates_and_records_the_old_ones() {
     let host = real_host();
     let trees = many(&Cas::new(&home, &host), 6);
     let here = boot(1);
-    let writer = CrateWriter::with_validity(&host, &home, Some(here));
-    trees[..4].iter().for_each(|tree| writer.write(tree));
+    fetch(&host, &home, &trees[..4], Some(here));
     let there = |home: &Home| {
         let all = dirs(home, &trees);
         all.iter().filter(|krate| krate.top().exists()).count()
@@ -65,10 +59,9 @@ fn test_fetch_writes_crates_and_records_the_old_ones() {
     std::thread::sleep(OLD_ENOUGH);
     // Two crates are missing. They are written now, and are young.
     let started = Instant::now();
-    let (notes, done) = writer.finish(LOCK, &trees);
+    let notes = fetch(&host, &home, &trees, Some(here));
     let took = started.elapsed();
-    done.expect("finish");
-    assert_eq!(kinds(&notes), ["vendor.materialized"; 2]);
+    assert_eq!(notes, ["vendor.materialized"]);
     assert_eq!(there(&home), 6);
     if took < Duration::from_millis(900) {
         assert_eq!(recorded(&home, here), 4);
@@ -102,7 +95,7 @@ fn test_fetch_writes_crates_and_records_the_old_ones() {
     assert_eq!(gate.verify(), VendorVerify::Full);
     drop(gate);
     // A fetch with nothing to do changes nothing and tells nothing.
-    let none = fetch(&host, &home, &[], &trees, Some(here));
+    let none = fetch(&host, &home, &trees, Some(here));
     assert!(none.is_empty(), "{none:?}");
 }
 
@@ -114,7 +107,7 @@ fn test_fetch_repairs_damaged_crates() {
     let host = real_host();
     let trees = many(&Cas::new(&home, &host), 5);
     let here = boot(1);
-    fetch(&host, &home, &trees, &trees, Some(here));
+    fetch(&host, &home, &trees, Some(here));
     let good = files_below(&crates_root(&home));
     let all = dirs(&home, &trees);
     let file = |at: usize| all[at].pkg_dir.join("src/a.rs");
@@ -128,7 +121,7 @@ fn test_fetch_repairs_damaged_crates() {
     };
     damage();
     std::thread::sleep(OLD_ENOUGH);
-    let mut notes = fetch(&host, &home, &[], &trees, Some(here));
+    let mut notes = fetch(&host, &home, &trees, Some(here));
     notes.sort_unstable();
     let written = notes.iter().filter(|kind| **kind == "vendor.materialized");
     assert_eq!(written.count(), 2, "the missing one, then the others");
@@ -137,31 +130,10 @@ fn test_fetch_repairs_damaged_crates() {
     assert_eq!(files_below(&crates_root(&home)), good);
 
     damage();
-    fetch(&host, &home, &[], &trees, Some(here));
+    fetch(&host, &home, &trees, Some(here));
     let (hold, _) = hold_repaired(&home, &trees, (Purpose::Dev, Some(here)));
     drop(hold);
     assert_eq!(files_below(&crates_root(&home)), good);
-}
-
-/// No root names a crate until the fetch ends, so a collector can remove it.
-#[test]
-fn test_crates_swept_during_a_fetch_are_written_again() {
-    let dir = scratch("fetch-swept");
-    let home = home_at(&dir.join("home"), NO_GRACE);
-    let host = real_host();
-    let trees = many(&Cas::new(&home, &host), 3);
-    let writer = CrateWriter::with_validity(&host, &home, Some(boot(1)));
-    trees.iter().for_each(|tree| writer.write(tree));
-    let sweep = |home: &Home| {
-        on_thread(home, |host, home, cas| {
-            let roots = cas.lock_roots().expect("roots");
-            crate_gc::sweep(host, home, &roots).expect("sweep").len()
-        })
-    };
-    assert_eq!(sweep(&home), 3);
-    writer.finish(LOCK, &trees).1.expect("finish");
-    assert_eq!(sweep(&home), 0, "the root protects them now");
-    assert!(dirs(&home, &trees).iter().all(|krate| krate.top().exists()));
 }
 
 /// Where the kernel names no boot, each crate is synced before it gets its name,
@@ -175,14 +147,18 @@ fn test_fetch_syncs_crates_without_a_boot_id() {
         let fs = RecordingFs::new();
         let no_faults = SimFaults::new();
         let host = Host::new(&fs, &CLOCK, &no_faults);
-        CrateWriter::with_validity(&host, &home, validity).write(&trees[0]);
+        fetch(&host, &home, &trees, validity);
         let log = fs.take();
         assert_eq!(syncs_in_vendor(&home, &log) > 0, synced, "{log:?}");
-        let last = |op: &str| log.iter().rposition(|(o, _)| o == op);
+        // A rename is logged with its source, the staging directory.
+        let vendor = home.path("build/vendor");
+        let last = |op: &str| {
+            log.iter()
+                .rposition(|(o, path)| o == op && path.starts_with(&vendor))
+        };
         if synced {
-            assert!(last("rename") < last("sync_dir"));
+            assert!(last("rename").is_some() && last("rename") < last("sync_dir"));
         }
-        fetch(&host, &home, &[], &trees, validity);
         assert!(
             crate_stat::load(&home, &set_id(), boot(1))
                 .crates
@@ -191,23 +167,45 @@ fn test_fetch_syncs_crates_without_a_boot_id() {
     }
 }
 
-/// An error while a crate is written stops the others. The end tries again.
+/// A crate that cannot be written fails only this step. The next one tries again.
 #[test]
-fn test_fetch_goes_on_after_a_failed_write() {
+fn test_fetch_reports_a_failed_write() {
     let dir = scratch("fetch-fails");
     let home = home_at(&dir.join("home"), NO_GRACE);
     let trees = many(&Cas::new(&home, &real_host()), 3);
     let faults = SimFaults::new();
-    faults.io_on("vendor.marker", 2, std::io::ErrorKind::StorageFull);
+    faults.io_on("vendor.marker", 1, std::io::ErrorKind::StorageFull);
     let host = Host::new(&REAL_FS, &CLOCK, &faults);
-    let writer = CrateWriter::with_validity(&host, &home, Some(boot(1)));
-    trees.iter().for_each(|tree| writer.write(tree));
-    let there = dirs(&home, &trees);
-    assert_eq!(there.iter().filter(|k| k.top().exists()).count(), 1);
-    let (notes, done) = writer.finish(LOCK, &trees);
-    done.expect("finish");
-    assert_eq!(kinds(&notes), ["vendor.materialized"; 2]);
-    assert!(there.iter().all(|krate| krate.top().exists()));
+    let (notes, done) = write_crates_in(&host, &home, LOCK, &trees, Some(boot(1)));
+    done.expect_err("full");
+    assert!(notes.is_empty(), "{:?}", kinds(&notes));
+    fetch(&host, &home, &trees, Some(boot(1)));
+    assert!(dirs(&home, &trees).iter().all(|krate| krate.top().exists()));
+}
+
+/// Below `build.low_disk_bytes` it writes nothing, and says so only when
+/// something is missing.
+#[test]
+fn test_fetch_writes_no_crates_on_a_low_disk() {
+    let dir = scratch("fetch-low-disk");
+    let host = real_host();
+    let home = home_at(
+        &dir.join("home"),
+        "[gc]\ngrace_secs = 0\n[build]\nlow_disk_bytes = 9223372036854775807\n",
+    );
+    let trees = many(&Cas::new(&home, &host), 2);
+    let (notes, done) = write_crates_in(&host, &home, LOCK, &trees, Some(boot(1)));
+    assert_eq!(done.expect_err("low disk").code, "build.disk_full");
+    assert!(notes.is_empty(), "{:?}", kinds(&notes));
+    assert!(!crates_root(&home).exists());
+
+    let roomy = home_at(&dir.join("home"), NO_GRACE);
+    fetch(&host, &roomy, &trees, Some(boot(1)));
+    let home = home_at(
+        &dir.join("home"),
+        "[gc]\ngrace_secs = 0\n[build]\nlow_disk_bytes = 9223372036854775807\n",
+    );
+    fetch(&host, &home, &trees, Some(boot(1)));
 }
 
 /// Another run uses the home, so a repair is left to the next build at once.
@@ -217,7 +215,7 @@ fn test_fetch_does_not_wait_for_a_repair() {
     let home = home_at(&dir.join("home"), NO_GRACE);
     let host = real_host();
     let trees = many(&Cas::new(&home, &host), 2);
-    fetch(&host, &home, &trees, &trees, Some(boot(1)));
+    fetch(&host, &home, &trees, Some(boot(1)));
     std::fs::write(dirs(&home, &trees)[0].pkg_dir.join("src/a.rs"), "").expect("damage");
     std::thread::sleep(OLD_ENOUGH);
     let (release, wait) = std::sync::mpsc::channel::<()>();
@@ -231,9 +229,9 @@ fn test_fetch_does_not_wait_for_a_repair() {
             drop(run);
         });
         is_locked.recv().expect("locked");
-        let writer = CrateWriter::with_validity(&host, &home, Some(boot(1)));
         let started = Instant::now();
-        let error = writer.finish(LOCK, &trees).1.expect_err("busy");
+        let (_, done) = write_crates_in(&host, &home, LOCK, &trees, Some(boot(1)));
+        let error = done.expect_err("busy");
         assert_eq!(error.code, "lock.timeout");
         assert!(started.elapsed() < Duration::from_secs(30));
         drop(release);

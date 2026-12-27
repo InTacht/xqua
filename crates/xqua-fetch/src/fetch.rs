@@ -97,18 +97,7 @@ pub struct FetchProgress<'a> {
     pub finished: bool,
 }
 
-/// A callback for [`FetchProgress`].
-pub type FetchProgressCb<'a> = &'a (dyn Fn(FetchProgress<'_>) + Send + Sync);
-
-/// What a caller of [`run_tracked_with`] wants to hear while the fetch runs.
-#[derive(Clone, Copy, Default)]
-pub struct FetchHooks<'a> {
-    /// Crates start, complete, and finish.
-    pub on_progress: Option<FetchProgressCb<'a>>,
-    /// A crate that was not in the CAS is there now. Called by the thread that
-    /// downloaded it, which holds no lock.
-    pub on_crate: Option<&'a (dyn Fn(&LockedTree) + Send + Sync)>,
-}
+pub(crate) type FetchProgressCb<'a> = &'a (dyn Fn(FetchProgress<'_>) + Send + Sync);
 
 pub(crate) fn elapsed_ms(host: &Host<'_>, start_ns: u64) -> u64 {
     host.clock.mono_ns().saturating_sub(start_ns) / 1_000_000
@@ -123,7 +112,7 @@ pub fn run(host: &Host<'_>, home: &Home, options: &FetchOptions) -> Result<Fetch
         options,
         &|net| Arc::new(UreqTransport::new(net)) as Arc<dyn Transport>,
         &changed,
-        FetchHooks::default(),
+        None,
     )
 }
 
@@ -135,15 +124,16 @@ pub fn run_tracked(
     home: &Home,
     options: &FetchOptions,
 ) -> (Result<FetchReport>, bool) {
-    run_tracked_with(host, home, options, FetchHooks::default())
+    run_tracked_with_progress(host, home, options, None)
 }
 
-/// Run [`run_tracked`] with callbacks.
-pub fn run_tracked_with(
+/// Run [`run_tracked`] with an optional progress callback invoked as crates
+/// start, complete, and finish.
+pub fn run_tracked_with_progress(
     host: &Host<'_>,
     home: &Home,
     options: &FetchOptions,
-    hooks: FetchHooks<'_>,
+    on_progress: Option<FetchProgressCb<'_>>,
 ) -> (Result<FetchReport>, bool) {
     let changed = AtomicBool::new(false);
     let result = execute(
@@ -152,7 +142,7 @@ pub fn run_tracked_with(
         options,
         &|net| Arc::new(UreqTransport::new(net)) as Arc<dyn Transport>,
         &changed,
-        hooks,
+        on_progress,
     );
     (result, changed.load(Ordering::SeqCst))
 }
@@ -172,7 +162,7 @@ pub fn run_with_transport(
         options,
         &|_net| Arc::clone(&transport),
         &changed,
-        FetchHooks::default(),
+        None,
     )
 }
 
@@ -182,10 +172,7 @@ fn execute(
     options: &FetchOptions,
     make_transport: &dyn Fn(&NetworkConfig) -> Arc<dyn Transport>,
     changed_flag: &AtomicBool,
-    FetchHooks {
-        on_progress,
-        on_crate,
-    }: FetchHooks<'_>,
+    on_progress: Option<FetchProgressCb<'_>>,
 ) -> Result<FetchReport> {
     let config = home.config(host)?;
     let mut net = NetworkConfig::from_config(&config);
@@ -363,9 +350,6 @@ fn execute(
                         ) {
                             Ok(outcome) => {
                                 let locked = locked_tree(&item.package, &outcome.tree)?;
-                                if let Some(on_crate) = on_crate {
-                                    on_crate(&locked);
-                                }
                                 partial.locked.push((item.key.clone(), locked));
                                 partial.merge(outcome);
                                 if let Some(cb) = on_progress {
