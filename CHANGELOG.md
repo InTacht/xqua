@@ -33,7 +33,8 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
   - The summary line ends with `cancelled=N`, `--json` has the new field `tests.suites_cancelled`, and the evidence lists `tests:cancelled=N` under `unverified`. All three appear only as additions. Exit codes, and which suites are stopped, are unchanged.
 - `xqua-eco-rust`: `xqua lock --generate` and `--update` add an optional dependency only when a feature turns it on, by the rules of Cargo's resolver. Before, all of them were added and searched, so the command did not finish for common crates such as `serde_json`, `memchr`, `hashbrown`, and `cfg-if`. Where it did finish, `Cargo.lock` could list crates that nothing uses. Such a lock stays valid; the next `--generate` or `--update` that resolves dependencies removes them.
   - A version without a feature that is asked for is no longer locked, also when only a feature that is off by default asks for it.
-  - `xqua lock --update -p` moves other crates only if there is no other solution.
+  - `xqua lock --update -p` keeps the locked versions of other crates if a solution with them exists. If none exists, it resolves the whole lock again, so with `--precise` more crates can move, where Cargo refuses.
+  - When several versions of a crate are locked and a requirement such as `>=0.52, <0.62` fits more than one, `xqua lock --update -p` can point a crate to the newest of them, although it used another one before. Cargo keeps the earlier one. 0.11.0 does this too.
   - Where several solutions exist, for example for a requirement such as `>=1, <3`, xqua can choose other versions than Cargo. Cargo accepts them with `--locked`.
 
 ## [0.11.0] - 2026-12-25
