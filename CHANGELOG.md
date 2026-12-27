@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
   - On Linux, the note about the wait names the command that holds the lock, and a command that would wait for its own parent, such as `xqua check` inside a test of the same checkout, fails at once instead of after 120 seconds. Both need the two in the same PID namespace.
   - Ctrl-C now also ends an `xqua fix` that waits for the lock.
   - The tools of JS, Python, and Go commands get `XQUA_IN_SUITE=1`, as Rust tests already do. Only an `xqua` that they start reads it.
+- `xqua-os`: on Linux, a program that installs a seccomp filter with a listener of its own, as container runtimes do, is no longer replayed. Such a filter can hide file accesses from the trace. Before, the result was stored without them and replayed after one of these files had changed. Now the run counts as `untraced` and runs every time; with `--read-patch require` it fails with `readpatch.unsupported`. Programs that only ask whether the kernel supports such a listener, as `man` does, are replayed as before.
 
 ## [0.11.1] - 2026-12-27
 

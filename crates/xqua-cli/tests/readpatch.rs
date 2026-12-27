@@ -1543,6 +1543,110 @@ print(os.read(struct.unpack_from("Qi", cq, cqes)[1], 99))
         assert!(stale.is_empty(), "{stale:#?}");
     }
 
+    /// `[replayed, status, output]` of `xqua run -- sh -c <cmd>` with the file
+    /// `in` undeclared.
+    fn run_undeclared(fx: &SessionFixture, cmd: &str) -> (bool, String, String) {
+        let out = command(&fx.home, &fx.worktree)
+            .args(["run", "--input", "worktree=tracked.txt"])
+            .args(["--sandbox", "off", "--json", "--", "sh", "-c", cmd])
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .expect("run xqua");
+        let data = json_stdout(&out)["data"].take();
+        let text = |name: &str| data[name].as_str().unwrap_or_default().to_string();
+        (
+            data["replayed"].as_bool().expect("replayed"),
+            text("read_patch_status"),
+            blob_text(&fx.home, &text("stdout_blob")),
+        )
+    }
+
+    fn put_old(path: &Path, body: &str) {
+        write_file(path, body);
+        touch_old(path);
+        settle();
+    }
+
+    /// The next run of `cmd` after `in` changed prints the new content, and no
+    /// record of `cmd` is ever replayed.
+    fn assert_untraced(fx: &SessionFixture, cmd: &str) {
+        for body in ["one\n", "two\n"] {
+            put_old(&fx.worktree.join("in"), body);
+            let (replayed, status, out) = run_undeclared(fx, cmd);
+            assert_eq!(out, body, "{cmd}: {status}");
+            assert_eq!((replayed, status.as_str()), (false, "untraced"), "{cmd}");
+        }
+        assert!(!run_undeclared(fx, cmd).0, "{cmd}: unchanged");
+    }
+
+    /// `cmd` is replayed until `in` changes.
+    fn assert_traced(fx: &SessionFixture, cmd: &str) {
+        put_old(&fx.worktree.join("in"), "one\n");
+        let (_, status, first) = run_undeclared(fx, cmd);
+        assert_eq!((status.as_str(), first.as_str()), ("verified", "one\n"));
+        assert!(run_undeclared(fx, cmd).0, "{cmd}: unchanged");
+        put_old(&fx.worktree.join("in"), "two\n");
+        let (replayed, _, second) = run_undeclared(fx, cmd);
+        assert_eq!((replayed, second.as_str()), (false, "two\n"), "{cmd}");
+    }
+
+    /// `hide` prints `in` from a thread whose `openat` the main thread answers
+    /// through a listener of its own. `probe` asks for the listener flag the
+    /// way `libseccomp` does, without a filter, and then prints `in`. Exits 9
+    /// where the kernel refuses the listener.
+    const OWN_LISTENER: &str = r#"
+import ctypes, os, platform, struct, sys, threading
+libc = ctypes.CDLL(None, use_errno=True)
+seccomp, openat = (317, 257) if platform.machine() == "x86_64" else (277, 56)
+if sys.argv[1] == "probe":
+    assert libc.syscall(seccomp, 1, 8, None) < 0
+    os.write(1, open("in", "rb").read())
+    sys.exit(0)
+code = b"".join(struct.pack("HBBI", *op) for op in [
+    (0x20, 0, 0, 0), (0x15, 0, 1, openat), (6, 0, 0, 0x7fc00000), (6, 0, 0, 0x7fff0000)])
+code = ctypes.create_string_buffer(code)
+prog = ctypes.create_string_buffer(struct.pack("HxxxxxxQ", 4, ctypes.addressof(code)))
+ready, listener = threading.Event(), -1
+def hide():
+    global listener
+    libc.prctl(38, 1, 0, 0, 0)
+    listener = libc.syscall(seccomp, 1, 8, prog)
+    ready.set()
+    if listener >= 0:
+        os.write(1, os.read(libc.open(b"in", 0), 99))
+thread = threading.Thread(target=hide)
+thread.start()
+ready.wait()
+if listener < 0:
+    sys.exit(9)
+call = ctypes.create_string_buffer(80)
+assert libc.ioctl(listener, ctypes.c_ulong(0xc0502100), call) == 0
+answer = ctypes.create_string_buffer(struct.pack("QqiI", struct.unpack_from("Q", call)[0], 0, 0, 1))
+assert libc.ioctl(listener, ctypes.c_ulong(0xc0182101), answer) == 0
+thread.join()
+"#;
+
+    /// Calls that a listener of the action answers never reach the tracer.
+    #[test]
+    fn test_own_listener_is_untraced() {
+        require_live_seccomp();
+        let fx = session_fixture("rp-own-listener", "", "");
+        put_old(&fx.worktree.join("listen.py"), OWN_LISTENER);
+        assert_traced(&fx, "python3 -I listen.py probe");
+        write_file(&fx.worktree.join("in"), "one\n");
+        let hide = "python3 -I listen.py hide";
+        let allowed = Command::new("sh")
+            .current_dir(&fx.worktree)
+            .args(["-c", hide])
+            .status()
+            .expect("sh");
+        if allowed.code() == Some(9) {
+            eprintln!("skipped: the kernel allows no listener here");
+            return;
+        }
+        assert_untraced(&fx, hide);
+    }
+
     /// The kernel opens interpreters and loaders without a system call.
     #[test]
     fn test_interpreter_and_loader_changes_are_revalidated() {

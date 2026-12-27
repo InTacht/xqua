@@ -238,7 +238,11 @@ mod imp {
             .iter()
             .chain(extra)
             .copied()
-            .chain([NR_IO_URING_SETUP, NR_IO_URING_ENTER])
+            .chain([
+                NR_IO_URING_SETUP,
+                NR_IO_URING_ENTER,
+                libc::SYS_seccomp as u32,
+            ])
             .chain(NAMING_SYSCALLS.iter().map(|nr| *nr as u32))
             .chain(OPAQUE_SYSCALLS.iter().map(|(nr, _)| *nr as u32))
             .chain(EXISTENCE_SYSCALLS.iter().map(|(nr, _, _)| *nr as u32))
@@ -2478,6 +2482,16 @@ mod imp {
         }
     }
 
+    /// The kernel prefers the answer of such a filter to that of the tracer, so
+    /// the calls it covers are not seen. Without a filter program the call only
+    /// asks whether the flag exists, as `libseccomp` does.
+    fn installs_listener(args: &SyscallArgs) -> bool {
+        args.nr == libc::SYS_seccomp as u64
+            && args.a[0] as u32 == libc::SECCOMP_SET_MODE_FILTER
+            && args.a[1] as u32 & libc::SECCOMP_FILTER_FLAG_NEW_LISTENER as u32 != 0
+            && args.a[2] != 0
+    }
+
     /// A ring opens files without a system call per file. Node.js creates one
     /// for `epoll_ctl` only, so what a ring submits decides, not its existence.
     fn observe_io_uring(tid: libc::pid_t, args: &SyscallArgs, stream: &mut TraceStream) {
@@ -2558,6 +2572,10 @@ mod imp {
             .find(|(nr, _)| *nr == args.nr as libc::c_long)
         {
             stream.emit(RawTraceKind::Opaque, name.as_bytes().to_vec());
+            return;
+        }
+        if installs_listener(&args) {
+            stream.mark_untraced(0, "seccomp_listener");
             return;
         }
         observe_naming(tid, &args, stream);
@@ -2759,11 +2777,15 @@ mod imp {
             assert!(!base_insns.iter().any(|i| i.k == libc::SYS_socket as u32));
             assert!(imp_insns.iter().any(|i| i.k == libc::SYS_socket as u32));
             for insns in [&base_insns, &imp_insns] {
-                for nr in [NR_IO_URING_SETUP, NR_IO_URING_ENTER]
-                    .into_iter()
-                    .chain(NAMING_SYSCALLS.iter().map(|nr| *nr as u32))
-                    .chain(OPAQUE_SYSCALLS.iter().map(|(nr, _)| *nr as u32))
-                    .chain(EXISTENCE_SYSCALLS.iter().map(|(nr, _, _)| *nr as u32))
+                for nr in [
+                    NR_IO_URING_SETUP,
+                    NR_IO_URING_ENTER,
+                    libc::SYS_seccomp as u32,
+                ]
+                .into_iter()
+                .chain(NAMING_SYSCALLS.iter().map(|nr| *nr as u32))
+                .chain(OPAQUE_SYSCALLS.iter().map(|(nr, _)| *nr as u32))
+                .chain(EXISTENCE_SYSCALLS.iter().map(|(nr, _, _)| *nr as u32))
                 {
                     assert_eq!(insns.iter().filter(|i| i.k == nr).count(), 1, "{nr}");
                 }
