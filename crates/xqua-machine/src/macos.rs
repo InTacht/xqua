@@ -5,7 +5,7 @@
 //! their arguments come from the record of the helper and never from a caller.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     ffi::OsStr,
     io,
     net::{Ipv4Addr, SocketAddr, TcpListener},

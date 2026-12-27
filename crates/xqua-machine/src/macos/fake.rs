@@ -1,7 +1,10 @@
 //! A Mac without a Mac: it understands the programs that the helper calls, and nothing
 //! else. What must never happen is a panic here.
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+};
 
 use super::*;
 
