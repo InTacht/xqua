@@ -103,12 +103,12 @@ uid() { dscl . -read "/Users/$1" UniqueID | awk '{print $2}'; }
 alive() { ps -ax -o uid= -o ruid= -o stat= | awk -v id="$1" '($1 == id || $2 == id) && $3 !~ /^Z/' | wc -l | tr -d ' '; }
 until_file() { local i; for i in $(seq 240); do sudo test -e "$1" && return 0; sleep 0.5; done; return 1; }
 
-# image <name>: a small disk image with a file that must survive everything.
+# image <name> [volume]: a small disk image with a file that must survive everything.
 image() {
   mkdir "src-$1" && echo "canary $1" > "src-$1/canary" && chmod 777 "src-$1" && chmod 666 "src-$1/canary"
   # It fails now and then, which says nothing about the machine.
   for _ in 1 2 3 4 5; do
-    limit hdiutil create -ov -srcfolder "src-$1" -fs HFS+ -volname "xqe2e-$1" -format UDRW "$1.dmg" && break
+    limit hdiutil create -ov -srcfolder "src-$1" -fs HFS+ -volname "${2:-xqe2e-$1}" -format UDRW "$1.dmg" && break
     sleep 3
   done
   chmod 666 "$1.dmg"
@@ -243,6 +243,20 @@ printf '$ atq, as the job user\n'; limit sudo -u "$A" atq; echo "exit $?"
 step "a job that leaves everything behind"
 for name in volumes below new at other guest; do image "$name" || fail "image $name"; done
 limit hdiutil attach -nobrowse other.dmg
+# Root and the job have a volume with the same name, by both ways to attach one.
+image twin-root xqe2e-twin || fail "image twin-root"
+image twin-job xqe2e-twin || fail "image twin-job"
+image bare || fail "image bare"
+show sudo diskutil image attach "$WORK/twin-root.dmg"
+show sudo hdiutil attach -nomount "$WORK/bare.dmg"
+# volume <image>, disk <image>: where it is.
+info() { sudo hdiutil info -plist | plutil -convert json -o - - | python3 -c '
+import json, sys
+for image in json.load(sys.stdin)["images"]:
+  if image.get("image-path", "").endswith("/" + sys.argv[1] + ".dmg"):
+    disks = image["system-entities"]
+    print(disks[0]["dev-entry"] if sys.argv[2] == "disk" else next((d["mount-point"] for d in disks if "mount-point" in d), ""))' "$1" "$2"; }
+TWIN=$(info twin-root volume)
 sleep 9999 &
 OTHER=$!
 cat > mess.sh <<'SH'
@@ -253,6 +267,7 @@ E=/private/var/xqua-e2e
 hdiutil attach -nobrowse $E/volumes.dmg
 mkdir mnt && hdiutil attach -nobrowse -mountpoint "$HOME/mnt" $E/below.dmg
 diskutil image attach $E/new.dmg
+diskutil image attach $E/twin-job.dmg
 echo '* * * * * /usr/bin/true' | crontab -
 crontab -l
 echo /usr/bin/true | at now + 1 hour
@@ -282,11 +297,21 @@ equal "no process of it is left" 0 "$(alive "$IDA")"
 check "it has no crontab" bash -c "! sudo crontab -u $A -l 2>/dev/null | grep -q ."
 equal "nothing of it is left in shared folders" "" "$(sudo find /Users/Shared /private/tmp /private/var/tmp /Library/Caches -user "$IDA" 2>/dev/null)"
 equal "none of its mounts is left" "" "$(mount | grep -E 'xqe2e-(volumes|below|new)|on /Users/xq')"
+equal "no volume of it is left" "" "$(mount | grep "mounted by $A")"
+check "the volume of root with the same name is there" test -f "$TWIN/canary"
+as_job() { limit sudo -u "$A" -g xqua-jobs "$@"; }
+no() { ! "$@"; }
+check "macOS lets no job user unmount it" no as_job /sbin/umount -f "$TWIN"
+check "or detach its image" no as_job hdiutil detach "$(info twin-root disk)" -force
+printf '$ detach an image of root without a volume, as the job user\n'
+as_job hdiutil detach "$(info bare disk)" -force; echo "exit $?"
+check "that volume is still there" test -f "$TWIN/canary"
+check "a file in the image of the job with the same name survives" canary twin-job
 equal "the clean-up changes no shared folder" "$FLAGS" "$(flags)"
 check "a file in the image in /Volumes survives" canary volumes
 check "a file in the image below the home survives" canary below
 check "a file in the image of diskutil survives" canary new
-equal "none of its images is attached" "" "$(sudo hdiutil info | grep -E 'xqua-e2e/(volumes|below|new)' )"
+equal "none of its images is attached" "" "$(sudo hdiutil info | grep -E 'xqua-e2e/(volumes|below|new|twin-job)' )"
 equal "it has no job of at" "" "$(limit sudo atq | grep "$A")"
 check "the mount of another user is there" test -f /Volumes/xqe2e-other/canary
 check "the process of another user runs" kill -0 "$OTHER"
@@ -328,6 +353,27 @@ check "a file in that image survives" canary guest
 check "clean again" clean "$B"
 check "its slot is empty" wait_for "$B" Empty 240
 
+step "a job has a link to a locked file of somebody else"
+echo kept > linked && chmod 666 linked
+cat > link.sh <<'SH'
+ln /private/var/xqua-e2e/linked "$HOME/linked"
+echo "exit $?" > "$HOME/ready"
+mkdir "$HOME/own" && touch "$HOME/own/f" && chflags uchg "$HOME/own/f" "$HOME/own"
+sleep 9999
+SH
+check "the job starts" run_job "$B" link.sh
+check "it is ready" until_file "/Users/$B/ready"
+sudo cat "/Users/$B/ready"
+chflags uchg linked
+check "clean" clean "$B"
+check "its slot is blocked" wait_for "$B" Blocked 240
+printf '      %s\n' "$(phase "$B")"
+equal "the file is still locked" uchg "$(stat -f %Sf linked)"
+chflags nouchg linked
+check "clean again" clean "$B"
+check "its slot is empty" wait_for "$B" Empty 240
+equal "the file is as before" kept "$(cat linked)"
+
 step "the helper is ended in the middle"
 stop_helper() { sudo launchctl kill SIGKILL "system/$HELPER"; }
 check "prepare" do_ask "{\"request\":\"prepare\",\"user\":$(identity "$B")}"
@@ -358,8 +404,35 @@ check "remove" sudo "$XQUA" machine remove --yes
 equal "everything is as before" "$BEFORE" "$(state)"
 for path in "$STATE" "$KEEPER"; do check "$path is gone" sudo test ! -e "$path"; done
 check "the mount of another user is there" test -f /Volumes/xqe2e-other/canary
+check "the volume of root is there" test -f "$TWIN/canary"
 check "the process of another user runs" kill -0 "$OTHER"
 kill "$OTHER"
+IDS=/private/var/db/xqua-machine-ids.json
+equal "the file with the ids stays, for root only" "0 100600" "$(sudo stat -f '%u %p' "$IDS")"
+
+step "set up again, with another organization"
+check "setup" sudo "$XQUA" machine setup --yes > /dev/null
+check "join" sudo "$XQUA" machine join --runner github --pool mini --jobs 2
+sudo tee -a "$KEEPER/xqua/machine/machine.toml" > /dev/null <<'TOML'
+
+[[github]]
+org = "OtherOrg"
+app_id = 1
+installation_id = 1
+group = "Default"
+
+[[github]]
+org = "ExampleOrg"
+app_id = 1
+installation_id = 1
+group = "Default"
+TOML
+check "setup with both" sudo "$XQUA" machine setup --yes > /dev/null
+equal "a user of the first one has its id again" "$IDA" "$(uid "$A")"
+LOWEST=$(dscl . -list /Users UniqueID | awk '$1 ~ /^xq/ && $2 > 61000 && $2 < 62000 {print $2}' | sort -n | sed -n '5p')
+equal "the users of the other one have new ids" 61005 "$LOWEST"
+check "remove" sudo "$XQUA" machine remove --yes > /dev/null
+equal "everything is as before" "$BEFORE" "$(state)"
 
 printf '\n%s checks failed\n' "$FAILED"
 [ "$FAILED" -eq 0 ]
