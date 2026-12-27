@@ -13,7 +13,7 @@ use toml_edit::{DocumentMut, Item};
 use xqua_os::{Error, Host, Result};
 
 use crate::{
-    build_manifest::{BuildDepKind, BuildManifest, FeatureValue, RootInfo, parse_feature_value},
+    build_manifest::{BuildDepKind, BuildManifest, FeatureValue, RootInfo},
     lock::{CargoLock, LockPackage, LockSource, LockVersion, PackageId},
     manifest::{
         DepKind, Workspace, is_crates_io_source, normalize, normalize_loopback_registry_url,
@@ -752,6 +752,11 @@ impl Policy {
             .is_some_and(|set| set.contains(&ver.vers))
     }
 
+    /// Versions of the existing lock that an update has to prefer.
+    fn locked(&self, crate_name: &str, bucket: CompatBucket) -> Option<&BTreeSet<Version>> {
+        self.locked_preferred.get(&(crate_name.to_string(), bucket))
+    }
+
     fn rank_versions(
         &self,
         crate_name: &str,
@@ -760,7 +765,7 @@ impl Policy {
         indices: &BTreeSet<usize>,
     ) -> Vec<usize> {
         let mut ranked: Vec<usize> = indices.iter().copied().collect();
-        let locked = self.locked_preferred.get(&(crate_name.to_string(), bucket));
+        let locked = self.locked(crate_name, bucket);
         ranked.sort_by(|&a, &b| {
             let va = &slice[a];
             let vb = &slice[b];
@@ -921,6 +926,113 @@ enum TrailOp {
 struct Conflict {
     atoms: BTreeSet<Atom>,
     summary: String,
+}
+
+/// A package and one of its features, or `None` for what it always needs, with
+/// the assigned atoms that activate it.
+type FeatureStep = (PkgKey, Option<String>, BTreeSet<Atom>);
+
+/// State of [`Solver::active_features`].
+struct FeaturePass<'s, 'a> {
+    solver: &'s Solver<'a>,
+    edges: OptionalEdges,
+    conflict: Option<Conflict>,
+    seen: BTreeSet<(PkgKey, Option<String>)>,
+    queue: VecDeque<FeatureStep>,
+}
+
+impl FeaturePass<'_, '_> {
+    fn visit(&mut self, key: &PkgKey, feature: Option<&str>, why: &BTreeSet<Atom>) {
+        let ver = self.solver.pkgs[key].assigned.expect("active package");
+        let spv = self.solver.pkg_ver(key, ver);
+        let Some(feature) = feature else {
+            for (dep_idx, dep) in spv.deps.iter().enumerate() {
+                if !dep.optional {
+                    self.follow(key, ver, dep_idx, None, why);
+                }
+            }
+            return;
+        };
+        let values = spv.features.get(feature);
+        let itself = FeatureValue::Feature(feature.to_string());
+        let Some(values) = values.filter(|values| !values.contains(&itself)) else {
+            self.conflict.get_or_insert_with(|| Conflict {
+                atoms: why.clone(),
+                summary: format!(
+                    "`{} {}` does not have feature `{feature}`",
+                    spv.name, spv.vers
+                ),
+            });
+            return;
+        };
+        let mut turn_on = |feature: &str| {
+            let step = (key.clone(), Some(feature.to_string()), why.clone());
+            self.queue.push_back(step);
+        };
+        for value in values {
+            if let FeatureValue::Feature(name) = value {
+                turn_on(name);
+            }
+            // `dep/feature` also turns on the feature `dep` of this package.
+            if let FeatureValue::DepFeature {
+                dep, weak: false, ..
+            } = value
+                && spv.features.contains_key(dep)
+                && spv.deps.iter().any(|d| d.optional && d.name == *dep)
+            {
+                turn_on(dep);
+            }
+        }
+        for value in values {
+            let (name, sub) = match value {
+                FeatureValue::Feature(_) => continue,
+                FeatureValue::Dep(name) => (name, None),
+                FeatureValue::DepFeature { dep, feature, .. } => (dep, Some(feature.as_str())),
+            };
+            // No match is no error: it can name a dev-dependency of a package that
+            // is no member. Truly unknown names are refused by `has_valid_features`.
+            for (dep_idx, dep) in spv.deps.iter().enumerate() {
+                if dep.name == *name {
+                    self.follow(key, ver, dep_idx, sub, why);
+                }
+            }
+        }
+    }
+
+    /// Activate a dependency, with `feature` in addition to those it declares.
+    fn follow(
+        &mut self,
+        parent: &PkgKey,
+        ver: usize,
+        dep_idx: usize,
+        feature: Option<&str>,
+        why: &BTreeSet<Atom>,
+    ) {
+        let solver = self.solver;
+        let dep = &solver.pkg_ver(parent, ver).deps[dep_idx];
+        if dep.optional {
+            let edge = (parent.clone(), ver, dep_idx);
+            self.edges.entry(edge).or_insert_with(|| why.clone());
+        }
+        let Some((child, child_ver, choice)) = solver.dep_target(parent, ver, dep_idx) else {
+            return;
+        };
+        let mut why = why.clone();
+        let assigned = Atom::Pkg(child.clone(), child_ver);
+        let atoms = choice.into_iter().chain([assigned]);
+        why.extend(atoms.filter(|atom| solver.atom_level(atom) > 0));
+        self.queue.push_back((child.clone(), None, why.clone()));
+        let has_default = || {
+            let features = &solver.pkg_ver(&child, child_ver).features;
+            features.contains_key("default")
+        };
+        let default = (dep.default_features && has_default()).then_some("default");
+        let declared = dep.features.iter().map(String::as_str);
+        for name in declared.chain(feature).chain(default) {
+            let step = (child.clone(), Some(name.to_string()), why.clone());
+            self.queue.push_back(step);
+        }
+    }
 }
 
 struct Solver<'a> {
@@ -1185,7 +1297,11 @@ impl<'a> Solver<'a> {
         if self.crate_indices.contains_key(name) {
             return Ok(());
         }
-        let slice = self.index.versions(name)?.to_vec();
+        let mut slice = self.index.versions(name)?.to_vec();
+        slice.retain(|ver| {
+            let deps = ver.deps.iter().map(|d| (d.name.as_str(), d.optional));
+            has_valid_features(&ver.features, deps)
+        });
         for (idx, ver) in slice.iter().enumerate() {
             let deps = ver
                 .deps
@@ -1982,31 +2098,33 @@ impl<'a> Solver<'a> {
                 atoms: causal.clone(),
                 summary: format!("{desc} (no matching version)"),
             };
-            if let Some(dir) = &dep.path {
-                // Path packages are always part of the solution.
-                let usable = self.path_by_dir.get(dir).is_some_and(|(_, child)| {
-                    dep.req.matches(&child.vers)
-                        && direct_features_exist(&child.features, &dep.features)
-                });
-                if !usable {
-                    return Ok(Err(unusable));
-                }
-                continue;
-            }
-            let mut bucket_matches = self.dep_buckets(&dep);
             let rid = self.intern_atoms_reason(causal.iter().cloned().collect());
-            if bucket_matches.len() > 1 {
-                let sel_key = self.add_selector(parent, *ver, *dep_idx, bucket_matches)?;
-                changed |= self.sels[&sel_key].allow_absent;
-                if let Err(c) = self.set_sel_allow_absent_false(&sel_key, rid) {
-                    return Ok(Err(c));
+            let (child, valid_set) = if let Some(dir) = &dep.path {
+                match self.path_by_dir.get(dir) {
+                    Some((child, spv))
+                        if dep.req.matches(&spv.vers)
+                            && direct_features_exist(&spv.features, &dep.features) =>
+                    {
+                        (child.clone(), BTreeSet::from([0]))
+                    }
+                    _ => return Ok(Err(unusable)),
                 }
-                continue;
-            }
-            let Some((bucket, valid_set)) = bucket_matches.pop_first() else {
-                return Ok(Err(unusable));
+            } else {
+                let mut bucket_matches = self.dep_buckets(&dep);
+                if bucket_matches.len() > 1 {
+                    let sel_key = self.add_selector(parent, *ver, *dep_idx, bucket_matches)?;
+                    changed |= self.sels[&sel_key].allow_absent;
+                    if let Err(c) = self.set_sel_allow_absent_false(&sel_key, rid) {
+                        return Ok(Err(c));
+                    }
+                    continue;
+                }
+                let Some((bucket, valid_set)) = bucket_matches.pop_first() else {
+                    return Ok(Err(unusable));
+                };
+                let child = self.ensure_registry_pkg(&dep.package, bucket)?;
+                (child, valid_set)
             };
-            let child = self.ensure_registry_pkg(&dep.package, bucket)?;
             changed |= self.pkgs[&child].allow_absent;
             if let Err(c) = self.set_pkg_allow_absent_false(&child, rid) {
                 return Ok(Err(c));
@@ -2361,9 +2479,31 @@ impl<'a> Solver<'a> {
         }
     }
 
+    /// The bucket that the same parent already uses for this crate through another
+    /// entry, such as a dev-dependency. Cargo matches the entries of a lock by
+    /// requirement, so it refuses a lock where two that overlap differ.
+    fn sibling_bucket(&self, sel_key: &SelKey) -> Option<CompatBucket> {
+        let SelKey {
+            parent,
+            parent_ver,
+            dep_idx,
+        } = sel_key;
+        let spv = self.pkg_ver(parent, *parent_ver);
+        let same_crate = |(idx, dep): &(usize, &SolverDep)| {
+            idx != dep_idx
+                && dep.path.is_none()
+                && dep.package == spv.deps[*dep_idx].package
+                && (spv.is_workspace_member || !dep.optional)
+        };
+        let mut siblings = spv.deps.iter().enumerate().filter(same_crate);
+        siblings.find_map(|(idx, _)| Some(self.dep_target(parent, *parent_ver, idx)?.0.bucket))
+    }
+
     fn pick_next_decision(&self) -> Option<Atom> {
         // MRV across unassigned required (`!allow_absent`) SelKeys and PkgKeys.
-        let mut best: Option<(usize, u8, Atom)> = None;
+        // What the existing lock has comes first, so an update of one crate does
+        // not move another one.
+        let mut best: Option<((bool, usize, u8), Atom)> = None;
         for (sel_key, st) in &self.sels {
             if st.allow_absent || st.assigned.is_some() {
                 continue;
@@ -2372,14 +2512,17 @@ impl<'a> Solver<'a> {
             if dom_len < 2 {
                 continue;
             }
-            let first_b = st
-                .bucket_order
-                .iter()
-                .copied()
+            let ranked = st.bucket_order.iter().copied();
+            let first_b = self
+                .sibling_bucket(sel_key)
+                .into_iter()
+                .chain(ranked)
                 .find(|b| st.buckets.contains(b))?;
-            let cand = (dom_len, 0u8, Atom::Sel(sel_key.clone(), first_b));
-            if best.as_ref().is_none_or(|b| (cand.0, cand.1) < (b.0, b.1)) {
-                best = Some(cand);
+            let (child, _) = &self.multi_rules[sel_key].buckets[&first_b];
+            let locked = self.policy.locked(&child.name, first_b).is_some();
+            let rank = (!locked, dom_len, 0);
+            if best.as_ref().is_none_or(|(b, _)| rank < *b) {
+                best = Some((rank, Atom::Sel(sel_key.clone(), first_b)));
             }
         }
         for (pkg_key, st) in &self.pkgs {
@@ -2403,448 +2546,100 @@ impl<'a> Solver<'a> {
                     *ranked.first()?
                 }
             };
-            let cand = (dom_len, 1u8, Atom::Pkg(pkg_key.clone(), first_v));
-            if best.as_ref().is_none_or(|b| (cand.0, cand.1) < (b.0, b.1)) {
-                best = Some(cand);
+            let vers = &self.pkg_ver(pkg_key, first_v).vers;
+            let locked = self.policy.locked(&pkg_key.name, pkg_key.bucket);
+            let rank = (!locked.is_some_and(|set| set.contains(vers)), dom_len, 1);
+            if best.as_ref().is_none_or(|(b, _)| rank < *b) {
+                best = Some((rank, Atom::Pkg(pkg_key.clone(), first_v)));
             }
         }
-        best.map(|(_, _, a)| a)
+        best.map(|(_, atom)| atom)
     }
 
-    /// The optional dependencies that belong in the lock. As in Cargo this does
-    /// not depend on the resolver version: all features of the members are on,
-    /// features unify over all dependency kinds, and `dep?/feature` also locks
-    /// `dep`.
-    fn active_optional_edges(&self) -> OptionalEdges {
-        let mut edges = OptionalEdges::new();
-        // Missing features are no conflict here, only in the check below.
-        let _ = self.features_fixpoint(Some(&mut edges));
-        edges
-    }
-
-    /// Least-fixpoint feature unification check (`V1` vs `V2`/`V3`).
-    fn check_features_fixpoint(&self) -> std::result::Result<(), Conflict> {
-        self.features_fixpoint(None)
-    }
-
-    fn features_fixpoint(
+    /// The version that serves a dependency under the current assignment, and
+    /// the bucket choice that led to it.
+    fn dep_target(
         &self,
-        mut lock_edges: Option<&mut OptionalEdges>,
-    ) -> std::result::Result<(), Conflict> {
-        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-        enum FeatureCtx {
-            Unified,
-            Normal,
-            Host,
+        parent: &PkgKey,
+        parent_ver: usize,
+        dep_idx: usize,
+    ) -> Option<(PkgKey, usize, Option<Atom>)> {
+        let dep = &self.pkg_ver(parent, parent_ver).deps[dep_idx];
+        if let Some(dir) = &dep.path {
+            let (child, _) = self.path_by_dir.get(dir)?;
+            return Some((child.clone(), self.pkgs.get(child)?.assigned?, None));
         }
-
-        let for_lock = lock_edges.is_some();
-        let is_v1 = for_lock || self.policy.resolver_version == ResolverVersion::V1;
-        let target_ctx = |parent_ctx: FeatureCtx, kind: DepKind| -> FeatureCtx {
-            if is_v1 {
-                FeatureCtx::Unified
-            } else if parent_ctx == FeatureCtx::Host || kind != DepKind::Normal {
-                FeatureCtx::Host
-            } else {
-                FeatureCtx::Normal
-            }
-        };
-
-        type PendingWeakEntry = (Vec<String>, bool, String, BTreeSet<Atom>);
-        type PendingWeakMap = BTreeMap<(PkgKey, FeatureCtx), Vec<PendingWeakEntry>>;
-
-        let mut active_pkg_ctx: BTreeMap<(PkgKey, FeatureCtx), BTreeSet<Atom>> = BTreeMap::new();
-        let mut active_features: BTreeSet<(PkgKey, FeatureCtx, String)> = BTreeSet::new();
-        let mut pending_weak: PendingWeakMap = BTreeMap::new();
-        let mut pkg_queue: VecDeque<(PkgKey, FeatureCtx, BTreeSet<Atom>)> = VecDeque::new();
-        let mut feat_queue: VecDeque<(PkgKey, FeatureCtx, String, BTreeSet<Atom>)> =
-            VecDeque::new();
-
-        let resolve_dep_target = |parent_key: &PkgKey,
-                                  parent_ver: usize,
-                                  dep_idx: usize,
-                                  dep: &SolverDep|
-         -> Option<(PkgKey, usize)> {
-            if let Some(p) = &dep.path {
-                // A missing optional one is reported by `require_optional_edges`.
-                let (ck, _) = self.path_by_dir.get(p)?;
-                return self
-                    .pkgs
-                    .get(ck)
-                    .and_then(|st| st.assigned.map(|v| (ck.clone(), v)));
-            }
-            let matching_buckets = self.dep_buckets(dep);
-            let bucket = if matching_buckets.len() > 1 {
-                let sel_key = SelKey {
-                    parent: parent_key.clone(),
-                    parent_ver,
-                    dep_idx,
-                };
-                self.sels.get(&sel_key)?.assigned?
-            } else {
-                *matching_buckets.keys().next()?
-            };
-            let ck = PkgKey {
-                name: dep.package.clone(),
-                source: PkgSource::Registry,
-                bucket,
-            };
-            let cv = self.pkgs.get(&ck)?.assigned?;
-            Some((ck, cv))
-        };
-
-        // What an edge adds to the reasons of its parent.
-        let edge_causal = |causal: &BTreeSet<Atom>,
-                           (pk, pv, dep_idx): (&PkgKey, usize, usize),
-                           child: Option<(&PkgKey, usize)>|
-         -> BTreeSet<Atom> {
-            let mut out = causal.clone();
+        let buckets = self.dep_buckets(dep);
+        let (bucket, choice) = if buckets.len() > 1 {
             let sel_key = SelKey {
-                parent: pk.clone(),
-                parent_ver: pv,
+                parent: parent.clone(),
+                parent_ver,
                 dep_idx,
             };
-            let bucket = child
-                .and_then(|_| self.sels.get(&sel_key)?.assigned)
-                .map(|b| Atom::Sel(sel_key, b));
-            let pkgs = [Some((pk, pv)), child].into_iter().flatten();
-            let atoms = pkgs.map(|(k, v)| Atom::Pkg(k.clone(), v)).chain(bucket);
-            out.extend(atoms.filter(|a| self.atom_level(a) > 0));
-            out
+            let bucket = self.sels.get(&sel_key)?.assigned?;
+            (bucket, Some(Atom::Sel(sel_key, bucket)))
+        } else {
+            (*buckets.keys().next()?, None)
         };
+        let child = PkgKey {
+            name: dep.package.clone(),
+            source: PkgSource::Registry,
+            bucket,
+        };
+        let ver = self.pkgs.get(&child)?.assigned?;
+        Some((child, ver, choice))
+    }
 
-        // Seed workspace members.
-        for (pkg_key, spv) in self.path_by_dir.values() {
+    /// Follow the features of the current assignment. Returns the optional
+    /// dependencies they activate and the first feature that cannot be turned on.
+    ///
+    /// These are the rules of Cargo's dependency resolver, which do not depend on
+    /// the resolver version: all features of the members are on, features unify
+    /// over all dependency kinds and targets, and `dep?/feature` also activates
+    /// `dep`. The build engine narrows them later.
+    fn active_features(&self) -> (OptionalEdges, Option<Conflict>) {
+        let mut pass = FeaturePass {
+            solver: self,
+            edges: OptionalEdges::new(),
+            conflict: None,
+            seen: BTreeSet::new(),
+            queue: VecDeque::new(),
+        };
+        for (key, spv) in self.path_by_dir.values() {
             if spv.is_workspace_member {
-                let ctx = if is_v1 {
-                    FeatureCtx::Unified
-                } else {
-                    FeatureCtx::Normal
-                };
-                let mut causal = BTreeSet::new();
-                if self.atom_level(&Atom::Pkg(pkg_key.clone(), 0)) > 0 {
-                    causal.insert(Atom::Pkg(pkg_key.clone(), 0));
-                }
-                pkg_queue.push_back((pkg_key.clone(), ctx, causal.clone()));
-                if for_lock {
-                    let optional = spv.deps.iter().filter(|d| d.optional);
-                    let all = spv.features.keys().cloned();
-                    for feat in all.chain(optional.map(|d| format!("dep:{}", d.name))) {
-                        feat_queue.push_back((pkg_key.clone(), ctx, feat, causal.clone()));
-                    }
-                } else if spv.features.contains_key("default") {
-                    feat_queue.push_back((pkg_key.clone(), ctx, "default".to_string(), causal));
+                let why = BTreeSet::new();
+                pass.queue.push_back((key.clone(), None, why.clone()));
+                for feature in spv.features.keys() {
+                    let feature = Some(feature.clone());
+                    pass.queue.push_back((key.clone(), feature, why.clone()));
                 }
             }
         }
-
-        while !pkg_queue.is_empty() || !feat_queue.is_empty() {
-            while let Some((pk, ctx, causal)) = pkg_queue.pop_front() {
-                if active_pkg_ctx.contains_key(&(pk.clone(), ctx)) {
-                    continue;
-                }
-                active_pkg_ctx.insert((pk.clone(), ctx), causal.clone());
-                let pv = self.pkgs[&pk].assigned.expect("assigned");
-                let spv = self.pkg_ver(&pk, pv);
-                if let Some(waiting) = pending_weak.get(&(pk.clone(), ctx)) {
-                    for (dep_feats, dep_def, wfeat, wcausal) in waiting {
-                        let mut combined = causal.clone();
-                        combined.extend(wcausal.iter().cloned());
-                        if *dep_def && spv.features.contains_key("default") {
-                            feat_queue.push_back((
-                                pk.clone(),
-                                ctx,
-                                "default".to_string(),
-                                combined.clone(),
-                            ));
-                        }
-                        for df in dep_feats {
-                            feat_queue.push_back((pk.clone(), ctx, df.clone(), combined.clone()));
-                        }
-                        feat_queue.push_back((pk.clone(), ctx, wfeat.clone(), combined));
-                    }
-                }
-                for (dep_idx, dep) in spv.deps.iter().enumerate() {
-                    if dep.optional {
-                        continue;
-                    }
-                    let Some((ck, cv)) = resolve_dep_target(&pk, pv, dep_idx, dep) else {
-                        continue;
-                    };
-                    let child_ctx = target_ctx(ctx, dep.kind);
-                    let edge_causal = edge_causal(&causal, (&pk, pv, dep_idx), Some((&ck, cv)));
-                    if !active_pkg_ctx.contains_key(&(ck.clone(), child_ctx)) {
-                        pkg_queue.push_back((ck.clone(), child_ctx, edge_causal.clone()));
-                    }
-                    let child_spv = self.pkg_ver(&ck, cv);
-                    if dep.default_features && child_spv.features.contains_key("default") {
-                        feat_queue.push_back((
-                            ck.clone(),
-                            child_ctx,
-                            "default".to_string(),
-                            edge_causal.clone(),
-                        ));
-                    }
-                    for raw_f in &dep.features {
-                        match parse_feature_value(raw_f) {
-                            FeatureValue::Feature(f) => {
-                                feat_queue.push_back((
-                                    ck.clone(),
-                                    child_ctx,
-                                    f,
-                                    edge_causal.clone(),
-                                ));
-                            }
-                            FeatureValue::Dep(sub_d) => {
-                                feat_queue.push_back((
-                                    ck.clone(),
-                                    child_ctx,
-                                    format!("dep:{sub_d}"),
-                                    edge_causal.clone(),
-                                ));
-                            }
-                            FeatureValue::DepFeature { .. } => {
-                                feat_queue.push_back((
-                                    ck.clone(),
-                                    child_ctx,
-                                    raw_f.clone(),
-                                    edge_causal.clone(),
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
-
-            if let Some((pk, ctx, feat_name, causal)) = feat_queue.pop_front() {
-                if !active_features.insert((pk.clone(), ctx, feat_name.clone())) {
-                    continue;
-                }
-                let pv = self.pkgs[&pk].assigned.expect("assigned");
-                let spv = self.pkg_ver(&pk, pv);
-                let values = if let Some(rest) = feat_name.strip_prefix("dep:") {
-                    vec![FeatureValue::Dep(rest.to_string())]
-                } else if feat_name.contains('/') {
-                    vec![parse_feature_value(&feat_name)]
-                } else if let Some(list) = spv.features.get(&feat_name) {
-                    list.clone()
-                } else if for_lock {
-                    continue;
-                } else {
-                    let mut atoms = causal;
-                    if self.atom_level(&Atom::Pkg(pk.clone(), pv)) > 0 {
-                        atoms.insert(Atom::Pkg(pk.clone(), pv));
-                    }
-                    return Err(Conflict {
-                        atoms,
-                        summary: format!(
-                            "`{} {}` does not have feature `{feat_name}`",
-                            spv.name, spv.vers
-                        ),
-                    });
-                };
-
-                for val in values {
-                    match val {
-                        FeatureValue::Feature(sub) => {
-                            feat_queue.push_back((pk.clone(), ctx, sub, causal.clone()));
-                        }
-                        FeatureValue::Dep(dep_name) => {
-                            let matching: Vec<(usize, SolverDep)> = spv
-                                .deps
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, d)| d.name == dep_name)
-                                .map(|(i, d)| (i, d.clone()))
-                                .collect();
-                            if matching.is_empty() && !for_lock {
-                                return Err(Conflict {
-                                    atoms: causal,
-                                    summary: format!(
-                                        "`{} {}` feature `{feat_name}` references missing dependency `dep:{dep_name}`",
-                                        spv.name, spv.vers
-                                    ),
-                                });
-                            }
-                            for (dep_idx, dep) in matching {
-                                if dep.optional
-                                    && let Some(edges) = lock_edges.as_deref_mut()
-                                {
-                                    let why = edge_causal(&causal, (&pk, pv, dep_idx), None);
-                                    edges.entry((pk.clone(), pv, dep_idx)).or_insert(why);
-                                }
-                                let Some((ck, cv)) = resolve_dep_target(&pk, pv, dep_idx, &dep)
-                                else {
-                                    continue;
-                                };
-                                let child_ctx = target_ctx(ctx, dep.kind);
-                                let edge_causal =
-                                    edge_causal(&causal, (&pk, pv, dep_idx), Some((&ck, cv)));
-                                if !active_pkg_ctx.contains_key(&(ck.clone(), child_ctx)) {
-                                    pkg_queue.push_back((
-                                        ck.clone(),
-                                        child_ctx,
-                                        edge_causal.clone(),
-                                    ));
-                                }
-                                let child_spv = self.pkg_ver(&ck, cv);
-                                if dep.default_features
-                                    && child_spv.features.contains_key("default")
-                                {
-                                    feat_queue.push_back((
-                                        ck.clone(),
-                                        child_ctx,
-                                        "default".to_string(),
-                                        edge_causal.clone(),
-                                    ));
-                                }
-                                for req_f in &dep.features {
-                                    feat_queue.push_back((
-                                        ck.clone(),
-                                        child_ctx,
-                                        req_f.clone(),
-                                        edge_causal.clone(),
-                                    ));
-                                }
-                            }
-                        }
-                        FeatureValue::DepFeature {
-                            dep: dep_name,
-                            feature,
-                            weak,
-                        } => {
-                            let matching: Vec<(usize, SolverDep)> = spv
-                                .deps
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, d)| d.name == dep_name)
-                                .map(|(i, d)| (i, d.clone()))
-                                .collect();
-                            if matching.is_empty() && !for_lock {
-                                return Err(Conflict {
-                                    atoms: causal,
-                                    summary: format!(
-                                        "`{} {}` feature `{feat_name}` references missing dependency `{dep_name}`",
-                                        spv.name, spv.vers
-                                    ),
-                                });
-                            }
-                            for (dep_idx, dep) in matching {
-                                if dep.optional
-                                    && let Some(edges) = lock_edges.as_deref_mut()
-                                {
-                                    let why = edge_causal(&causal, (&pk, pv, dep_idx), None);
-                                    edges.entry((pk.clone(), pv, dep_idx)).or_insert(why);
-                                }
-                                let Some((ck, cv)) = resolve_dep_target(&pk, pv, dep_idx, &dep)
-                                else {
-                                    continue;
-                                };
-                                let child_ctx = target_ctx(ctx, dep.kind);
-                                let edge_causal =
-                                    edge_causal(&causal, (&pk, pv, dep_idx), Some((&ck, cv)));
-                                if !weak || for_lock {
-                                    if dep.optional {
-                                        if !active_pkg_ctx.contains_key(&(ck.clone(), child_ctx)) {
-                                            pkg_queue.push_back((
-                                                ck.clone(),
-                                                child_ctx,
-                                                edge_causal.clone(),
-                                            ));
-                                        }
-                                        let child_spv = self.pkg_ver(&ck, cv);
-                                        if dep.default_features
-                                            && child_spv.features.contains_key("default")
-                                        {
-                                            feat_queue.push_back((
-                                                ck.clone(),
-                                                child_ctx,
-                                                "default".to_string(),
-                                                edge_causal.clone(),
-                                            ));
-                                        }
-                                        for req_f in &dep.features {
-                                            feat_queue.push_back((
-                                                ck.clone(),
-                                                child_ctx,
-                                                req_f.clone(),
-                                                edge_causal.clone(),
-                                            ));
-                                        }
-                                    }
-                                    feat_queue.push_back((
-                                        ck,
-                                        child_ctx,
-                                        feature.clone(),
-                                        edge_causal,
-                                    ));
-                                } else {
-                                    pending_weak
-                                        .entry((ck.clone(), child_ctx))
-                                        .or_default()
-                                        .push((
-                                            dep.features.clone(),
-                                            dep.default_features,
-                                            feature.clone(),
-                                            edge_causal.clone(),
-                                        ));
-                                    if let Some(pkg_causal) =
-                                        active_pkg_ctx.get(&(ck.clone(), child_ctx))
-                                    {
-                                        let mut combined = edge_causal;
-                                        combined.extend(pkg_causal.iter().cloned());
-                                        let child_spv = self.pkg_ver(&ck, cv);
-                                        if dep.default_features
-                                            && child_spv.features.contains_key("default")
-                                        {
-                                            feat_queue.push_back((
-                                                ck.clone(),
-                                                child_ctx,
-                                                "default".to_string(),
-                                                combined.clone(),
-                                            ));
-                                        }
-                                        for req_f in &dep.features {
-                                            feat_queue.push_back((
-                                                ck.clone(),
-                                                child_ctx,
-                                                req_f.clone(),
-                                                combined.clone(),
-                                            ));
-                                        }
-                                        feat_queue.push_back((
-                                            ck,
-                                            child_ctx,
-                                            feature.clone(),
-                                            combined,
-                                        ));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+        while let Some((key, feature, why)) = pass.queue.pop_front() {
+            if pass.seen.insert((key.clone(), feature.clone())) {
+                pass.visit(&key, feature.as_deref(), &why);
             }
         }
-        Ok(())
+        (pass.edges, pass.conflict)
     }
 
     fn solve(mut self, request: &ResolveRequest<'_>) -> Result<ResolveOutcome> {
-        // Seed pinned path packages at decision level 0.
+        // Seed path packages at decision level 0.
         let path_entries: Vec<(PkgKey, SolverPkgVer)> =
             self.path_by_dir.values().cloned().collect();
         for (pkg_key, spv) in &path_entries {
             self.pkgs.insert(
                 pkg_key.clone(),
                 PkgState {
-                    allow_absent: false,
-                    allow_absent_reason: Some(self.root_reason()),
+                    // Others are locked only if a member needs them.
+                    allow_absent: !spv.is_workspace_member,
+                    allow_absent_reason: None,
                     versions: BTreeSet::from([0]),
                     all_versions: BTreeSet::from([0]),
                     pruned_reasons: BTreeMap::new(),
                     assigned: None,
                     assigned_level: 0,
-                    assigned_reason: Some(self.root_reason()),
+                    assigned_reason: None,
                 },
             );
             if let Some(link) = &spv.links {
@@ -2855,9 +2650,10 @@ impl<'a> Solver<'a> {
             }
         }
 
-        // Prefetch all direct registry deps of path packages in bounded waves.
+        // Prefetch all direct registry deps of the members in bounded waves.
         let initial_crates: Vec<String> = path_entries
             .iter()
+            .filter(|(_, spv)| spv.is_workspace_member)
             .flat_map(|(_, spv)| spv.deps.iter())
             .filter(|d| d.path.is_none())
             .map(|d| d.package.clone())
@@ -2881,18 +2677,15 @@ impl<'a> Solver<'a> {
             }
             // Candidate assignment reached: add the optional dependencies that its
             // features activate, and search on if they are new.
-            edges = self.active_optional_edges();
-            match self.require_optional_edges(&edges)? {
-                Ok(false) => {}
+            let missing_feature;
+            (edges, missing_feature) = self.active_features();
+            let conflict = match self.require_optional_edges(&edges)? {
                 Ok(true) => continue,
-                Err(conflict) => {
-                    self.resolve_conflict(conflict)?;
-                    continue;
-                }
-            }
-            // Check features via least-fixpoint.
-            if let Err(feat_conflict) = self.check_features_fixpoint() {
-                self.resolve_conflict(feat_conflict)?;
+                Ok(false) => missing_feature,
+                Err(conflict) => Some(conflict),
+            };
+            if let Some(conflict) = conflict {
+                self.resolve_conflict(conflict)?;
                 continue;
             }
             break;
@@ -2952,33 +2745,7 @@ impl<'a> Solver<'a> {
                 if dep.optional && !edges.contains_key(&(pkg_key.clone(), *ver_idx, dep_idx)) {
                     continue;
                 }
-                let child_key_ver = if let Some(p) = &dep.path {
-                    let (ck, _) = &self.path_by_dir[p];
-                    self.pkgs[ck].assigned.map(|v| (ck.clone(), v))
-                } else {
-                    let matching_buckets = self.dep_buckets(dep);
-                    let bucket = if matching_buckets.len() > 1 {
-                        let sel_key = SelKey {
-                            parent: pkg_key.clone(),
-                            parent_ver: *ver_idx,
-                            dep_idx,
-                        };
-                        self.sels[&sel_key].assigned
-                    } else {
-                        matching_buckets.into_keys().next()
-                    };
-                    bucket.and_then(|b| {
-                        let ck = PkgKey {
-                            name: dep.package.clone(),
-                            source: PkgSource::Registry,
-                            bucket: b,
-                        };
-                        self.pkgs
-                            .get(&ck)
-                            .and_then(|st| st.assigned.map(|v| (ck, v)))
-                    })
-                };
-                if let Some((ck, cv)) = child_key_ver {
+                if let Some((ck, cv, _)) = self.dep_target(pkg_key, *ver_idx, dep_idx) {
                     let cspv = self.pkg_ver(&ck, cv);
                     let child_source = match cspv.source {
                         PkgSource::Path(_) => None,
@@ -3029,25 +2796,41 @@ fn direct_features_exist(
     target_features: &BTreeMap<String, Vec<FeatureValue>>,
     requested: &[String],
 ) -> bool {
-    requested.iter().all(|raw| {
-        if let Some(dep_name) = raw.strip_prefix("dep:") {
-            // Check if any feature activates that dep or it exists as a key.
-            target_features.contains_key(dep_name)
-                || target_features
-                    .values()
-                    .flatten()
-                    .any(|v| matches!(v, FeatureValue::Dep(d) if d == dep_name))
-        } else if let Some((dep, _)) = raw.split_once('/') {
-            let dep = dep.strip_suffix('?').unwrap_or(dep);
-            target_features.contains_key(dep)
-                || target_features
-                    .values()
-                    .flatten()
-                    .any(|v| matches!(v, FeatureValue::Dep(d) if d == dep))
-        } else {
-            target_features.contains_key(raw)
+    requested
+        .iter()
+        .all(|name| target_features.contains_key(name))
+}
+
+/// Whether `[features]` only names what exists, given the name and optionality of
+/// all dependencies, also dev-dependencies. Cargo refuses such a manifest and
+/// skips such a version in an index.
+fn has_valid_features<'d>(
+    features: &BTreeMap<String, Vec<FeatureValue>>,
+    deps: impl Iterator<Item = (&'d str, bool)>,
+) -> bool {
+    let mut optional: BTreeMap<&str, bool> = BTreeMap::new();
+    for (name, is_optional) in deps {
+        *optional.entry(name).or_default() |= is_optional;
+    }
+    let mut used = BTreeSet::new();
+    let valid = features.values().flatten().all(|value| match value {
+        FeatureValue::Feature(name) => features.contains_key(name),
+        FeatureValue::Dep(name) => {
+            used.insert(name.as_str());
+            optional.get(name.as_str()) == Some(&true)
         }
-    })
+        FeatureValue::DepFeature { dep, feature, weak } => {
+            used.insert(dep.as_str());
+            !feature.contains('/')
+                && optional
+                    .get(dep.as_str())
+                    .is_some_and(|optional| *optional || !weak)
+        }
+    });
+    valid
+        && optional
+            .iter()
+            .all(|(name, opt)| !opt || used.contains(name))
 }
 
 /// Run Cargo-independent dependency resolution over a network-free [`IndexSource`].
@@ -3057,6 +2840,18 @@ pub fn resolve(
 ) -> Result<ResolveOutcome> {
     let resolver_version =
         select_resolver_version(request.workspace, request.root_info, &request.path_packages)?;
+    for package in &request.path_packages {
+        let deps = package.deps.iter().map(|d| (d.name.as_str(), d.optional));
+        if !has_valid_features(&package.features, deps) {
+            return Err(Error::operational(
+                "lock.unresolvable",
+                format!(
+                    "[features] of `{}` names a feature or an optional dependency that does not exist",
+                    package.name
+                ),
+            ));
+        }
+    }
     let policy = Policy::build(request, resolver_version)?;
     let solver = Solver::new(request, policy, index)?;
     solver.solve(request)
@@ -3066,7 +2861,7 @@ pub fn resolve(
 mod tests {
     use super::*;
     use crate::{
-        build_manifest::{parse_build_manifest_with_root, parse_root},
+        build_manifest::{parse_build_manifest_with_root, parse_feature_value, parse_root},
         manifest::{load_workspace, path_closure_manifests},
     };
 
@@ -3320,7 +3115,7 @@ mod tests {
     #[test]
     fn test_resolver_v1_vs_v2_weak_dep_features_and_v3_msrv() {
         // 1. V1 unifies Normal + Host so `b?/need` fires when `b` is Normal and `a` is Build;
-        // V2 isolates Normal vs Host so `b?/need` does NOT fire in Host, allowing b@1.0.0 (no `need`).
+        // The lock is the same for V2: Cargo narrows features only when it builds.
         let dir_v1 = xqua_test_support::scratch("resolve-v1-weak");
         let (ws1, ri1, pp1) = load_test_ws(
             &dir_v1,
@@ -3355,7 +3150,7 @@ mod tests {
         );
         index.insert(a);
 
-        // b@1.1.0 lacks `need`, b@1.0.0 has `need` (Wait: put `need` ONLY on 1.0.0 so V1 must pick 1.0.0 while V2 picks 1.1.0!).
+        // b@1.1.0 lacks `need`, b@1.0.0 has `need` (so both must pick 1.0.0).
         let b11 = mk_ver("b", "1.1.0");
         let mut b10 = mk_ver("b", "1.0.0");
         b10.features.insert("need".to_string(), Vec::new());
@@ -3409,7 +3204,7 @@ mod tests {
                 .find(|p| p.name == "b")
                 .expect("b")
                 .version,
-            Version::new(1, 1, 0)
+            Version::new(1, 0, 0)
         );
 
         // 2. V3 MSRV preference: edition 2024 selects V3 and picks 1.0.0 (MSRV 1.80) over 1.2.0 (MSRV 1.99).
@@ -3871,5 +3666,212 @@ mod tests {
             locked(&out),
             ["app 0.1.0", "lib 1.0.0", "shared 1.0.0", "wide 1.0.0"]
         );
+    }
+
+    fn mk_features(ver: &mut IndexCrateVersion, features: &[(&str, &[&str])]) {
+        for (name, values) in features {
+            let values = values.iter().map(|v| parse_feature_value(v)).collect();
+            ver.features.insert(name.to_string(), values);
+        }
+    }
+
+    /// The shape of `zip` with `bzip2-rs`: `dep/feature` also turns on the
+    /// feature named `dep` with all that it lists, but `dep?/feature` does not.
+    #[test]
+    fn test_strong_dep_feature_turns_on_the_feature_of_that_name() {
+        for (value, more) in [("bzip2/rs", true), ("bzip2?/rs", false)] {
+            let mut index = crates_io_index();
+            let mut zip = mk_ver("zip", "1.0.0");
+            zip.deps = vec![mk_opt("bzip2", "^1"), mk_opt("helper", "^1")];
+            mk_features(
+                &mut zip,
+                &[("bzip2", &["dep:bzip2", "dep:helper"]), ("rs", &[value])],
+            );
+            index.insert(zip);
+            let mut bzip2 = mk_ver("bzip2", "1.0.0");
+            mk_features(&mut bzip2, &[("rs", &[])]);
+            index.insert(bzip2);
+            index.insert(mk_ver("helper", "1.0.0"));
+            let out = generate(
+                "resolve-strong-dep-feature",
+                "[dependencies]\nzip = { version = \"1\", features = [\"rs\"] }",
+                &mut index,
+            )
+            .expect("resolves");
+            assert_eq!(locked(&out).contains(&"helper 1.0.0".to_string()), more);
+        }
+    }
+
+    /// The shape of `atoi_simd`: `std` names a dev-dependency, which is no error.
+    /// A version whose features name something unknown does not exist for Cargo.
+    #[test]
+    fn test_features_that_name_absent_dependencies() {
+        let mut index = crates_io_index();
+        let mut atoi = mk_ver("atoi_simd", "1.0.0");
+        let mut dev = mk_dep("arrayvec", "^1");
+        dev.kind = DepKind::Dev;
+        atoi.deps.push(dev);
+        mk_features(
+            &mut atoi,
+            &[("default", &["std"]), ("std", &["arrayvec/std"])],
+        );
+        index.insert(atoi);
+        for (patch, value) in ["dep:nope", "nope/x", "nope", "real?/x"].iter().enumerate() {
+            let mut bad = mk_ver("atoi_simd", &format!("1.1.{patch}"));
+            bad.deps.push(mk_dep("real", "^1"));
+            mk_features(&mut bad, &[("unused", &[value])]);
+            index.insert(bad);
+        }
+        let out = generate(
+            "resolve-absent-dep",
+            "[dependencies]\natoi_simd = \"1\"",
+            &mut index,
+        )
+        .expect("resolves");
+        assert_eq!(locked(&out), ["app 0.1.0", "atoi_simd 1.0.0"]);
+
+        let err = generate(
+            "resolve-absent-member-dep",
+            "[features]\nf = [\"dep:nope\"]",
+            &mut index,
+        )
+        .expect_err("Cargo refuses the manifest");
+        assert_eq!(err.code, "lock.unresolvable");
+    }
+
+    /// A feature that the newest version lacks leads to an older one, also when
+    /// only a feature of the member that is off by default asks for it, directly
+    /// or through another crate.
+    #[test]
+    fn test_missing_feature_picks_older_version() {
+        for value in ["z/old", "through/f"] {
+            let mut index = crates_io_index();
+            index.insert(mk_ver("z", "1.1.0"));
+            let mut z = mk_ver("z", "1.0.0");
+            mk_features(&mut z, &[("old", &[])]);
+            index.insert(z);
+            let mut through = mk_ver("through", "1.0.0");
+            through.deps.push(mk_dep("z", "^1"));
+            mk_features(&mut through, &[("f", &["z/old"])]);
+            index.insert(through);
+            let out = generate(
+                "resolve-missing-feature",
+                &format!(
+                    "[dependencies]\nz = \"1\"\nthrough = \"1\"\n[features]\nf = [\"{value}\"]"
+                ),
+                &mut index,
+            )
+            .expect("resolves");
+            assert_eq!(locked(&out), ["app 0.1.0", "through 1.0.0", "z 1.0.0"]);
+        }
+    }
+
+    /// A path package outside the workspace is locked only if something needs it.
+    #[test]
+    fn test_inactive_optional_path_dep_is_not_locked() {
+        let package = |name: &str, rest: &str| {
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{rest}")
+        };
+        for (features, want) in [("", vec!["app", "ext"]), ("on", vec!["app", "ext", "opt"])] {
+            let dir = xqua_test_support::scratch(&format!("resolve-optional-path-{features}"));
+            let request = if features.is_empty() {
+                ""
+            } else {
+                ", features = [\"on\"]"
+            };
+            let app = package(
+                "app",
+                &format!("[dependencies]\next = {{ path = \"../ext\"{request} }}\n"),
+            );
+            let ext = package(
+                "ext",
+                "[dependencies]\nopt = { path = \"../opt\", optional = true }\n\
+                 [features]\non = [\"dep:opt\"]\n",
+            );
+            let (ws, root_info, path_packages) = load_test_ws(
+                &dir.join("app"),
+                &app,
+                &[
+                    ("src/lib.rs", ""),
+                    ("../ext/Cargo.toml", &ext),
+                    ("../ext/src/lib.rs", ""),
+                    ("../opt/Cargo.toml", &package("opt", "")),
+                    ("../opt/src/lib.rs", ""),
+                ],
+            );
+            let out = resolve(
+                &ResolveRequest {
+                    workspace: &ws,
+                    root_info: &root_info,
+                    path_packages,
+                    existing_lock: None,
+                    generate_fresh: true,
+                    update_specs: Vec::new(),
+                    precise: None,
+                    msrv_cap: None,
+                },
+                &mut crates_io_index(),
+            )
+            .expect("resolves");
+            let names: Vec<&str> = out.lock.packages.iter().map(|p| p.name.as_str()).collect();
+            assert_eq!(names, want);
+        }
+    }
+
+    /// `--update -p target` takes a newer version only if all others can stay.
+    #[test]
+    fn test_update_of_one_crate_keeps_the_others() {
+        let mut index = crates_io_index();
+        for (user, req) in [("1.0.0", "^1"), ("1.1.0", "=1.0.0")] {
+            let mut ver = mk_ver("user", user);
+            ver.deps.push(mk_dep("target", req));
+            index.insert(ver);
+        }
+        index.insert(mk_ver("target", "1.0.0"));
+        let deps = "[dependencies]\ntarget = \"1\"\nuser = \"1\"";
+        let lock = generate("resolve-update-one", deps, &mut index).expect("lock");
+        assert_eq!(locked(&lock), ["app 0.1.0", "target 1.0.0", "user 1.1.0"]);
+
+        index.insert(mk_ver("target", "1.1.0"));
+        let (ws, root_info, path_packages) = load_test_ws(
+            &xqua_test_support::scratch("resolve-update-one-again"),
+            &format!(
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{deps}\n"
+            ),
+            &[("src/lib.rs", "")],
+        );
+        let updated = resolve(
+            &ResolveRequest {
+                workspace: &ws,
+                root_info: &root_info,
+                path_packages,
+                existing_lock: Some(&lock.lock),
+                generate_fresh: false,
+                update_specs: vec![UpdateSpec::parse("target").expect("spec")],
+                precise: None,
+                msrv_cap: None,
+            },
+            &mut index,
+        )
+        .expect("update");
+        assert_eq!(locked(&updated), locked(&lock));
+    }
+
+    /// Two entries of one parent for one crate use the same version if they can.
+    #[test]
+    fn test_two_entries_for_one_crate_agree() {
+        let mut index = crates_io_index();
+        index.insert(mk_ver("twice", "2.0.0"));
+        let mut old = mk_ver("twice", "1.0.0");
+        mk_features(&mut old, &[("old", &[])]);
+        index.insert(old);
+        let out = generate(
+            "resolve-two-entries",
+            "[dependencies]\ntwice = \"*\"\n\
+             [build-dependencies]\ntwice = { version = \"*\", features = [\"old\"] }",
+            &mut index,
+        )
+        .expect("resolves");
+        assert_eq!(locked(&out), ["app 0.1.0", "twice 1.0.0"]);
     }
 }
