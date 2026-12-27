@@ -277,7 +277,7 @@ mod tests {
     use xqua_cas::Journal;
     use xqua_home::{Home, MapEnv};
     use xqua_os::{FileMode, Fs};
-    use xqua_os_sim::{SimClock, SimFaults, SimFs};
+    use xqua_os_sim::{SIM_HOME, SimClock, SimFaults, SimFs};
 
     use super::*;
     use crate::test_support::ReadOnlyFs;
@@ -292,7 +292,7 @@ mod tests {
             clock: &clock,
             fp: &fp,
         };
-        let env = MapEnv::new().with_var("XQUA_HOME", "/xqua");
+        let env = MapEnv::new().with_var("XQUA_HOME", SIM_HOME);
         let home = Home::resolve(&env, &host).expect("home");
         home.ensure(&host).expect("ensure");
 

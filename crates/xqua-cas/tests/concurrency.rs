@@ -21,7 +21,7 @@ use xqua_os::{
     Clock, DirEntry, Fs, FsKind, Host, LockHandle, LockMode, Meta, RealClock, RealFs, lock_with,
     try_lock_with,
 };
-use xqua_os_sim::{SimClock, SimFaults, SimFs};
+use xqua_os_sim::{SIM_HOME, SimClock, SimFaults, SimFs};
 
 struct SimFixture {
     fs: SimFs,
@@ -40,11 +40,7 @@ fn sim_fixture(grace_secs: u64) -> SimFixture {
             clock: &clock,
             fp: &faults,
         };
-        #[cfg(windows)]
-        let raw_home = r"C:\xqua";
-        #[cfg(not(windows))]
-        let raw_home = "/xqua";
-        let env = MapEnv::new().with_var("XQUA_HOME", raw_home);
+        let env = MapEnv::new().with_var("XQUA_HOME", SIM_HOME);
         let home = Home::resolve(&env, &host).expect("resolve");
         home.ensure(&host).expect("ensure");
         home

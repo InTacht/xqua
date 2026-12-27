@@ -20,7 +20,7 @@ use xqua_cas::{
 };
 use xqua_home::{Home, MapEnv};
 use xqua_os::{DirEntry, FileMode, Fs, FsKind, Host, LockHandle, Meta, atomic_write};
-use xqua_os_sim::{SimClock, SimFaults, SimFs, Suffix};
+use xqua_os_sim::{SIM_HOME, SimClock, SimFaults, SimFs, Suffix};
 
 struct Fixture {
     fs: SimFs,
@@ -39,7 +39,7 @@ impl Fixture {
             clock: &clock,
             fp: &faults,
         };
-        let env = MapEnv::new().with_var("XQUA_HOME", "/xqua");
+        let env = MapEnv::new().with_var("XQUA_HOME", SIM_HOME);
         let home = Home::resolve(&env, &host).expect("resolve");
         home.ensure(&host).expect("ensure");
         let cfg = format!("[gc]\ngrace_secs = {grace_secs}\n");
@@ -973,7 +973,7 @@ fn test_journal_reader_fsyncs_before_serving() {
         clock: &f.clock,
         fp: &f.faults,
     };
-    let env = MapEnv::new().with_var("XQUA_HOME", "/xqua");
+    let env = MapEnv::new().with_var("XQUA_HOME", SIM_HOME);
     let home = Home::resolve(&env, &host).expect("resolve");
     home.ensure(&host).expect("ensure");
     let j = Journal::new(&home, &host);
@@ -1251,7 +1251,7 @@ fn test_journal_dir_fsync_before_first_commit() {
         clock: &clock,
         fp: &faults,
     };
-    let env = MapEnv::new().with_var("XQUA_HOME", "/xqua");
+    let env = MapEnv::new().with_var("XQUA_HOME", SIM_HOME);
     let home = Home::resolve(&env, &host).expect("resolve");
     home.ensure(&host).expect("ensure");
     fs.take();
@@ -1309,7 +1309,7 @@ fn test_journal_roll() {
         clock: &clock,
         fp: &faults,
     };
-    let env = MapEnv::new().with_var("XQUA_HOME", "/xqua");
+    let env = MapEnv::new().with_var("XQUA_HOME", SIM_HOME);
     let home = Home::resolve(&env, &host).expect("resolve");
     home.ensure(&host).expect("ensure");
     let j = Journal::new(&home, &host).with_roll_bytes(600);
@@ -1687,7 +1687,7 @@ fn test_retain_confirm_before_commit() {
         clock: &f.clock,
         fp: &f.faults,
     };
-    let env = MapEnv::new().with_var("XQUA_HOME", "/xqua");
+    let env = MapEnv::new().with_var("XQUA_HOME", SIM_HOME);
     let home = Home::resolve(&env, &host).expect("resolve");
     home.ensure(&host).expect("ensure");
     let cas = Cas::new(&home, &host);

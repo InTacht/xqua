@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 - `xqua-os`: `xqua clippy --workspace --all-targets -- -D warnings` in this repository passes on macOS again, and the Windows build no longer warns about two unused imports. CI now runs clippy on macOS, on our own Mac (#209).
 - `xqua-cli`: a unit test of `xqua lock` no longer expects a Linux path on macOS and Windows (#210).
+- `xqua-cas`, `xqua-record`, `xqua-loops`, and `xqua-fetch`: the unit tests on a simulated file system use a home path that is valid on Windows. CI now runs the tests of the first two on macOS and Windows as well (#211).
 
 ## [0.11.2] - 2026-12-27
 
