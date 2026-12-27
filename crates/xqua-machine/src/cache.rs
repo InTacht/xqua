@@ -145,7 +145,7 @@ impl Caches {
                 let dir = orgs.open_dir(name).map_err(failed)?;
                 let mut entries = dir.entries().map_err(failed)?.into_iter();
                 if !entries.any(|entry| entry.name == CURRENT) {
-                    orgs.remove_tree(name).map_err(failed)?;
+                    std::fs::remove_dir_all(orgs.path().join(name)).map_err(failed)?;
                 }
             }
         }
