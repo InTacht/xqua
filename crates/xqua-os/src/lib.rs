@@ -102,6 +102,8 @@ pub use sys::{
     probe_landlock_abi, require_satisfiable, run_supervisor_if_requested, set_inheritable,
     take_env, terminate_pid, termination_flag_installed, termination_requested,
 };
+#[cfg(target_os = "macos")]
+pub use sys::{Mount, mounts};
 #[cfg(unix)]
 pub use tool::{Exec, Tool, ToolOutput, exec_as, run_tool, user_id};
 pub use trash::trash;

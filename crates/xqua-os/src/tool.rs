@@ -138,8 +138,7 @@ fn command(program: &Path, user: Option<(u32, u32)>) -> io::Result<Command> {
             let message = "a program that must not run as root was to run as root";
             return Err(io::Error::new(io::ErrorKind::InvalidInput, message));
         }
-        // The standard library then also drops all other groups.
-        command.uid(user).gid(group);
+        crate::sys::become_user(&mut command, user, group);
     }
     Ok(command)
 }

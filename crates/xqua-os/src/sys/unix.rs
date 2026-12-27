@@ -1985,6 +1985,104 @@ fn verify_peer_euid(stream: &std::os::unix::net::UnixStream, expected: u32) -> i
     ))
 }
 
+/// Make `command` run as `user` with `group` as its only group, for good. It does not
+/// start unless the system confirms all of this.
+///
+/// This is not left to the standard library: it empties the list of groups last, and on
+/// macOS the first entry of that list is the effective group, which is then 0.
+pub(crate) fn become_user(command: &mut Command, user: libc::uid_t, group: libc::gid_t) {
+    let change = move || {
+        // SAFETY: these calls take integers, and `groups` has room for the numbers named.
+        unsafe {
+            check(libc::setgroups(1, &group))?;
+            check(libc::setgid(group))?;
+            check(libc::setuid(user))?;
+            let mut groups = [0; 2];
+            let count = libc::getgroups(2, groups.as_mut_ptr());
+            let same = own_ids()? == ([user; 3], [group; 3]) && count == 1 && groups[0] == group;
+            let back = libc::setuid(0) == 0
+                || libc::seteuid(0) == 0
+                || libc::setgid(0) == 0
+                || libc::setegid(0) == 0;
+            if same && !back {
+                return Ok(());
+            }
+        }
+        Err(io::ErrorKind::PermissionDenied.into())
+    };
+    // SAFETY: between `fork` and `exec` it only makes system calls and allocates nothing.
+    unsafe { command.pre_exec(change) };
+}
+
+/// The real, effective, and saved ids of the user and of the group of this process.
+#[cfg(target_os = "macos")]
+fn own_ids() -> io::Result<([libc::uid_t; 3], [libc::gid_t; 3])> {
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of_val(&info) as libc::c_int;
+    // SAFETY: `info` has `size` writable bytes.
+    let read = unsafe {
+        let flavor = libc::PROC_PIDTBSDINFO;
+        libc::proc_pidinfo(libc::getpid(), flavor, 0, (&raw mut info).cast(), size)
+    };
+    if read != size {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let user = [info.pbi_ruid, info.pbi_uid, info.pbi_svuid];
+    Ok((user, [info.pbi_rgid, info.pbi_gid, info.pbi_svgid]))
+}
+
+/// The real, effective, and saved ids of the user and of the group of this process.
+#[cfg(target_os = "linux")]
+fn own_ids() -> io::Result<([libc::uid_t; 3], [libc::gid_t; 3])> {
+    let ([mut a, mut b, mut c], [mut d, mut e, mut f]) = ([0; 3], [0; 3]);
+    // SAFETY: all pointers are valid during the calls.
+    unsafe {
+        check(libc::getresuid(&mut a, &mut b, &mut c))?;
+        check(libc::getresgid(&mut d, &mut e, &mut f))?;
+    }
+    Ok(([a, b, c], [d, e, f]))
+}
+
+/// A mounted file system.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mount {
+    /// Where it comes from, for example `/dev/disk4s1`.
+    pub from: String,
+    pub path: PathBuf,
+    /// The id of the user who mounted it.
+    pub owner: u32,
+}
+
+/// All mounted file systems.
+#[cfg(target_os = "macos")]
+pub fn mounts() -> io::Result<Vec<Mount>> {
+    let mut room = 64;
+    loop {
+        // SAFETY: `statfs` is plain data, and the size is the one of `list`.
+        let mut list: Vec<libc::statfs> = vec![unsafe { std::mem::zeroed() }; room];
+        let size = std::mem::size_of_val(list.as_slice()) as libc::c_int;
+        let count = unsafe { libc::getfsstat(list.as_mut_ptr(), size, libc::MNT_NOWAIT) };
+        let Ok(count) = usize::try_from(count) else {
+            return Err(io::Error::last_os_error());
+        };
+        // A full list may lack some.
+        if count == room {
+            room *= 2;
+            continue;
+        }
+        // SAFETY: the system ends both names with a zero.
+        let text =
+            |name: &[libc::c_char]| unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) }.to_bytes();
+        let list = list[..count].iter().map(|mount| Mount {
+            from: String::from_utf8_lossy(text(&mount.f_mntfromname)).into_owned(),
+            path: OsStr::from_bytes(text(&mount.f_mntonname)).into(),
+            owner: mount.f_owner,
+        });
+        return Ok(list.collect());
+    }
+}
+
 pub(crate) fn own_euid() -> u32 {
     // SAFETY: `geteuid` has no preconditions.
     unsafe { libc::geteuid() }
@@ -2083,7 +2181,10 @@ impl UnixIpcListener {
         };
         let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
         if rc < 0 {
-            return Err(io::Error::last_os_error());
+            let error = io::Error::last_os_error();
+            // By a signal, for example the one that asks this process to end.
+            let nobody = error.kind() == io::ErrorKind::Interrupted;
+            return if nobody { Ok(None) } else { Err(error) };
         }
         if rc == 0 {
             return Ok(None);
