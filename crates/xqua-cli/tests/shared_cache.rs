@@ -1056,13 +1056,14 @@ fn test_shared_store_takes_no_parent_facts() {
 /// `xqua build` where `/opt/rh` exists: in a mount namespace of its own, under
 /// the user it had before. `None` when the kernel allows no such namespace.
 #[cfg(target_os = "linux")]
-fn build_with_opt_rh(home: &Path, ws: &Path) -> Option<Value> {
+fn build_with_opt_rh(home: &Path, ws: &Path, path: &std::ffi::OsStr) -> Option<Value> {
     use std::os::unix::fs::MetadataExt;
     let meta = std::fs::metadata(ws).expect("checkout");
     let run = |program: &str, args: &[&str]| {
         let script = "mount -t tmpfs none /opt && mkdir /opt/rh && exec unshare --user \
                       --map-user=\"$1\" --map-group=\"$2\" \"$0\" \"$3\" \"$4\"";
-        let base = command(home, ws);
+        let mut base = command(home, ws);
+        base.env("PATH", path);
         let mut command = Command::new("unshare");
         command.current_dir(ws).args(["-rm", "sh", "-c", script]);
         command.args([program, &meta.uid().to_string(), &meta.gid().to_string()]);
@@ -1141,12 +1142,13 @@ fn test_shared_run_keeps_host_facts() {
     // The slot of a known checkout and the entry for a new one are both stale.
     let third = fx.checkout("three/ws", "");
     settle();
-    let Some(data) = build_with_opt_rh(&fx.home, &first) else {
+    let path = std::env::var_os("PATH").expect("PATH");
+    let Some(data) = build_with_opt_rh(&fx.home, &first, &path) else {
         return;
     };
     assert!(executed(&data, RUN), "{data}");
     assert_eq!(run_bin(&first, "debug"), "true");
-    let data = build_with_opt_rh(&fx.home, &third).expect("namespace");
+    let data = build_with_opt_rh(&fx.home, &third, &path).expect("namespace");
     let run = unit(&data, RUN);
     assert!(executed(&data, RUN), "{run}");
     assert_eq!(run["shared_reject"]["reason"], "absent_created", "{run}");
@@ -1158,6 +1160,118 @@ fn test_shared_run_keeps_host_facts() {
         assert_eq!(run["shared"], "hit", "{run}");
         assert_eq!(run_bin(ws, "debug"), "false");
     }
+}
+
+/// clang as `cc` looks for `/opt/rh` and `/include`. A program of the workspace
+/// that it links is shared all the same, so an edit that is taken back does not
+/// link again.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn test_clang_facts_are_shared() {
+    const APP: &str = "app 0.1.0 (bin app)";
+    const FACTS: [&str; 2] = ["/include", "/opt/rh"];
+    if FACTS.iter().any(|path| Path::new(path).exists()) || !Path::new("/opt").is_dir() {
+        eprintln!("skipped: needs /opt without /opt/rh, and no /include");
+        return;
+    }
+    let dir = xqua_test_support::scratch("shared-clang-facts");
+    let cc = dir.join("bin/cc");
+    write(
+        &cc,
+        "#!/bin/sh\ntest -e /opt/rh\ntest -e /include\nexec /usr/bin/cc \"$@\"\n",
+    );
+    std::fs::set_permissions(&cc, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .expect("chmod");
+    let path = std::env::var_os("PATH").expect("PATH");
+    let path =
+        std::env::join_paths(std::iter::once(dir.join("bin")).chain(std::env::split_paths(&path)))
+            .expect("join PATH");
+    let main = "fn main() {\n    println!(\"{}\", pmreg::answer!());\n}\n";
+    let fx = Fx::new(
+        dir.clone(),
+        dir.join("ctl"),
+        vec![RegCrate::pmreg()],
+        main,
+        None,
+    );
+    // The sandbox does not open the directories of a compiler behind a script.
+    fx.config("\n[build]\nsandbox = \"off\"\n");
+    let build = |ws: &Path| {
+        let out = command(&fx.home, ws)
+            .args(["build", "--json"])
+            .env("PATH", &path)
+            .output()
+            .expect("run xqua");
+        ok(&out, "build");
+        json(&out)["data"].clone()
+    };
+    let ws = fx.checkout("one/ws", "");
+    settle();
+    let app = unit(&build(&ws), APP);
+    assert_eq!(app["shared"], "published", "{app}");
+    let entries = store_entries(&fx.home);
+    let entry = entries.iter().find(|e| e["unit"] == APP).expect("entry");
+    let patch = &entry["read_patch"];
+    assert_eq!(patch["v"], 2, "{patch}");
+    let outside: Vec<&Value> = patch["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .filter(|e| Path::new(e["path"].as_str().unwrap()).is_absolute())
+        .collect();
+    let absent = FACTS.map(|path| serde_json::json!({ "kind": "absent", "path": path }));
+    assert_eq!(outside, absent.iter().collect::<Vec<_>>());
+
+    write(&ws.join("src/main.rs"), &main.replace("{}", "new {}"));
+    settle();
+    assert!(executed(&build(&ws), APP));
+    write(&ws.join("src/main.rs"), main);
+    settle();
+    let undone = build(&ws);
+    assert_eq!(undone["executed"], 0, "{undone}");
+    assert_eq!(unit(&undone, APP)["shared"], "hit", "{undone}");
+
+    // 0.10.2 and 0.10.3 would note `//include` in the slot of a checkout that
+    // took such an entry. It names the same path.
+    let mut stack = vec![fx.home.join("build/engine")];
+    let mut rewritten = 0;
+    while let Some(dir) = stack.pop() {
+        for found in std::fs::read_dir(&dir).expect("read engine dir") {
+            let found = found.expect("entry").path();
+            if found.is_dir() && !found.is_symlink() {
+                stack.push(found);
+            } else if let Ok(text) = std::fs::read_to_string(&found)
+                && text.contains("\"/include\"")
+            {
+                let text = text.replace("\"/include\"", "\"//include\"");
+                std::fs::write(&found, text.replace("\"/opt/rh\"", "\"//opt/rh\""))
+                    .expect("rewrite");
+                rewritten += 1;
+            }
+        }
+    }
+    assert_ne!(rewritten, 0, "no slot with the facts");
+    settle();
+    let older = build(&ws);
+    assert_eq!(older["executed"], 0, "{older}");
+    assert_eq!(unit(&older, APP)["fresh"], true, "{older}");
+
+    // Both the slot and the entry for a new checkout end with the absence.
+    let other = fx.checkout("two/ws", "");
+    settle();
+    let Some(data) = build_with_opt_rh(&fx.home, &ws, &path) else {
+        return;
+    };
+    assert!(executed(&data, APP), "{data}");
+    let data = build_with_opt_rh(&fx.home, &other, &path).expect("namespace");
+    let app = unit(&data, APP);
+    assert!(executed(&data, APP), "{app}");
+    assert_eq!(app["shared_reject"]["reason"], "absent_created", "{app}");
+    let data = build(&other);
+    assert_eq!(unit(&data, APP)["shared"], "hit", "{data}");
 }
 
 /// Every `entry.json` in the shared store.

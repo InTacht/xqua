@@ -6974,6 +6974,8 @@ fn relativize_ws_patch_to_pkg(
                     ReadPatchEntry::Absent {
                         path: format!("<WS>/{path}"),
                     }
+                } else if entry.is_host_fact() {
+                    entry.clone()
                 } else {
                     return Err(path.clone());
                 }
@@ -8054,9 +8056,24 @@ mod tests {
                 [fact]
             );
             assert_eq!(
-                relativize_ws_patch_to_pkg(&host, ws, pkg),
-                Err("/opt/rh".to_string())
+                relativize_ws_patch_to_pkg(&host, ws, pkg).unwrap().entries,
+                host.entries
             );
+            for other in [
+                ReadPatchEntry::Absent {
+                    path: "/opt/other".to_string(),
+                },
+                ReadPatchEntry::DirExists {
+                    path: "/opt/rh".to_string(),
+                },
+            ] {
+                let path = other.path().to_string();
+                let patch = ReadPatch {
+                    entries: vec![other],
+                    ..host.clone()
+                };
+                assert_eq!(relativize_ws_patch_to_pkg(&patch, ws, pkg), Err(path));
+            }
         }
 
         let pkg_deep = Path::new("/ws/a/b/c");
