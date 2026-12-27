@@ -17,9 +17,15 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 - `xqua-os`: on Linux, a program whose memory xqua may not read is no longer replayed. That is a program that calls `prctl(PR_SET_DUMPABLE, 0)`, as `ssh-agent` does. Before, the files that it opened after that were missing in the record, and the old result was replayed after one of them had changed. Now the run counts as `untraced`, as above. The same holds for a program whose file can be executed but not read; if that file was not part of the system, the run failed before with `readpatch.open`. A program that passes an invalid path to the kernel is replayed as before.
   - Results that earlier versions stored for the programs of these two entries cannot be told apart from complete ones, so they stay until another input changes. If you use such a program, replace its result once: `xqua run --no-cache` or `xqua task run <name> --no-cache` for a run or task, and `xqua clean --all` for builds. `xqua test --no-test-cache` runs tests without their stored results. Nothing else has to run again after the upgrade.
 - `xqua-engine`: with clang as `cc`, a workspace crate whose compile is traced, such as a program that uses a procedural macro, is now shared between checkouts. Before, clang's lookups of `/include` and `/opt/rh` kept its result in the checkout (`withheld:outside_pkg`), so an edit that was taken back compiled and linked again. The absence of the two directories is still checked before each reuse. 0.11.0 and 0.11.1 use the new entries, too; older versions have entries of their own.
+
 ### Changed
 
 - `xqua-build`: a finished compile or test no longer waits for the next look of the thread that watches for Ctrl-C, which looks every 20 ms. This saves about 10 ms per process on all systems.
+- `xqua-cli`, `xqua-fetch`, and `xqua-bridge`: `xqua fetch` writes the folders of the registry crates in `build/vendor/c`, while other crates still download. Before, the first build did that. If a second passes between the two, the first build waits for no crate on any system, which saves most on macOS and Windows. See [Registry Crates](docs/build-engine.md#registry-crates).
+  - `xqua fetch` now uses the disk space that the first build used before, also in a CI job that only fetches. `xqua fetch --no-retain` writes no folders.
+  - A problem with these folders is a warning, because the sources themselves are fetched. The next build writes or repairs them.
+  - What is checked, and when a gate compares every byte, has not changed. 0.11.1 can use the same home in turns.
+- `xqua-bridge`: the check of the registry crates lists each crate once instead of three times, and twice if it had to wait.
 - `xqua-engine`, `xqua-bridge`, `xqua-build`, and `xqua-os`: the build receipt says where the time went. `crates_write_ms`, `crates_wait_ms`, and `crates_check_ms` split `vendor_verify_ms`, `coordinator_ms` is the work of the thread that starts all units, `io` has `flushes` and `flush_ms`, and each unit that ran has `setup_ms`, `finish_ms`, and `publish_ms`. See [Times in the receipt](docs/build-engine.md#times-in-the-receipt).
 
 ## [0.11.1] - 2026-12-27

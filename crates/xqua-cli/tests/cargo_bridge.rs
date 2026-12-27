@@ -644,6 +644,8 @@ fn test_bridge_no_false_replay() {
 #[test]
 fn test_bridge_nested_refused() {
     let fx = fixture("b2b-nested", Opts::default());
+    // The fetch of the fixture has written the crates under its own locks.
+    let vendor_locks = dir_entries(&fx.home.join("build/vendor/locks"));
     let nested = xqua_env(
         &fx.home,
         &fx.ws,
@@ -652,8 +654,11 @@ fn test_bridge_nested_refused() {
     );
     assert_eq!(nested.status.code(), Some(2));
     assert_eq!(error_code(&nested), "conformance.nested_bridge");
-    // Refused before any lock: no vendor or build-dir lock file exists.
-    assert!(dir_entries(&fx.home.join("build/vendor/locks")).is_empty());
+    // Refused before any lock: no new vendor or build-dir lock file exists.
+    assert_eq!(
+        dir_entries(&fx.home.join("build/vendor/locks")),
+        vendor_locks
+    );
     assert!(dir_entries(&fx.home.join("build/cargo/locks")).is_empty());
     assert_eq!(count_kind(&fx.home, "build.requested"), 0);
     // XQUA_ACTION_KEY grants nothing and changes nothing.

@@ -3,7 +3,7 @@
 //! one fetch root.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::{
@@ -73,6 +73,10 @@ pub struct FetchReport {
     pub lock_path: PathBuf,
     /// The worker bound accepted from `--jobs`.
     pub jobs: u32,
+    /// The bytes of the lockfile that this run read.
+    pub lock_bytes: Vec<u8>,
+    /// Every registry package of it, in the order of [`locked_registry_trees`].
+    pub locked: Vec<LockedTree>,
 }
 
 const DEFAULT_REGISTRY: &str = "https://index.crates.io/";
@@ -93,7 +97,18 @@ pub struct FetchProgress<'a> {
     pub finished: bool,
 }
 
-pub(crate) type FetchProgressCb<'a> = &'a (dyn Fn(FetchProgress<'_>) + Send + Sync);
+/// A callback for [`FetchProgress`].
+pub type FetchProgressCb<'a> = &'a (dyn Fn(FetchProgress<'_>) + Send + Sync);
+
+/// What a caller of [`run_tracked_with`] wants to hear while the fetch runs.
+#[derive(Clone, Copy, Default)]
+pub struct FetchHooks<'a> {
+    /// Crates start, complete, and finish.
+    pub on_progress: Option<FetchProgressCb<'a>>,
+    /// A crate that was not in the CAS is there now. Called by the thread that
+    /// downloaded it, which holds no lock.
+    pub on_crate: Option<&'a (dyn Fn(&LockedTree) + Send + Sync)>,
+}
 
 pub(crate) fn elapsed_ms(host: &Host<'_>, start_ns: u64) -> u64 {
     host.clock.mono_ns().saturating_sub(start_ns) / 1_000_000
@@ -108,7 +123,7 @@ pub fn run(host: &Host<'_>, home: &Home, options: &FetchOptions) -> Result<Fetch
         options,
         &|net| Arc::new(UreqTransport::new(net)) as Arc<dyn Transport>,
         &changed,
-        None,
+        FetchHooks::default(),
     )
 }
 
@@ -120,16 +135,15 @@ pub fn run_tracked(
     home: &Home,
     options: &FetchOptions,
 ) -> (Result<FetchReport>, bool) {
-    run_tracked_with_progress(host, home, options, None)
+    run_tracked_with(host, home, options, FetchHooks::default())
 }
 
-/// Run [`run_tracked`] with an optional progress callback invoked as crates
-/// start, complete, and finish.
-pub fn run_tracked_with_progress(
+/// Run [`run_tracked`] with callbacks.
+pub fn run_tracked_with(
     host: &Host<'_>,
     home: &Home,
     options: &FetchOptions,
-    on_progress: Option<FetchProgressCb<'_>>,
+    hooks: FetchHooks<'_>,
 ) -> (Result<FetchReport>, bool) {
     let changed = AtomicBool::new(false);
     let result = execute(
@@ -138,7 +152,7 @@ pub fn run_tracked_with_progress(
         options,
         &|net| Arc::new(UreqTransport::new(net)) as Arc<dyn Transport>,
         &changed,
-        on_progress,
+        hooks,
     );
     (result, changed.load(Ordering::SeqCst))
 }
@@ -158,7 +172,7 @@ pub fn run_with_transport(
         options,
         &|_net| Arc::clone(&transport),
         &changed,
-        None,
+        FetchHooks::default(),
     )
 }
 
@@ -168,7 +182,10 @@ fn execute(
     options: &FetchOptions,
     make_transport: &dyn Fn(&NetworkConfig) -> Arc<dyn Transport>,
     changed_flag: &AtomicBool,
-    on_progress: Option<FetchProgressCb<'_>>,
+    FetchHooks {
+        on_progress,
+        on_crate,
+    }: FetchHooks<'_>,
 ) -> Result<FetchReport> {
     let config = home.config(host)?;
     let mut net = NetworkConfig::from_config(&config);
@@ -179,7 +196,8 @@ fn execute(
     let (root_dir, manifest_path) =
         manifest::discover_root(host, options.manifest_path.as_deref())?;
     let lock_path = root_dir.join("Cargo.lock");
-    let lock = CargoLock::load(host, &lock_path)?;
+    let lock_bytes = CargoLock::read(host, &lock_path)?;
+    let lock = CargoLock::parse(&lock_bytes)?;
     let workspace = manifest::load_workspace(host, &manifest_path)?;
     for warning in &workspace.warnings {
         eprintln!("warning: {warning}");
@@ -217,6 +235,7 @@ fn execute(
 
     // Know whether anything needs the network before fetching config.json.
     let mut desired_trees = BTreeSet::new();
+    let mut locked = BTreeMap::new();
     let mut work: Vec<PlanItem> = Vec::new();
     for package in &packages {
         let package = (*package).clone();
@@ -224,9 +243,11 @@ fn execute(
         let record_path = record_path(home, &key);
         match record_hit(host, &cas, &record_path, &package)? {
             Some(tree) => {
+                locked.insert(key.clone(), locked_tree(&package, &tree)?);
                 desired_trees.insert(tree);
             }
             None => work.push(PlanItem {
+                key,
                 package,
                 record_path,
             }),
@@ -247,6 +268,8 @@ fn execute(
         manifest_path: manifest_path.clone(),
         lock_path: lock_path.clone(),
         jobs,
+        lock_bytes,
+        locked: Vec::new(),
     };
 
     // `config.json` is fetched before the first index or crate request and
@@ -339,6 +362,11 @@ fn execute(
                             changed_flag,
                         ) {
                             Ok(outcome) => {
+                                let locked = locked_tree(&item.package, &outcome.tree)?;
+                                if let Some(on_crate) = on_crate {
+                                    on_crate(&locked);
+                                }
+                                partial.locked.push((item.key.clone(), locked));
                                 partial.merge(outcome);
                                 if let Some(cb) = on_progress {
                                     let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
@@ -376,6 +404,7 @@ fn execute(
             report.yanked.extend(partial.yanked);
             report.changed |= partial.changed;
             desired_trees.extend(partial.trees);
+            locked.extend(partial.locked);
         }
     }
 
@@ -428,11 +457,15 @@ fn execute(
     }
 
     report.trees = report.records;
+    for package in &packages {
+        report.locked.extend(locked.remove(&package_key(package)?));
+    }
     Ok(report)
 }
 
 /// One package that still needs a crate download.
 struct PlanItem {
+    key: String,
     package: LockPackage,
     record_path: PathBuf,
 }
@@ -483,6 +516,7 @@ struct Partial {
     bytes: u64,
     yanked: Vec<(String, String)>,
     trees: Vec<String>,
+    locked: Vec<(String, LockedTree)>,
     changed: bool,
 }
 
@@ -901,18 +935,24 @@ fn locked_trees(
                 ),
             )
         };
-        let checksum = package.checksum.clone().ok_or_else(missing)?;
+        if package.checksum.is_none() {
+            return Err(missing());
+        }
         let key = package_key(package)?;
         let tree = record_hit(host, cas, &record_path(home, &key), package)?.ok_or_else(missing)?;
-        out.push(LockedTree {
-            name: package.name.clone(),
-            version: package.version.to_string(),
-            source: source_wire(package),
-            checksum,
-            tree: TreeHash::parse(tree)?,
-        });
+        out.push(locked_tree(package, &tree)?);
     }
     Ok(out)
+}
+
+fn locked_tree(package: &LockPackage, tree: &str) -> Result<LockedTree> {
+    Ok(LockedTree {
+        name: package.name.clone(),
+        version: package.version.to_string(),
+        source: source_wire(package),
+        checksum: package.checksum.clone().unwrap_or_default(),
+        tree: TreeHash::parse(tree.to_string())?,
+    })
 }
 
 /// A record hit needs the tree and every blob it names to exist.

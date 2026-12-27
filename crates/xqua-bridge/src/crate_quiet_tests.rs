@@ -19,7 +19,7 @@ use crate::{
     crate_dir::{
         Checked, CrateDir, CrateHold, CrateSet, crates_root, enter_crates, hold_set, verify_crate,
     },
-    crate_stat,
+    crate_stat::{self, Listing},
     crate_tests::{NO_GRACE, SET_A, boot, dirs, held},
     tests::{home_at, real_host, scratch, trees},
     vendor_stat::Clock,
@@ -77,7 +77,7 @@ impl Fx {
             &self.home,
             &cas,
             (SET_A, &self.trees, &set),
-            (purpose, Some(boot(1))),
+            (purpose.into(), Some(boot(1))),
             &mut Vec::new(),
             Some(&progress),
         );
@@ -186,9 +186,20 @@ fn test_edit_in_the_tick_of_the_clock_proves_nothing() {
     let check = |clock: &Clock| {
         let host = real_host();
         let cas = Cas::new(&fx.home, &host);
-        verify_crate(&host, &cas, &fx.krate, Some(clock), &|| ()).expect("check")
+        let listing = Listing::of(&fx.krate);
+        verify_crate(
+            &host,
+            &cas,
+            &fx.krate,
+            listing.as_ref(),
+            Some(clock),
+            &|| (),
+        )
+        .expect("check")
     };
-    let clock = crate_stat::tick(&fx.home, &[&fx.krate], &mut Duration::default()).expect("tick");
+    let (clock, _) = crate_stat::tick(&fx.home, &[&fx.krate], &mut Duration::default())
+        .expect("list")
+        .expect("tick");
     assert!(matches!(check(&clock), Checked::Still(..)));
     let ctime = |path: &Path| {
         let stat = xqua_os::file_stat(path).expect("stat");

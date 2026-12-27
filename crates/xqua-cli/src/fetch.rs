@@ -7,7 +7,8 @@ use std::{
 
 use clap::Args;
 use serde_json::json;
-use xqua_fetch::{FetchOptions, FetchProgress, fetch};
+use xqua_bridge::CrateWriter;
+use xqua_fetch::{FetchHooks, FetchOptions, FetchProgress, LockedTree, fetch};
 use xqua_home::Home;
 use xqua_os::{Error, Host, Result};
 use xqua_record::{Actor, EventLog, Subject};
@@ -26,7 +27,8 @@ pub struct FetchArgs {
     /// Worker bound, defaulting to `[jobs].cpu` and capped at 8.
     #[arg(long, value_name = "N")]
     pub jobs: Option<u32>,
-    /// Publish without a fetch root; GC may collect the result.
+    /// Publish without a fetch root; GC may collect the result. Leaves writing
+    /// the crate folders to the first build.
     #[arg(long)]
     pub no_retain: bool,
     /// Directory or Cargo.toml to discover the workspace from.
@@ -163,8 +165,19 @@ pub fn run(home: &Home, host: &Host<'_>, args: &FetchArgs) -> Result<Output> {
     };
     let progress_cb: Option<&(dyn Fn(FetchProgress<'_>) + Send + Sync)> =
         reporter.is_some().then_some(&on_progress);
+    // A crate directory without a root would stay until the next collection.
+    let crates = (want_rust && !args.no_retain).then(|| CrateWriter::new(host, home));
+    let write_crate = |tree: &LockedTree| {
+        if let Some(crates) = &crates {
+            crates.write(tree);
+        }
+    };
     let (result, changed) = if want_rust {
-        fetch::run_tracked_with_progress(host, home, &options, progress_cb)
+        let hooks = FetchHooks {
+            on_progress: progress_cb,
+            on_crate: Some(&write_crate),
+        };
+        fetch::run_tracked_with(host, home, &options, hooks)
     } else {
         (
             Ok(xqua_fetch::FetchReport {
@@ -180,6 +193,8 @@ pub fn run(home: &Home, host: &Host<'_>, args: &FetchArgs) -> Result<Output> {
                 manifest_path: PathBuf::new(),
                 lock_path: PathBuf::new(),
                 jobs: args.jobs.unwrap_or(1),
+                lock_bytes: Vec::new(),
+                locked: Vec::new(),
             }),
             false,
         )
@@ -240,6 +255,26 @@ pub fn run(home: &Home, host: &Host<'_>, args: &FetchArgs) -> Result<Output> {
                 }),
             )
             .map_err(event_after_change)?;
+    }
+    if let Some(crates) = crates {
+        let (notes, written) = crates.finish(&report.lock_bytes, &report.locked);
+        for note in notes {
+            events
+                .append(
+                    note.kind,
+                    actor(),
+                    subject(&report.manifest_path),
+                    note.data,
+                )
+                .map_err(event_after_change)?;
+        }
+        // The sources are in the store, which is what a fetch promises.
+        if let Err(error) = written {
+            eprintln!(
+                "warning[{}]: the crate folders are not complete, the next build writes them: {}",
+                error.code, error.message
+            );
+        }
     }
     let npm = if want_npm {
         Some(xqua_fetch::fetch_npm_and_js_tools(

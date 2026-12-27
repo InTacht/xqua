@@ -251,7 +251,7 @@ Additional rules:
 - **Worker rank floor**: Engine worker threads set `xqua_os::rank_floor(28)`, ensuring a worker can never take any coordinator or store lock below rank `28`.
 - **Canonical lock chains**:
   - CAS GC: `(20x, 29x, 30x, 50, 60)`
-  - Package fetch: `(15, 24)` released, then `(15, 20s -> 29s -> drop 20s)` -> `(15, 29s, 50, 60)` -> `(15, 29s, 40x)`
+  - Package fetch: `(15, 24)` released, then `(15, 20s -> 29s -> drop 20s)` -> `(15, 29s, 50, 60)` -> `(15, 29s, 40x)`; all released, then `(16s)` for its crate folder. At the end `(16s, 20x)` -> `(16s, 21s)` for the root and the check
   - Home migration: `(10, 80, 90)`
   - Native engine run: `(19s)` -> `(20)` released -> `(21s, 23s)` -> release `19` -> `(26x)` -> per unit `(28, 35)` then `(28, 50, 60)` -> optional test coordinator `(37)` -> release `26, 23, 21` -> seal `(80, 90)`
   - `xqua prove` corpus/formal root commit: `(18x, 50, 60)` -> `(18x, 20x)` -> release `18x` -> seal `(80, 90)`

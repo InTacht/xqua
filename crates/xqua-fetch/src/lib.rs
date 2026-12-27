@@ -20,8 +20,8 @@ pub mod zip;
 
 pub use extract::extract_npm_tarball;
 pub use fetch::{
-    FetchOptions, FetchProgress, FetchReport, LockedTree, locked_registry_trees, run, run_tracked,
-    run_tracked_with_progress, source_wire,
+    FetchHooks, FetchOptions, FetchProgress, FetchReport, LockedTree, locked_registry_trees, run,
+    run_tracked, run_tracked_with, source_wire,
 };
 pub use go::{
     GoFetchOptions, GoFetchReport, GoFetchedModule, GoModuleRequest, GoPackageRecord, fetch_go,

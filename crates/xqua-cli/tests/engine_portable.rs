@@ -10,7 +10,10 @@ use std::{
     time::Duration,
 };
 
+use flate2::{Compression, write::GzEncoder};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
+use xqua_test_support::registry::{RegistryEntry, RegistryServer};
 
 const BIN: &str = env!("CARGO_BIN_EXE_xqua");
 
@@ -435,6 +438,151 @@ fn test_portable_engine_build_test_and_warm_noop() {
         tests["passed"].as_u64().unwrap_or(0) >= 2,
         "expected corelib and app unit tests to pass: {tbody}"
     );
+}
+
+/// A `.crate` of `<name> 0.1.0` with `fn value() -> 7`.
+fn crate_file(name: &str) -> Vec<u8> {
+    let manifest =
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    let gzip = GzEncoder::new(Vec::new(), Compression::default());
+    let mut archive = tar::Builder::new(gzip);
+    for (path, body) in [
+        ("Cargo.toml", manifest.as_str()),
+        ("src/lib.rs", "pub fn value() -> u32 {\n    7\n}\n"),
+    ] {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(body.len() as u64);
+        header.set_mode(0o644);
+        archive
+            .append_data(&mut header, format!("{name}-0.1.0/{path}"), body.as_bytes())
+            .expect("append");
+    }
+    let gzip = archive.into_inner().expect("tar");
+    gzip.finish().expect("gzip")
+}
+
+/// A registry with `names`, and a program in `ws` that uses all of them.
+fn setup_registry_workspace(ws: &Path, names: &[&str]) -> RegistryServer {
+    let source = "registry+https://github.com/rust-lang/crates.io-index";
+    let head = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n";
+    let mut entries = Vec::new();
+    let mut manifest = format!("{head}edition = \"2021\"\n[dependencies]\n");
+    let mut locked = String::new();
+    for name in names {
+        let krate = crate_file(name);
+        let sum = hex::encode(Sha256::digest(&krate));
+        entries.push(RegistryEntry::new(
+            format!("/{}", xqua_fetch::index::index_path(name)),
+            format!(
+                "{{\"name\":\"{name}\",\"vers\":\"0.1.0\",\"deps\":[],\"cksum\":\"{sum}\",\"features\":{{}},\"yanked\":false}}\n"
+            ),
+        ));
+        entries.push(RegistryEntry::new(
+            format!("/crates/{name}/0.1.0/download"),
+            krate,
+        ));
+        manifest += &format!("{name} = \"=0.1.0\"\n");
+        locked += &format!(
+            "\n[[package]]\nname = \"{name}\"\nversion = \"0.1.0\"\nsource = \"{source}\"\nchecksum = \"{sum}\"\n"
+        );
+    }
+    let depends: String = names.iter().map(|name| format!(" \"{name}\",\n")).collect();
+    let sum: Vec<String> = names
+        .iter()
+        .map(|name| format!("{name}::value()"))
+        .collect();
+    write_file(&ws.join("Cargo.toml"), &manifest);
+    write_file(
+        &ws.join("src/main.rs"),
+        &format!(
+            "fn main() {{\n    println!(\"{{}}\", {});\n}}\n",
+            sum.join(" + ")
+        ),
+    );
+    write_file(
+        &ws.join("Cargo.lock"),
+        &format!(
+            "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\n{depends}]\n{locked}"
+        ),
+    );
+    let server = RegistryServer::start(entries).expect("registry");
+    let port = server.port();
+    server.set_entry(RegistryEntry::new(
+        "/config.json",
+        format!("{{\"dl\":\"http://127.0.0.1:{port}/crates\"}}").into_bytes(),
+    ));
+    server
+}
+
+/// `build/vendor/c/<id>/<name>-<version>` of every crate in the home.
+fn crate_folders(home: &Path) -> Vec<PathBuf> {
+    let read = |dir: &Path| -> Vec<PathBuf> {
+        let entries = fs::read_dir(dir).into_iter().flatten().flatten();
+        entries.map(|entry| entry.path()).collect()
+    };
+    let ids = read(&home.join("build/vendor/c"));
+    let mut folders: Vec<PathBuf> = ids.iter().flat_map(|id| read(id)).collect();
+    folders.retain(|path| path.is_dir());
+    folders.sort_by_key(|path| path.file_name().map(ToOwned::to_owned));
+    folders
+}
+
+/// `fetch` writes the crate folders, so the first build a second later neither
+/// writes them nor waits for them.
+#[test]
+fn test_fetch_writes_crates() {
+    let dir = unique("fetch-writes-crates");
+    let home = dir.join("home");
+    write_home_config(&home, "auto");
+    let ws = dir.join("ws");
+    let server = setup_registry_workspace(&ws, &["one", "three", "two"]);
+    adopt_toolchain(&home, &ws);
+    let url = server.url();
+    let fetch = |more: &[&str]| {
+        let args = [&["fetch", "--json", "--registry", url.as_str()], more].concat();
+        let output = xqua(&home, &ws, &args);
+        ok(&output, "xqua fetch");
+        let warnings = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(!warnings.contains("warning"), "{warnings}");
+    };
+    let build = || {
+        let output = xqua(&home, &ws, &["build", "--json"]);
+        ok(&output, "xqua build");
+        json_stdout(&output)["data"].clone()
+    };
+    // It leaves no root, so it leaves no folders either.
+    fetch(&["--no-retain"]);
+    assert!(crate_folders(&home).is_empty());
+
+    fetch(&[]);
+    let folders = crate_folders(&home);
+    assert_eq!(folders.len(), 3, "{folders:?}");
+    settle();
+    // One is torn, one is gone. The fetch finds both and records all.
+    fs::write(folders[0].join("src/lib.rs"), "pub fn").expect("torn");
+    let id = folders[1].parent().expect("crate");
+    fs::remove_dir_all(id).expect("remove");
+    settle();
+    fetch(&[]);
+    settle();
+    fetch(&[]);
+    assert_eq!(crate_folders(&home), folders);
+
+    let first = build();
+    let receipt = &first["receipt"];
+    assert_eq!(receipt["vendor_verify"], "stat", "{first}");
+    assert_eq!(receipt["crates_write_ms"], 0, "{first}");
+    assert_eq!(receipt["crates_wait_ms"], 0, "{first}");
+    let app = format!("target/debug/app{}", std::env::consts::EXE_SUFFIX);
+    let ran = Command::new(ws.join(app)).output().expect("run app");
+    assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "21");
+
+    // Changed after the check of the fetch: the build repairs it.
+    fs::write(folders[2].join("src/lib.rs"), "pub fn").expect("torn");
+    let again = build();
+    assert_eq!(again["receipt"]["vendor_verify"], "full", "{again}");
+    let text = fs::read_to_string(folders[2].join("src/lib.rs")).expect("read");
+    assert!(text.contains("value"), "{text}");
 }
 
 #[cfg(not(target_os = "linux"))]

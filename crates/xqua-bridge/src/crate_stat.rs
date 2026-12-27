@@ -29,7 +29,7 @@ use std::{
 
 use xqua_build::CrateLook;
 use xqua_home::Home;
-use xqua_os::{BootId, FileStat};
+use xqua_os::{BootId, FileStat, Result};
 
 use crate::{
     crate_dir::{self, CrateDir},
@@ -67,6 +67,18 @@ impl Validity {
             None if cfg!(windows) => Some(Validity::Synced),
             None => None,
         }
+    }
+
+    /// The validity for this process. The boot id differs from one boot to the
+    /// next, so inside a test suite it is not read. Every crate is then synced
+    /// and compared, as without one.
+    pub(crate) fn of_this_run() -> Option<Self> {
+        let boot = if xqua_os::in_suite() {
+            None
+        } else {
+            xqua_os::boot_id()
+        };
+        Validity::in_boot(boot)
     }
 
     /// How crates have to be written under `validity`.
@@ -226,8 +238,33 @@ pub(crate) fn walk(top: &Path) -> Option<CrateStats> {
     })
 }
 
-pub(crate) fn file_count(top: &Path) -> usize {
-    walk(top).map_or(0, |stats| stats.files.len())
+/// One crate directory as it was at one moment: its own stat, read first, and
+/// everything below it.
+#[derive(Clone, Debug)]
+pub(crate) struct Listing {
+    pub(crate) top: FileStat,
+    pub(crate) stats: CrateStats,
+}
+
+impl Listing {
+    /// `None` when the crate is missing, or as for [`walk`].
+    pub(crate) fn of(krate: &CrateDir) -> Option<Self> {
+        let top = xqua_os::file_stat(krate.top()).ok()??;
+        let stats = walk(krate.top())?;
+        Some(Listing { top, stats })
+    }
+
+    fn newest_change(&self) -> i128 {
+        let below = self.stats.tuples().map(|tuple| tuple.2);
+        below.fold(self.top.ctime_ns, i128::max)
+    }
+}
+
+/// What [`list_all`] found for each crate.
+pub(crate) type Listings = Vec<Option<Listing>>;
+
+pub(crate) fn list_all(crates: &[&CrateDir]) -> Result<Listings> {
+    crate_dir::pooled(crates, |krate| Listing::of(krate)).ok_or_else(crate_dir::worker_failed)
 }
 
 fn pause(time: Duration, waited: &mut Duration) {
@@ -238,45 +275,62 @@ fn pause(time: Duration, waited: &mut Duration) {
 
 /// On ext4, write the clock file until it is newer than every change time of
 /// `crates`, which normally takes one tick of the kernel. `None` elsewhere, and
-/// when it does not get there. Adds the time it slept to `waited`.
-pub(crate) fn tick(home: &Home, crates: &[&CrateDir], waited: &mut Duration) -> Option<Clock> {
-    let root = xqua_os::open_read_nonblocking(&crate_dir::crates_root(home)).ok()?;
-    xqua_os::quiet_dir(&root).ok()??;
-    let newest = crate_dir::pooled(crates, |krate| {
-        let top = xqua_os::file_stat(krate.top()).ok()??;
-        let below = walk(krate.top())?.tuples().map(|tuple| tuple.2).max();
-        below.max(Some(top.ctime_ns))
-    })?
-    .into_iter()
-    .flatten()
-    .max();
-    for _ in 0..MAX_TICKS {
-        let clock = vendor_stat::touch_clock(home)?;
-        if newest.is_none_or(|newest| newest < clock.oldest_ns()) {
-            return Some(clock);
-        }
-        pause(TICK, waited);
+/// when it does not get there. The listings are from after the clock. Adds the
+/// time it slept to `waited`.
+pub(crate) fn tick(
+    home: &Home,
+    crates: &[&CrateDir],
+    waited: &mut Duration,
+) -> Result<Option<(Clock, Listings)>> {
+    let on_ext4 = xqua_os::open_read_nonblocking(&crate_dir::crates_root(home))
+        .and_then(|root| xqua_os::quiet_dir(&root));
+    if !matches!(on_ext4, Ok(Some(_))) {
+        return Ok(None);
     }
-    None
+    let Some(mut clock) = vendor_stat::touch_clock(home) else {
+        return Ok(None);
+    };
+    let listings = list_all(crates)?;
+    let newest = listings.iter().flatten().map(Listing::newest_change).max();
+    let passed = |clock: &Clock| newest.is_none_or(|newest| newest < clock.oldest_ns());
+    if passed(&clock) {
+        return Ok(Some((clock, listings)));
+    }
+    for _ in 0..MAX_TICKS {
+        pause(TICK, waited);
+        clock = match vendor_stat::touch_clock(home) {
+            Some(clock) => clock,
+            None => return Ok(None),
+        };
+        if passed(&clock) {
+            return Ok(Some((clock, list_all(crates)?)));
+        }
+    }
+    Ok(None)
 }
 
 /// Wait until the change time of every file of `crates` is outside the clock
-/// window, once for all of them, and return the clock. Bounded: a file from
-/// the future or a clock that stands still only leaves tuples untrusted. Adds
-/// the time it slept to `waited`.
-pub(crate) fn settle(home: &Home, crates: &[&CrateDir], waited: &mut Duration) -> Option<Clock> {
-    let mut clock = vendor_stat::touch_clock(home)?;
-    let settles_at = crate_dir::pooled(crates, |krate| {
-        walk(krate.top()).and_then(|stats| stats.settles_at(&clock))
-    })?
-    .into_iter()
-    .flatten()
-    .max();
-    let Some(settles_at) = settles_at else {
-        return Some(clock);
-    };
+/// window, once for all of them. Returns the clock and listings that were made
+/// after the wait. Bounded: a file from the future or a clock that stands still
+/// only leaves tuples untrusted. Adds the time it slept to `waited`.
+pub(crate) fn settle(
+    home: &Home,
+    crates: &[&CrateDir],
+    waited: &mut Duration,
+) -> Result<(Option<Clock>, Listings)> {
+    let mut clock = vendor_stat::touch_clock(home);
+    let listings = list_all(crates)?;
+    let settles_at = clock.and_then(|clock| {
+        let each = listings.iter().flatten();
+        each.filter_map(|listing| listing.stats.settles_at(&clock))
+            .max()
+    });
+    let mut slept = false;
     for _ in 0..MAX_SETTLE_ATTEMPTS {
-        let remaining = settles_at - clock.mtime_ns;
+        let (Some(now), Some(settles_at)) = (clock, settles_at) else {
+            break;
+        };
+        let remaining = settles_at - now.mtime_ns;
         if !(0..=OTHER_DEVICE_MARGIN_NS + MARGIN_NS).contains(&remaining) {
             break;
         }
@@ -284,9 +338,12 @@ pub(crate) fn settle(home: &Home, crates: &[&CrateDir], waited: &mut Duration) -
             Duration::from_nanos((remaining + SETTLE_SLACK_NS) as u64),
             waited,
         );
-        clock = vendor_stat::touch_clock(home)?;
+        slept = true;
+        clock = vendor_stat::touch_clock(home);
     }
-    Some(clock)
+    // Nothing was young, so whatever changed since the listing has a newer time.
+    let listings = if slept { list_all(crates)? } else { listings };
+    Ok((clock, listings))
 }
 
 pub(crate) fn path(home: &Home, vendor_id: &str) -> PathBuf {
