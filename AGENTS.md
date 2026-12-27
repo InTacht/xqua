@@ -4,7 +4,7 @@ Repository law for `InTacht/xqua`. Zero em dashes (`\u2014`) in prose, comments,
 
 ## Repository Role
 
-`xqua` is InTacht's developer toolchain (`xqua` CLI, optional `xquad` daemon, and 27 workspace crates). Public binaries ship via GitHub Releases of `InTacht/xqua`; there is no hosted control plane or package registry, and no hosting credentials belong in this repository.
+`xqua` is InTacht's developer toolchain (`xqua` CLI, optional `xquad` daemon, and 28 workspace crates). Public binaries ship via GitHub Releases of `InTacht/xqua`; there is no hosted control plane or package registry, and no hosting credentials belong in this repository.
 
 ## Workspace Crates
 
@@ -12,7 +12,7 @@ Repository law for `InTacht/xqua`. Zero em dashes (`\u2014`) in prose, comments,
 - **Platform and Storage**: `xqua-os` (single OS seam, ranked locks, process supervision, write-ahead barrier), `xqua-os-sim` (dev-only deterministic seam), `xqua-home` (home layout v2, `config.toml`), `xqua-cas` (BLAKE3 CAS, record packs, run journal), `xqua-record` (evidence chain, event log, receipts).
 - **Workspaces and Sessions**: `xqua-git` (canonical repo IDs, bare mirrors), `xqua-workspace` (`xqua.toml`, checkouts), `xqua-session` (worktrees, total transition table, gated landing), `xqua-loops` (content-addressed loop pack store, byte-budget enforcement, deterministic workspace agent projections).
 - **Execution and Rust/JS/Python/Go Toolchains**: `xqua-build` (action keys, scheduler, ephemeral runner), `xqua-daemon` (`xquad` Unix-socket scheduler), `xqua-eco-rust` (manifests, `Cargo.lock` v3/v4, `xqua.lock`, toolchains), `xqua-eco-js` (`package.json`, `package-lock.json` v2/v3, `tsconfig.json`, `[[toolchain.js]]`), `xqua-eco-python` (`pyproject.toml`, `uv.lock`, `pylock.toml`, `[[toolchain.python]]`), `xqua-eco-go` (`go.mod`, `go.work`, `go.sum`, `[[toolchain.go]]`), `xqua-fetch` (sparse registry, npm CAS fetch, PyPI wheel fetch, and Go module proxy fetch with a safe ZIP reader), `xqua-bridge` (`--via cargo` bridge), `xqua-engine` (native Rust engine, JS/TS with virtual `node_modules`, Python with virtual `site-packages`, and Go with a read-only `GOMODCACHE`), `xqua-intel` (offline per-commit Rust, JS/TS, Python, and Go symbol index, in-memory overlay, and conservative affected-test analysis).
-- **Agent Protocol, Remote CAS, CLI, and Fixtures**: `xqua-mcp` (pure deterministic stdio MCP protocol/catalog crate, `#![forbid(unsafe_code)]`, zero workspace deps), `xqua-remote` (4-transport zero-trust `RemoteCas` over `file://`, `https://`, `s3://`, `ssh://` plus self-hostable HTTP/1.1 & `--stdio` `xqua server`, `#![forbid(unsafe_code)]`), `xqua-cli` (`xqua` binary), `xqua-test-support` (test-only homes and HTTP/1.1 fixture registry).
+- **Agent Protocol, Remote CAS, CLI, and Fixtures**: `xqua-mcp` (pure deterministic stdio MCP protocol/catalog crate, `#![forbid(unsafe_code)]`, zero workspace deps), `xqua-remote` (4-transport zero-trust `RemoteCas` over `file://`, `https://`, `s3://`, `ssh://` plus self-hostable HTTP/1.1 & `--stdio` `xqua server`, `#![forbid(unsafe_code)]`), `xqua-machine` (GitHub Actions jobs of several organizations, each as an operating system user of its organization with a new home, `#![forbid(unsafe_code)]`, used by `xqua machine` and `xqua connect`), `xqua-cli` (`xqua` binary), `xqua-test-support` (test-only homes and HTTP/1.1 fixture registry).
 
 See [docs/architecture.md](docs/architecture.md) for the complete crate table and dependency graph.
 
@@ -29,7 +29,7 @@ See [docs/architecture.md](docs/architecture.md) for the complete crate table an
      `10` `.migrate.lock`, `15` `registry/locks/crate/*` (including `npm-<hash16>.lock`), `16` `build/vendor/crates.lock`, `17` `bridge-workspaces/locks/*`, `18` `prove/locks/*`, `19` `build/shared/turnstile.lock`, `20` `state/roots.lock`, `21` `build/vendor/locks/*` and `build/js/nm/locks/*`, `22` `state/xqua-lock.lock` (acquired only after npm/`tsgo` fetch drops), `23` `build/shared/store.lock` and `build/js/store/locks/*`, `24` `registry/locks/index/*`, `25` `state/registry.lock`, `26` `build/engine/locks/*` and `build/js/locks/*`, `27` `build/cargo/locks/*`, `28` `build/actions/*/lock`, `29` `state/roots-publish.lock`, `30` `cas/gc.lock`, `31` `intel/locks/gc.lock`, `32` `intel/locks/<2-hex>.lock`, `33` `loops/locks/store.lock`, `34` `loops/locks/<2-hex>.lock`, `35` `run/slots/*`, `37` `state/test-quarantine/*.lock`, `38` `state/shim.lock`, `40` `registry/locks/root/*`, `50` `cas/locks/*/*`, `60` `cas/packs/*.lock`, `70` `sessions/*/.lock`, `74` `state/leases/queue-multi.lock`, `75` `state/leases/<repo_id>.lock`, `80` `evidence/log.lock`, `90` `events/log.lock`.
    - Engine worker threads enforce `rank_floor(28)`. Shared claims, daemon locks (`run/xquad.instance.lock`, `run/xquad.lock`), and `sessions/<id>/queue.lock` (queue drive lock) are unranked try-only locks.
 4. **Dependency DAG guard (`crates/xqua-cas/tests/dag.rs`)**:
-   - `test_dag_no_sim_in_production` verifies every crate's `Cargo.toml` against a closed allowlist: `xqua-rs` has zero dependencies, `xqua-os-sim` is dev-only, `xqua-fetch` and `xqua-remote` are the only library crates with network clients (`xqua-cli` also uses `ureq`, for `xqua upgrade`), `xqua-cas`/`xqua-build`/`xqua-engine`/`xqua-daemon`/`xqua-workspace`/`xqua-home` remain strictly network-free, and `xqua-git`/`xqua-eco-rust` use `xqua-cas` only for hashing.
+   - `test_dag_no_sim_in_production` verifies every crate's `Cargo.toml` against a closed allowlist: `xqua-rs` has zero dependencies, `xqua-os-sim` is dev-only, `xqua-fetch`, `xqua-remote`, and `xqua-machine` are the only library crates with network clients (`xqua-cli` also uses `ureq`, for `xqua upgrade`), `xqua-cas`/`xqua-build`/`xqua-engine`/`xqua-daemon`/`xqua-workspace`/`xqua-home` remain strictly network-free, and `xqua-git`/`xqua-eco-rust` use `xqua-cas` only for hashing.
    - New direct crates.io dependencies must be exact-pinned in `[workspace.dependencies]`.
 5. **Write-ahead barrier and a 2-fsync warm no-op**:
    - Dev engine runs wrap `RealFs` in `WalFs` backed by `WriteAhead` (owned solely in `crates/xqua-cli/src/build.rs`); `host.barrier()?` flushes deferred journal frames before any run side effect (unit spawn, uplift, trash/GC move, eviction).
@@ -103,7 +103,7 @@ xqua task run verify --json
 # cli, scheduler, fetch_lock, cargo_bridge, engine, engine_portable,
 # shared_cache, perf_budget, capacity_bench, clean, diag_and_fix,
 # journal_wal, native_test, native_clippy, cargoless_toolchain, ergonomics,
-# exec, fmt, intel, lock_update, loops, mcp, progress, readpatch, sandbox,
+# exec, fmt, intel, lock_update, loops, machine, mcp, progress, readpatch, sandbox,
 # scope_gate, signing_proof, task
 
 # Full fresh-home dogfood pass (self-cleaning ephemeral dir)
@@ -141,6 +141,7 @@ Exit codes across CLI commands: `0` ok, `1` usage, `2` operational, `3` home ref
 - [docs/storage-and-journal.md](docs/storage-and-journal.md): BLAKE3 CAS, record packs, run journal, write-ahead barrier, repair, and home v2 migration.
 - [docs/build-engine.md](docs/build-engine.md): Manifests, `Cargo.lock`, sparse fetch, `xqua.lock`, `--via cargo`, native engine, shared store, and ceilings.
 - [docs/workspaces-and-sessions.md](docs/workspaces-and-sessions.md): `xqua.toml` (including root `xqua.toml` self-dogfood configuration), git bare stores, session state machine, gated landing, signing, and evidence/event logs.
+- [docs/machines.md](docs/machines.md): a Mac that runs the GitHub Actions jobs of several organizations (`xqua machine`, `xqua connect`), and what is protected.
 - [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md): Contribution rules and security boundaries.
 - [website/README.md](website/README.md): xqua.dev static site (`website/`). Every claim on the page must trace to this repository's docs; no performance numbers; unshipped work is labelled planned.
 

@@ -1531,6 +1531,237 @@ pub(crate) fn unlink_at(dir: &File, name: &OsStr) -> io::Result<()> {
     check(unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) })
 }
 
+/// What [`stat_at`] says about an entry.
+pub(crate) struct EntryStat {
+    pub(crate) kind: libc::mode_t,
+    /// Permission bits, with setuid and the like.
+    pub(crate) mode: u32,
+    pub(crate) owner: u32,
+    pub(crate) links: u64,
+    pub(crate) size: u64,
+    pub(crate) dev: libc::dev_t,
+    #[cfg(target_os = "macos")]
+    ino: u64,
+}
+
+impl EntryStat {
+    pub(crate) fn is(&self, kind: libc::mode_t) -> bool {
+        self.kind == kind
+    }
+}
+
+/// The entry `name` of `dir` itself, without following a link. `None` if it is missing.
+#[allow(clippy::unnecessary_cast)]
+pub(crate) fn stat_at(dir: &File, name: &OsStr) -> io::Result<Option<EntryStat>> {
+    let name = c_name(name)?;
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    let flags = libc::AT_SYMLINK_NOFOLLOW;
+    // SAFETY: `name` is a valid C string, `stat` is writable and `dir` is open.
+    let rc = unsafe { libc::fstatat(dir.as_raw_fd(), name.as_ptr(), &mut stat, flags) };
+    match check(rc) {
+        Ok(()) => Ok(Some(EntryStat {
+            kind: stat.st_mode & libc::S_IFMT,
+            mode: stat.st_mode as u32 & 0o7777,
+            owner: stat.st_uid,
+            links: stat.st_nlink as u64,
+            size: stat.st_size as u64,
+            dev: stat.st_dev,
+            #[cfg(target_os = "macos")]
+            ino: stat.st_ino,
+        })),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn clear_errno() {
+    // SAFETY: the call returns the address of the error number of this thread.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        *libc::__errno_location() = 0;
+    }
+    // SAFETY: as above.
+    #[cfg(target_os = "macos")]
+    unsafe {
+        *libc::__error() = 0;
+    }
+}
+
+/// Up to `limit` names in `dir`, without `.` and `..`.
+pub(crate) fn names_at(dir: &File, limit: usize) -> io::Result<Vec<OsString>> {
+    use std::os::{fd::IntoRawFd, unix::ffi::OsStringExt};
+    struct Stream(*mut libc::DIR);
+    impl Drop for Stream {
+        fn drop(&mut self) {
+            // SAFETY: the stream is open and not used after this.
+            unsafe { libc::closedir(self.0) };
+        }
+    }
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY;
+    let fd = open_at(dir, OsStr::new("."), flags, 0)?.into_raw_fd();
+    // SAFETY: `fd` is an open directory that nobody else owns.
+    let stream = unsafe { libc::fdopendir(fd) };
+    if stream.is_null() {
+        let error = io::Error::last_os_error();
+        // SAFETY: after the failure `fd` still belongs to this function.
+        drop(unsafe { File::from_raw_fd(fd) });
+        return Err(error);
+    }
+    let stream = Stream(stream);
+    let mut names = Vec::new();
+    while names.len() < limit {
+        clear_errno();
+        // SAFETY: the stream is open, and only this thread uses it.
+        let entry = unsafe { libc::readdir(stream.0) };
+        if entry.is_null() {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error().is_some_and(|code| code != 0) {
+                return Err(error);
+            }
+            break;
+        }
+        // SAFETY: `entry` is valid until the next call, and its name ends with NUL.
+        let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) };
+        if !matches!(name.to_bytes(), b"." | b"..") {
+            names.push(OsString::from_vec(name.to_bytes().to_vec()));
+        }
+    }
+    Ok(names)
+}
+
+/// Remove the empty directory `name` of `dir`.
+pub(crate) fn rmdir_at(dir: &File, name: &OsStr) -> io::Result<()> {
+    let name = c_name(name)?;
+    // SAFETY: `name` is a valid C string and `dir` is open during the call.
+    check(unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) })
+}
+
+/// Create the directory `name` in `dir` with `mode` less the umask.
+pub(crate) fn mkdir_at(dir: &File, name: &OsStr, mode: libc::mode_t) -> io::Result<()> {
+    let name = c_name(name)?;
+    // SAFETY: `name` is a valid C string and `dir` is open during the call.
+    check(unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), mode) })
+}
+
+/// Move the entry `name` of `from` into `to` as `new`.
+pub(crate) fn move_at(from: &File, name: &OsStr, to: &File, new: &OsStr) -> io::Result<()> {
+    let (name, new) = (c_name(name)?, c_name(new)?);
+    let (from, to) = (from.as_raw_fd(), to.as_raw_fd());
+    // SAFETY: both names are valid C strings and both directories are open.
+    check(unsafe { libc::renameat(from, name.as_ptr(), to, new.as_ptr()) })
+}
+
+/// Change the owner of the entry `name` of `dir` itself, also of a link.
+pub(crate) fn chown_at(dir: &File, name: &OsStr, user: u32, group: u32) -> io::Result<()> {
+    let name = c_name(name)?;
+    let flags = libc::AT_SYMLINK_NOFOLLOW;
+    // SAFETY: `name` is a valid C string and `dir` is open during the call.
+    check(unsafe { libc::fchownat(dir.as_raw_fd(), name.as_ptr(), user, group, flags) })
+}
+
+/// The target of the link `name` in `dir`.
+pub(crate) fn read_link_at(dir: &File, name: &OsStr) -> io::Result<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let name = c_name(name)?;
+    let mut buffer = vec![0u8; libc::PATH_MAX as usize + 1];
+    // SAFETY: `name` is a valid C string and `buffer` is writable up to its length.
+    let length = unsafe {
+        libc::readlinkat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+        )
+    };
+    let length = usize::try_from(length).map_err(|_| io::Error::last_os_error())?;
+    buffer.truncate(length);
+    Ok(PathBuf::from(OsString::from_vec(buffer)))
+}
+
+/// Make the link `name` in `dir`, which leads to `target`.
+pub(crate) fn symlink_at(target: &Path, dir: &File, name: &OsStr) -> io::Result<()> {
+    let (target, name) = (c_name(target.as_os_str())?, c_name(name)?);
+    // SAFETY: both are valid C strings and `dir` is open during the call.
+    check(unsafe { libc::symlinkat(target.as_ptr(), dir.as_raw_fd(), name.as_ptr()) })
+}
+
+/// Copy the open file `from` into the new file `name` of `dir`, copy-on-write where the
+/// file system can. It gets `mode` and belongs to the caller.
+pub(crate) fn copy_at(from: &File, dir: &File, name: &OsStr, mode: u32) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    #[cfg(target_os = "macos")]
+    {
+        /// The clone belongs to the caller and not to the owner of `from`.
+        const CLONE_NOOWNERCOPY: u32 = 2;
+        let new = c_name(name)?;
+        let (from, to) = (from.as_raw_fd(), dir.as_raw_fd());
+        // SAFETY: `new` is a valid C string and both descriptors are open.
+        match check(unsafe { libc::fclonefileat(from, to, new.as_ptr(), CLONE_NOOWNERCOPY) }) {
+            Ok(()) => {
+                let new = open_at(dir, name, libc::O_RDONLY, 0)?;
+                return new.set_permissions(std::fs::Permissions::from_mode(mode));
+            }
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::EXDEV | libc::ENOTSUP | libc::EOPNOTSUPP)
+                ) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL;
+    let mut new = open_at(dir, name, flags, 0o600)?;
+    #[cfg(target_os = "linux")]
+    // SAFETY: both descriptors are open during the call.
+    let cloned = unsafe { libc::ioctl(new.as_raw_fd(), FICLONE, from.as_raw_fd()) } == 0;
+    #[cfg(not(target_os = "linux"))]
+    let cloned = false;
+    if !cloned {
+        io::copy(&mut &*from, &mut new)?;
+    }
+    new.set_permissions(std::fs::Permissions::from_mode(mode))
+}
+
+/// Take the flags away that keep the entry `name` of `dir` from being removed, if it
+/// belongs to `owner` and has no second name, which can be in a place that is not to be
+/// changed. The entry is opened first, so that it stays the same one. A link is not
+/// followed.
+#[cfg(target_os = "macos")]
+pub(crate) fn clear_flags_at(dir: &File, name: &OsStr, owner: u32) -> io::Result<()> {
+    let ours = |user, is_dir, links| {
+        if user == owner && (is_dir || links == 1) {
+            return Ok(());
+        }
+        let message = "it is locked, and it belongs to somebody else or has a second name; \
+                       unlock it";
+        Err(io::Error::new(io::ErrorKind::PermissionDenied, message))
+    };
+    let stat = stat_at(dir, name)?.ok_or(io::ErrorKind::NotFound)?;
+    if stat.is(libc::S_IFSOCK) {
+        // macOS opens no socket. This path names the file by its number, so it stays the
+        // same one too: what is locked cannot be deleted or get another name.
+        ours(stat.owner, false, stat.links)?;
+        let path = format!("/.vol/{}/{}", stat.dev, stat.ino);
+        let path = c_name(OsStr::new(&path))?;
+        // SAFETY: `path` is a valid C string.
+        return check(unsafe { libc::chflags(path.as_ptr(), 0) });
+    }
+    let name = c_name(name)?;
+    // Not with `O_NOFOLLOW`, which refuses a link. `O_SYMLINK` opens the link itself.
+    let mode = libc::O_EVTONLY | libc::O_SYMLINK | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    // SAFETY: `name` is a valid C string and `dir` is open during the call.
+    let file = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), mode) };
+    if file < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the call succeeded, so `file` is open and owned by nobody else.
+    let file = unsafe { File::from_raw_fd(file) };
+    let meta = file.metadata()?;
+    ours(meta.uid(), meta.is_dir(), meta.nlink())?;
+    // SAFETY: `file` is open during the call.
+    check(unsafe { libc::fchflags(file.as_raw_fd(), 0) })
+}
+
 /// Open the directory `name` in `dir`, which must not be a link. Create it if it is
 /// missing.
 fn child_dir(dir: &File, name: &OsStr) -> io::Result<File> {
@@ -1707,7 +1938,7 @@ pub fn configure_detached(command: &mut Command) {
 }
 
 #[cfg(target_os = "linux")]
-fn verify_peer_euid(stream: &std::os::unix::net::UnixStream) -> io::Result<()> {
+fn peer_euid(stream: &std::os::unix::net::UnixStream) -> io::Result<u32> {
     let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
     let rc = unsafe {
@@ -1728,17 +1959,7 @@ fn verify_peer_euid(stream: &std::os::unix::net::UnixStream) -> io::Result<()> {
             "daemon.peer_mismatch: truncated SO_PEERCRED",
         ));
     }
-    let self_euid = unsafe { libc::geteuid() };
-    if cred.uid != self_euid {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "daemon.peer_mismatch: peer uid {} != expected {}",
-                cred.uid, self_euid
-            ),
-        ));
-    }
-    Ok(())
+    Ok(cred.uid)
 }
 
 #[cfg(any(
@@ -1748,24 +1969,14 @@ fn verify_peer_euid(stream: &std::os::unix::net::UnixStream) -> io::Result<()> {
     target_os = "netbsd",
     target_os = "dragonfly"
 ))]
-fn verify_peer_euid(stream: &std::os::unix::net::UnixStream) -> io::Result<()> {
+fn peer_euid(stream: &std::os::unix::net::UnixStream) -> io::Result<u32> {
     let mut euid: libc::uid_t = 0;
     let mut egid: libc::gid_t = 0;
     let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut euid, &mut egid) };
     if rc != 0 {
         return Err(io::Error::last_os_error());
     }
-    let self_euid = unsafe { libc::geteuid() };
-    if euid != self_euid {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "daemon.peer_mismatch: peer uid {} != expected {}",
-                euid, self_euid
-            ),
-        ));
-    }
-    Ok(())
+    Ok(euid)
 }
 
 #[cfg(not(any(
@@ -1776,26 +1987,203 @@ fn verify_peer_euid(stream: &std::os::unix::net::UnixStream) -> io::Result<()> {
     target_os = "netbsd",
     target_os = "dragonfly"
 )))]
-fn verify_peer_euid(_stream: &std::os::unix::net::UnixStream) -> io::Result<()> {
+fn peer_euid(_stream: &std::os::unix::net::UnixStream) -> io::Result<u32> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "peer euid verification unsupported on this Unix target",
     ))
 }
 
+/// Fail unless the process at the other end belongs to the user `expected`.
+fn verify_peer_euid(stream: &std::os::unix::net::UnixStream, expected: u32) -> io::Result<()> {
+    let euid = peer_euid(stream)?;
+    if euid == expected {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!("daemon.peer_mismatch: peer uid {euid} != expected {expected}"),
+    ))
+}
+
+/// Make `command` run as `user` with `group` as its only group, for good. It does not
+/// start unless the system confirms all of this.
+///
+/// This is not left to the standard library: it empties the list of groups last, and on
+/// macOS the first entry of that list is the effective group, which is then 0.
+pub(crate) fn become_user(command: &mut Command, user: libc::uid_t, group: libc::gid_t) {
+    let change = move || {
+        // SAFETY: these calls take integers, and `groups` has room for the numbers named.
+        unsafe {
+            check(libc::setgroups(1, &group))?;
+            check(libc::setgid(group))?;
+            check(libc::setuid(user))?;
+            let mut groups = [0; 2];
+            let count = libc::getgroups(2, groups.as_mut_ptr());
+            let same = own_ids()? == ([user; 3], [group; 3]) && count == 1 && groups[0] == group;
+            let back = libc::setuid(0) == 0
+                || libc::seteuid(0) == 0
+                || libc::setgid(0) == 0
+                || libc::setegid(0) == 0;
+            if same && !back {
+                return Ok(());
+            }
+        }
+        Err(io::ErrorKind::PermissionDenied.into())
+    };
+    // SAFETY: between `fork` and `exec` it only makes system calls and allocates nothing.
+    unsafe { command.pre_exec(change) };
+}
+
+/// The real, effective, and saved ids of the user and of the group of this process.
+#[cfg(target_os = "macos")]
+fn own_ids() -> io::Result<([libc::uid_t; 3], [libc::gid_t; 3])> {
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of_val(&info) as libc::c_int;
+    // SAFETY: `info` has `size` writable bytes.
+    let read = unsafe {
+        let flavor = libc::PROC_PIDTBSDINFO;
+        libc::proc_pidinfo(libc::getpid(), flavor, 0, (&raw mut info).cast(), size)
+    };
+    if read != size {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let user = [info.pbi_ruid, info.pbi_uid, info.pbi_svuid];
+    Ok((user, [info.pbi_rgid, info.pbi_gid, info.pbi_svgid]))
+}
+
+/// The real, effective, and saved ids of the user and of the group of this process.
+#[cfg(target_os = "linux")]
+fn own_ids() -> io::Result<([libc::uid_t; 3], [libc::gid_t; 3])> {
+    let ([mut a, mut b, mut c], [mut d, mut e, mut f]) = ([0; 3], [0; 3]);
+    // SAFETY: all pointers are valid during the calls.
+    unsafe {
+        check(libc::getresuid(&mut a, &mut b, &mut c))?;
+        check(libc::getresgid(&mut d, &mut e, &mut f))?;
+    }
+    Ok(([a, b, c], [d, e, f]))
+}
+
+/// Eject the disk at `path`, for example `/dev/disk4`, if this very user attached it. For
+/// a disk image that also detaches it. A volume of it must not be mounted any more.
+///
+/// It is the disk that was opened, also if the number gets another meaning meanwhile. The
+/// group of a device can include other users, so only its owner counts.
+#[cfg(target_os = "macos")]
+pub fn eject(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+    /// `DKIOCEJECT` of `sys/disk.h`.
+    const EJECT: libc::c_ulong = 0x2000_6415;
+    let mut options = File::options();
+    options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    let disk = options.read(true).open(path)?;
+    let meta = disk.metadata()?;
+    if !meta.file_type().is_block_device() || meta.uid() != own_euid() || own_euid() == 0 {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    // SAFETY: `disk` is open during the call, which takes no argument.
+    check(unsafe { libc::ioctl(disk.as_raw_fd(), EJECT) })
+}
+
+/// A mounted file system.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mount {
+    /// Where it comes from, for example `/dev/disk4s1`.
+    pub from: String,
+    pub path: PathBuf,
+    /// The id of the user who mounted it.
+    pub owner: u32,
+}
+
+/// All mounted file systems.
+#[cfg(target_os = "macos")]
+pub fn mounts() -> io::Result<Vec<Mount>> {
+    let mut room = 64;
+    loop {
+        // SAFETY: `statfs` is plain data, and the size is the one of `list`.
+        let mut list: Vec<libc::statfs> = vec![unsafe { std::mem::zeroed() }; room];
+        let size = std::mem::size_of_val(list.as_slice()) as libc::c_int;
+        let count = unsafe { libc::getfsstat(list.as_mut_ptr(), size, libc::MNT_NOWAIT) };
+        let Ok(count) = usize::try_from(count) else {
+            return Err(io::Error::last_os_error());
+        };
+        // A full list may lack some.
+        if count == room {
+            room *= 2;
+            continue;
+        }
+        // SAFETY: the system ends both names with a zero.
+        let text =
+            |name: &[libc::c_char]| unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) }.to_bytes();
+        let list = list[..count].iter().map(|mount| Mount {
+            from: String::from_utf8_lossy(text(&mount.f_mntfromname)).into_owned(),
+            path: OsStr::from_bytes(text(&mount.f_mntonname)).into(),
+            owner: mount.f_owner,
+        });
+        return Ok(list.collect());
+    }
+}
+
+pub(crate) fn own_euid() -> u32 {
+    // SAFETY: `geteuid` has no preconditions.
+    unsafe { libc::geteuid() }
+}
+
 #[derive(Debug)]
 pub struct UnixIpcListener {
     listener: std::os::unix::net::UnixListener,
     path: PathBuf,
+    /// The only user whose processes may connect.
+    peer: u32,
+    /// Limit of each read and write of an accepted stream.
+    limit: Option<std::time::Duration>,
+}
+
+fn check_socket_path(path: &Path) -> io::Result<()> {
+    let bytes = path.as_os_str().as_bytes();
+    if !bytes.is_empty() && !bytes.contains(&0) && bytes.len() <= crate::ipc::MAX_UNIX_SOCKET_PATH {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "unix socket path length {} exceeds {} bytes: {}",
+            bytes.len(),
+            crate::ipc::MAX_UNIX_SOCKET_PATH,
+            path.display()
+        ),
+    ))
 }
 
 impl UnixIpcListener {
     pub fn bind(endpoint: &crate::ipc::IpcEndpoint) -> io::Result<Self> {
-        use std::os::unix::{
-            ffi::OsStrExt,
-            fs::{DirBuilderExt, PermissionsExt},
-            net::UnixListener,
-        };
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        if let crate::ipc::IpcEndpoint::UnixSocket(path) = endpoint
+            && let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            check_socket_path(path)?;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)?;
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+        }
+        Self::bind_socket(endpoint)
+    }
+
+    /// See [`crate::LocalIpcListener::bind_for_user`].
+    pub fn bind_for_user(endpoint: &crate::ipc::IpcEndpoint, user: u32) -> io::Result<Self> {
+        let mut listener = Self::bind_socket(endpoint)?;
+        std::os::unix::fs::chown(&listener.path, Some(user), None)?;
+        listener.peer = user;
+        listener.limit = Some(crate::ipc::OTHER_USER_TIMEOUT);
+        Ok(listener)
+    }
+
+    fn bind_socket(endpoint: &crate::ipc::IpcEndpoint) -> io::Result<Self> {
+        use std::os::unix::{fs::PermissionsExt, net::UnixListener};
 
         let path = match endpoint {
             crate::ipc::IpcEndpoint::UnixSocket(path) => path,
@@ -1806,34 +2194,13 @@ impl UnixIpcListener {
                 ));
             }
         };
-        let path_bytes = path.as_os_str().as_bytes();
-        if path_bytes.is_empty()
-            || path_bytes.contains(&0)
-            || path_bytes.len() > crate::ipc::MAX_UNIX_SOCKET_PATH
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "unix socket path length {} exceeds {} bytes: {}",
-                    path_bytes.len(),
-                    crate::ipc::MAX_UNIX_SOCKET_PATH,
-                    path.display()
-                ),
-            ));
-        }
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(parent)?;
-            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
-        }
+        check_socket_path(path)?;
         let listener = UnixListener::bind(path)?;
         let guard = Self {
             listener,
             path: path.to_path_buf(),
+            peer: own_euid(),
+            limit: None,
         };
         std::fs::set_permissions(&guard.path, std::fs::Permissions::from_mode(0o600))?;
         guard.listener.set_nonblocking(true)?;
@@ -1856,7 +2223,10 @@ impl UnixIpcListener {
         };
         let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
         if rc < 0 {
-            return Err(io::Error::last_os_error());
+            let error = io::Error::last_os_error();
+            // By a signal, for example the one that asks this process to end.
+            let nobody = error.kind() == io::ErrorKind::Interrupted;
+            return if nobody { Ok(None) } else { Err(error) };
         }
         if rc == 0 {
             return Ok(None);
@@ -1864,7 +2234,9 @@ impl UnixIpcListener {
         match self.listener.accept() {
             Ok((stream, _)) => {
                 stream.set_nonblocking(false)?;
-                verify_peer_euid(&stream)?;
+                verify_peer_euid(&stream, self.peer)?;
+                stream.set_read_timeout(self.limit)?;
+                stream.set_write_timeout(self.limit)?;
                 Ok(Some(UnixIpcStream { stream }))
             }
             Err(err)
@@ -1895,6 +2267,11 @@ pub struct UnixIpcStream {
 
 impl UnixIpcStream {
     pub fn connect(endpoint: &crate::ipc::IpcEndpoint) -> io::Result<Self> {
+        Self::connect_to_user(endpoint, own_euid())
+    }
+
+    /// See [`crate::LocalIpcStream::connect_to_user`].
+    pub fn connect_to_user(endpoint: &crate::ipc::IpcEndpoint, user: u32) -> io::Result<Self> {
         let path = match endpoint {
             crate::ipc::IpcEndpoint::UnixSocket(path) => path,
             crate::ipc::IpcEndpoint::NamedPipe(_) => {
@@ -1905,7 +2282,7 @@ impl UnixIpcStream {
             }
         };
         let stream = std::os::unix::net::UnixStream::connect(path)?;
-        verify_peer_euid(&stream)?;
+        verify_peer_euid(&stream, user)?;
         Ok(Self { stream })
     }
 
@@ -1974,6 +2351,29 @@ mod tests {
         };
         assert!(!closes(&kept));
         assert!(closes(&other));
+    }
+
+    #[test]
+    fn caller_with_other_user_id_is_refused() {
+        use std::{io::Read, time::Duration};
+        let dir = xqua_test_support::scratch("peer");
+        let endpoint = crate::IpcEndpoint::UnixSocket(dir.join("s"));
+        let wait = Duration::from_secs(5);
+        let mut listener = UnixIpcListener::bind_for_user(&endpoint, own_euid()).expect("bind");
+        let mode = std::fs::metadata(dir.join("s")).expect("socket");
+        assert_eq!(stat_of(&mode).mode & 0o777, 0o600);
+        let _own = UnixIpcStream::connect(&endpoint).expect("connect");
+        assert!(listener.accept_timeout(wait).expect("own user").is_some());
+
+        listener.peer = own_euid() + 1;
+        let mut other = UnixIpcStream::connect(&endpoint).expect("connect");
+        let error = listener.accept_timeout(wait).expect_err("other user");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        let mut answer = Vec::new();
+        assert_eq!(other.read_to_end(&mut answer).unwrap_or(0), 0);
+        let error = UnixIpcStream::connect_to_user(&endpoint, own_euid() + 1)
+            .expect_err("a server of another user");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
     }
 
     #[test]

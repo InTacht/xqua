@@ -9,6 +9,10 @@ use std::{
 
 use crate::FileStat;
 
+mod tree;
+
+pub use tree::{EntryKind, HeldEntry};
+
 /// An open directory. On Unix every operation acts in the directory that was
 /// opened, whatever its path names later, and follows no link.
 ///

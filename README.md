@@ -163,7 +163,7 @@ xqua build --release -p xqua-cli   # build release binary (includes xqua sim)
 
 Building with `--no-default-features` omits the `sim` subcommand (`xqua check -p xqua-cli --no-default-features`).
 
-## Workspace Layout (27 Crates)
+## Workspace Layout (28 Crates)
 
 | Crate | Purpose |
 | --- | --- |
@@ -190,6 +190,7 @@ Building with `--no-default-features` omits the `sim` subcommand (`xqua check -p
 | `crates/xqua-engine` | Native Rust engine plus JS/TS virtual `node_modules`, Python virtual `site-packages`, and Go read-only `GOMODCACHE`: unit graph, content keys, capacity/FIFO jobserver, stat caches, shared store. |
 | `crates/xqua-intel` | Offline per-commit Rust, JS/TS, Python, and Go symbol index (`INDEX_SCHEMA = 5`), in-memory worktree overlay, and conservative affected-test analysis (`xqua intel`, `--affected`). |
 | `crates/xqua-loops` | Content-addressed loop pack store, byte-budget enforcement, and deterministic workspace agent projections (`xqua loops`, `xqua agents sync`). |
+| `crates/xqua-machine` | GitHub Actions jobs of several organizations on one Mac, each as an operating system user of its organization with a new home (`xqua machine`, `xqua connect`). |
 | `crates/xqua-mcp` | Pure deterministic stdio MCP protocol, 7-tool catalog, `xqua_discover`, and byte-budget truncation (`xqua mcp`). |
 | `crates/xqua-prove` | Coverage/property fuzzing + `ddmin` shrinker + `promote`, unified DST runner, and pinned Lean 4 / Rust formal verification (`xqua prove`). |
 | `crates/xqua-remote` | Four-transport zero-trust `RemoteCas` (`file://`, `https://`, SigV4 `s3://`, `ssh://`), `xqua server` (`--exec` offload), and lock-free `ObjectStore` with `StorageIndex` LRU eviction. |
@@ -205,6 +206,7 @@ Building with `--no-default-features` omits the `sim` subcommand (`xqua check -p
 - [Storage and Journal](docs/storage-and-journal.md): BLAKE3 CAS, record packs, run journal, write-ahead barrier, repair, and home v2 migration.
 - [Build Engine](docs/build-engine.md): Manifests, `Cargo.lock`, sparse fetch, `xqua.lock`, `--via cargo`, native engine, shared store, and ceilings.
 - [Workspaces and Sessions](docs/workspaces-and-sessions.md): `xqua.toml`, git bare stores, sessions, gated landing, and evidence/event logs.
+- [Machines for GitHub Actions](docs/machines.md): Run the jobs of several organizations on your own Mac, and what is protected.
 - [Agents Guide](AGENTS.md): Hard invariants, lock ranks, and verification commands.
 - [Website](website/README.md): Source of the xqua.dev static site.
 
