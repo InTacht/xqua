@@ -974,7 +974,8 @@ mod tests {
         let plain = cache.search_dir(&libs).unwrap();
         put("liba.a.p/a.o", "two");
         assert_eq!(cache.search_dir(&libs).unwrap(), plain);
-        put("liba.a", "!<thin>\nmember");
+        // Another length: the clock of Windows can give both writes one time.
+        put("liba.a", "!<thin>\nmembers");
         let thin = cache.search_dir(&libs).unwrap();
         assert_eq!(thin, cache.path(&libs, &mut |_, _, _| {}).unwrap());
         let hashed = cache.hashed;
