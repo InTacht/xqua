@@ -306,8 +306,11 @@ impl Helper {
                         return Err(Error::operational("machine.foreign_name", message));
                     }
                     let mut state = lock(&self.state);
-                    let taken = state.record.users.values().map(|entry| entry.id).collect();
-                    let id = self.mac().free_id(&taken)?;
+                    let known = state.record.users.iter();
+                    let known = known
+                        .map(|(name, entry)| (name.clone(), entry.id))
+                        .collect();
+                    let id = self.mac().id_for(&name, &known)?;
                     // First, so that a user that is only half made is known as ours.
                     let entry = Entry {
                         identity: identity.clone(),

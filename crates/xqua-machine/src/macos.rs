@@ -95,6 +95,18 @@ struct Disk {
     name: String,
 }
 
+/// Every job user that this Mac ever had, with its id. A file that a user left behind
+/// somewhere still has its id, so no user with another name may get it: that one would be
+/// for another organization or class. And macOS keeps a folder for each user, which only
+/// fits if the user has the same id again.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Ids {
+    users: BTreeMap<String, JobId>,
+}
+/// Largest size of the file with [`Ids`].
+const MAX_IDS: u64 = 1024 * 1024;
+
 /// Longest time for one program.
 const CALL_LIMIT: Duration = Duration::from_secs(30);
 /// Longest time to end all processes of a user.
@@ -249,6 +261,8 @@ pub(crate) struct Places {
     pub(crate) services: PathBuf,
     /// The home folder of the supervisor.
     pub(crate) supervisor: PathBuf,
+    /// The ids that job users have or had. `remove` leaves this file.
+    pub(crate) ids: PathBuf,
 }
 
 impl Places {
@@ -268,6 +282,7 @@ impl Places {
             applications: PathBuf::from("/Applications"),
             services: PathBuf::from("/Library/LaunchDaemons"),
             supervisor: PathBuf::from("/private/var/db/xqua-supervisor"),
+            ids: PathBuf::from("/private/var/db/xqua-machine-ids.json"),
         }
     }
 
@@ -444,13 +459,40 @@ impl Mac<'_> {
         Ok(users)
     }
 
-    /// The lowest id that no user has and that is not in `taken`.
-    pub(crate) fn free_id(&self, taken: &BTreeSet<JobId>) -> Result<JobId> {
+    /// The id for the user `name`: the one that it had before, or one that no user ever
+    /// had. `known` are the users of the record. It is on the disk when this returns.
+    pub(crate) fn id_for(&self, name: &str, known: &BTreeMap<String, JobId>) -> Result<JobId> {
+        let failed = |error| {
+            let error = Error::from_io("machine.ids", error);
+            let path = self.places.ids.display();
+            Error::operational("machine.ids", format!("{path}: {error}"))
+        };
+        let (Some(dir), Some(file)) = (self.places.ids.parent(), self.places.ids.file_name())
+        else {
+            return Err(failed(io::ErrorKind::InvalidInput.into()));
+        };
+        let dir = HeldDir::open(dir).map_err(failed)?;
+        let mut ids: Ids = match dir.read_file(file, MAX_IDS) {
+            Ok(text) => serde_json::from_slice(&text).map_err(|error| failed(error.into()))?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ids::default(),
+            Err(error) => return Err(failed(error)),
+        };
+        ids.users
+            .extend(known.iter().map(|(n, id)| (n.clone(), *id)));
         let used = self.all_users()?;
-        (FIRST_ID + 1..=LAST_ID)
-            .map(JobId)
-            .find(|id| !taken.contains(id) && !used.values().any(|used| *used == i64::from(id.0)))
-            .ok_or_else(|| Error::operational("machine.no_free_id", "no user id is free"))
+        let id = ids.users.get(name).copied().or_else(|| {
+            let free = |id: &JobId| {
+                !ids.users.values().any(|other| other == id)
+                    && !used.values().any(|other| *other == i64::from(id.0))
+            };
+            (FIRST_ID + 1..=LAST_ID).map(JobId).find(free)
+        });
+        let id =
+            id.ok_or_else(|| Error::operational("machine.no_free_id", "no user id is free"))?;
+        ids.users.insert(name.to_string(), id);
+        let text = serde_json::to_vec(&ids).map_err(|error| failed(error.into()))?;
+        dir.write(file, &text, 0o600).map_err(failed)?;
+        Ok(id)
     }
 
     /// Create the group `name` with this id, if it does not exist.
@@ -751,14 +793,19 @@ impl Mac<'_> {
         Ok(disks.collect())
     }
 
-    /// Detach what a user without processes has mounted. A mount of anybody else stays, but
-    /// not in the home of this user or on its image: it is not known what is in it.
+    /// Detach what a user without processes has mounted, or say what must be detached by
+    /// hand. A mount of anybody else stays, but not in the home of this user or on its
+    /// image: it is not known what is in it.
+    ///
+    /// Root never detaches anything. Names of mounts are not unique, numbers of disks are
+    /// used again, and the lists can be old. The user itself does it, and macOS refuses
+    /// that for what somebody else has mounted.
     fn unmount(&self, name: &str, id: JobId) -> Result<()> {
         let failed = |message: String| Error::operational("machine.mounts_left", message);
         let foreign = |mount: &Mount| {
             let (path, owner) = (mount.path.display(), mount.owner);
             Err(failed(format!(
-                "the user {owner} mounted something at {path}"
+                "the user {owner} mounted something; detach it by hand: {path}"
             )))
         };
         let home = self.places.home(name);
@@ -778,21 +825,25 @@ impl Mac<'_> {
                 return inside.map_or(Ok(()), |mount| foreign(mount));
             }
             if tries == 0 {
-                let mount = own.first().map(|mount| mount.path.display().to_string());
-                let image = || images.concat().join(", ");
-                let what = mount.unwrap_or_else(|| format!("the disk image {}", image()));
-                return Err(failed(format!("{what} is still attached")));
+                let paths = own.iter().map(|mount| mount.path.display().to_string());
+                let images = images.iter().filter_map(|disks| disks.first().cloned());
+                let left: Vec<_> = paths.chain(images).collect();
+                let left = left.join(", ");
+                let message = format!("{name} still has volumes; detach them by hand: {left}");
+                return Err(failed(message));
             }
             tries -= 1;
-            // By what is mounted, because another mount can lie on the same path.
-            for mount in own.iter().rev() {
-                self.root(UMOUNT, &["-f", &mount.from])?;
+            // What stays is seen in the next round. The last mount can lie in another one.
+            for path in own.iter().rev().filter_map(|mount| mount.path.to_str()) {
+                self.user(id, UMOUNT, &["-f", path])?;
             }
             // Any of its disks stands for the whole image.
             for disk in images.iter().filter_map(|disks| disks.first()) {
-                self.root(HDIUTIL, &["detach", disk, "-force"])?;
+                self.user(id, HDIUTIL, &["detach", disk, "-force"])?;
             }
             self.system.pause(Duration::from_millis(500));
+            // These programs can start services of the user.
+            self.stop(name, id)?;
         }
     }
 

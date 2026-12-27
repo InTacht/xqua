@@ -215,6 +215,11 @@ impl Service {
                 show(&self.places.supervisor),
                 show(&self.places.state)
             ),
+            format!(
+                "{} stays: it keeps the ids of the job users, so that no new user gets one \
+                 that another user had",
+                show(&self.places.ids)
+            ),
         ];
         // A damaged file must not keep it from being removed.
         for org in self.config().ok().flatten().iter().flat_map(|c| &c.github) {

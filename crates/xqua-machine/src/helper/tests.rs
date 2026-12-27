@@ -39,6 +39,7 @@ pub(crate) fn places(dir: &Path) -> Places {
         applications: dir.join("Applications"),
         services: dir.join("services"),
         supervisor: dir.join("db/supervisor"),
+        ids: dir.join("ids.json"),
     }
 }
 

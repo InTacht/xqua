@@ -283,6 +283,7 @@ fn remove_undoes_setup() {
     fs::create_dir_all(world.dir.join("Applications/Xcode-27.3.app")).expect("app");
     world.helper().keep_firewall();
     let name = identity(Trust::Private, "ExampleOrg", 1).system_name();
+    let old = world.mac.state().users[&name]["UniqueID"].clone();
     world.mac.state().jobs.insert(name, true);
     let plan = world.service.remove_plan().expect("plan").join("\n");
     assert!(plan.contains("dialog") && plan.contains("GitHub"), "{plan}");
@@ -314,6 +315,19 @@ fn remove_undoes_setup() {
         assert_eq!(world.names(path).len(), left, "{path}");
     }
     assert!(!world.dir.join("state").exists());
+    let error = world.service.remove().expect_err("nothing there");
+    assert_eq!(error.code, "machine.not_set_up");
+    // What a job left somewhere must not belong to another organization later.
+    world.set_up(&["OtherOrg", "ExampleOrg"], 1);
+    let state = world.mac.state();
+    let id = |org| state.users[&identity(Trust::Private, org, 1).system_name()]["UniqueID"].clone();
+    assert_eq!(id("ExampleOrg"), old);
+    assert!(id("OtherOrg").as_str() > "61002", "a new one");
+}
+
+#[test]
+fn remove_needs_a_machine() {
+    let world = World::new("se-remove-nothing");
     let error = world.service.remove().expect_err("nothing there");
     assert_eq!(error.code, "machine.not_set_up");
 }

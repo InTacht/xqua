@@ -329,9 +329,15 @@ impl MacState {
                 let (lines, more) = (lines.collect::<String>(), &self.more_ps);
                 answer(0, format!("    0     0 Ss\n{lines}{more}"))
             }
-            (UMOUNT, None, ["-f", from]) => {
-                if !self.refuse.contains(&UMOUNT) {
-                    self.mounts.retain(|mount| mount.from != *from);
+            // As root it would detach what anybody has, so that is not known here.
+            (UMOUNT, Some(id), ["-f", path]) => {
+                // The last one covers the others.
+                let on = |mount: &Mount| mount.path == Path::new(path);
+                let found = self.mounts.iter().rposition(on);
+                let own = found.filter(|at| self.mounts[*at].owner == id);
+                match own.filter(|_| !self.refuse.contains(&UMOUNT)) {
+                    Some(at) => drop(self.mounts.remove(at)),
+                    None => return answer(1, ""),
                 }
                 answer(0, "")
             }
@@ -345,11 +351,19 @@ impl MacState {
                 answer(0, serde_json::json!({ "images": images }).to_string())
             }
             (PLUTIL, None, ["-convert", "json", "-o", "-", "-"]) => answer(0, call.input),
-            (HDIUTIL, None, ["detach", disk, "-force"]) => {
-                if !self.refuse.contains(&HDIUTIL) {
-                    self.images
-                        .retain(|(_, disks)| !disks.iter().any(|own| own == disk));
+            (HDIUTIL, Some(id), ["detach", disk, "-force"]) => {
+                let has = |(_, disks): &(u32, Vec<String>)| disks.iter().any(|own| own == disk);
+                let found = self.images.iter().position(has);
+                let own = found.filter(|at| self.images[*at].0 == id);
+                match own.filter(|_| !self.refuse.contains(&HDIUTIL)) {
+                    Some(at) => {
+                        let (_, disks) = self.images.remove(at);
+                        self.mounts.retain(|mount| !disks.contains(&mount.from));
+                    }
+                    None => return answer(9, ""),
                 }
+                // Its service for the settings of the user begins to run.
+                self.processes.push(Process { user: id, lives: 0 });
                 answer(0, "")
             }
             (CRONTAB | ATQ, ..) if self.refuse.contains(&call.program) => Ok(ToolOutput {

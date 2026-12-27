@@ -12,6 +12,7 @@ fn places(tag: &str) -> Places {
         applications: dir.join("Applications"),
         services: dir.join("services"),
         supervisor: dir.join("db/supervisor"),
+        ids: dir.join("ids.json"),
     };
     for path in [&places.users, &places.temporary[0], &places.applications] {
         std::fs::create_dir(path).expect("dir");
@@ -51,7 +52,7 @@ fn new_user_is_never_in_staff() {
     mac.make_group(GROUP, GROUP_ID).expect("again");
     let user = identity(1);
     let name = user.system_name();
-    let own = mac.free_id(&BTreeSet::new()).expect("id");
+    let own = mac.id_for(&name, &BTreeMap::new()).expect("id");
     assert_eq!(own, id(61001), "the id of the group is not a user's");
     mac.create_user(&user, own).expect("create");
     mac.create_user(&user, own).expect("repair");
@@ -68,11 +69,6 @@ fn new_user_is_never_in_staff() {
         assert_eq!(get("GeneratedUID").len(), 36);
         assert!(!state.calls.iter().any(|call| call.contains("sysadminctl")));
     }
-    assert_eq!(mac.free_id(&BTreeSet::new()).expect("next"), id(61002));
-    assert_eq!(
-        mac.free_id(&BTreeSet::from([id(61002)])).expect("next"),
-        id(61003)
-    );
     // Someone made it a member of another group.
     for group in [0, 20, 80] {
         system.state().more_groups = vec![group];
@@ -93,6 +89,34 @@ fn new_user_is_never_in_staff() {
 }
 
 #[test]
+fn id_is_never_given_to_another_name() {
+    let (system, places) = (FakeMac::new(me()), places("mac-ids"));
+    let mac = Mac {
+        system: &system,
+        places: &places,
+    };
+    let none = BTreeMap::new();
+    let get = |name: &str| mac.id_for(name, &none).expect("id");
+    assert_eq!(get("a"), id(61001));
+    // The user is not there any more, and nothing but this file knows about it.
+    assert_eq!(
+        (get("b"), get("a"), get("b")),
+        (id(61002), id(61001), id(61002))
+    );
+    // Of somebody else, and of a record from before this file.
+    let other = BTreeMap::from([("UniqueID".to_string(), "61003".to_string())]);
+    system.state().users.insert("other".to_string(), other);
+    let known = BTreeMap::from([("old".to_string(), id(61004))]);
+    assert_eq!(mac.id_for("c", &known).expect("id"), id(61005));
+    assert_eq!((get("old"), get("d")), (id(61004), id(61006)));
+    // Without the file it is not known which ids are free.
+    std::fs::write(&places.ids, "{").expect("damage");
+    let error = mac.id_for("e", &none).expect_err("damaged");
+    assert_eq!(error.code, "machine.ids");
+    assert!(error.message.contains("ids.json"), "{}", error.message);
+}
+
+#[test]
 fn foreign_ids_and_groups_are_refused() {
     let (system, places) = (FakeMac::new(me()), places("mac-foreign"));
     let mac = Mac {
@@ -110,7 +134,8 @@ fn foreign_ids_and_groups_are_refused() {
     assert_eq!(error.code, "machine.foreign_name");
     // An empty answer does not mean that there are no users.
     system.state().users.clear();
-    mac.free_id(&BTreeSet::new()).expect_err("no users at all");
+    mac.id_for("xq", &BTreeMap::new())
+        .expect_err("no users at all");
 }
 
 #[test]
@@ -282,10 +307,12 @@ fn wipe_detaches_the_mounts_of_the_user_and_no_others() {
         mount("/dev/disk4s1", shared, 61001),
         mount("/dev/disk5s1", &home, 61001),
         mount("/dev/disk6s1", &home.join("a/b"), 61001),
+        mount("same", Path::new("/Volumes/y"), 61001),
     ];
     // At the same path, below a name that starts the same, and of the system.
     let others = [
-        mount("/dev/disk7s1", shared, 501),
+        mount("same", Path::new("/Volumes/z"), 501),
+        mount("/dev/disk7s1", Path::new("/Volumes/x 1"), 501),
         mount("/dev/disk8s1", &places.home(&format!("{name}0")), 61002),
         mount("/dev/disk1s1", Path::new("/"), 0),
     ];
@@ -299,6 +326,21 @@ fn wipe_detaches_the_mounts_of_the_user_and_no_others() {
     );
     assert!(kept.exists(), "nothing is removed before");
     system.state().refuse.clear();
+    // It is not known what it has attached.
+    system.state().broken = vec![HDIUTIL];
+    let (step, _) = mac.wipe(name, id(61001)).expect_err("no list");
+    assert_eq!(step, "mounts");
+    system.state().broken.clear();
+    // Another user covers an own one, so macOS refuses to detach it.
+    set(&[&own, &others, &[mount("/dev/disk9s1", shared, 501)]]);
+    let (step, error) = mac.wipe(name, id(61001)).expect_err("covered");
+    assert_eq!(step, "mounts");
+    assert!(
+        error.message.contains("by hand: /Volumes/x"),
+        "{}",
+        error.message
+    );
+    assert_eq!(system.state().mounts.len(), 1 + others.len() + 1);
     // Whose files are these?
     set(&[&own, &others, &[mount("/dev/disk9s1", &home.join("c"), 0)]]);
     let (step, _) = mac.wipe(name, id(61001)).expect_err("unclear");
@@ -326,6 +368,19 @@ fn wipe_detaches_the_mounts_of_the_user_and_no_others() {
     mac.wipe(name, id(61001)).expect("wipe");
     assert_eq!(system.state().mounts, others);
     assert_eq!(system.state().images, [image(501, "/dev/disk7")]);
+    let state = system.state();
+    assert!(
+        state.processes.is_empty(),
+        "what detaching started has ended"
+    );
+    let detach = |call: &&String| call.contains("umount") || call.contains("detach");
+    assert!(
+        !state
+            .calls
+            .iter()
+            .filter(detach)
+            .any(|call| call.starts_with("root"))
+    );
     assert!(!home.exists());
 }
 
