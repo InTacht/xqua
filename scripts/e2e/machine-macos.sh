@@ -103,12 +103,12 @@ uid() { dscl . -read "/Users/$1" UniqueID | awk '{print $2}'; }
 alive() { ps -ax -o uid= -o ruid= -o stat= | awk -v id="$1" '($1 == id || $2 == id) && $3 !~ /^Z/' | wc -l | tr -d ' '; }
 until_file() { local i; for i in $(seq 240); do sudo test -e "$1" && return 0; sleep 0.5; done; return 1; }
 
-# image <name> [volume]: a small disk image with a file that must survive everything.
+# image <name> [volume] [format]: a small disk image with a file that must survive everything.
 image() {
   mkdir "src-$1" && echo "canary $1" > "src-$1/canary" && chmod 777 "src-$1" && chmod 666 "src-$1/canary"
   # It fails now and then, which says nothing about the machine.
   for _ in 1 2 3 4 5; do
-    limit hdiutil create -ov -srcfolder "src-$1" -fs HFS+ -volname "${2:-xqe2e-$1}" -format UDRW "$1.dmg" && break
+    limit hdiutil create -ov -srcfolder "src-$1" -fs "${3:-HFS+}" -volname "${2:-xqe2e-$1}" -format UDRW "$1.dmg" && break
     sleep 3
   done
   chmod 666 "$1.dmg"
@@ -247,6 +247,7 @@ limit hdiutil attach -nobrowse other.dmg
 image twin-root xqe2e-twin || fail "image twin-root"
 image twin-job xqe2e-twin || fail "image twin-job"
 image bare || fail "image bare"
+image apfs xqe2e-apfs APFS || fail "image apfs"
 show sudo diskutil image attach "$WORK/twin-root.dmg"
 show sudo hdiutil attach -nomount "$WORK/bare.dmg"
 # volume <image>, disk <image>: where it is.
@@ -268,6 +269,7 @@ hdiutil attach -nobrowse $E/volumes.dmg
 mkdir mnt && hdiutil attach -nobrowse -mountpoint "$HOME/mnt" $E/below.dmg
 diskutil image attach $E/new.dmg
 diskutil image attach $E/twin-job.dmg
+diskutil image attach $E/apfs.dmg
 echo '* * * * * /usr/bin/true' | crontab -
 crontab -l
 echo /usr/bin/true | at now + 1 hour
@@ -302,16 +304,25 @@ check "the volume of root with the same name is there" test -f "$TWIN/canary"
 as_job() { limit sudo -u "$A" -g xqua-jobs "$@"; }
 no() { ! "$@"; }
 check "macOS lets no job user unmount it" no as_job /sbin/umount -f "$TWIN"
-check "or detach its image" no as_job hdiutil detach "$(info twin-root disk)" -force
-printf '$ detach an image of root without a volume, as the job user\n'
-as_job hdiutil detach "$(info bare disk)" -force; echo "exit $?"
-check "that volume is still there" test -f "$TWIN/canary"
+eject() { as_job "$STATE/bin/xqua" machine eject "$1"; }
+check "xqua as this user does not detach its image" no eject "$(info twin-root disk)"
+check "nor one of root without a volume" no eject "$(info bare disk)"
+check "nor as root" no sudo "$STATE/bin/xqua" machine eject "$(info bare disk)"
+# All job users have one group, which may read such a disk.
+sudo -u "$B" -g xqua-jobs hdiutil attach -nomount "$WORK/below.dmg"
+ls -l "$(info below disk)"
+check "nor one of another job user" no eject "$(info below disk)"
+check "that one is still attached" [ -n "$(info below disk)" ]
+check "its own user detaches it" limit sudo -u "$B" -g xqua-jobs "$STATE/bin/xqua" machine eject "$(info below disk)"
+equal "it is detached" "" "$(info below disk)"
+check "the images of root are still attached" [ -n "$(info bare disk)" -a -f "$TWIN/canary" ]
+check "a file in an image with APFS survives" canary apfs
 check "a file in the image of the job with the same name survives" canary twin-job
 equal "the clean-up changes no shared folder" "$FLAGS" "$(flags)"
 check "a file in the image in /Volumes survives" canary volumes
 check "a file in the image below the home survives" canary below
 check "a file in the image of diskutil survives" canary new
-equal "none of its images is attached" "" "$(sudo hdiutil info | grep -E 'xqua-e2e/(volumes|below|new|twin-job)' )"
+equal "none of its images is attached" "" "$(sudo hdiutil info | grep -E 'xqua-e2e/(volumes|below|new|twin-job|apfs)' )"
 equal "it has no job of at" "" "$(limit sudo atq | grep "$A")"
 check "the mount of another user is there" test -f /Volumes/xqe2e-other/canary
 check "the process of another user runs" kill -0 "$OTHER"

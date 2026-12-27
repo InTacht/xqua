@@ -350,7 +350,7 @@ fn wipe_detaches_the_mounts_of_the_user_and_no_others() {
     let image = |owner, disk: &str| (owner, vec![disk.to_string(), format!("{disk}s1")]);
     set(&[&own, &others]);
     system.state().images = vec![image(61001, "/dev/disk4"), image(501, "/dev/disk7")];
-    system.state().refuse = vec![HDIUTIL];
+    system.state().refuse = vec!["eject"];
     let (step, _) = mac.wipe(name, id(61001)).expect_err("it stays attached");
     assert_eq!(step, "mounts");
     system.state().refuse.clear();
@@ -373,7 +373,7 @@ fn wipe_detaches_the_mounts_of_the_user_and_no_others() {
         state.processes.is_empty(),
         "what detaching started has ended"
     );
-    let detach = |call: &&String| call.contains("umount") || call.contains("detach");
+    let detach = |call: &&String| call.contains("umount") || call.contains("eject");
     assert!(
         !state
             .calls

@@ -122,6 +122,9 @@ pub(crate) const SUPERVISOR_LABEL: &str = "dev.xqua.machine.supervisor";
 /// The arguments with which launchd starts the program of the helper for a runner,
 /// followed by the name of the user. It must then call [`crate::run_job`].
 pub const RUN_JOB: [&str; 2] = ["machine", "run-job"];
+/// The arguments with which the helper starts its program as a job user, followed by a
+/// disk. It must then call [`eject`].
+pub const EJECT: [&str; 2] = ["machine", "eject"];
 
 /// The id of a job user. No other id can be written as one, above all not root's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -147,7 +150,7 @@ impl From<JobId> for u32 {
 
 /// A program of the system to run.
 pub(crate) struct Call<'a> {
-    pub(crate) program: &'static str,
+    pub(crate) program: &'a str,
     pub(crate) args: &'a [&'a str],
     /// `None`: as root.
     pub(crate) user: Option<JobId>,
@@ -422,7 +425,7 @@ impl Mac<'_> {
         })
     }
 
-    fn user(&self, id: JobId, program: &'static str, args: &[&str]) -> Result<ToolOutput> {
+    fn user(&self, id: JobId, program: &str, args: &[&str]) -> Result<ToolOutput> {
         self.run(Call {
             program,
             args,
@@ -809,6 +812,7 @@ impl Mac<'_> {
             )))
         };
         let home = self.places.home(name);
+        let program = self.places.program().display().to_string();
         let mut tries = 3;
         loop {
             let images = self.images(id)?;
@@ -837,9 +841,10 @@ impl Mac<'_> {
             for path in own.iter().rev().filter_map(|mount| mount.path.to_str()) {
                 self.user(id, UMOUNT, &["-f", path])?;
             }
-            // Any of its disks stands for the whole image.
-            for disk in images.iter().filter_map(|disks| disks.first()) {
-                self.user(id, HDIUTIL, &["detach", disk, "-force"])?;
+            // Not with `hdiutil`: it asks a service, which lets a user of a login session
+            // detach the images of others too, and `remove` runs in one.
+            for disk in images.iter().flatten().filter(|disk| is_whole(disk)) {
+                self.user(id, &program, &[EJECT[0], EJECT[1], disk])?;
             }
             self.system.pause(Duration::from_millis(500));
             // These programs can start services of the user.
@@ -910,6 +915,24 @@ impl Mac<'_> {
         }
         Ok(left)
     }
+}
+
+/// Whether this is a disk, such as `/dev/disk4`, and not a part of one.
+fn is_whole(disk: &str) -> bool {
+    let number = disk.strip_prefix("/dev/disk").unwrap_or("");
+    !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Detach the disk image at `disk`, if the user of this process attached it.
+pub fn eject(disk: &str) -> Result<()> {
+    let failed = |error| Error::from_io("machine.eject", error);
+    if !is_whole(disk) {
+        return Err(failed(io::ErrorKind::InvalidInput.into()));
+    }
+    #[cfg(target_os = "macos")]
+    return xqua_os::eject(Path::new(disk)).map_err(failed);
+    #[cfg(not(target_os = "macos"))]
+    Err(failed(io::ErrorKind::Unsupported.into()))
 }
 
 /// `path`, if it exists.

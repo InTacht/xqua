@@ -103,7 +103,7 @@ pub use sys::{
     take_env, terminate_pid, termination_flag_installed, termination_requested,
 };
 #[cfg(target_os = "macos")]
-pub use sys::{Mount, mounts};
+pub use sys::{Mount, eject, mounts};
 #[cfg(unix)]
 pub use tool::{Exec, Tool, ToolOutput, exec_as, run_tool, user_id};
 pub use trash::trash;

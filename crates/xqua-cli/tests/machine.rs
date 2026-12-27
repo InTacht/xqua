@@ -96,6 +96,7 @@ fn internal_commands_are_not_in_the_help_and_refuse_people() {
         &["machine", "run"][..],
         &["machine", "helper"],
         &["machine", "run-job", "xq0000000000000000"],
+        &["machine", "eject", "/dev/disk0"],
     ] {
         assert!(
             !help.contains(&format!("\n  {} ", args[1])),

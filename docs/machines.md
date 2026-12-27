@@ -154,7 +154,7 @@ Three things stay:
 ## What is protected
 
 - **Files**: a job cannot read the home of another job or the homes of other users that are closed to others. Its own home is deleted after it.
-- **Processes**: all processes of a job end with it, also those in the background. Disk images that it attached are detached, as the user of the job, so that macOS refuses it for those of others. If that fails, the slot takes no jobs until its clean-up works. That is also so if somebody else has mounted something in the home of the job, or if a volume of the job cannot be detached. `ls` then names what to detach by hand.
+- **Processes**: all processes of a job end with it, also those in the background. Disk images that it attached are detached with the rights of its own user, which do not reach those of others. If that fails, the slot takes no jobs until its clean-up works. That is also so if somebody else has mounted something in the home of the job, or if a volume of the job cannot be detached. `ls` then names what to detach by hand.
 - **Organizations and classes**: users, homes, and build caches are never shared between two organizations, or between public and private repositories.
 - **Build caches**: a job gets a copy. Changes are kept only after a successful `push`, `schedule` or `workflow_dispatch` job on the default branch.
 - **Forks**: jobs of pull requests from forks are refused, and so are jobs whose origin GitHub does not name.

@@ -351,18 +351,18 @@ impl MacState {
                 answer(0, serde_json::json!({ "images": images }).to_string())
             }
             (PLUTIL, None, ["-convert", "json", "-o", "-", "-"]) => answer(0, call.input),
-            (HDIUTIL, Some(id), ["detach", disk, "-force"]) => {
+            (program, Some(id), ["machine", "eject", disk]) if program.ends_with("bin/xqua") => {
                 let has = |(_, disks): &(u32, Vec<String>)| disks.iter().any(|own| own == disk);
                 let found = self.images.iter().position(has);
-                let own = found.filter(|at| self.images[*at].0 == id);
-                match own.filter(|_| !self.refuse.contains(&HDIUTIL)) {
-                    Some(at) => {
-                        let (_, disks) = self.images.remove(at);
-                        self.mounts.retain(|mount| !disks.contains(&mount.from));
-                    }
-                    None => return answer(9, ""),
+                let own = found.filter(|at| {
+                    let (owner, disks) = &self.images[*at];
+                    *owner == id && !self.mounts.iter().any(|m| disks.contains(&m.from))
+                });
+                match own.filter(|_| !self.refuse.contains(&"eject")) {
+                    Some(at) => drop(self.images.remove(at)),
+                    None => return answer(1, ""),
                 }
-                // Its service for the settings of the user begins to run.
+                // A service for the settings of the user begins to run.
                 self.processes.push(Process { user: id, lives: 0 });
                 answer(0, "")
             }

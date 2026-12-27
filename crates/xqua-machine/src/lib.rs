@@ -35,7 +35,7 @@ pub use helper::{Helper, HelperClient, run_job};
 pub use host::{HostFacts, HostStatus, JobHost, JobUser, Phase, check_system};
 pub use identity::{JobIdentity, Source, Trust, UserIdentity};
 #[cfg(unix)]
-pub use macos::RUN_JOB;
+pub use macos::{EJECT, RUN_JOB, eject};
 pub use program::{Program, current_program, refresh_program, unpack_program};
 #[cfg(unix)]
 pub use service::{

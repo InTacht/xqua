@@ -85,6 +85,9 @@ pub enum MachineCmd {
     /// launchd runs this as root: it becomes the runner of the job user.
     #[command(hide = true)]
     RunJob { user: String },
+    /// The helper runs this as a job user: it detaches a disk image of that user.
+    #[command(hide = true)]
+    Eject { disk: String },
 }
 
 #[derive(Args, Debug)]
@@ -195,6 +198,7 @@ impl MachineArgs {
             MachineCmd::Run => "machine.run",
             MachineCmd::Helper => "machine.helper",
             MachineCmd::RunJob { .. } => "machine.run-job",
+            MachineCmd::Eject { .. } => "machine.eject",
         }
     }
 
@@ -216,7 +220,10 @@ impl MachineArgs {
                 }
                 | ToolsCmd::Ls(Json { json }) => *json,
             },
-            MachineCmd::Run | MachineCmd::Helper | MachineCmd::RunJob { .. } => false,
+            MachineCmd::Run
+            | MachineCmd::Helper
+            | MachineCmd::RunJob { .. }
+            | MachineCmd::Eject { .. } => false,
         }
     }
 }
@@ -269,8 +276,8 @@ mod imp {
     use xqua_home::RealEnv;
     use xqua_machine::{
         Caller, ConnectRequest, Github, Helper, HelperClient, JoinRequest, MachineConfig, Service,
-        Status, attention, become_supervisor, caller, given_listener, host_name, join, leave,
-        listen, read_status, run_job, run_supervisor, set_drain, unblock,
+        Status, attention, become_supervisor, caller, eject, given_listener, host_name, join,
+        leave, listen, read_status, run_job, run_supervisor, set_drain, unblock,
     };
     use xqua_os::{Error, Host, install_termination_flag, self_exe};
 
@@ -369,6 +376,7 @@ mod imp {
                 helper.serve(&log).map(|()| Output::new(json!({}), ""))
             }
             MachineCmd::RunJob { user } => Err(run_job(user)),
+            MachineCmd::Eject { disk } => eject(disk).map(|()| Output::new(json!({}), "")),
         };
         output.map(|output| (output, true))
     }

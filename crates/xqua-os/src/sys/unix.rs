@@ -2038,6 +2038,27 @@ fn own_ids() -> io::Result<([libc::uid_t; 3], [libc::gid_t; 3])> {
     Ok(([a, b, c], [d, e, f]))
 }
 
+/// Eject the disk at `path`, for example `/dev/disk4`, if this very user attached it. For
+/// a disk image that also detaches it. A volume of it must not be mounted any more.
+///
+/// It is the disk that was opened, also if the number gets another meaning meanwhile. The
+/// group of a device can include other users, so only its owner counts.
+#[cfg(target_os = "macos")]
+pub fn eject(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+    /// `DKIOCEJECT` of `sys/disk.h`.
+    const EJECT: libc::c_ulong = 0x2000_6415;
+    let mut options = File::options();
+    options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    let disk = options.read(true).open(path)?;
+    let meta = disk.metadata()?;
+    if !meta.file_type().is_block_device() || meta.uid() != own_euid() || own_euid() == 0 {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    // SAFETY: `disk` is open during the call, which takes no argument.
+    check(unsafe { libc::ioctl(disk.as_raw_fd(), EJECT) })
+}
+
 /// A mounted file system.
 #[cfg(target_os = "macos")]
 #[derive(Clone, Debug, PartialEq, Eq)]
