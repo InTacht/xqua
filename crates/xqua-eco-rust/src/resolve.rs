@@ -569,7 +569,6 @@ struct SolverDep {
     features: Vec<String>,
     optional: bool,
     default_features: bool,
-    kind: DepKind,
     registry: Option<String>,
 }
 
@@ -592,6 +591,9 @@ struct Policy {
     /// Locked versions from `existing_lock` keyed by `(name, bucket)` for crates
     /// NOT targeted by `update_specs`. Ranked first and exempt from yanked checks.
     locked_preferred: BTreeMap<(String, CompatBucket), BTreeSet<Version>>,
+    /// A dependency that `locked_preferred` satisfies uses nothing else, so that
+    /// an update of one crate does not move another one.
+    pin_locked: bool,
     /// `--precise <VER>` restrictions keyed by `(name, optional_bucket)`.
     precise_pins: BTreeMap<(String, Option<CompatBucket>), Version>,
     /// Buckets disallowed because `--precise <VER>` moved the single locked
@@ -714,6 +716,7 @@ impl Policy {
         Ok(Self {
             resolver_version,
             msrv_cap,
+            pin_locked: !locked_preferred.is_empty(),
             locked_preferred,
             precise_pins,
             disallowed_buckets,
@@ -1132,11 +1135,6 @@ impl<'a> Solver<'a> {
                     features: d.features.clone(),
                     optional: d.optional,
                     default_features: d.default_features,
-                    kind: match d.kind {
-                        BuildDepKind::Normal => DepKind::Normal,
-                        BuildDepKind::Dev => DepKind::Dev,
-                        BuildDepKind::Build => DepKind::Build,
-                    },
                     registry: None,
                 })
                 .collect();
@@ -1173,7 +1171,6 @@ impl<'a> Solver<'a> {
                         features: Vec::new(),
                         optional: false,
                         default_features: true,
-                        kind: d.kind,
                         registry: d.registry.clone(),
                     })
                     .collect();
@@ -1315,7 +1312,6 @@ impl<'a> Solver<'a> {
                     features: d.features.clone(),
                     optional: d.optional,
                     default_features: d.default_features,
-                    kind: d.kind,
                     registry: d.registry.clone(),
                 })
                 .collect();
@@ -2006,6 +2002,18 @@ impl<'a> Solver<'a> {
                 buckets.entry(bucket).or_default().insert(idx);
             }
         }
+        if self.policy.pin_locked {
+            let mut pinned = buckets.clone();
+            pinned.retain(|bucket, versions| {
+                let locked = self.policy.locked(&dep.package, *bucket);
+                let slice = &self.crate_indices[&dep.package];
+                versions.retain(|idx| locked.is_some_and(|set| set.contains(&slice[*idx].vers)));
+                !versions.is_empty()
+            });
+            if !pinned.is_empty() {
+                return pinned;
+            }
+        }
         buckets
     }
 
@@ -2501,9 +2509,7 @@ impl<'a> Solver<'a> {
 
     fn pick_next_decision(&self) -> Option<Atom> {
         // MRV across unassigned required (`!allow_absent`) SelKeys and PkgKeys.
-        // What the existing lock has comes first, so an update of one crate does
-        // not move another one.
-        let mut best: Option<((bool, usize, u8), Atom)> = None;
+        let mut best: Option<((usize, u8), Atom)> = None;
         for (sel_key, st) in &self.sels {
             if st.allow_absent || st.assigned.is_some() {
                 continue;
@@ -2518,9 +2524,7 @@ impl<'a> Solver<'a> {
                 .into_iter()
                 .chain(ranked)
                 .find(|b| st.buckets.contains(b))?;
-            let (child, _) = &self.multi_rules[sel_key].buckets[&first_b];
-            let locked = self.policy.locked(&child.name, first_b).is_some();
-            let rank = (!locked, dom_len, 0);
+            let rank = (dom_len, 0u8);
             if best.as_ref().is_none_or(|(b, _)| rank < *b) {
                 best = Some((rank, Atom::Sel(sel_key.clone(), first_b)));
             }
@@ -2546,9 +2550,7 @@ impl<'a> Solver<'a> {
                     *ranked.first()?
                 }
             };
-            let vers = &self.pkg_ver(pkg_key, first_v).vers;
-            let locked = self.policy.locked(&pkg_key.name, pkg_key.bucket);
-            let rank = (!locked.is_some_and(|set| set.contains(vers)), dom_len, 1);
+            let rank = (dom_len, 1u8);
             if best.as_ref().is_none_or(|(b, _)| rank < *b) {
                 best = Some((rank, Atom::Pkg(pkg_key.clone(), first_v)));
             }
@@ -2852,9 +2854,15 @@ pub fn resolve(
             ));
         }
     }
-    let policy = Policy::build(request, resolver_version)?;
-    let solver = Solver::new(request, policy, index)?;
-    solver.solve(request)
+    let mut policy = Policy::build(request, resolver_version)?;
+    if policy.pin_locked {
+        match Solver::new(request, policy.clone(), index)?.solve(request) {
+            // The manifests have changed so that a locked crate has to move.
+            Err(error) if error.code == "lock.unresolvable" => policy.pin_locked = false,
+            done => return done,
+        }
+    }
+    Solver::new(request, policy, index)?.solve(request)
 }
 
 #[cfg(test)]
@@ -3826,13 +3834,20 @@ mod tests {
             let mut ver = mk_ver("user", user);
             ver.deps.push(mk_dep("target", req));
             index.insert(ver);
+            index.insert(mk_ver("below", user));
         }
-        index.insert(mk_ver("target", "1.0.0"));
+        let target = |version: &str, below: &str| {
+            let mut ver = mk_ver("target", version);
+            ver.deps.push(mk_dep("below", below));
+            ver
+        };
+        index.insert(target("1.0.0", "^1"));
         let deps = "[dependencies]\ntarget = \"1\"\nuser = \"1\"";
         let lock = generate("resolve-update-one", deps, &mut index).expect("lock");
-        assert_eq!(locked(&lock), ["app 0.1.0", "target 1.0.0", "user 1.1.0"]);
+        let all = ["app 0.1.0", "below 1.1.0", "target 1.0.0", "user 1.1.0"];
+        assert_eq!(locked(&lock), all);
 
-        index.insert(mk_ver("target", "1.1.0"));
+        index.insert(target("1.1.0", "=1.0.0"));
         let (ws, root_info, path_packages) = load_test_ws(
             &xqua_test_support::scratch("resolve-update-one-again"),
             &format!(
