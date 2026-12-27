@@ -48,6 +48,8 @@ fn command(home: &Path, cwd: &Path) -> Command {
         .env_remove("CARGO_BUILD_JOBS")
         .env_remove("XQUA_TEST_HOOKS")
         .env_remove("XQUA_TEST_WAL_FAIL")
+        .env_remove("XQUA_TEST_PUBLISHERS")
+        .env_remove("XQUA_TEST_PUBLISH_HOLD")
         .env_remove("XQUA_TEST_DEV_KILL_AFTER");
     cmd
 }
@@ -158,6 +160,10 @@ struct Fx {
 }
 
 fn fixture_with_opts(tag: &str, with_app_build_rs: bool) -> Fx {
+    fixture_of(tag, with_app_build_rs, false)
+}
+
+fn fixture_of(tag: &str, with_app_build_rs: bool, with_dep_build_rs: bool) -> Fx {
     let dir = xqua_test_support::scratch(tag);
     let home = dir.join("home");
     std::fs::create_dir_all(&home).expect("home");
@@ -166,7 +172,7 @@ fn fixture_with_opts(tag: &str, with_app_build_rs: bool) -> Fx {
         "[gc]\ngrace_secs = 0\n\n[daemon]\nenabled = false\n",
     )
     .expect("config");
-    let krate = regdep_with_build("regdep", false);
+    let krate = regdep_with_build("regdep", with_dep_build_rs);
     let krate_sha = sha256(&krate);
     let server = RegistryServer::start(vec![
         RegistryEntry::new(
@@ -932,4 +938,128 @@ fn test_doctor_reports_missing_lock() {
         );
         std::fs::write(&p, b"").expect("restore lock");
     }
+}
+
+/// A build with one job whose publications wait until `hold` is gone.
+#[cfg(feature = "test-hooks")]
+struct HeldBuild {
+    hold: PathBuf,
+    child: std::process::Child,
+}
+
+#[cfg(feature = "test-hooks")]
+impl HeldBuild {
+    fn start(fx: &Fx) -> Self {
+        let hold = fx.dir.join("hold");
+        write(&hold, "");
+        let child = command(&fx.home, &fx.ws)
+            .args(["build", "-j", "1", "--json"])
+            .env("XQUA_TEST_HOOKS", "1")
+            .env("XQUA_TEST_PUBLISHERS", "1")
+            .env("XQUA_TEST_PUBLISH_HOLD", &hold)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn xqua");
+        let mut build = HeldBuild { hold, child };
+        let held = build.hold.with_extension("held");
+        build.wait_for("a publication", || held.exists());
+        build
+    }
+
+    /// Wait for `done` while the build still runs.
+    fn wait_for(&mut self, what: &str, done: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        while !done() {
+            let ended = self.child.try_wait().expect("wait");
+            assert!(ended.is_none(), "the build ended before {what}: {ended:?}");
+            if std::time::Instant::now() > deadline {
+                let _ = self.child.kill();
+                panic!("no {what} while a publication was held");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn release(self) -> Output {
+        std::fs::remove_file(&self.hold).expect("release");
+        self.child.wait_with_output().expect("wait")
+    }
+}
+
+/// Whether `dir` holds, at any depth, a file whose name `wanted` accepts.
+#[cfg(feature = "test-hooks")]
+fn holds_file(dir: &Path, wanted: &dyn Fn(&str) -> bool) -> bool {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| {
+            let path = entry.path();
+            if path.is_dir() {
+                holds_file(&path, wanted)
+            } else {
+                wanted(&entry.file_name().to_string_lossy())
+            }
+        })
+}
+
+/// With threads of its own, a publication does not keep the next unit from its job
+/// slot. The build still ends after it, and with its error.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn test_publish_does_not_hold_a_job() {
+    let fx = fixture_with_opts("publish-hold", false);
+    let mut build = HeldBuild::start(&fx);
+    let engine = fx.home.join("build/engine");
+    build.wait_for("compile of app", || {
+        holds_file(&engine, &|name| name.starts_with("app-"))
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        build.child.try_wait().expect("wait").is_none(),
+        "the build ended before its last publication"
+    );
+    // The publication cannot write now.
+    let stages = fx.home.join("build/shared/tmp");
+    std::fs::create_dir_all(&stages).expect("stages");
+    let mode = |mode| {
+        std::fs::set_permissions(&stages, std::fs::Permissions::from_mode(mode)).expect("chmod");
+    };
+    mode(0o500);
+    let failed = build.release();
+    mode(0o700);
+    let text = String::from_utf8_lossy(&failed.stderr);
+    assert!(!failed.status.success(), "{text}");
+    assert!(text.contains("error[build.store_write]: regdep"), "{text}");
+    ok(&xqua(&fx.home, &fx.ws, &["build", "--json"]), "next build");
+}
+
+/// Ctrl-C ends the publications that wait, with their claims. The next build runs
+/// the script again and publishes it.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn test_cancel_drops_waiting_publications() {
+    let fx = fixture_of("publish-cancel", false, true);
+    let mut build = HeldBuild::start(&fx);
+    // The compiled build script is held, and the run of it waits behind.
+    let shared = fx.home.join("build/shared");
+    build.wait_for("run of the build script", || {
+        holds_file(&shared, &|name| name == "gen.txt")
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    let killed = Command::new("kill")
+        .args(["-INT", &build.child.id().to_string()])
+        .status()
+        .expect("kill");
+    assert!(killed.success());
+    std::thread::sleep(Duration::from_millis(300));
+    let cancelled = build.release();
+    let text = String::from_utf8_lossy(&cancelled.stderr);
+    assert_eq!(cancelled.status.code(), Some(130), "{text}");
+    assert!(!text.contains("error["), "{text}");
+    let published = || holds_file(&shared.join("r"), &|name| name == "entry.json");
+    assert!(!published(), "the run was published after the cancel");
+    ok(&xqua(&fx.home, &fx.ws, &["build", "--json"]), "next build");
+    assert!(published(), "the next build did not publish the run");
 }

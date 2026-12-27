@@ -46,6 +46,7 @@ use crate::{
     },
     plan::{EnginePlan, RootBin, UpliftedArtifact, canon_simplified},
     progress::{ProgressLevel, ProgressReporter, SyncProgressReporter, UnitDisplay, UnitOutcome},
+    publish_queue::PublishQueue,
     receipt,
     remote::{
         RemoteRunStats, RemoteSharedEnvelope, RemoteSharedKind, RemoteSharedStore,
@@ -788,6 +789,39 @@ enum Job {
     },
 }
 
+/// Where a worker gets its jobs.
+#[derive(Clone)]
+enum JobSource {
+    Units(Arc<Mutex<Receiver<Job>>>),
+    /// The threads that only publish. After a cancel they do not start another
+    /// publication.
+    Publications(Arc<PublishQueue<Job>>),
+}
+
+impl JobSource {
+    fn next(&self) -> Option<Job> {
+        match self {
+            JobSource::Units(jobs) => jobs.lock().ok()?.recv().ok(),
+            JobSource::Publications(queue) => queue.next(),
+        }
+    }
+}
+
+/// How many threads publish to the shared store and do nothing else. macOS can wait
+/// for the drive for longer than a small crate compiles, so a publication there must
+/// not take a job slot. Elsewhere there are none, and the workers publish.
+fn publishers() -> u32 {
+    #[cfg(feature = "test-hooks")]
+    if std::env::var("XQUA_TEST_HOOKS").ok().as_deref() == Some("1")
+        && let Some(count) = std::env::var("XQUA_TEST_PUBLISHERS")
+            .ok()
+            .and_then(|count| count.parse().ok())
+    {
+        return count;
+    }
+    if cfg!(target_os = "macos") { 2 } else { 0 }
+}
+
 enum Event {
     Meta(usize),
     Finished {
@@ -908,9 +942,10 @@ struct Coordinator<'r> {
     capacity: Capacity,
     /// The grant of each dispatched unit, until its dispatch ends.
     grants: Vec<Option<Grant>>,
-    /// Shared publications in flight. They hold no grant, yet count against
-    /// `jobs` at dispatch.
+    /// Shared publications in flight. They hold no grant.
     publishing: u32,
+    /// Set where publications have threads of their own.
+    publications: Option<Arc<PublishQueue<Job>>>,
     failure: Option<(i32, &'static str, Option<String>)>,
     linker: BTreeMap<(String, String), String>,
     rustc_tool: ToolId,
@@ -1088,6 +1123,7 @@ impl PreparedEngine {
         })
         .map_err(sandbox_error)?;
         let capacity = Capacity::pending(&plan.engine_dir, &plan.enginekey, plan.jobs);
+        let publishers = publishers();
         let mut layout = Layout::with_jobserver(&plan, capacity.auth_flags());
         let clock_dir = plan.target_dir().join(".xqua-engine").join("clock");
         let run_clock = format!("run-{}", plan.enginekey);
@@ -1214,6 +1250,101 @@ impl PreparedEngine {
             result: loop_result,
             driven_ns,
         } = attempt;
+        let mut driven_ns = 0;
+        let loop_result = std::thread::scope(|scope| {
+            let open = publications.as_ref().map(|queue| queue.close_on_drop());
+            let mut ev_tx = Some(ev_tx);
+            let mut ensure = || -> Result<()> {
+                if spawned.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    return Ok(());
+                }
+                let ev_tx = ev_tx.take().expect("event sender");
+                capacity
+                    .ensure_jobserver()
+                    .map_err(io("engine.jobserver"))?;
+                for worker in 0..plan.jobs + publishers {
+                    let jobs = match &publications {
+                        Some(queue) if worker >= plan.jobs => {
+                            JobSource::Publications(Arc::clone(queue))
+                        }
+                        _ => units.clone(),
+                    };
+                    let ev_tx = ev_tx.clone();
+                    let cancel = cancel.clone();
+                    let session = session.clone();
+                    let checkout = checkout.clone();
+                    let clocks = WorkerClocks {
+                        worktree: clock_dir,
+                        ws_worktree: ws_clock_dir,
+                        name: format!("{}-w{worker}", plan.enginekey),
+                        store: store.sentinel(&format!("{}-w{worker}", plan.enginekey)),
+                    };
+                    let store = &store;
+                    let remote = remote.as_deref();
+                    let home_root = home.root();
+                    let vendor_dir = plan.inputs.crates.root();
+                    let workspace_root = plan.inputs.workspace_root.as_path();
+                    scope.spawn(move || {
+                        worker_loop(
+                            host,
+                            sched,
+                            store,
+                            remote,
+                            home_root,
+                            vendor_dir,
+                            workspace_root,
+                            &jobs,
+                            ev_tx,
+                            cancel,
+                            &session,
+                            &checkout,
+                            &clocks,
+                        )
+                    });
+                }
+                drop(ev_tx);
+                Ok(())
+            };
+            let result = co.drive(&job_tx, &ev_rx, &cancel, &mut ensure);
+            driven_ns = host.clock.mono_ns().saturating_sub(noop_start);
+            // Drop `ensure` and its unmoved `ev_tx` before draining `ev_rx`;
+            // otherwise an error returned before workers spawn self-deadlocks.
+            drop(ensure);
+            drop(ev_tx);
+            drop(job_tx);
+            drop(open);
+            drop(open);
+            // Drain events of units that were running when the loop returned
+            // with an error; the scope joins every worker.
+            if result.is_err() {
+                cancel.cancel();
+                while ev_rx.recv().is_ok() {}
+            }
+            result
+        });
+        // Every worker is joined. A run that ended in order holds no grant
+        // (I1.3); one that failed returns what its units still held.
+        let leaked = co.capacity.live();
+        co.grants.clear();
+        let loop_result = loop_result.and_then(|()| {
+            if leaked == 0 {
+                Ok(())
+            } else {
+                Err(Error::invariant(
+                    "engine.grant_leak",
+                    format!("{leaked} capacity grants were live when the run ended"),
+                ))
+            }
+        });
+        // A signal ends the reading of a large folder early, with this error.
+        let loop_result = match loop_result {
+            Err(error) if error.code == "engine.hash" && xqua_os::termination_requested() => {
+                co.failure.get_or_insert((130, "cancelled", None));
+                Ok(())
+            }
+            other => other,
+        };
+>>>>>>> 24d69680 (perf: Publish finished units on threads of their own on macOS)
         let uplifted = if loop_result.is_ok()
             && co.failure.is_none()
             && matches!(plan.args.mode, Mode::Build | Mode::Test | Mode::Rustc)
@@ -1697,6 +1828,7 @@ impl<'a> AttemptSetting<'a> {
             capacity: self.capacity.clone(),
             grants: (0..n).map(|_| None).collect(),
             publishing: 0,
+            publications: (publishers() > 0).then(|| Arc::new(PublishQueue::new())),
             failure: None,
             linker: BTreeMap::new(),
             rustc_tool: self.rustc_tool.clone(),
@@ -1772,12 +1904,14 @@ impl<'a> AttemptSetting<'a> {
             .unwrap_or_else(|| "cli".to_string());
         let checkout = plan.ctx.checkout_id.clone();
         let (job_tx, job_rx) = mpsc::channel::<Job>();
-        let job_rx = Arc::new(Mutex::new(job_rx));
+        let units = JobSource::Units(Arc::new(Mutex::new(job_rx)));
+        let publications = co.publications.clone();
         let (ev_tx, ev_rx) = mpsc::channel::<Event>();
         let spawned = std::sync::atomic::AtomicBool::new(false);
         let capacity = co.capacity.clone();
         let mut driven_ns = 0;
         let loop_result = std::thread::scope(|scope| {
+            let open = publications.as_ref().map(|queue| queue.close_on_drop());
             let mut ev_tx = Some(ev_tx);
             let mut ensure = || -> Result<()> {
                 if spawned.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -1787,8 +1921,13 @@ impl<'a> AttemptSetting<'a> {
                 capacity
                     .ensure_jobserver()
                     .map_err(io("engine.jobserver"))?;
-                for worker in 0..plan.jobs {
-                    let job_rx = Arc::clone(&job_rx);
+                for worker in 0..plan.jobs + publishers() {
+                    let jobs = match &publications {
+                        Some(queue) if worker >= plan.jobs => {
+                            JobSource::Publications(Arc::clone(queue))
+                        }
+                        _ => units.clone(),
+                    };
                     let ev_tx = ev_tx.clone();
                     let cancel = cancel.clone();
                     let session = session.clone();
@@ -1812,7 +1951,7 @@ impl<'a> AttemptSetting<'a> {
                             home_root,
                             vendor_dir,
                             workspace_root,
-                            &job_rx,
+                            &jobs,
                             ev_tx,
                             cancel,
                             &session,
@@ -1832,6 +1971,7 @@ impl<'a> AttemptSetting<'a> {
             drop(ensure);
             drop(ev_tx);
             drop(job_tx);
+            drop(open);
             // Drain events of units that were running when the loop returned
             // with an error; the scope joins every worker.
             if result.is_err() {
@@ -1912,7 +2052,7 @@ fn worker_loop(
     home_root: &Path,
     vendor_dir: &Path,
     workspace_root: &Path,
-    jobs: &Mutex<Receiver<Job>>,
+    jobs: &JobSource,
     events: Sender<Event>,
     cancel: xqua_build::CancelToken,
     session: &str,
@@ -1923,18 +2063,31 @@ fn worker_loop(
     // holds 21, 23, and 26, and a worker below 28 fails `lock.order`. Claims
     // are unranked try-locks taken by the coordinator.
     let floor = xqua_os::rank_floor(28);
-    loop {
-        let job = match jobs.lock() {
-            Ok(guard) => guard.recv(),
-            Err(_) => return,
-        };
-        let Ok(job) = job else {
-            return;
-        };
+    while let Some(job) = jobs.next() {
         // A panic unwinds through the guard, which ends the unit; the worker
         // itself lives on, so the pool never shrinks under the coordinator.
         let _ = catch_unwind(AssertUnwindSafe(|| {
             let mut guard = PanicGuard::arm(&job, &events);
+            if let Job::Publish { unit, work, .. } = &job
+                && matches!(jobs, JobSource::Publications(_))
+                && cancel.is_cancelled()
+            {
+                let (unit, run) = (*unit, matches!(work, PublishWork::Run { .. }));
+                // The claim is free before the coordinator hears of it.
+                drop(job);
+                guard.disarm();
+                let _ = events.send(Event::Published {
+                    unit,
+                    run,
+                    result: Box::new(Err(Error::operational(
+                        RUN_CANCELLED,
+                        "cancelled before the publication",
+                    ))),
+                    took_ms: 0,
+                    remote_push: None,
+                });
+                return;
+            }
             let event = run_job(
                 job,
                 host,
@@ -2181,6 +2334,8 @@ fn run_job(
             result: Box::new(store.fetch(host.fs, &entry, &dest)),
         },
         Job::Publish { unit, claim, work } => {
+            #[cfg(feature = "test-hooks")]
+            test_publish_hold();
             let started_ns = host.clock.mono_ns();
             let meta = match &work {
                 PublishWork::Compile { entry, .. } => PublishRemoteMeta::Compile {
@@ -2373,6 +2528,21 @@ fn test_worker_panic(spec: &ActionSpec) {
         && spec.argv.iter().any(|arg| arg.contains(&needle))
     {
         panic!("XQUA_TEST_WORKER_PANIC");
+    }
+}
+
+/// Test hook: while `XQUA_TEST_PUBLISH_HOLD` names a file that exists, no publication
+/// starts. The file `<name>.held` says that one waits.
+#[cfg(feature = "test-hooks")]
+fn test_publish_hold() {
+    if std::env::var("XQUA_TEST_HOOKS").ok().as_deref() == Some("1")
+        && let Some(hold) = std::env::var_os("XQUA_TEST_PUBLISH_HOLD").map(PathBuf::from)
+        && hold.exists()
+    {
+        let _ = std::fs::write(hold.with_extension("held"), "");
+        while hold.exists() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }
 
@@ -2605,7 +2775,7 @@ impl Coordinator<'_> {
                     })
                 });
                 for unit in ready {
-                    if self.capacity.live() + self.publishing >= self.plan.jobs {
+                    if self.dispatch_full() {
                         break;
                     }
                     // A shared unit looks the store up first: a poisoned,
@@ -2741,6 +2911,17 @@ impl Coordinator<'_> {
             while let Ok(event) = events.try_recv() {
                 self.handle(event, jobs, ensure)?;
             }
+        }
+    }
+
+    /// Whether the next unit has to wait. A worker that publishes cannot run a unit;
+    /// threads that only publish can fall behind by two publications for each job.
+    fn dispatch_full(&self) -> bool {
+        let (live, jobs) = (self.capacity.live(), self.plan.jobs);
+        if self.publications.is_some() {
+            live >= jobs || self.publishing >= jobs.saturating_mul(2)
+        } else {
+            live + self.publishing >= jobs
         }
     }
 
@@ -2886,7 +3067,14 @@ impl Coordinator<'_> {
                         self.reports[unit].finish_ms = ms_since(self.host, started_ns);
                         if let Some(job) = publication {
                             self.publishing += 1;
-                            self.send(jobs, job, ensure)?;
+                            match self.publications.clone() {
+                                Some(queue) => {
+                                    ensure()?;
+                                    let run = self.graph().units[unit].key.target == Target::Run;
+                                    queue.push(run, job);
+                                }
+                                None => self.send(jobs, job, ensure)?,
+                            }
                         }
                         Ok(())
                     }
@@ -2998,6 +3186,15 @@ impl Coordinator<'_> {
                 })?;
                 let outcome = match *result {
                     Ok(outcome) => outcome,
+                    Err(error) if error.code == RUN_CANCELLED => {
+                        // A compile was finished for its readers before. A run is not:
+                        // its slot needs the publication.
+                        if run {
+                            self.pending_slot[unit] = None;
+                            self.set(unit, Ev::Cancel)?;
+                        }
+                        return Ok(());
+                    }
                     Err(error) => {
                         let code = error.code;
                         if run {

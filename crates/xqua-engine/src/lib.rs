@@ -29,6 +29,7 @@ pub mod metadata;
 mod plan;
 mod profile;
 mod progress;
+mod publish_queue;
 pub mod python;
 mod quarantine;
 mod receipt;
