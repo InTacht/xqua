@@ -1547,6 +1547,11 @@ fn build_win_env_map_from(
     Ok(map)
 }
 
+/// Return true if stdout's pipe or socket has closed on the reader side.
+pub fn stdout_closed() -> bool {
+    false
+}
+
 #[cfg(test)]
 fn build_win_env_block_from(
     base: impl Iterator<Item = (OsString, OsString)>,

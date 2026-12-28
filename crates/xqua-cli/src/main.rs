@@ -395,9 +395,18 @@ fn main() -> anyhow::Result<()> {
         }
         Cmd::Events(args) => {
             let json = args.json;
+            let follow = args.follow;
             let host = Host::real();
-            let result =
-                open_home(&host, timeout_ns).and_then(|home| events::run(&home, &host, &args));
+            let result = resolve_home(&host, timeout_ns).and_then(|home| {
+                if home.root().exists() {
+                    let deadline = Some(host.clock.mono_ns().saturating_add(timeout_ns));
+                    home.ensure_with(&host, deadline, Some(&xqua_record::JournalUpgrade))?;
+                }
+                events::run(&home, &host, &args)
+            });
+            if follow && result.is_ok() {
+                return Ok(());
+            }
             output::finish("events", json, result);
             Ok(())
         }

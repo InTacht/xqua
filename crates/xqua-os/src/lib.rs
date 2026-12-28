@@ -100,7 +100,7 @@ pub use sys::{
     FileStat, PreparedSandbox, WINDOWS_FALLBACK_LABEL, file_nlink, file_stat, inherit_in_child,
     install_termination_flag, kill_group, open_read_nonblocking, predict_status, prepare_sandbox,
     probe_landlock_abi, require_satisfiable, run_supervisor_if_requested, set_inheritable,
-    take_env, terminate_pid, termination_flag_installed, termination_requested,
+    stdout_closed, take_env, terminate_pid, termination_flag_installed, termination_requested,
 };
 pub use trash::trash;
 pub use vsock::{
