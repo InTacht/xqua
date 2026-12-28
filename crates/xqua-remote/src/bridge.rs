@@ -2777,7 +2777,7 @@ mod tests {
     use std::{
         collections::BTreeMap,
         io::Cursor,
-        path::{Path, PathBuf},
+        path::PathBuf,
         sync::{
             Arc, Mutex,
             atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -3281,11 +3281,11 @@ mod tests {
             "kill did not return quickly"
         );
         assert_eq!(err.code, "bridge.protocol");
-        let pid: u32 = err.detail["pid"][0].parse().expect("pid");
+        let _pid: u32 = err.detail["pid"][0].parse().expect("pid");
         #[cfg(unix)]
         assert!(
-            !Path::new(&format!("/proc/{pid}")).exists(),
-            "pid {pid} still alive"
+            !std::path::Path::new(&format!("/proc/{_pid}")).exists(),
+            "pid {_pid} still alive"
         );
     }
 }
