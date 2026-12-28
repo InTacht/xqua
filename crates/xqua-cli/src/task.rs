@@ -349,13 +349,25 @@ fn resolve_task_workspace(
             .fs
             .canonicalize(&context.worktree)
             .unwrap_or_else(|_| context.worktree.clone());
+        let wt_toml = ws_root.join("xqua.toml");
+        let (tasks, ws_build_read_patch) = match host.fs.read(&wt_toml) {
+            Ok(bytes) => {
+                let text = std::str::from_utf8(&bytes).map_err(|_| {
+                    Error::operational("workspace.utf8", "xqua.toml is not valid UTF-8")
+                })?;
+                let cfg = xqua_workspace::parse_toml(text)?;
+                (cfg.tasks, cfg.build.read_patch)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (ws.tasks, ws.build.read_patch),
+            Err(e) => return Err(Error::from_io("workspace.read", e)),
+        };
         return Ok(TaskContext {
             workspace_name: ws.name,
             ws_root,
             config_root: ws.root,
-            tasks: ws.tasks,
+            tasks,
             protected_globs: rec.protected_globs.clone(),
-            ws_build_read_patch: ws.build.read_patch,
+            ws_build_read_patch,
             context,
         });
     }

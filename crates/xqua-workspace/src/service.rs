@@ -338,6 +338,28 @@ impl<'a> Workspaces<'a> {
         sessions.sort();
         Ok(sessions)
     }
+
+    /// Load a workspace configuration directly from `root/xqua.toml` without requiring registration.
+    pub fn load_at(&self, root: &Path) -> Result<Workspace> {
+        let path = root.join("xqua.toml");
+        if self
+            .host
+            .fs
+            .is_symlink(&path)
+            .map_err(|error| Error::from_io("workspace.read", error))?
+        {
+            return Err(Error::operational(
+                "workspace.invalid_schema",
+                format!("{} must not be a symlink", path.display()),
+            ));
+        }
+        let bytes = self
+            .host
+            .fs
+            .read(&path)
+            .map_err(|error| Error::from_io("workspace.read", error))?;
+        parse_workspace_bytes(&bytes, root)
+    }
 }
 
 pub(crate) fn parse_workspace_bytes(bytes: &[u8], root: &Path) -> Result<Workspace> {

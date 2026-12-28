@@ -2196,15 +2196,19 @@ fn test_snapshot_capture_dedup_gc_and_restore_preserves_ignored() {
     host.fs.set_readonly(&tree_path, true).expect("readonly");
     fs::remove_file(wt.join("sentinel.txt")).expect("clean sentinel");
 
-    // Gated/Abandoned refuse restore; cleanup releases snapshot CAS roots & git refs.
+    // Gated allows restore (transitioning back to Active); Abandoned refuses restore.
     git_ok(&wt, &["add", "-A"]);
     git_ok(&wt, &["commit", "-m", "commit before gate"]);
     let gated = sessions.gate(&active.id).expect("gate");
+    let restored_from_gated = sessions
+        .restore(&gated.id, "snap-1")
+        .expect("restore from gated");
+    assert_eq!(restored_from_gated.state, SessionState::Active);
+    let abandoned = sessions.abandon(&restored_from_gated.id).expect("abandon");
     assert_eq!(
-        error_code(sessions.restore(&gated.id, "snap-1")),
+        error_code(sessions.restore(&abandoned.id, "snap-1")),
         "session.invalid_transition"
     );
-    let abandoned = sessions.abandon(&gated.id).expect("abandon");
     assert_cleanup(&fixture, &abandoned);
     assert!(
         !fixture
@@ -3087,4 +3091,50 @@ fn test_session_stats_readonly_same_ms_receipts_and_evidence() {
             .expect("ev")
             .is_empty()
     );
+}
+
+#[test]
+fn session_ergonomics_empty_ws_failed_new_cleanup_and_gated_restore_and_snapshot_rm() {
+    let fixture = Fixture::new("sess-ergo-1");
+    setup_workspace(&fixture, "w", true);
+    let host = fixture.host();
+    let sessions = Sessions::new(&fixture.home, &host);
+
+    // 1. Failed session new (bad commit pin) must not leave a Created session behind.
+    let mut bad_req = NewSession::work("bad-pin");
+    bad_req.workspace = Some("w".to_string());
+    bad_req.base = Some("commit:0000000000000000000000000000000000000000".to_string());
+    let err = sessions.create(&bad_req).unwrap_err();
+    assert_eq!(err.code, "repo.pin_unresolved");
+    assert!(sessions.list().expect("list").is_empty());
+
+    // 2. Gated session can be re-gated after a new commit and restored back to Active.
+    let (s, workspace, _, _) = gated_session(&fixture, "w", "one\n");
+    assert_eq!(s.state, SessionState::Gated);
+    let wt = PathBuf::from(&s.repos[0].worktree);
+    let snap = sessions
+        .snapshot(&s.id, Some("s1"), None)
+        .expect("snapshot");
+
+    commit_in(&wt, "file.txt", "two\n");
+    grant(&fixture, &s, &workspace, "reviewer");
+    let s = sessions.gate(&s.id).expect("re-gate");
+    assert_eq!(s.state, SessionState::Gated);
+
+    // Restore from Gated transitions back to Active.
+    let s = sessions
+        .restore(&s.id, &snap.id)
+        .expect("restore from gated");
+    assert_eq!(s.state, SessionState::Active);
+
+    // 3. snapshot remove & prune work cleanly.
+    let _s2 = sessions
+        .snapshot(&s.id, Some("s2"), None)
+        .expect("snapshot 2");
+    assert_eq!(sessions.snapshots(&s.id).expect("list snaps").len(), 2);
+    sessions.remove_snapshot(&s.id, &snap.id).expect("rm snap");
+    assert_eq!(sessions.snapshots(&s.id).expect("list snaps").len(), 1);
+    let pruned = sessions.prune_snapshots(&s.id, 0).expect("prune");
+    assert_eq!(pruned.len(), 1);
+    assert!(sessions.snapshots(&s.id).expect("empty snaps").is_empty());
 }

@@ -124,6 +124,9 @@ enum Cmd {
     /// Check Rust, JS, Python, or Go (`--eco <auto|rust|js|python|go|all>`), or `cargo check` (`--via cargo`).
     Check(build::BridgeCliArgs),
     /// Test Rust, JS, Python, or Go (`--eco <auto|rust|js|python|go|all>`), or `cargo test` (`--via cargo`).
+    #[command(
+        after_help = "Common forwarded test flags:\n  -p, --package <SPEC>     Test only the specified package\n  --workspace              Test all packages in the workspace\n  --exclude <SPEC>         Exclude packages from workspace testing\n  --no-fail-fast           Run all tests regardless of failure\n  --lib / --bins / --doc   Test only library, binary, or doc targets\n  --test <NAME>            Test only the specified integration test target\n  --bin <NAME>             Test only the specified binary target\n  -- <TEST_ARGS>...        Arguments passed to the test binary (e.g. --exact)"
+    )]
     Test(build::BridgeCliArgs),
     /// Lint Rust, JS, Python, or Go (`--eco <auto|rust|js|python|go|all>`), or `cargo clippy` (`--via cargo`).
     Lint(build::BridgeCliArgs),

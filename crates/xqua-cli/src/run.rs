@@ -1147,10 +1147,9 @@ fn seal_gate(
     {
         enforce_gate_test_cache_policy(gate.effective_test_cache, no_cache, tests)?;
     }
-    let session = context
-        .session
-        .as_ref()
-        .ok_or_else(|| Error::usage("gate.session_required", "--gate needs a session"))?;
+    let Some(session) = context.session.as_ref() else {
+        return Ok(());
+    };
     let cas = Cas::new(home, host);
     let tree_changed = || {
         Error::usage(
@@ -2454,19 +2453,36 @@ fn prepare_gate(
             "a gate run never accepts --input",
         ));
     }
-    let record = context.session.as_ref().ok_or_else(|| {
-        Error::usage(
-            "gate.session_required",
-            "--gate needs a session passed with --in",
-        )
-    })?;
-    if record.kind != SessionKind::Work {
-        return Err(Error::usage(
-            "gate.work_session",
-            "a gate run needs a work session",
-        ));
-    }
-    let workspace = Workspaces::new(home, host).load(&record.workspace)?;
+    let workspace = if let Some(record) = context.session.as_ref() {
+        if record.kind != SessionKind::Work {
+            return Err(Error::usage(
+                "gate.work_session",
+                "a gate run needs a work session",
+            ));
+        }
+        Workspaces::new(home, host).load(&record.workspace)?
+    } else {
+        let mut dir = host
+            .fs
+            .canonicalize(&context.worktree)
+            .unwrap_or_else(|_| context.worktree.clone());
+        let ws_dir = loop {
+            let candidate = dir.join("xqua.toml");
+            match host.fs.metadata(&candidate) {
+                Ok(_) => break dir,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if !dir.pop() {
+                        return Err(Error::usage(
+                            "workspace.no_workspace",
+                            "run inside a workspace directory containing xqua.toml",
+                        ));
+                    }
+                }
+                Err(e) => return Err(Error::from_io("workspace.read", e)),
+            }
+        };
+        Workspaces::new(home, host).load_at(&ws_dir)?
+    };
     let gate = workspace.gate(name).ok_or_else(|| {
         Error::usage(
             "gate.undeclared",

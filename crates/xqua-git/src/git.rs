@@ -2012,6 +2012,36 @@ impl<'a> Git<'a> {
     ///
     /// Runs against the xqua bare store with `--no-renames`, so a rename is
     /// `D old` plus `A new` and copy detection cannot invent a second path.
+    /// Compute the git merge-base commit of two commits inside `meta`.
+    pub fn merge_base(&self, meta: &RepoMeta, a: &str, b: &str) -> Result<String> {
+        validate_oid(a)?;
+        validate_oid(b)?;
+        if a == b {
+            return Ok(a.to_string());
+        }
+        let id = Self::id_of(meta)?;
+        let bare = self.bare_path(&id);
+        let args = [
+            format!("--git-dir={}", bare.display()),
+            "merge-base".to_string(),
+            a.to_string(),
+            b.to_string(),
+        ];
+        let output = self.run(&args, None)?;
+        if !output.status.success() {
+            return Err(Error::operational(
+                "git.merge_base",
+                format!(
+                    "git merge-base failed: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ),
+            ));
+        }
+        let oid = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        validate_oid(&oid)?;
+        Ok(oid)
+    }
+
     pub fn diff_paths(
         &self,
         meta: &RepoMeta,

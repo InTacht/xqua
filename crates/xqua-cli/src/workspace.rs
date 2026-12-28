@@ -236,7 +236,10 @@ fn workspace_from_cwd(
             }
             return Err(Error::usage(
                 "workspace.not_registered",
-                format!("{} is not a registered workspace root", dir.display()),
+                format!(
+                    "{} is not a registered workspace root; run `xqua workspace init`",
+                    dir.display()
+                ),
             ));
         }
         if !dir.pop() {

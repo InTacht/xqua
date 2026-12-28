@@ -1308,10 +1308,7 @@ fn check_keys(table: &dyn TableLike, allowed: &[&str], section: &str) -> Result<
 
 fn parse_members(item: Option<&Item>) -> Result<Vec<Member>> {
     match item {
-        None => Err(Error::operational(
-            "workspace.invalid_schema",
-            "[workspace].members is required; write `members = []` for none",
-        )),
+        None => Ok(Vec::new()),
         Some(Item::ArrayOfTables(tables)) => tables.iter().map(member_from_table).collect(),
         Some(Item::Value(Value::Array(array))) => array
             .iter()

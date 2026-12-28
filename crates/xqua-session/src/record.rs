@@ -180,6 +180,23 @@ impl<'a> SessionFiles<'a> {
         parse_snapshot(&bytes, id, snap_id)
     }
 
+    /// Delete one snapshot metadata file for `id`.
+    pub fn delete_snapshot(&self, id: &SessionId, snap_id: &SnapshotId) -> Result<()> {
+        let path = self.snapshot_path(id, snap_id);
+        match self.host.fs.remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(Error::usage(
+                "session.snapshot_not_found",
+                format!(
+                    "snapshot {} does not exist for session {}",
+                    snap_id.as_str(),
+                    id.as_str()
+                ),
+            )),
+            Err(error) => Err(Error::from_io("session.snapshot_delete", error)),
+        }
+    }
+
     /// Read and validate all snapshots for `id`, sorted chronologically ascending.
     pub fn list_snapshots(&self, id: &SessionId) -> Result<Vec<SessionSnapshot>> {
         let entries = match self.host.fs.read_dir_strict(&self.snapshots_dir(id)) {
