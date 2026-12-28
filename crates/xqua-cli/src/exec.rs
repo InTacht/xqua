@@ -65,7 +65,8 @@ pub struct ExecArgs {
     /// Input verification mode: auto, require, or off.
     #[arg(long = "read-patch", value_name = "MODE")]
     pub read_patch: Option<String>,
-    /// Allow TCP bind and connect during Phase 2 execution.
+    /// Allow the binary network access outside the run. Without it, the sandbox refuses
+    /// TCP, and also UDP and DNS on macOS and where Linux gives the run its own loopback.
     #[arg(long)]
     pub network: bool,
     /// Let the binary read and execute PATH. Repeatable. The build never sees it.
@@ -129,7 +130,8 @@ pub struct XtaskArgs {
     /// Input verification mode: auto, require, or off.
     #[arg(long = "read-patch", value_name = "MODE")]
     pub read_patch: Option<String>,
-    /// Allow TCP bind and connect during Phase 2 execution.
+    /// Allow the binary network access outside the run. Without it, the sandbox refuses
+    /// TCP, and also UDP and DNS on macOS and where Linux gives the run its own loopback.
     #[arg(long)]
     pub network: bool,
     /// Progress output mode: auto, plain, or off.

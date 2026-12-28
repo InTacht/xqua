@@ -70,7 +70,9 @@ pub struct RunArgs {
     /// Input verification mode: auto, require, or off. Refused with --gate.
     #[arg(long = "read-patch", value_name = "MODE")]
     pub read_patch: Option<String>,
-    /// Allow TCP bind and connect. Refused with --gate.
+    /// Allow network access outside the run. Without it, the sandbox refuses TCP, and
+    /// also UDP and DNS on macOS and where Linux gives the run its own loopback.
+    /// Refused with --gate.
     #[arg(long)]
     pub network: bool,
     /// Disable remote CAS for this invocation.
