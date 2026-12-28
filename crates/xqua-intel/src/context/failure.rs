@@ -648,6 +648,7 @@ mod tests {
     fn test_failure_context_line_window_and_symlink_containment() {
         let (scratch, ws) = workspace("intel-fc-window", LIB_RS);
         let abs = ws.join("src/lib.rs").to_string_lossy().into_owned();
+        #[allow(unused_mut)]
         let mut seeds = vec![
             seed("gap", Some("src/lib.rs"), Some(7)),
             seed("outside", Some("../secret.rs"), Some(1)),
