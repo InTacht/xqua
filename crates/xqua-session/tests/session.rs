@@ -961,30 +961,22 @@ fn test_session_land_partial() {
         ],
     );
 
-    let error = sessions.land(&record.id).expect_err("partial land");
+    // Pre-flight checks all repos before moving any ref (Bug 13):
+    // B fails land.not_fast_forward, so A's main branch stays at base_commit.
+    let error = sessions.land(&record.id).expect_err("preflight fails on B");
     assert_eq!(error.code, "land.not_fast_forward");
-    let partial = sessions.load(&record.id).expect("load");
-    assert_eq!(partial.state, SessionState::Gated);
-    assert!(partial.landed_repos.contains(&repo_a.repo_id));
-    assert!(!partial.landed_repos.contains(&repo_b.repo_id));
+    let after_fail = sessions.load(&record.id).expect("load");
+    assert_eq!(after_fail.state, SessionState::Gated);
+    assert!(after_fail.landed_repos.is_empty());
     let meta_a = meta_of(&fixture, &repo_a.repo_id);
     let bare_a = git.bare_path(&rid(&meta_a.repo_id));
     assert_eq!(
         git_dir_ok(&bare_a, &["rev-parse", "refs/heads/main"]),
-        a_commit,
-        "the first repo landed"
-    );
-    let event_log = xqua_record::EventLog::new(&fixture.home, &host)
-        .read_from(None)
-        .expect("events");
-    assert!(
-        event_log
-            .iter()
-            .any(|event| event.kind == "session.land_partial"),
-        "partial land appends session.land_partial"
+        repo_a.base_commit,
+        "first repo must not move when second repo fails pre-flight"
     );
 
-    // Repair B and resume; the second run finishes both repos.
+    // Repair B and land; both repos move together.
     git_dir_ok(
         &bare_b,
         &[
@@ -999,8 +991,99 @@ fn test_session_land_partial() {
     assert!(landed.landed_repos.contains(&repo_a.repo_id));
     assert!(landed.landed_repos.contains(&repo_b.repo_id));
     assert_eq!(
+        git_dir_ok(&bare_a, &["rev-parse", "refs/heads/main"]),
+        a_commit
+    );
+    assert_eq!(
         git_dir_ok(&bare_b, &["rev-parse", "refs/heads/main"]),
         b_commit
+    );
+}
+
+#[test]
+fn test_session_land_after_partial_and_new_commit_in_landed_repo() {
+    let fixture = Fixture::new("land-partial-new-commit");
+    setup_two_repo_workspace(&fixture, "w");
+    let host = fixture.host();
+    let sessions = Sessions::new(&fixture.home, &host);
+    let workspace = Workspaces::new(&fixture.home, &host)
+        .load("w")
+        .expect("workspace");
+    let member_a = workspace.members[0].repo.clone();
+    let member_b = workspace.members[1].repo.clone();
+
+    let record = create_work(&fixture, "w", "s");
+    let record = sessions.open(&record.id).expect("open");
+    let repo_a = record
+        .repos
+        .iter()
+        .find(|repo| repo.repo_id == member_a)
+        .expect("repo a")
+        .clone();
+    let repo_b = record
+        .repos
+        .iter()
+        .find(|repo| repo.repo_id == member_b)
+        .expect("repo b")
+        .clone();
+    commit_in(Path::new(&repo_a.worktree), "a1.txt", "a1");
+    commit_in(Path::new(&repo_b.worktree), "b1.txt", "b1");
+    let record = sessions.gate(&record.id).expect("gate");
+    let a1_commit = head_of(Path::new(&repo_a.worktree)).0;
+    let b1_commit = head_of(Path::new(&repo_b.worktree)).0;
+
+    // Simulate a partial landing where A already moved main and recorded landed_repos,
+    // while B stayed unlanded.
+    let git = Git::new(&fixture.home, &host);
+    let meta_a = meta_of(&fixture, &repo_a.repo_id);
+    let bare_a = git.bare_path(&rid(&meta_a.repo_id));
+    git_dir_ok(
+        &bare_a,
+        &[
+            "update-ref",
+            "refs/heads/main",
+            &a1_commit,
+            &repo_a.base_commit,
+        ],
+    );
+    let record_path = fixture
+        .home
+        .path(format!("sessions/{}/session.toml", record.id));
+    let raw = fs::read_to_string(&record_path).expect("read session.toml");
+    assert!(raw.contains("landed_repos = []"));
+    fs::write(
+        &record_path,
+        raw.replace(
+            "landed_repos = []",
+            &format!("landed_repos = [{:?}]", repo_a.repo_id),
+        ),
+    )
+    .expect("write partial");
+
+    // Add a new commit in the already-landed repo A (Bug 12).
+    commit_in(Path::new(&repo_a.worktree), "a2.txt", "a2");
+    let a2_commit = head_of(Path::new(&repo_a.worktree)).0;
+
+    // Ungated land must detect the change and return the session to Active.
+    let err = sessions.land(&record.id).expect_err("stale gate");
+    assert_eq!(err.code, "land.stale_gate");
+    let active = sessions.load(&record.id).expect("load active");
+    assert_eq!(active.state, SessionState::Active);
+
+    // Re-gate and land: A's new commit must not be skipped or lost.
+    sessions.gate(&record.id).expect("regate");
+    let landed = sessions.land(&record.id).expect("land both");
+    assert_eq!(landed.state, SessionState::Landed);
+    assert_eq!(
+        git_dir_ok(&bare_a, &["rev-parse", "refs/heads/main"]),
+        a2_commit,
+        "new commit in previously landed repo must land on main"
+    );
+    let meta_b = meta_of(&fixture, &repo_b.repo_id);
+    let bare_b = git.bare_path(&rid(&meta_b.repo_id));
+    assert_eq!(
+        git_dir_ok(&bare_b, &["rev-parse", "refs/heads/main"]),
+        b1_commit
     );
 }
 
@@ -2150,6 +2233,66 @@ fn test_snapshot_capture_dedup_gc_and_restore_preserves_ignored() {
             .expect_err("terminal snapshot")
             .code,
         "session.invalid_transition"
+    );
+}
+
+#[test]
+fn test_snapshot_restore_preserves_newly_ignored_and_refuses_tracked_ignored_overwrite() {
+    let fixture = Fixture::new("snap-ignored-protect");
+    setup_workspace(&fixture, "w", false);
+    let host = fixture.host();
+    let sessions = Sessions::new(&fixture.home, &host);
+
+    let created = create_work(&fixture, "w", "ign");
+    let active = sessions.open(&created.id).expect("open");
+    let wt = PathBuf::from(&active.repos[0].worktree);
+
+    // Snapshot S1 has no .gitignore for secret.env, and tracks tracked_secret.env.
+    fs::write(wt.join("code.txt"), "v1\n").expect("code");
+    fs::write(wt.join("tracked_secret.env"), "OLD=1\n").expect("tracked secret");
+    git_ok(&wt, &["add", "-A"]);
+    git_ok(&wt, &["commit", "-m", "s1"]);
+    sessions
+        .snapshot(&active.id, Some("s1"), None)
+        .expect("snap s1");
+
+    // Later commit adds .gitignore for secret.env and stops tracking tracked_secret.env.
+    git_ok(&wt, &["rm", "--cached", "tracked_secret.env"]);
+    fs::remove_file(wt.join("tracked_secret.env")).expect("rm");
+    fs::write(wt.join(".gitignore"), "secret.env\ntracked_secret.env\n").expect("gitignore");
+    fs::write(wt.join("code.txt"), "v2\n").expect("code v2");
+    git_ok(&wt, &["add", "-A"]);
+    git_ok(&wt, &["commit", "-m", "ignore secrets"]);
+
+    // Case A: secret.env is ignored now and was NOT in S1 -> restore must preserve it.
+    fs::write(wt.join("secret.env"), "KEEP_ME=1\n").expect("secret");
+    sessions
+        .restore(&active.id, "s1")
+        .expect("restore s1 preserves newly ignored secret.env");
+    assert_eq!(
+        fs::read_to_string(wt.join("secret.env")).expect("secret preserved"),
+        "KEEP_ME=1\n"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("code.txt")).expect("code restored"),
+        "v1\n"
+    );
+
+    // Case B: move back to ignore commit, create ignored tracked_secret.env locally,
+    // and try restoring S1 (which tracks tracked_secret.env) -> must refuse without overwriting.
+    fs::write(wt.join(".gitignore"), "secret.env\ntracked_secret.env\n").expect("gitignore");
+    git_ok(&wt, &["rm", "--cached", "tracked_secret.env"]);
+    fs::write(wt.join("tracked_secret.env"), "LIVE_LOCAL=2\n").expect("local ignored");
+    git_ok(&wt, &["add", ".gitignore"]);
+    git_ok(&wt, &["commit", "-m", "re-ignore"]);
+
+    let err = sessions
+        .restore(&active.id, "s1")
+        .expect_err("must refuse overwriting ignored file tracked in snapshot");
+    assert_eq!(err.code, "session.restore_ignored_conflict");
+    assert_eq!(
+        fs::read_to_string(wt.join("tracked_secret.env")).expect("local ignored untouched"),
+        "LIVE_LOCAL=2\n"
     );
 }
 

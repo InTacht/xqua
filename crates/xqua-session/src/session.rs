@@ -30,7 +30,7 @@ use crate::{
     record::{CreationRequest, SessionFiles},
     snapshot::{
         MAX_SNAPSHOTS_PER_SESSION, OverlayEntry, apply_repo_overlay, capture_repo_overlay,
-        parse_overlay_manifest, verify_repo_snapshot_preflight,
+        check_ignored_conflicts, parse_overlay_manifest, verify_repo_snapshot_preflight,
     },
     stats::compute_stats,
 };
@@ -282,6 +282,15 @@ impl<'a> Sessions<'a> {
             {
                 let _lock = self.files.lock(&id)?;
                 let mut stored = self.files.read(&id)?.ok_or_else(|| not_found(&id))?;
+                // Clear landed_repos for any repo whose commit or tree moved
+                // since an earlier partial landing so the next `land` updates it.
+                for repo in &current.repos {
+                    if let Some(prev) = stored.repos.iter().find(|r| r.repo_id == repo.repo_id)
+                        && (prev.commit != repo.commit || prev.tree != repo.tree)
+                    {
+                        stored.landed_repos.retain(|id| id != &repo.repo_id);
+                    }
+                }
                 stored.repos = current.repos.clone();
                 stored.updated_at = self.now();
                 self.files.write(&stored)?;
@@ -796,6 +805,24 @@ impl<'a> Sessions<'a> {
         let cas = self.cas();
         let git = self.git();
         let plan = build_restore_plan(&cas, &git, &record, &snap)?;
+        let mut pre_ignored_by_repo = std::collections::BTreeMap::new();
+        for (repo_snap, entries) in &plan {
+            let repo_rec = record
+                .repos
+                .iter()
+                .find(|repo| repo.repo_id == repo_snap.repo_id)
+                .ok_or_else(|| {
+                    Error::invariant(
+                        "session.snapshot_corrupt",
+                        format!("repo {} missing from session record", repo_snap.repo_id),
+                    )
+                })?;
+            let wt = PathBuf::from(&repo_rec.worktree);
+            let pre_ignored = git.list_ignored_untracked(&wt)?;
+            let commit_paths = git.list_commit_paths(&wt, &repo_snap.head_commit)?;
+            check_ignored_conflicts(&pre_ignored, &commit_paths, &repo_snap.deleted, entries)?;
+            pre_ignored_by_repo.insert(repo_snap.repo_id.clone(), pre_ignored);
+        }
 
         self.events()
             .append(
@@ -852,6 +879,10 @@ impl<'a> Sessions<'a> {
                         )
                     })?;
                 let wt = PathBuf::from(&repo_rec.worktree);
+                let empty_ignored = std::collections::BTreeSet::new();
+                let pre_ignored = pre_ignored_by_repo
+                    .get(&repo_snap.repo_id)
+                    .unwrap_or(&empty_ignored);
                 apply_repo_overlay(
                     self.host,
                     &cas,
@@ -861,6 +892,7 @@ impl<'a> Sessions<'a> {
                     &repo_snap.head_commit,
                     &repo_snap.deleted,
                     entries,
+                    pre_ignored,
                 )?;
                 let (commit, tree) = git.head(&wt)?;
                 if commit != repo_snap.head_commit || tree != repo_snap.head_tree {
@@ -1581,6 +1613,7 @@ impl<'a> Sessions<'a> {
                 } else {
                     Vec::new()
                 };
+                let empty_ignored = std::collections::BTreeSet::new();
                 apply_repo_overlay(
                     self.host,
                     &cas,
@@ -1590,6 +1623,7 @@ impl<'a> Sessions<'a> {
                     initial_commit,
                     &entry.deleted,
                     &overlay_entries,
+                    &empty_ignored,
                 )?;
             }
             let (commit, tree) = git.head(&path)?;
@@ -1641,6 +1675,12 @@ impl<'a> Sessions<'a> {
         let git = self.git();
         for repo in &mut record.repos {
             let path = PathBuf::from(&repo.worktree);
+            // During crash recovery after `cleanup`, an already-landed repo's
+            // worktree may already be removed.
+            if record.landed_repos.contains(&repo.repo_id) && self.host.fs.metadata(&path).is_err()
+            {
+                continue;
+            }
             if !git.is_clean(&path)? {
                 return Err(Error::invariant(
                     "session.dirty_worktree",
@@ -1932,6 +1972,12 @@ impl<'a> Sessions<'a> {
                 continue;
             }
             let path = PathBuf::from(&repo.worktree);
+            // During crash recovery after `cleanup`, an already-landed repo's
+            // worktree may already be removed.
+            if record.landed_repos.contains(&repo.repo_id) && self.host.fs.metadata(&path).is_err()
+            {
+                continue;
+            }
             if !git.is_clean(&path)? {
                 return Err(Error::invariant(
                     "session.dirty_worktree",
@@ -2138,6 +2184,12 @@ impl<'a> Sessions<'a> {
         let git = self.git();
         for repo in &record.repos {
             let path = PathBuf::from(&repo.worktree);
+            // During crash recovery after `cleanup`, an already-landed repo's
+            // worktree may already be removed.
+            if record.landed_repos.contains(&repo.repo_id) && self.host.fs.metadata(&path).is_err()
+            {
+                continue;
+            }
             if !git.is_clean(&path)? {
                 return Err(Error::invariant(
                     "session.dirty_worktree",
@@ -2164,11 +2216,40 @@ impl<'a> Sessions<'a> {
         mut record: SessionRecord,
         workspace: &Workspace,
     ) -> Result<SessionRecord> {
+        struct LandPlan {
+            repo_id: String,
+            commit: String,
+            tree: String,
+            meta: xqua_git::RepoMeta,
+            pin: String,
+            tip: String,
+        }
+
         let git = self.git();
-        for repo in record.repos.clone() {
-            if record.landed_repos.contains(&repo.repo_id) {
-                continue;
+        let stored = {
+            let _lock = self.files.lock(id)?;
+            self.files.read(id)?.ok_or_else(|| not_found(id))?
+        };
+        let remaining_repos: Vec<String> = record
+            .repos
+            .iter()
+            .filter(|r| !record.landed_repos.contains(&r.repo_id))
+            .map(|r| r.repo_id.clone())
+            .collect();
+        let with_partial_context = |mut err: Error| {
+            if !record.landed_repos.is_empty() {
+                err.message = format!(
+                    "{}; landed repos: {}; open repos: {}",
+                    err.message,
+                    record.landed_repos.join(", "),
+                    remaining_repos.join(", ")
+                );
             }
+            err
+        };
+
+        let mut plans = Vec::new();
+        for repo in &record.repos {
             let member = workspace.member(&repo.repo_id).ok_or_else(|| {
                 Error::invariant(
                     "session.repo_not_member",
@@ -2185,6 +2266,12 @@ impl<'a> Sessions<'a> {
                 ));
             }
             let path = PathBuf::from(&repo.worktree);
+            // During crash recovery after `cleanup`, an already-landed repo's
+            // worktree may already be removed.
+            if record.landed_repos.contains(&repo.repo_id) && self.host.fs.metadata(&path).is_err()
+            {
+                continue;
+            }
             if !git.is_clean(&path)? {
                 return Err(Error::invariant(
                     "session.dirty_worktree",
@@ -2202,61 +2289,76 @@ impl<'a> Sessions<'a> {
                 )
             })?;
             // Bind to the gated commit and tree under the session lock
-            // immediately before the ref moves, so a commit added after gating
-            // can never land ungated.
+            // before any ref moves, so a commit added after gating can never
+            // land ungated.
+            let gated = stored
+                .repos
+                .iter()
+                .find(|entry| entry.repo_id == repo.repo_id)
+                .ok_or_else(|| {
+                    Error::invariant(
+                        "session.record_corrupt",
+                        format!("{} is missing from the session record", repo.repo_id),
+                    )
+                })?;
+            if commit != gated.commit || tree != gated.tree {
+                return Err(stale_gate(&repo.worktree));
+            }
+            if record.landed_repos.contains(&repo.repo_id)
+                && git.is_ancestor(&meta, &commit, &tip)?
             {
-                let _lock = self.files.lock(id)?;
-                let stored = self.files.read(id)?.ok_or_else(|| not_found(id))?;
-                let gated = stored
-                    .repos
-                    .iter()
-                    .find(|entry| entry.repo_id == repo.repo_id)
-                    .ok_or_else(|| {
-                        Error::invariant(
-                            "session.record_corrupt",
-                            format!("{} is missing from the session record", repo.repo_id),
-                        )
-                    })?;
-                if commit != gated.commit || tree != gated.tree {
-                    return Err(stale_gate(&repo.worktree));
-                }
+                continue;
             }
             if repo.approval_origin.is_some() && !git.is_ancestor(&meta, &repo.base_commit, &tip)? {
-                return Err(Error::operational(
+                return Err(with_partial_context(Error::operational(
                     "land.base_not_landed",
                     format!(
                         "session base {} is not an ancestor of {pin} tip {tip}",
                         repo.base_commit
                     ),
-                ));
+                )));
             }
-            if tip != commit {
-                if !git.is_ancestor(&meta, &tip, &commit)? {
-                    return Err(Error::invariant(
-                        "land.not_fast_forward",
-                        format!("session commit {commit} does not descend from {tip} on {pin}"),
-                    ));
-                }
-                git.update_ref(&meta, &format!("refs/heads/{pin}"), &commit, &tip)?;
+            if tip != commit && !git.is_ancestor(&meta, &tip, &commit)? {
+                return Err(with_partial_context(Error::invariant(
+                    "land.not_fast_forward",
+                    format!("session commit {commit} does not descend from {tip} on {pin}"),
+                )));
             }
+            plans.push(LandPlan {
+                repo_id: repo.repo_id.clone(),
+                commit,
+                tree,
+                meta,
+                pin: pin.clone(),
+                tip,
+            });
+        }
+
+        for plan in plans {
+            if plan.tip != plan.commit {
+                git.update_ref(
+                    &plan.meta,
+                    &format!("refs/heads/{}", plan.pin),
+                    &plan.commit,
+                    &plan.tip,
+                )?;
+            }
+            let _lock = self.files.lock(id)?;
+            let mut stored = self.files.read(id)?.ok_or_else(|| not_found(id))?;
+            if let Some(entry) = stored
+                .repos
+                .iter_mut()
+                .find(|entry| entry.repo_id == plan.repo_id)
             {
-                let _lock = self.files.lock(id)?;
-                let mut stored = self.files.read(id)?.ok_or_else(|| not_found(id))?;
-                if let Some(entry) = stored
-                    .repos
-                    .iter_mut()
-                    .find(|entry| entry.repo_id == repo.repo_id)
-                {
-                    entry.commit = commit;
-                    entry.tree = tree;
-                }
-                if !stored.landed_repos.contains(&repo.repo_id) {
-                    stored.landed_repos.push(repo.repo_id.clone());
-                }
-                stored.updated_at = self.now();
-                self.files.write(&stored)?;
-                record = stored;
+                entry.commit = plan.commit;
+                entry.tree = plan.tree;
             }
+            if !stored.landed_repos.contains(&plan.repo_id) {
+                stored.landed_repos.push(plan.repo_id);
+            }
+            stored.updated_at = self.now();
+            self.files.write(&stored)?;
+            record = stored;
         }
         self.seal("land", &record, 0, json!({"repos": record.landed_repos}))?;
         self.cleanup(&record)?;

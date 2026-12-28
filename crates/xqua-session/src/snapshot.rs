@@ -536,8 +536,50 @@ pub(crate) fn verify_repo_snapshot_preflight(
     Ok(entries)
 }
 
-/// Phase B idempotent worktree materialization: resets to `start_commit`, runs `git clean -fd`
-/// (preserving gitignored caches), deletes `deleted`, and writes `overlay_entries` one blob at a time.
+fn paths_collide(a: &str, b: &str) -> bool {
+    a == b
+        || (b.len() > a.len() && b.starts_with(a) && b.as_bytes()[a.len()] == b'/')
+        || (a.len() > b.len() && a.starts_with(b) && a.as_bytes()[b.len()] == b'/')
+}
+
+/// Refuse restoring a snapshot if any currently-ignored file would be overwritten
+/// by the snapshot's commit or overlay, or deleted by its deleted list.
+pub(crate) fn check_ignored_conflicts(
+    pre_ignored: &BTreeSet<String>,
+    commit_paths: &BTreeSet<String>,
+    deleted: &[String],
+    overlay_entries: &[OverlayEntry],
+) -> Result<()> {
+    if pre_ignored.is_empty() {
+        return Ok(());
+    }
+    let mut conflicts = BTreeSet::new();
+    for ignored in pre_ignored {
+        let collides = commit_paths.iter().any(|p| paths_collide(ignored, p))
+            || deleted.iter().any(|p| paths_collide(ignored, p))
+            || overlay_entries
+                .iter()
+                .any(|e| paths_collide(ignored, e.path()));
+        if collides {
+            conflicts.insert(ignored.as_str());
+        }
+    }
+    if !conflicts.is_empty() {
+        let list: Vec<&str> = conflicts.into_iter().collect();
+        return Err(Error::operational(
+            "session.restore_ignored_conflict",
+            format!(
+                "restore refused: would overwrite or delete ignored path(s): {}",
+                list.join(", ")
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Phase B idempotent worktree materialization: resets to `start_commit`, cleans
+/// untracked non-ignored files (preserving `pre_ignored` and gitignored caches),
+/// deletes `deleted`, and writes `overlay_entries` one blob at a time.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_repo_overlay(
     host: &Host<'_>,
@@ -548,10 +590,20 @@ pub(crate) fn apply_repo_overlay(
     start_commit: &str,
     deleted: &[String],
     overlay_entries: &[OverlayEntry],
+    pre_ignored: &BTreeSet<String>,
 ) -> Result<()> {
     let fs = host.fs;
     git.reset_worktree_hard(worktree, branch, start_commit)?;
-    git.clean_untracked_non_ignored(worktree)?;
+    for rel in git.list_untracked_non_ignored(worktree)? {
+        if pre_ignored.contains(&rel) {
+            continue;
+        }
+        let components = validate_overlay_path(&rel)?;
+        ensure_no_symlink_ancestors(fs, worktree, &components)?;
+        let full = worktree.join(&rel);
+        remove_deleted_target(fs, &full)?;
+        prune_empty_parents(fs, worktree, &full)?;
+    }
 
     for rel in deleted {
         let components = validate_overlay_path(rel)?;
