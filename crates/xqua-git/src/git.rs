@@ -3337,7 +3337,9 @@ mod rebase_tests {
     use xqua_os::Host;
 
     use super::RebaseOutcome;
-    use crate::{Git, GitStore, RepoId, RepoMeta};
+    #[cfg(unix)]
+    use crate::RepoId;
+    use crate::{Git, GitStore, RepoMeta};
 
     fn git_output(args: &[&str], cwd: &Path) -> std::process::Output {
         Command::new("git")
