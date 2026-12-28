@@ -2074,7 +2074,9 @@ fn finish_uncached_task(
     entry.insert("output_tree".to_string(), json!(output_tree_hex));
     entry.insert("duration_ms".to_string(), json!(eph.duration_ms));
     entry.insert("sandbox".to_string(), json!(eph.sandbox));
-    entry.insert("own_loopback".to_string(), json!(eph.own_loopback));
+    if let Some(own) = eph.own_loopback {
+        entry.insert("own_loopback".to_string(), json!(own));
+    }
     if exit != 0 {
         let stdout_lossy = String::from_utf8_lossy(&redacted_stdout);
         let (out_ex, _) = truncate_utf8(&stdout_lossy, req.excerpt_budget);

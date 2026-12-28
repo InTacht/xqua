@@ -1321,7 +1321,7 @@ impl UncachedRun {
             host: spec.host.clone(),
             sandbox: ran.sandbox.clone(),
             network: gate.spec.network,
-            own_loopback: ran.own_loopback,
+            own_loopback: ran.own_loopback == Some(true),
             read_patch_status: "untraced".to_string(),
             read_patch_backend: String::new(),
             read_patch_blob: String::new(),
@@ -3072,7 +3072,7 @@ mod tests {
             stderr_truncated: false,
             duration_ms: 0,
             sandbox: "unsupported".to_string(),
-            own_loopback: false,
+            own_loopback: Some(false),
         };
         let keys = ["granted-x".to_string(), String::new(), String::new()];
         let run = UncachedRun::new(

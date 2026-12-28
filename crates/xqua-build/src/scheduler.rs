@@ -292,8 +292,9 @@ pub struct EphemeralOutcome {
     /// `"off"` when `sandbox` was `None`, `"cancelled"` if cancelled pre-spawn
     /// with a sandbox policy, else [`SandboxStatus::label`].
     pub sandbox: String,
-    /// True when the child had its own loopback while the network was off.
-    pub own_loopback: bool,
+    /// Whether the child had its own loopback while the network was off. `None` when
+    /// the child is an `xqua` that did not say what its suites or binary had.
+    pub own_loopback: Option<bool>,
 }
 
 struct SpawnParams<'a> {
@@ -1107,7 +1108,7 @@ impl<'a> Scheduler<'a> {
                 } else {
                     "cancelled".to_string()
                 },
-                own_loopback: false,
+                own_loopback: Some(false),
             });
         }
         Ok(self
@@ -1158,7 +1159,7 @@ impl<'a> Scheduler<'a> {
                 } else {
                     "cancelled".to_string()
                 },
-                own_loopback: false,
+                own_loopback: Some(false),
             },
             sandbox_status: SandboxStatus::Off,
             trace: TraceOutcome::Off,
@@ -1658,7 +1659,7 @@ impl<'a> Scheduler<'a> {
                 stderr_truncated,
                 duration_ms,
                 sandbox,
-                own_loopback: sandbox_status.own_loopback(),
+                own_loopback: Some(sandbox_status.own_loopback()),
             },
             sandbox: sandbox_status,
             trace,

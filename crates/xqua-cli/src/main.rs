@@ -536,6 +536,7 @@ fn main() -> anyhow::Result<()> {
                     open_home(&host, timeout_ns).and_then(|home| exec::run(&home, &host, &args));
                 match result {
                     Ok((data, exit)) => {
+                        native::report_own_loopback(&host, &data);
                         if json {
                             output::print_data("exec", exit == 0, data);
                         }
@@ -807,6 +808,7 @@ fn run_bridge_cli(bridge: &build::BridgeCli) -> ! {
         open_home(&host, timeout_ns).and_then(|home| build::run_bridge(&home, &host, bridge));
     match result {
         Ok((mut data, exit)) => {
+            native::report_own_loopback(&host, &data);
             if bridge.json {
                 failure_output::shorten_failed_test(&mut data);
                 output::print_data(&command, exit == 0, data);

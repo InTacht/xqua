@@ -21,7 +21,7 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ### Added
 
-- `xqua-cli` and `xqua-engine`: `own_loopback` in the JSON of `xqua run`, `xqua exec`, `xqua task run`, and in `data.tests` of `xqua test` says whether a run had its own loopback. `xqua doctor` has a new line `closed_network`. The note about a failed suite says when connections inside the run were refused too, and which step failed.
+- `xqua-cli` and `xqua-engine`: `own_loopback` in the JSON of `xqua run`, `xqua exec`, `xqua task run`, and in `data.tests` of `xqua test` says whether a run had its own loopback. For tests, also in a task or gate, `true` means that every sandboxed suite that ran had one. A task leaves the field out when the `xqua` that it runs ended without saying it. `xqua doctor` has a new line `closed_network`. The note about a failed suite says when connections inside the run were refused too, and which step failed.
 
 ### Changed
 

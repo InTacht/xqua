@@ -137,7 +137,7 @@ Some systems do not allow a private network. Then all TCP is refused, loopback i
 | Inside the sandbox of another `xqua` | nothing |
 | Standard input, output, or error is an internet socket | another standard stream |
 
-`xqua doctor` shows under `closed_network` which case holds and which step failed. `own_loopback` in the JSON of `xqua run`, `xqua exec`, and `xqua task run`, and in `data.tests` of `xqua test`, says whether the run had its own loopback, and the note about a failed suite names the step. `sandbox = "require"` accepts both cases.
+`xqua doctor` shows under `closed_network` which case holds and which step failed. The note about a failed suite names the step, too. `sandbox = "require"` accepts both cases.
 
 `own_loopback` in the JSON of `xqua run`, `xqua exec`, and `xqua task run`, and in `data.tests` of `xqua test`, says whether the run had its own loopback:
 

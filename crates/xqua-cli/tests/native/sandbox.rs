@@ -101,6 +101,7 @@ fn native_sim_gate_seals_and_never_replays() {
         ok(&out, "sim gate");
         assert_eq!(value["data"]["replayed"], false, "{value}");
         assert_eq!(value["data"]["sandbox"], "not_applicable", "{value}");
+        assert_eq!(value["data"]["own_loopback"], false, "{value}");
     }
     let gates = evidence(&fx, "gate");
     assert_eq!(gates.len(), 2, "{gates:?}");
@@ -798,6 +799,8 @@ mod enforced {
         assert_eq!(value["data"]["replayed"], false, "{value}");
         let label = value["data"]["sandbox"].as_str().unwrap_or("");
         super::super::assert_enforced_sandbox(label, &value);
+        // `rustfmt` gets no loopback of its own.
+        assert_eq!(value["data"]["own_loopback"], false, "{value}");
         assert_eq!(evidence(&fx, "gate").len(), 1);
 
         common::write(&fx.worktree.join("src/lib.rs"), "pub fn demo()   {}\n");

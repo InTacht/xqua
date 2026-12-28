@@ -25,6 +25,15 @@ const REFUSED: &str = "TCP refused, loopback included";
 /// Whether this machine lets a normal user make a network namespace. Not asked from
 /// xqua, and never `false` in CI, so that these tests cannot pass there by accident.
 fn available(test: &str) -> bool {
+    let works = private_network(test);
+    if !works {
+        eprintln!("SKIP {test}");
+    }
+    works
+}
+
+/// Like [`available`], for a test that also has something to check without one.
+fn private_network(test: &str) -> bool {
     let probe = Command::new("unshare").args(["-Un", "-r", "true"]).output();
     let works = probe.as_ref().is_ok_and(|out| out.status.success());
     let user = fs::metadata("/proc/self").expect("proc").uid();
@@ -35,7 +44,7 @@ fn available(test: &str) -> bool {
         std::env::var_os("CI").is_none(),
         "{test}: CI must allow private networks to a normal user: {probe:?}"
     );
-    eprintln!("SKIP {test}: this machine allows no private network: {probe:?}");
+    eprintln!("{test}: this machine allows no private network: {probe:?}");
     false
 }
 
@@ -573,4 +582,46 @@ fn own_loopback_is_the_default() {
     let doctor = output(&home, &ws, &["doctor"]);
     let text = String::from_utf8_lossy(&doctor.stdout);
     assert!(text.contains("closed_network: own loopback"), "{text}");
+    assert!(text.contains("nothing outside it over IP;"), "{text}");
+}
+
+/// A task that runs `xqua` natively has no sandbox around it. It reports what the
+/// suites or the binary in it had.
+#[test]
+fn native_task_reports_the_loopback_of_its_suites() {
+    let own = private_network("native_task_reports_the_loopback_of_its_suites");
+    let dir = super::unique("own-native");
+    let (home, ws) = super::script_package(&dir, "fn main() {}\n");
+    fs::write(ws.join("src/main.rs"), "fn main() {}\n").expect("main");
+    fs::create_dir(ws.join("tests")).expect("tests");
+    fs::write(ws.join("tests/plain.rs"), "#[test]\nfn plain() {}\n").expect("test");
+    let task = |name: &str, args: &str, extra: &str| {
+        let argv: Vec<&str> = ["xqua"].into_iter().chain(args.split(' ')).collect();
+        format!("[[tasks]]\nname = \"{name}\"\nargv = {argv:?}\n{extra}\n")
+    };
+    let tasks = [
+        task("test", "test", "sandbox = \"auto\"\nnetwork = false"),
+        task("exec", "exec", ""),
+        task("check", "check", ""),
+        task("unknown", "test --test missing", ""),
+    ]
+    .concat();
+    let head = "[workspace]\nschema = 1\nname = \"d\"\nmembers = []\n\n";
+    fs::write(ws.join("xqua.toml"), format!("{head}{tasks}")).expect("xqua.toml");
+    for (name, exit, want) in [
+        ("test", 0, Value::from(own)),
+        ("exec", 0, Value::from(own)),
+        // Compilers get no loopback of their own.
+        ("check", 0, Value::from(false)),
+        // It stops before it knows which suites run, so nothing is said.
+        ("unknown", 2, Value::Null),
+    ] {
+        let out = output(&home, &ws, &["task", "run", name, "--json"]);
+        let value = json_stdout(&out);
+        let entry = &value["data"]["waves"][0]["tasks"][0];
+        assert_eq!(entry["name"], name, "{value}");
+        assert_eq!(entry["exit"], exit, "{value}");
+        assert_eq!(entry["own_loopback"], want, "{name}: {value}");
+        assert_eq!(entry.get("own_loopback").is_none(), want.is_null());
+    }
 }
