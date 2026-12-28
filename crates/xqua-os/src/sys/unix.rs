@@ -1951,6 +1951,19 @@ impl io::Write for UnixIpcStream {
 pub type LocalIpcListener = UnixIpcListener;
 pub type LocalIpcStream = UnixIpcStream;
 
+/// Return true if stdout's pipe or socket has closed on the reader side.
+#[allow(unsafe_code)]
+pub fn stdout_closed() -> bool {
+    let mut pfd = libc::pollfd {
+        fd: libc::STDOUT_FILENO,
+        events: 0,
+        revents: 0,
+    };
+    // SAFETY: `pfd` points to one valid `pollfd` struct on the stack.
+    let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+    rc > 0 && (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
+}
+
 /// For tests that change or check which descriptors of the whole process an `exec`
 /// closes: tests are threads of one process.
 #[cfg(test)]

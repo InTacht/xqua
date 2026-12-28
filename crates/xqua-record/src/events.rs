@@ -311,6 +311,20 @@ impl<'a> EventLog<'a> {
         self.collect_events(start, first_read, log)
     }
 
+    /// Read only the tail segment to obtain a resume [`Cursor`] at the current
+    /// end of the log and the highest recorded event sequence number.
+    pub fn end_cursor(&self) -> Result<(Option<Cursor>, u64)> {
+        let journal = Journal::new(self.home, self.host);
+        let (cursor, journal_es) = journal.tail_cursor()?;
+        let legacy_max = self.legacy_seqs()?.into_iter().max().unwrap_or(0);
+        Ok((cursor, journal_es.max(legacy_max)))
+    }
+
+    /// Highest recorded event sequence number, or `0` if no events exist.
+    pub fn latest_seq(&self) -> Result<u64> {
+        Ok(self.end_cursor()?.1)
+    }
+
     /// Read all events using [`Journal::peek`] without writing `.synced`
     /// markers or fsyncing. Combines legacy `.ndjson` files below the journal
     /// base and fails closed on `journal.corrupt` or `events.corrupt`.
@@ -430,5 +444,58 @@ mod tests {
             .expect("read_all_readonly");
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].kind, "session.created");
+    }
+
+    #[test]
+    fn end_cursor_skips_prior_events_on_read_next() {
+        let fs = SimFs::new();
+        let clock = SimClock::new();
+        let fp = SimFaults::new();
+        let host = Host {
+            fs: &fs,
+            clock: &clock,
+            fp: &fp,
+        };
+        let env = MapEnv::new().with_var("XQUA_HOME", SIM_HOME);
+        let home = Home::resolve(&env, &host).expect("home");
+        home.ensure(&host).expect("ensure");
+
+        let log = EventLog::new(&home, &host);
+        for _ in 0..3 {
+            log.append(
+                "session.created",
+                Actor::default(),
+                Subject::default(),
+                json!({}),
+            )
+            .expect("append");
+        }
+
+        let (mut cursor, latest) = log.end_cursor().expect("end_cursor");
+        assert_eq!(latest, 3);
+        assert!(cursor.is_some());
+
+        let since = format!("v1:{latest}");
+        let empty = log
+            .read_next(Some(&since), &mut cursor)
+            .expect("read_next empty");
+        assert!(empty.is_empty());
+
+        let fourth = log
+            .append(
+                "session.closed",
+                Actor::default(),
+                Subject::default(),
+                json!({}),
+            )
+            .expect("append fourth");
+        assert_eq!(fourth, 4);
+
+        let batch = log
+            .read_next(Some(&since), &mut cursor)
+            .expect("read_next fourth");
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].seq, 4);
+        assert_eq!(batch[0].kind, "session.closed");
     }
 }

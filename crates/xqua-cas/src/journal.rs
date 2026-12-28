@@ -1001,6 +1001,44 @@ impl<'a> Journal<'a> {
         Ok(self.walk(from, want, false)?)
     }
 
+    /// Read only the tail segment to obtain a resume [`Cursor`] at the current
+    /// end of the journal and the latest event sequence (`tail.es`).
+    pub fn tail_cursor(&self) -> Result<(Option<Cursor>, u64)> {
+        Ok(self.tail_cursor_walk()?)
+    }
+
+    fn tail_cursor_walk(&self) -> Walk<(Option<Cursor>, u64)> {
+        let mut cursor: Option<Cursor> = None;
+        let mut frames = Vec::new();
+        let mut start_from: Option<u32> = None;
+        loop {
+            let segments = self.segments()?;
+            let Some(&last) = segments.last() else {
+                return Ok((None, 0));
+            };
+            let from = start_from.unwrap_or(last);
+            for &number in &segments {
+                if number < from || cursor.as_ref().is_some_and(|c| number < c.seg) {
+                    continue;
+                }
+                self.read_segment(
+                    number,
+                    number != last,
+                    &mut cursor,
+                    &|_| false,
+                    false,
+                    &mut frames,
+                )?;
+            }
+            if self.segments()?.last() == Some(&last) {
+                break;
+            }
+            start_from = Some(last);
+        }
+        let tail_es = cursor.as_ref().map_or(0, |c| c.tail.es);
+        Ok((cursor, tail_es))
+    }
+
     /// The first corrupt segment and offset, if any (`xqua store verify`).
     pub fn verify(&self) -> Result<Option<(u32, u64)>> {
         match self.walk(None, &|_| false, false) {
