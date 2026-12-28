@@ -13,6 +13,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import bench_common as bcommon  # noqa: E402
 import bench_counts as bc  # noqa: E402
 import bench_oss as bo  # noqa: E402
 
@@ -745,6 +746,448 @@ class TestWave0HarnessBugFixes(unittest.TestCase):
         self.assertIn("900 (noisy: 2/5)", md)
         self.assertIn("| FAIL |", md)
         self.assertIn("| SKIP |", md)
+        self.assertNotIn(EM_DASH, md)
+
+
+class TestHarnessV21Upgrades(unittest.TestCase):
+    def test_v21_ci_env_sanitization_and_test_hook_guard(self):
+        self.assertFalse(hasattr(bo, "sample_host_load"))
+        self.assertFalse(hasattr(bo, "TEST_HOOK_MARKERS"))
+
+        contaminated = {
+            "PATH": "/usr/bin:/bin",
+            "CI": "true",
+            "GITHUB_ACTIONS": "true",
+            "BUILDKITE": "true",
+            "GITLAB_CI": "true",
+            "CIRCLECI": "true",
+            "JENKINS_URL": "http://jenkins.local",
+            "TF_BUILD": "True",
+            "RUSTFLAGS": "-Dwarnings",
+            "RUSTC_WRAPPER": "sccache",
+            "RUSTC": "/custom/rustc",
+        }
+        c_env = bo.build_cargo_env(contaminated, "/tmp/ch")
+        s_env = bo.build_sccache_env(contaminated, "/tmp/ch", "/tmp/sc")
+        x_env = bo.build_xqua_env(contaminated, "/tmp/xh")
+        for ci_var in (
+            "CI",
+            "GITHUB_ACTIONS",
+            "BUILDKITE",
+            "GITLAB_CI",
+            "CIRCLECI",
+            "JENKINS_URL",
+            "TF_BUILD",
+            "RUSTFLAGS",
+        ):
+            self.assertNotIn(ci_var, c_env)
+            self.assertNotIn(ci_var, s_env)
+            self.assertNotIn(ci_var, x_env)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = Path(tmp) / ("xqua.exe" if os.name == "nt" else "xqua")
+            fake_bin.write_bytes(b"#!/bin/sh\n# XQUA_TEST_FUTURE_UNKNOWN_HOOK\nexit 0\n")
+            os.chmod(fake_bin, 0o755)
+            self.assertTrue(bcommon.has_test_hooks(fake_bin))
+
+            old_env = os.environ.get("XQUA_BIN")
+            os.environ["XQUA_BIN"] = str(fake_bin)
+            try:
+                with self.assertRaises(bo.BenchOssError):
+                    bo.resolve_xqua_binary(require_exists=True)
+                with self.assertRaises(bc.BenchCountsError):
+                    bc.run_bench_counts(["--mode", "lookup"])
+            finally:
+                if old_env is None:
+                    os.environ.pop("XQUA_BIN", None)
+                else:
+                    os.environ["XQUA_BIN"] = old_env
+
+    def test_v21_oss_provenance_measurement_validity_and_dry_run_schema(self):
+        doc, _, _ = bo.run_bench_oss(
+            [
+                "--dry-run",
+                "--cases",
+                "edit_top_settled,edit_base",
+                "--incremental",
+                "auto",
+            ],
+            free_disk_gb_override=80.0,
+            emit_stdout=False,
+        )
+        self.assertEqual(doc["cases"], ["edit_top_settled", "edit_base"])
+        self.assertEqual(doc["incremental_mode"], "auto")
+        self.assertEqual(doc["min_quiet_reps"], 4)
+        self.assertFalse(doc["measurement_valid"])
+        self.assertIn("dry_run", doc["measurement_invalid_reasons"])
+        self.assertIn("commit", doc)
+        self.assertIsInstance(doc["dirty"], bool)
+        self.assertIn("toolchain", doc)
+        self.assertEqual(doc["fsync_probe"], {"before": None, "after": None})
+        for host_key in (
+            "os",
+            "arch",
+            "cpu_model",
+            "mem_bytes",
+            "fs_type",
+            "virt_kind",
+            "dmi_product_name",
+            "bare_metal_linux",
+            "release",
+            "platform",
+            "python_version",
+        ):
+            self.assertIn(host_key, doc["host"])
+
+        valid, reasons = bo.evaluate_oss_measurement_validity(
+            host={
+                "os": "Linux",
+                "wsl": False,
+                "container": False,
+                "virt_kind": "none",
+                "bare_metal_linux": True,
+            },
+            dirty=False,
+            smoke=False,
+            dry_run=False,
+            profile="promote",
+            xqua_info={"has_test_hooks": False},
+            has_failures=False,
+            project_reports=[
+                {"name": "ripgrep", "skipped": False, "all_cases_conclusive": True},
+                {"name": "flow", "skipped": True, "all_cases_conclusive": False},
+            ],
+        )
+        self.assertTrue(valid)
+        self.assertEqual(reasons, [])
+
+        inv_valid, inv_reasons = bo.evaluate_oss_measurement_validity(
+            host={
+                "os": "Linux",
+                "wsl": False,
+                "container": False,
+                "virt_kind": "amazon_ec2",
+                "bare_metal_linux": False,
+            },
+            dirty=True,
+            smoke=True,
+            dry_run=False,
+            profile="cloud-diagnostic",
+            xqua_info={"has_test_hooks": True},
+            has_failures=True,
+            project_reports=[
+                {"name": "hexyl", "skipped": False, "all_cases_conclusive": False},
+            ],
+        )
+        self.assertFalse(inv_valid)
+        for expected in (
+            "host_virtualized",
+            "repo_dirty",
+            "smoke_run",
+            "profile_not_promote",
+            "binary_has_test_hooks",
+            "has_failures",
+            "project_inconclusive:hexyl",
+        ):
+            self.assertIn(expected, inv_reasons)
+
+    def test_v21_quiet_gated_medians_spread_and_min_quiet_reps(self):
+        self.assertEqual(bo.resolve_min_quiet_reps(5), 4)
+        self.assertEqual(bo.resolve_min_quiet_reps(10), 8)
+        self.assertEqual(bo.resolve_min_quiet_reps(5, smoke=True), 1)
+        self.assertEqual(bo.resolve_min_quiet_reps(5, profile="cloud-diagnostic"), 1)
+        self.assertEqual(bo.resolve_min_quiet_reps(5, explicit_min_quiet_reps=3), 3)
+        with self.assertRaises(bo.BenchOssError):
+            bo.resolve_min_quiet_reps(5, explicit_min_quiet_reps=6)
+        with self.assertRaises(bo.BenchOssError):
+            bo.resolve_min_quiet_reps(5, explicit_min_quiet_reps=0)
+
+        # Quiet samples: [140, 100, 110, 120] -> sorted [100, 110, 120, 140], lower-median = 110.
+        # Ungated samples include noisy spike 9500 -> sorted [100, 110, 120, 140, 9500], median = 120.
+        summary = bo.summarize_tool_samples(
+            [140, 9500, 100, 110, 120],
+            cargo_median_ms=220,
+            quiet_flags=[True, False, True, True, True],
+            min_quiet_reps=4,
+            target_reps=5,
+        )
+        self.assertEqual(summary["judged_on"], "quiet")
+        self.assertEqual(summary["median_ms"], 110)
+        self.assertEqual(summary["ungated_median_ms"], 120)
+        self.assertEqual(summary["quiet_reps"], 4)
+        self.assertEqual(summary["total_reps"], 5)
+        self.assertTrue(summary["conclusive"])
+        self.assertEqual(summary["ratio_over_cargo"], "0.500")
+        self.assertEqual(summary["spread"]["first_sample_ms"], 140)
+        self.assertEqual(summary["spread"]["min_ms"], 100)
+        self.assertEqual(summary["spread"]["max_ms"], 140)
+
+    def test_v21_causal_telemetry_v012_step_timings(self):
+        envelope = json.dumps(
+            {
+                "v": 1,
+                "ok": True,
+                "command": "build",
+                "data": {
+                    "executed": 3,
+                    "fresh": 20,
+                    "racy": 0,
+                    "shared_hits": 15,
+                    "why_rerun": [{"unit": "rg", "reason": "input_changed"}],
+                    "io": {
+                        "fsyncs": 2,
+                        "flushes": 4,
+                        "flush_ms": 7,
+                        "dirs_read": 11,
+                    },
+                    "receipt": {
+                        "noop_ms": 5,
+                        "coordinator_ms": 18,
+                        "crates_check_ms": 3,
+                        "crates_write_ms": 1,
+                        "crates_wait_ms": 0,
+                        "vendor_verify_ms": 4,
+                        "io": {"fsyncs": 1},
+                        "units": [
+                            {
+                                "unit": "core",
+                                "kind": "lib",
+                                "duration_ms": 80,
+                                "setup_ms": 2,
+                                "finish_ms": 3,
+                                "publish_ms": 4,
+                            },
+                            {
+                                "unit": "rg",
+                                "kind": "bin",
+                                "duration_ms": 210,
+                                "setup_ms": 5,
+                                "finish_ms": 6,
+                                "publish_ms": 7,
+                            },
+                        ],
+                    },
+                },
+            }
+        )
+        tel = bo.extract_causal_telemetry("xqua", "edit_top_settled", envelope)
+        self.assertTrue(tel["parse_ok"])
+        self.assertEqual(tel["coordinator_ms"], 18)
+        self.assertEqual(tel["crates_check_ms"], 3)
+        self.assertEqual(tel["crates_write_ms"], 1)
+        self.assertEqual(tel["crates_wait_ms"], 0)
+        self.assertEqual(tel["vendor_verify_ms"], 4)
+        self.assertEqual(tel["io_flushes"], 4)
+        self.assertEqual(tel["io_flush_ms"], 7)
+        self.assertEqual(tel["io"]["flushes"], 4)
+        self.assertEqual(tel["io"]["flush_ms"], 7)
+        self.assertEqual(tel["unit_setup_ms_sum"], 7)
+        self.assertEqual(tel["unit_finish_ms_sum"], 9)
+        self.assertEqual(tel["unit_publish_ms_sum"], 11)
+        self.assertEqual(tel["top_units"][0]["unit"], "rg")
+        self.assertEqual(tel["top_units"][0]["duration_ms"], 210)
+
+    def test_v21_cases_subset_incremental_warm_seed_retry_and_checkpoints(self):
+        self.assertEqual(
+            bo.parse_cases("edit_top_settled,test_replay", no_tests=True),
+            ["edit_top_settled", "test_replay"],
+        )
+        with self.assertRaises(bo.BenchOssError):
+            bo.parse_cases("edit_top_settled,not_a_case")
+
+        x_cmd = bo.tool_command_for_case(
+            "xqua", "edit_top_settled", 4, "/bin/xqua", incremental_mode="auto"
+        )
+        c_cmd = bo.tool_command_for_case(
+            "cargo", "edit_top_settled", 4, "/bin/xqua", incremental_mode="auto"
+        )
+        self.assertIn("--incremental", x_cmd)
+        self.assertIn("auto", x_cmd)
+        self.assertNotIn("--incremental", c_cmd)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            local_ws = tmp_root / "mini_oss"
+            (local_ws / "src").mkdir(parents=True)
+            (local_ws / "Cargo.toml").write_text(
+                '[package]\nname = "mini_oss"\nversion = "0.1.0"\nedition = "2021"\n',
+                encoding="utf-8",
+            )
+            (local_ws / "Cargo.lock").write_text(
+                'version = 3\n\n[[package]]\nname = "mini_oss"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+            (local_ws / "src" / "lib.rs").write_text(
+                "pub fn base_val() -> u64 { 41 }\n", encoding="utf-8"
+            )
+            (local_ws / "src" / "main.rs").write_text(
+                "fn main() { println!(\"{}\", mini_oss::base_val()); }\n",
+                encoding="utf-8",
+            )
+
+            recorded_labels = []
+            recorded_argvs = []
+
+            class FakeProc:
+                def __init__(self, stdout=""):
+                    self.returncode = 0
+                    self.stdout = stdout
+                    self.stderr = ""
+
+            def fake_runner(argv, *, cwd, env, label, fail_log_dir=None):
+                recorded_labels.append(label)
+                recorded_argvs.append(list(argv))
+                if "--json" in argv:
+                    payload = {
+                        "v": 1,
+                        "ok": True,
+                        "data": {
+                            "executed": 1,
+                            "fresh": 3,
+                            "racy": 0,
+                            "shared_hits": 2,
+                            "why_rerun": [{"unit": "mini_oss", "reason": "input_changed"}],
+                            "io": {"fsyncs": 2, "flushes": 3, "flush_ms": 1, "dirs_read": 4},
+                            "receipt": {"coordinator_ms": 9, "crates_check_ms": 1, "vendor_verify_ms": 0},
+                        },
+                    }
+                    return 45, FakeProc(stdout=json.dumps(payload))
+                return (50 if argv[0] != "cargo" else 100), FakeProc()
+
+            # Inject 2 noisy gate checks on the first case so the reps+2 retry budget is exercised.
+            gate_seq = iter(
+                [
+                    {"quiet": False, "idle": 40, "bo": 0, "quiet_source": "mock"},
+                    {"quiet": True, "idle": 95, "bo": 0, "quiet_source": "mock"},
+                    {"quiet": True, "idle": 95, "bo": 0, "quiet_source": "mock"},
+                    {"quiet": False, "idle": 50, "bo": 0, "quiet_source": "mock"},
+                ]
+            )
+
+            def fake_quiet_gate(max_attempts=90):
+                return next(
+                    gate_seq,
+                    {"quiet": True, "idle": 96, "bo": 0, "quiet_source": "mock"},
+                )
+
+            work_dir = tmp_root / "work"
+            out_dir = tmp_root / "out"
+            spec = {
+                "name": "mini_oss",
+                "kind": "local",
+                "url": None,
+                "rev": "WORKTREE",
+                "local_dir": str(local_ws),
+                "required_free_gb": 1.0,
+            }
+            report = bo.execute_project_live(
+                spec,
+                tools=["cargo", "xqua"],
+                cases=["edit_top_settled", "second_checkout"],
+                reps=3,
+                min_quiet_reps=3,
+                jobs=2,
+                daemon_mode="off",
+                incremental_mode="auto",
+                work_root=work_dir,
+                xqua_info={"bin": "/bin/xqua", "has_test_hooks": False},
+                toolchain_channel="1.97.1-test",
+                fail_log_dir=out_dir,
+                checkpoint_dir=out_dir,
+                cmd_runner=fake_runner,
+                quiet_gate_fn=fake_quiet_gate,
+                sleep_fn=lambda _s: None,
+            )
+
+            self.assertEqual(report["status"], "ok")
+            self.assertTrue(report["all_cases_conclusive"])
+            # Subset baseline warm + incremental warm seed both ran despite skipping cold_virgin!
+            self.assertTrue(any("subset baseline warm" in lb for lb in recorded_labels))
+            self.assertTrue(any("incremental warm seed" in lb for lb in recorded_labels))
+            self.assertTrue(
+                any("--incremental" in cmd and "auto" in cmd for cmd in recorded_argvs if cmd[0] == "/bin/xqua")
+            )
+
+            # Retry budget allowed extra attempt(s) up to reps + 2 so both tools achieved 3 quiet reps!
+            et_cargo = report["cases"]["edit_top_settled"]["cargo"]
+            et_xqua = report["cases"]["edit_top_settled"]["xqua"]
+            self.assertGreaterEqual(et_cargo["quiet_reps"], 3)
+            self.assertGreaterEqual(et_xqua["quiet_reps"], 3)
+            self.assertGreater(et_cargo["total_reps"] + et_xqua["total_reps"], 6)
+
+            # Atomic per-case checkpoints exist with zero leftover temp files.
+            ckpt_dir = out_dir / "checkpoints"
+            ckpt_edit = ckpt_dir / "oss-mini_oss-edit_top_settled.json"
+            ckpt_sec = ckpt_dir / "oss-mini_oss-second_checkout.json"
+            self.assertTrue(ckpt_edit.is_file())
+            self.assertTrue(ckpt_sec.is_file())
+            self.assertEqual(list(ckpt_dir.glob(".*.tmp.*")), [])
+            ckpt_doc = json.loads(ckpt_edit.read_text(encoding="utf-8"))
+            self.assertEqual(ckpt_doc["incremental_mode"], "auto")
+            self.assertEqual(
+                ckpt_doc["causal_telemetry"]["xqua"]["coordinator_ms"], 9
+            )
+
+            # CLI subprocess smoke check with --cases and --incremental auto.
+            cli_out = tmp_root / "cli_out"
+            proc = run_python_script(
+                "bench_oss.py",
+                [
+                    "--dry-run",
+                    "--cases",
+                    "edit_top_settled,edit_base",
+                    "--incremental",
+                    "auto",
+                    "--out-dir",
+                    str(cli_out),
+                ],
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_v21_counts_cross_host_tid_windows_normalization_and_lookup_transparency(self):
+        linux_panic = (
+            "     Running unittests src/lib.rs (target/debug/deps/engine_mid-0123456789abcdef)\n"
+            "thread 'tests::unit_frame_summary_matches' (14892) panicked at crates/engine_mid/src/lib.rs:58:9:\n"
+            "process didn't exit successfully (exit status: 101)\n"
+            "test result: FAILED. finished in 0.14s\n"
+        )
+        windows_panic = (
+            "     Running unittests src\\lib.rs (target/debug/deps/engine_mid-fedcba9876543210.exe)\r\n"
+            "thread 'tests::unit_frame_summary_matches' (7304) panicked at crates\\engine_mid\\src\\lib.rs:58:9:\r\n"
+            "process didn't exit successfully (exit code: 101)\r\n"
+            "test result: FAILED. finished in 0.39s\r\n"
+        )
+        self.assertEqual(
+            bc.normalize_output_text(linux_panic),
+            bc.normalize_output_text(windows_panic),
+        )
+        self.assertIn("(<TID>) panicked at crates/engine_mid/src/lib.rs:58:9:", bc.normalize_output_text(windows_panic))
+
+        code, doc = bc.run_bench_counts(
+            ["--dry-run", "--mode", "lookup"], emit_stdout=False
+        )
+        self.assertEqual(code, 0)
+        nav0 = doc["lookup"]["navigation_queries"][0]["comparison"]
+        for req_key in (
+            "full_files_only_tokens",
+            "git_grep_only_tokens",
+            "grep_plus_full_files_tokens",
+            "saved_vs_full_files_only_tokens",
+            "saved_vs_grep_plus_full_files_tokens",
+            "ratio_intel_over_full_files_only",
+            "ratio_intel_over_grep_plus_full_files",
+            "full_files_plus_grep_tokens",
+            "saved_tokens",
+            "ratio_intel_over_full_files",
+        ):
+            self.assertIn(req_key, nav0)
+        self.assertEqual(
+            nav0["grep_plus_full_files_tokens"],
+            nav0["full_files_only_tokens"] + nav0["git_grep_only_tokens"],
+        )
+        md = bc.render_markdown_report(doc)
+        self.assertIn("Full Files Only (B / tok)", md)
+        self.assertIn("Full Files + `git grep` (tok)", md)
         self.assertNotIn(EM_DASH, md)
 
 

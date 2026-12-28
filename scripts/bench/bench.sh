@@ -4,7 +4,7 @@
 #
 #   XQUA_HOME=$HOME/.cache/xqua-bench-<run> XQUA_BIN=<release xqua> \
 #     scripts/bench/bench.sh [--runs N] [--workload a,b,...] [--corpus-rev REV] \
-#       [--toolchain CHANNEL] [--daemon off|auto] [--setup-only]
+#       [--toolchain CHANNEL] [--daemon off|auto] [--archive-dir DIR] [--setup-only]
 #
 # Workloads and bars (medians over quiet pairs only):
 #   noop-check, noop-build    corpus warm no-op            engine <= 1.25 x cargo
@@ -30,6 +30,7 @@ WORKLOADS="noop-tiny,noop-tiny-check,noop-check,noop-build,copy2-check,copy2-bui
 CORPUS_REV="HEAD"
 TOOLCHAIN=""
 DAEMON_MODE="off"
+ARCHIVE_DIR=""
 SETUP_ONLY=0
 
 die() { echo "bench: $*" >&2; exit 2; }
@@ -43,6 +44,7 @@ while [ "$#" -gt 0 ]; do
     --corpus-rev) need_val "$@"; CORPUS_REV="$2"; shift 2 ;;
     --toolchain) need_val "$@"; [ -n "$2" ] || die "--toolchain must not be empty"; TOOLCHAIN="$2"; shift 2 ;;
     --daemon) need_val "$@"; DAEMON_MODE="$2"; shift 2 ;;
+    --archive-dir) need_val "$@"; [ -n "$2" ] || die "--archive-dir must not be empty"; ARCHIVE_DIR="$2"; shift 2 ;;
     --setup-only) SETUP_ONLY=1; shift ;;
     *) die "unknown argument: $1" ;;
   esac
@@ -77,8 +79,32 @@ for w in ${WORKLOADS//,/ }; do
 done
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+HAS_TEST_HOOKS="$(PYTHONDONTWRITEBYTECODE=1 python3 -B -I - "$ROOT/scripts/bench" "$XQUA_BIN" <<'EOF'
+import sys
+sys.path.insert(0, sys.argv[1])
+import bench_common as bc
+print("true" if bc.has_test_hooks(sys.argv[2]) else "false")
+EOF
+)"
+[ "$HAS_TEST_HOOKS" = "false" ] || die "XQUA_BIN must not contain XQUA_TEST_ hooks: $XQUA_BIN"
+
+if [ -n "$ARCHIVE_DIR" ]; then
+  ARCHIVE_DIR="$(PYTHONDONTWRITEBYTECODE=1 python3 -B -I - "$ROOT/scripts/bench" "$ARCHIVE_DIR" "$ROOT" "$XQUA_HOME" <<'EOF'
+import sys
+sys.path.insert(0, sys.argv[1])
+import bench_common as bc
+try:
+    print(bc.validate_archive_dir(sys.argv[2], sys.argv[3], xqua_home=sys.argv[4]))
+except bc.BenchCommonError as exc:
+    print(f"bench: {exc}", file=sys.stderr)
+    sys.exit(2)
+EOF
+)" || exit 2
+fi
+
 export XQUA_HOME
-unset RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER RUSTC RUSTDOC CARGO_TARGET_DIR CARGO_BUILD_JOBS RUSTFLAGS CARGO_HOME
+unset RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER RUSTC RUSTDOC CARGO_TARGET_DIR CARGO_BUILD_JOBS RUSTFLAGS CARGO_HOME \
+  CI GITHUB_ACTIONS BUILDKITE GITLAB_CI CIRCLECI JENKINS_URL TF_BUILD
 if [ -n "$TOOLCHAIN" ]; then
   RUSTUP_TOOLCHAIN="$TOOLCHAIN"
 else
@@ -96,6 +122,13 @@ else
 fi
 
 cleanup_bench() {
+  if [ -n "$ARCHIVE_DIR" ] && [ -d "${RUN_DIR:-}" ]; then
+    mkdir -p "$ARCHIVE_DIR/logs"
+    for lf in engine.log cargo.log fetch.log pairs.ndjson workloads.json; do
+      [ -f "$RUN_DIR/$lf" ] && cp "$RUN_DIR/$lf" "$ARCHIVE_DIR/logs/$lf" 2>/dev/null || true
+    done
+    cp "$H"/results/bench-*.json "$ARCHIVE_DIR/" 2>/dev/null || true
+  fi
   if [ "$DAEMON_MODE" = "auto" ]; then
     "$XQUA_BIN" daemon stop >/dev/null 2>&1 || true
   fi
@@ -408,7 +441,7 @@ doc = {"v": 1, "commit": "$COMMIT", "dirty": $( [ "$DIRTY" = true ] && echo True
                 "mem_bytes": int(sh("awk '/MemTotal/ {print \$2}' /proc/meminfo")) * 1024,
                 "fs_type": sh("stat -f -c %T '$H'"), "wsl": "microsoft" in sh("cat /proc/version").lower()},
        "toolchain": {"channel": "$RUSTUP_TOOLCHAIN", "rustc_vv": sh("rustc -vV"), "cargo_v": sh("cargo -V")},
-       "xqua": {"bin": "$XQUA_BIN", "version": sh("'$XQUA_BIN' version"), "sha256": sh("sha256sum '$XQUA_BIN' | cut -d' ' -f1")},
+       "xqua": {"bin": "$XQUA_BIN", "version": sh("'$XQUA_BIN' version"), "sha256": sh("sha256sum '$XQUA_BIN' | cut -d' ' -f1"), "has_test_hooks": False},
        "started_at": "$STARTED_AT", "ended_at": "$ENDED_AT",
        "disk_gate_us": $DISK_GATE_US,
        "fsync_probe": {"before": json.loads('$FSYNC_BEFORE'), "after": json.loads('$FSYNC_AFTER')},

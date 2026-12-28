@@ -657,6 +657,38 @@ class TestHarnessV2Features(unittest.TestCase):
         self.assertIn("s5_missing_source:S2", doc["publishable_reasons"])
         self.assertIn("s5_missing_source:S3", doc["publishable_reasons"])
 
+    def test_optional_incremental_mode_and_measured_spread(self):
+        # Default make_meta() omits incremental_mode -> None in report, 100% compatible.
+        pairs = [
+            make_pair("S0", i, 10000 + (500 if i == 1 else i * 10), 10000 + i * 5)
+            for i in range(1, 11)
+        ]
+        proc_def, doc_def, _ = run_cli(pairs, make_meta(), scenarios="S0")
+        self.assertEqual(proc_def.returncode, 0, proc_def.stderr)
+        self.assertIsNone(doc_def["incremental_mode"])
+        s0_spread = doc_def["scenarios"]["S0"]["spread"]
+        c_spread = doc_def["scenarios"]["S0"]["cargo_spread"]
+        self.assertEqual(s0_spread["count"], 10)
+        self.assertEqual(s0_spread["first_sample_ms"], 10500)
+        self.assertEqual(s0_spread["min_ms"], 10020)
+        self.assertEqual(s0_spread["max_ms"], 10500)
+        self.assertIsNotNone(s0_spread["iqr_ms"])
+        self.assertIsNotNone(s0_spread["first_over_median_ratio"])
+        self.assertEqual(c_spread["count"], 10)
+
+        for mode in ("off", "auto"):
+            proc_m, doc_m, _ = run_cli(
+                pairs, make_meta(incremental_mode=mode), scenarios="S0"
+            )
+            self.assertEqual(proc_m.returncode, 0, proc_m.stderr)
+            self.assertEqual(doc_m["incremental_mode"], mode)
+
+        proc_bad, _, _ = run_cli(
+            pairs, make_meta(incremental_mode="always"), scenarios="S0"
+        )
+        self.assertEqual(proc_bad.returncode, 2)
+        self.assertIn("incremental_mode", proc_bad.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -541,14 +541,34 @@ def optional_tiktoken_count(text):
 
 
 def normalize_output_text(text, ws_root=None):
-    """Normalize host-specific paths, CRLF, and rustc target hash suffixes."""
+    """Normalize host-specific paths, CRLF, thread IDs, exit text, and rustc target hashes."""
     norm = (text or "").replace("\r\n", "\n")
     if ws_root is not None:
         ws_real = os.path.realpath(str(ws_root))
         ws_raw = str(ws_root)
-        for candidate in sorted({ws_real, ws_raw, ws_real.replace("\\", "/"), ws_raw.replace("\\", "/")}, key=len, reverse=True):
+        for candidate in sorted(
+            {
+                ws_real,
+                ws_raw,
+                ws_real.replace("\\", "/"),
+                ws_raw.replace("\\", "/"),
+            },
+            key=len,
+            reverse=True,
+        ):
             if candidate:
                 norm = norm.replace(candidate, "<WS>")
+    norm = re.sub(
+        r"thread '([^']+)' \(\d+\) panicked",
+        r"thread '\1' (<TID>) panicked",
+        norm,
+    )
+    norm = norm.replace("exit code:", "exit status:")
+    norm = re.sub(
+        r"\b((?:crates|src|tests|benches|examples)(?:\\[A-Za-z0-9_.-]+)+)",
+        lambda m: m.group(1).replace("\\", "/"),
+        norm,
+    )
     norm = re.sub(r"deps/([A-Za-z0-9_]+)-[0-9a-f]{16}(\.exe)?", r"deps/\1-<HASH>", norm)
     norm = re.sub(r"finished in [0-9]+\.[0-9]+s", "finished in <TIME>s", norm)
     return norm
@@ -628,7 +648,7 @@ def query_live_mcp_tools_list(xqua_bin, repo_dir, xqua_home):
         }
     )
     env = dict(os.environ)
-    for k in ("RUSTC_WRAPPER", "RUSTC", "CARGO_HOME"):
+    for k in bc.SANITIZE_ENV_VARS:
         env.pop(k, None)
     env["XQUA_HOME"] = str(xqua_home)
     env["XQUA_NO_DAEMON"] = "1"
@@ -1230,7 +1250,7 @@ def compact_xqua_failure_json(raw_stdout):
 
 def run_live_failure_scenario(spec, ws_dir, xqua_bin, xqua_home, cargo_home):
     x_env = dict(os.environ)
-    for k in ("RUSTC_WRAPPER", "RUSTC", "CARGO_HOME", "CARGO_TARGET_DIR"):
+    for k in bc.SANITIZE_ENV_VARS:
         x_env.pop(k, None)
     x_env["XQUA_HOME"] = str(xqua_home)
     x_env["XQUA_NO_DAEMON"] = "1"
@@ -1238,8 +1258,9 @@ def run_live_failure_scenario(spec, ws_dir, xqua_bin, xqua_home, cargo_home):
     x_env["CARGO_TERM_COLOR"] = "never"
 
     c_env = dict(os.environ)
-    for k in ("XQUA_HOME", "RUSTC_WRAPPER", "RUSTC", "CARGO_TARGET_DIR"):
+    for k in bc.SANITIZE_ENV_VARS:
         c_env.pop(k, None)
+    c_env.pop("XQUA_HOME", None)
     c_env["CARGO_HOME"] = str(cargo_home)
     c_env["CARGO_TERM_COLOR"] = "never"
     c_env["NO_COLOR"] = "1"
@@ -1421,14 +1442,16 @@ def run_failures_part(
             cargo_home.mkdir(parents=True, exist_ok=True)
             # Warm baseline build and symbol index before planting failures.
             x_env = dict(os.environ)
-            for k in ("RUSTC_WRAPPER", "RUSTC", "CARGO_HOME", "CARGO_TARGET_DIR", "XQUA_NO_DAEMON"):
+            for k in bc.SANITIZE_ENV_VARS:
                 x_env.pop(k, None)
+            x_env.pop("XQUA_NO_DAEMON", None)
             x_env["XQUA_HOME"] = str(xqua_home)
             x_env["RUSTUP_TOOLCHAIN"] = effective_toolchain
             bc.configure_home_daemon(xqua_home, "off")
             c_env = dict(os.environ)
-            for k in ("XQUA_HOME", "RUSTC_WRAPPER", "RUSTC", "CARGO_TARGET_DIR"):
+            for k in bc.SANITIZE_ENV_VARS:
                 c_env.pop(k, None)
+            c_env.pop("XQUA_HOME", None)
             c_env["CARGO_HOME"] = str(cargo_home)
             c_env["RUSTUP_TOOLCHAIN"] = effective_toolchain
             subprocess.run(
@@ -1647,7 +1670,7 @@ def run_lookup_part(repo_dir, budget_bytes, *, dry_run=False, xqua_bin=None, xqu
 
     x_env = dict(os.environ)
     if not dry_run:
-        for k in ("RUSTC_WRAPPER", "RUSTC", "CARGO_HOME", "CARGO_TARGET_DIR"):
+        for k in bc.SANITIZE_ENV_VARS:
             x_env.pop(k, None)
         x_env["XQUA_HOME"] = str(xqua_home)
         x_env["XQUA_NO_DAEMON"] = "1"
@@ -1760,9 +1783,14 @@ def run_lookup_part(repo_dir, budget_bytes, *, dry_run=False, xqua_bin=None, xqu
             sym_counts["normalized_counts"]["bpe_approx_tokens"]
             + ctx_counts["normalized_counts"]["bpe_approx_tokens"]
         )
-        baseline_combined_tokens = (
-            full_counts["normalized_counts"]["bpe_approx_tokens"]
-            + grep_counts["normalized_counts"]["bpe_approx_tokens"]
+        full_only_tokens = full_counts["normalized_counts"]["bpe_approx_tokens"]
+        grep_only_tokens = grep_counts["normalized_counts"]["bpe_approx_tokens"]
+        baseline_combined_tokens = full_only_tokens + grep_only_tokens
+        ratio_over_full_only = (
+            f"{(Decimal(intel_combined_tokens) / Decimal(max(1, full_only_tokens))).quantize(Q_RATIO, rounding=ROUND_HALF_UP):.3f}"
+        )
+        ratio_over_grep_plus_full = (
+            f"{(Decimal(intel_combined_tokens) / Decimal(max(1, baseline_combined_tokens))).quantize(Q_RATIO, rounding=ROUND_HALF_UP):.3f}"
         )
 
         navigation_cases.append(
@@ -1777,11 +1805,16 @@ def run_lookup_part(repo_dir, budget_bytes, *, dry_run=False, xqua_bin=None, xqu
                 "xqua_intel_context": ctx_counts,
                 "comparison": {
                     "xqua_intel_total_tokens": intel_combined_tokens,
+                    "full_files_only_tokens": full_only_tokens,
+                    "git_grep_only_tokens": grep_only_tokens,
+                    "grep_plus_full_files_tokens": baseline_combined_tokens,
                     "full_files_plus_grep_tokens": baseline_combined_tokens,
+                    "saved_vs_full_files_only_tokens": full_only_tokens - intel_combined_tokens,
+                    "saved_vs_grep_plus_full_files_tokens": baseline_combined_tokens - intel_combined_tokens,
                     "saved_tokens": baseline_combined_tokens - intel_combined_tokens,
-                    "ratio_intel_over_full_files": (
-                        f"{(Decimal(intel_combined_tokens) / Decimal(max(1, baseline_combined_tokens))).quantize(Q_RATIO, rounding=ROUND_HALF_UP):.3f}"
-                    ),
+                    "ratio_intel_over_full_files_only": ratio_over_full_only,
+                    "ratio_intel_over_grep_plus_full_files": ratio_over_grep_plus_full,
+                    "ratio_intel_over_full_files": ratio_over_grep_plus_full,
                 },
             }
         )
@@ -1856,7 +1889,9 @@ def run_lookup_part(repo_dir, budget_bytes, *, dry_run=False, xqua_bin=None, xqu
         )
 
     tot_intel_tok = sum(c["comparison"]["xqua_intel_total_tokens"] for c in navigation_cases)
-    tot_base_tok = sum(c["comparison"]["full_files_plus_grep_tokens"] for c in navigation_cases)
+    tot_full_only_tok = sum(c["comparison"]["full_files_only_tokens"] for c in navigation_cases)
+    tot_grep_only_tok = sum(c["comparison"]["git_grep_only_tokens"] for c in navigation_cases)
+    tot_base_tok = sum(c["comparison"]["grep_plus_full_files_tokens"] for c in navigation_cases)
     return {
         "repo_commit": repo_commit,
         "budget_bytes": budget_bytes,
@@ -1867,8 +1902,19 @@ def run_lookup_part(repo_dir, budget_bytes, *, dry_run=False, xqua_bin=None, xqu
             "navigation_query_count": len(navigation_cases),
             "impact_query_count": len(impact_cases),
             "xqua_intel_navigation_tokens": tot_intel_tok,
+            "full_files_only_tokens": tot_full_only_tok,
+            "git_grep_only_tokens": tot_grep_only_tok,
+            "grep_plus_full_files_tokens": tot_base_tok,
             "full_files_plus_grep_tokens": tot_base_tok,
+            "saved_vs_full_files_only_tokens": tot_full_only_tok - tot_intel_tok,
+            "saved_vs_grep_plus_full_files_tokens": tot_base_tok - tot_intel_tok,
             "saved_navigation_tokens": tot_base_tok - tot_intel_tok,
+            "ratio_intel_over_full_files_only": (
+                f"{(Decimal(tot_intel_tok) / Decimal(max(1, tot_full_only_tok))).quantize(Q_RATIO, rounding=ROUND_HALF_UP):.3f}"
+            ),
+            "ratio_intel_over_grep_plus_full_files": (
+                f"{(Decimal(tot_intel_tok) / Decimal(max(1, tot_base_tok))).quantize(Q_RATIO, rounding=ROUND_HALF_UP):.3f}"
+            ),
         },
     }
 
@@ -2175,20 +2221,46 @@ def render_markdown_report(doc):
                 "",
                 "### Symbol and Context Queries",
                 "",
-                "| Query | Full Files (B / tok) | `git grep` (B / tok) | `xqua intel` symbols+context (tok) | Saved Tokens | Ratio (intel / baseline) |",
-                "| --- | --- | --- | --- | --- | --- |",
+                "| Query | Full Files Only (B / tok) | `git grep` Only (B / tok) | Full Files + `git grep` (tok) | `xqua intel` symbols+context (tok) | Saved vs Full Files Only (tok) | Saved vs Full + `git grep` (tok) | Ratio vs Full Only | Ratio vs Full + `git grep` |",
+                "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
             ]
         )
         for nav in lookup["navigation_queries"]:
             ff = nav["full_defining_files"]["normalized_counts"]
             gg = nav["git_grep_matches"]["normalized_counts"]
             cmp_info = nav["comparison"]
-            lines.append(
-                f"| `{nav['query']}` | {ff['utf8_bytes']} / {ff['bpe_approx_tokens']} | "
-                f"{gg['utf8_bytes']} / {gg['bpe_approx_tokens']} | "
-                f"{cmp_info['xqua_intel_total_tokens']} | {cmp_info['saved_tokens']} | "
-                f"{cmp_info['ratio_intel_over_full_files']} |"
+            full_only_tok = cmp_info.get("full_files_only_tokens", ff["bpe_approx_tokens"])
+            grep_plus_full_tok = cmp_info.get(
+                "grep_plus_full_files_tokens",
+                cmp_info["full_files_plus_grep_tokens"],
             )
+            saved_full_only = cmp_info.get(
+                "saved_vs_full_files_only_tokens",
+                full_only_tok - cmp_info["xqua_intel_total_tokens"],
+            )
+            saved_grep_plus_full = cmp_info.get(
+                "saved_vs_grep_plus_full_files_tokens",
+                cmp_info["saved_tokens"],
+            )
+            ratio_full_only = cmp_info.get("ratio_intel_over_full_files_only", "n/a")
+            ratio_grep_plus_full = cmp_info.get(
+                "ratio_intel_over_grep_plus_full_files",
+                cmp_info["ratio_intel_over_full_files"],
+            )
+            lines.append(
+                f"| `{nav['query']}` | {ff['utf8_bytes']} / {full_only_tok} | "
+                f"{gg['utf8_bytes']} / {gg['bpe_approx_tokens']} | "
+                f"{grep_plus_full_tok} | "
+                f"{cmp_info['xqua_intel_total_tokens']} | "
+                f"{saved_full_only} | {saved_grep_plus_full} | "
+                f"{ratio_full_only} | {ratio_grep_plus_full} |"
+            )
+        lines.extend(
+            [
+                "",
+                "- Note: `Full Files Only` compares `xqua intel` against reading the known defining file(s) directly; `Full Files + git grep` adds the `git grep` discovery output required when locating the symbol without an index.",
+            ]
+        )
         lines.extend(
             [
                 "",
@@ -2305,7 +2377,7 @@ def build_arg_parser():
     return parser
 
 
-def run_bench_counts(argv=None):
+def run_bench_counts(argv=None, *, emit_stdout=True):
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
@@ -2318,12 +2390,21 @@ def run_bench_counts(argv=None):
     started_at = utc_now_iso()
 
     xqua_bin = None
+    xqua_has_hooks = False
     scratch_root = None
     if not args.dry_run:
         xqua_bin = resolve_live_xqua_bin()
         if xqua_bin is None:
             raise BenchCountsError(
                 "xqua binary not found; set XQUA_BIN=/path/to/target/release/xqua or pass --dry-run"
+            )
+        try:
+            xqua_has_hooks = bc.has_test_hooks(xqua_bin)
+        except bc.BenchCommonError as exc:
+            raise BenchCountsError(str(exc)) from exc
+        if xqua_has_hooks:
+            raise BenchCountsError(
+                f"refusing benchmark binary containing XQUA_TEST_* hooks: {xqua_bin}"
             )
         if args.mode in ("all", "failures") and not shutil.which("cargo"):
             raise BenchCountsError("cargo binary not found on PATH for Part A failures")
@@ -2387,6 +2468,7 @@ def run_bench_counts(argv=None):
         },
         "xqua": {
             "bin": str(xqua_bin) if xqua_bin is not None else None,
+            "has_test_hooks": xqua_has_hooks,
         },
         "standing_context": standing_ctx,
         "failures": failures_part,
@@ -2397,11 +2479,13 @@ def run_bench_counts(argv=None):
 
     if args.out_json:
         write_exclusive_text(args.out_json, json.dumps(doc, sort_keys=True, indent=2) + "\n")
-        print(f"bench_counts: results_json {args.out_json}")
+        if emit_stdout:
+            print(f"bench_counts: results_json {args.out_json}")
     if args.out_md:
         write_exclusive_text(args.out_md, md_text)
-        print(f"bench_counts: results_md {args.out_md}")
-    if not args.out_json and not args.out_md and not args.verify_match:
+        if emit_stdout:
+            print(f"bench_counts: results_md {args.out_md}")
+    if emit_stdout and not args.out_json and not args.out_md and not args.verify_match:
         print(json.dumps(doc, sort_keys=True, indent=2))
 
     if args.verify_match:

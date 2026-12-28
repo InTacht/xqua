@@ -18,8 +18,14 @@ artifacts are never overwritten.
 import argparse
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import json
-import re
+import os
 import sys
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+import bench_common as bc  # noqa: E402
 
 VALID_SCENARIOS = ("S0", "S1", "S2", "S3", "S4a", "S4b", "S5")
 MEASURED_SCENARIOS = ("S0", "S1", "S2", "S3", "S4a", "S4b")
@@ -103,15 +109,10 @@ REQUIRED_DISK_PAIR_KEYS = (
     "disk_after_ok",
 )
 VALID_DAEMON_MODES = ("off", "auto")
-DMI_SCAN_KEYS = ("sys_vendor", "product_name", "board_vendor", "bios_vendor")
-_DMI_VIRT_ALL_RE = re.compile(
-    r"QEMU|KVM|VMware|VirtualBox|Xen|Hyper-V|Amazon EC2|Google Compute Engine|Bochs",
-    re.IGNORECASE,
-)
-_DMI_VIRT_NON_EC2_RE = re.compile(
-    r"QEMU|KVM|VMware|VirtualBox|Xen|Hyper-V|Google Compute Engine|Bochs",
-    re.IGNORECASE,
-)
+VALID_INCREMENTAL_MODES = bc.VALID_INCREMENTAL_MODES
+DMI_SCAN_KEYS = bc.DMI_SCAN_KEYS
+is_aws_bare_metal_product = bc.is_aws_bare_metal_product
+classify_virt_kind = bc.classify_virt_kind
 
 
 class ReportError(Exception):
@@ -171,43 +172,6 @@ def fmt_ratio(num, den):
     return f"{q:.3f}"
 
 
-def is_aws_bare_metal_product(product_name):
-    """Return True when DMI product_name identifies an AWS Nitro .metal host."""
-    if not isinstance(product_name, str):
-        return False
-    prod = product_name.strip().lower()
-    return prod.endswith(".metal") or ".metal-" in prod
-
-
-def classify_virt_kind(vm_detect_rc, vm_detect_out, dmi_texts, has_hypervisor_flag):
-    """Classify Linux VM virtualization kind from systemd-detect-virt, DMI, and CPU flags.
-
-    AWS Nitro bare-metal instances populate DMI vendor strings with 'Amazon EC2'
-    while setting product_name to '<family>.metal' or '<family>.metal-<size>',
-    exposing no CPU 'hypervisor' flag, and reporting 'none' from
-    'systemd-detect-virt --vm'. Those hosts return 'none' (bare metal).
-    Non-.metal EC2 instances, hosts with CPU 'hypervisor' flag, and hosts matching
-    any VM hypervisor signature remain marked virtualized.
-    """
-    vm_clean = (vm_detect_out or "").strip().lower()
-    if vm_detect_rc == 0 and vm_clean not in ("", "none"):
-        return vm_clean
-
-    dmi = dmi_texts or {}
-    product_name = (dmi.get("product_name") or "").strip()
-    aws_metal = is_aws_bare_metal_product(product_name) and not bool(has_hypervisor_flag)
-    pattern = _DMI_VIRT_NON_EC2_RE if aws_metal else _DMI_VIRT_ALL_RE
-
-    for key in DMI_SCAN_KEYS:
-        match = pattern.search(dmi.get(key) or "")
-        if match:
-            return match.group(0).lower().replace(" ", "_")
-
-    if has_hypervisor_flag:
-        return "hypervisor"
-    return "none"
-
-
 def validate_meta(meta):
     if not isinstance(meta, dict):
         raise ReportError("meta.json root must be a JSON object")
@@ -255,6 +219,12 @@ def validate_meta(meta):
             f"meta.daemon_mode must be one of {VALID_DAEMON_MODES}: {daemon_mode}"
         )
 
+    incremental_mode = meta.get("incremental_mode")
+    if incremental_mode is not None and incremental_mode not in VALID_INCREMENTAL_MODES:
+        raise ReportError(
+            f"meta.incremental_mode must be one of {VALID_INCREMENTAL_MODES}: {incremental_mode}"
+        )
+
     profile = meta.get("profile", "promote")
     if profile not in ("promote", "cloud-diagnostic"):
         raise ReportError(
@@ -287,6 +257,7 @@ def validate_meta(meta):
     normalized = dict(meta)
     normalized["host"] = host
     normalized["daemon_mode"] = daemon_mode
+    normalized["incremental_mode"] = incremental_mode
     normalized["profile"] = profile
     normalized["scenario_failures"] = scenario_failures
     return normalized
@@ -376,10 +347,12 @@ def population(pairs, min_quiet):
 def summarize_measured(pairs, sid, min_quiet, meta):
     ps = [{k: v for k, v in p.items() if k != "scenario"} for p in pairs if p["scenario"] == sid]
     quiet = [p for p in ps if p["quiet"]]
-    xm = med([p["xqua_ms"] for p in quiet])
-    cm = med([p["cargo_ms"] for p in quiet])
-    xp90 = p90([p["xqua_ms"] for p in quiet])
-    cp90 = p90([p["cargo_ms"] for p in quiet])
+    quiet_xqua = [p["xqua_ms"] for p in quiet]
+    quiet_cargo = [p["cargo_ms"] for p in quiet]
+    xm = med(quiet_xqua)
+    cm = med(quiet_cargo)
+    xp90 = p90(quiet_xqua)
+    cp90 = p90(quiet_cargo)
 
     sem_passed = sum(1 for p in ps if p["semantic_ok"])
     sem_failed = len(ps) - sem_passed
@@ -417,6 +390,8 @@ def summarize_measured(pairs, sid, min_quiet, meta):
         "cargo_p90_ms": cp90,
         "ratio_xqua_over_cargo": fmt_ratio(xm, cm),
         "speedup_x": fmt_ratio(cm, xm),
+        "spread": bc.compute_sample_spread(quiet_xqua),
+        "cargo_spread": bc.compute_sample_spread(quiet_cargo),
         "semantic_checks": {
             "passed": sem_passed,
             "failed": sem_failed,
@@ -774,6 +749,7 @@ def build_report(pairs, meta, scenario_ids, min_quiet, ci_rate):
         "jobs": meta["jobs"],
         "smoke": bool(meta.get("smoke", False)),
         "daemon_mode": meta["daemon_mode"],
+        "incremental_mode": meta["incremental_mode"],
         "started_at": meta["started_at"],
         "ended_at": meta["ended_at"],
         "host": meta["host"],

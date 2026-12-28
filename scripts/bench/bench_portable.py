@@ -59,26 +59,9 @@ Q_RATIO = Decimal("0.001")
 WIRE_REL = os.path.join("crates", "xqua-sim-packs", "src", "wire.rs")
 BUILD_RS_REL = os.path.join("crates", "xqua-eco-rust", "build.rs")
 
-FORBIDDEN_TEST_HOOKS = (
-    b"XQUA_TEST_HOOKS",
-    b"XQUA_TEST_RESULT_WINDOW_MS",
-    b"XQUA_TEST_ATTACH_NOTIFY_DIR",
-    b"XQUA_TEST_DAEMON_RESULT_WINDOW_MS",
-    b"XQUA_TEST_WORKER_PANIC",
-    b"XQUA_TEST_WAL_FAIL",
-    b"XQUA_TEST_DEV_KILL_AFTER",
-)
-
-SANITIZE_ENV_VARS = (
-    "RUSTC_WRAPPER",
-    "RUSTC_WORKSPACE_WRAPPER",
-    "RUSTC",
-    "RUSTDOC",
-    "CARGO_TARGET_DIR",
-    "CARGO_BUILD_JOBS",
-    "RUSTFLAGS",
-    "CARGO_HOME",
-)
+SANITIZE_ENV_VARS = bc.SANITIZE_ENV_VARS
+NATIVE_INCREMENTAL_SUBCMDS = ("check", "build", "clippy", "test")
+_TEST_HOOK_NAME_RE = re.compile(rb"XQUA_TEST_[A-Z0-9_]*")
 
 
 class PortableBenchError(Exception):
@@ -140,25 +123,15 @@ def utc_stamp():
 
 
 def med(values):
-    if not values:
-        return None
-    s = sorted(values)
-    return s[(len(s) + 1) // 2 - 1]
+    return bc.med(values)
 
 
 def p90(values):
-    if not values:
-        return None
-    s = sorted(values)
-    idx = (90 * len(s) + 99) // 100 - 1
-    return s[min(max(idx, 0), len(s) - 1)]
+    return bc.p90(values)
 
 
 def fmt_ratio(num, den):
-    if num is None or den is None or den <= 0:
-        return None
-    q = (Decimal(num) / Decimal(den)).quantize(Q_RATIO, rounding=ROUND_HALF_UP)
-    return f"{q:.3f}"
+    return bc.fmt_ratio(num, den)
 
 
 # --- Platform, path, and binary guards ---------------------------------------
@@ -312,18 +285,25 @@ def validate_xqua_home(raw_xqua_home, *, home_dir=None, os_name=None, env=None):
     )
 
 
+def has_test_hooks(bin_path):
+    """Return True if bin_path contains any XQUA_TEST_* hook byte string."""
+    try:
+        return bc.has_test_hooks(bin_path)
+    except bc.BenchCommonError as exc:
+        raise PortableBenchError(f"cannot read XQUA_BIN {bin_path}: {exc}") from exc
+
+
 def scan_binary_for_test_hooks(bin_path):
-    """Return list of forbidden XQUA_TEST_* hook names present in bin_path."""
+    """Return sorted list of forbidden XQUA_TEST_* hook names present in bin_path."""
+    if not has_test_hooks(bin_path):
+        return []
     try:
         with open(bin_path, "rb") as handle:
             data = handle.read()
     except OSError as exc:
         raise PortableBenchError(f"cannot read XQUA_BIN {bin_path}: {exc}") from exc
-    found = []
-    for hook in FORBIDDEN_TEST_HOOKS:
-        if hook in data:
-            found.append(hook.decode("ascii"))
-    return found
+    names = sorted({m.decode("ascii", errors="replace") for m in _TEST_HOOK_NAME_RE.findall(data)})
+    return names or ["XQUA_TEST_*"]
 
 
 def sha256_file(path):
@@ -412,30 +392,7 @@ def _default_file_reader(path):
 
 def fsync_probe(probe_path, samples=50):
     """Run N samples of a 4 KiB write + os.fsync timed with time.monotonic_ns()."""
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0)
-    fd = os.open(probe_path, flags, 0o644)
-    buf = b"x" * 4096
-    ns = []
-    try:
-        for _ in range(samples):
-            os.write(fd, buf)
-            t0 = time.monotonic_ns()
-            os.fsync(fd)
-            ns.append(time.monotonic_ns() - t0)
-    finally:
-        os.close(fd)
-        try:
-            os.unlink(probe_path)
-        except OSError:
-            pass
-    ns.sort()
-    us_vals = [v // 1000 for v in ns]
-    return {
-        "n": samples,
-        "median_us": med(us_vals),
-        "p90_us": p90(us_vals),
-        "max_us": us_vals[-1] if us_vals else 0,
-    }
+    return bc.fsync_probe(probe_path, samples=samples)
 
 
 def disk_probe(probe_path, samples=5):
@@ -744,184 +701,20 @@ def collect_host_metadata(
     env=None,
 ):
     """Build cross-OS host metadata dictionary matching promote_report.py v2 schema."""
-    sys_os = os_name if os_name is not None else platform.system()
-    machine = (arch if arch is not None else platform.machine()).strip()
-    cpus = nproc if nproc is not None else (os.cpu_count() or 1)
-    run_cmd = runner if runner is not None else _default_runner
-    read_txt = file_reader if file_reader is not None else _default_file_reader
-    exists = path_exists_fn if path_exists_fn is not None else os.path.exists
-    environ = env if env is not None else os.environ
-
-    if sys_os == "Linux":
-        _, uname = run_cmd(["uname", "-a"])
-        cpuinfo = read_txt("/proc/cpuinfo")
-        cpu_model = ""
-        has_hypervisor_flag = False
-        for line in cpuinfo.splitlines():
-            low = line.lower()
-            if not cpu_model and (low.startswith("model name") or low.startswith("cpu model")):
-                cpu_model = line.split(":", 1)[1].strip()
-            if low.startswith("flags") or low.startswith("features"):
-                flags = line.split(":", 1)[1].split()
-                if "hypervisor" in flags:
-                    has_hypervisor_flag = True
-        if not cpu_model:
-            _, lscpu_out = run_cmd(["lscpu"])
-            for line in lscpu_out.splitlines():
-                if line.lower().startswith("model name:"):
-                    cpu_model = line.split(":", 1)[1].strip()
-                    break
-
-        mem_bytes = 0
-        for line in read_txt("/proc/meminfo").splitlines():
-            if line.startswith("MemTotal:"):
-                parts = line.split()
-                if len(parts) >= 2 and parts[1].isdigit():
-                    mem_bytes = int(parts[1]) * 1024
-                break
-
-        _, fs_type = run_cmd(["stat", "-f", "-c", "%T", xqua_home])
-        proc_ver = read_txt("/proc/version").lower()
-        wsl = (
-            "microsoft" in proc_ver
-            or "wsl" in proc_ver
-            or bool(environ.get("WSL_DISTRO_NAME"))
-            or bool(environ.get("WSL_INTEROP"))
+    try:
+        return bc.collect_host_metadata(
+            xqua_home,
+            os_name=os_name,
+            arch=arch,
+            nproc=nproc,
+            runner=runner,
+            file_reader=file_reader,
+            path_exists_fn=path_exists_fn,
+            glob_fn=glob_fn,
+            env=env,
         )
-        rc_ct, ct_out = run_cmd(["systemd-detect-virt", "--container"])
-        container = (
-            exists("/.dockerenv")
-            or exists("/run/.containerenv")
-            or (rc_ct == 0 and ct_out not in ("", "none", "wsl"))
-        )
-        rc_vm, vm_out = run_cmd(["systemd-detect-virt", "--vm"])
-        dmi_texts = {
-            "sys_vendor": read_txt("/sys/class/dmi/id/sys_vendor"),
-            "product_name": read_txt("/sys/class/dmi/id/product_name"),
-            "board_vendor": read_txt("/sys/class/dmi/id/board_vendor"),
-            "bios_vendor": read_txt("/sys/class/dmi/id/bios_vendor"),
-        }
-        virt_kind, bare_metal = classify_linux_virt(
-            systemd_vm_rc=rc_vm,
-            systemd_vm_out=vm_out,
-            dmi_texts=dmi_texts,
-            has_hypervisor_flag=has_hypervisor_flag,
-            wsl=wsl,
-            container=container,
-        )
-        return {
-            "os": "Linux",
-            "arch": machine,
-            "uname": uname or f"Linux {machine}",
-            "cpu_model": cpu_model or "unknown",
-            "nproc": cpus,
-            "mem_bytes": mem_bytes,
-            "fs_type": fs_type or "unknown",
-            "wsl": wsl,
-            "container": container,
-            "virt_kind": virt_kind,
-            "bare_metal_linux": bare_metal,
-            "dmi_product_name": (dmi_texts["product_name"] or "").strip(),
-            "sandbox_backend": "landlock",
-            "quiet_source": "linux_vmstat",
-        }
-
-    if sys_os == "Darwin":
-        _, uname = run_cmd(["uname", "-a"])
-        _, cpu_model = run_cmd(["sysctl", "-n", "machdep.cpu.brand_string"])
-        if not cpu_model:
-            _, cpu_model = run_cmd(["sysctl", "-n", "hw.model"])
-        _, mem_raw = run_cmd(["sysctl", "-n", "hw.memsize"])
-        mem_bytes = int(mem_raw) if mem_raw.isdigit() else 0
-        _, mount_out = run_cmd(["mount"])
-        fs_type = _parse_macos_fs_type(mount_out, xqua_home) or "unknown"
-        _, hv_out = run_cmd(["sysctl", "-n", "kern.hv_vmm_present"])
-        virt_kind = "apple_hv" if hv_out.strip() == "1" else "none"
-        return {
-            "os": "Darwin",
-            "arch": machine,
-            "uname": uname or f"Darwin {machine}",
-            "cpu_model": cpu_model or "Apple Silicon",
-            "nproc": cpus,
-            "mem_bytes": mem_bytes,
-            "fs_type": fs_type,
-            "apfs": fs_type.lower() == "apfs",
-            "wsl": False,
-            "container": False,
-            "virt_kind": virt_kind,
-            "bare_metal_linux": False,
-            "sandbox_backend": "seatbelt",
-            "quiet_source": "macos_iostat",
-        }
-
-    if sys_os == "Windows":
-        drive, _ = ntpath.splitdrive(xqua_home)
-        drive_letter = drive.rstrip(":") if drive else "C"
-        ps_info = (
-            "$cpu = (Get-CimInstance Win32_Processor | Select-Object -First 1).Name; "
-            "$cs = Get-CimInstance Win32_ComputerSystem; "
-            f"$vol = Get-Volume -DriveLetter '{drive_letter}' -ErrorAction SilentlyContinue; "
-            "@{cpu=$cpu; mem=$cs.TotalPhysicalMemory; model=$cs.Model; "
-            "mfg=$cs.Manufacturer; hv=$cs.HypervisorPresent; "
-            "fs=if($vol){$vol.FileSystemType}else{''}; "
-            "ver=[System.Environment]::OSVersion.VersionString} | ConvertTo-Json -Compress"
-        )
-        cpu_model = environ.get("PROCESSOR_IDENTIFIER", "")
-        mem_bytes = 0
-        fs_type = "unknown"
-        uname = f"Windows {machine}"
-        virt_kind = "none"
-        for shell_bin in ("powershell", "pwsh"):
-            rc, out = run_cmd([shell_bin, "-NoProfile", "-NonInteractive", "-Command", ps_info])
-            if rc == 0 and out:
-                try:
-                    info = json.loads(out.splitlines()[-1].strip())
-                except json.JSONDecodeError:
-                    continue
-                cpu_model = (info.get("cpu") or cpu_model or "").strip()
-                try:
-                    mem_bytes = int(info.get("mem") or 0)
-                except (TypeError, ValueError):
-                    mem_bytes = 0
-                fs_type = (info.get("fs") or "unknown").strip()
-                uname = (info.get("ver") or uname).strip()
-                combined = f"{info.get('mfg', '')} {info.get('model', '')}".lower()
-                if "amazon ec2" in combined:
-                    virt_kind = "amazon_ec2"
-                elif "virtual" in combined or "hyper-v" in combined:
-                    virt_kind = "hyper-v"
-                elif "kvm" in combined or "qemu" in combined:
-                    virt_kind = "kvm"
-                elif "vmware" in combined:
-                    virt_kind = "vmware"
-                elif info.get("hv") is True:
-                    virt_kind = "hypervisor"
-                break
-
-        defender = _probe_windows_defender(xqua_home, run_cmd)
-        atlmfc = _probe_windows_atlmfc(
-            env=environ, path_exists_fn=exists, glob_fn=glob_fn
-        )
-        return {
-            "os": "Windows",
-            "arch": machine,
-            "uname": uname,
-            "cpu_model": cpu_model or "unknown",
-            "nproc": cpus,
-            "mem_bytes": mem_bytes,
-            "fs_type": fs_type,
-            "ntfs": fs_type.upper() == "NTFS",
-            "wsl": False,
-            "container": False,
-            "virt_kind": virt_kind,
-            "bare_metal_linux": False,
-            "sandbox_backend": "windows-restricted-v2",
-            "quiet_source": "windows_cim_processor",
-            "windows_defender": defender,
-            "windows_atlmfc": atlmfc,
-        }
-
-    raise PortableBenchError(f"unsupported OS for host metadata: {sys_os}")
+    except bc.BenchCommonError as exc:
+        raise PortableBenchError(str(exc)) from exc
 
 
 def resolve_toolchain(explicit_channel, *, os_name=None, arch=None, runner=None):
@@ -1023,21 +816,7 @@ def extract_git_tree(repo_root, commit, dest_dir, toolchain_channel):
 
 
 def git_repo_state(repo_root):
-    def _git(args):
-        proc = subprocess.run(
-            ["git", "-C", repo_root] + args,
-            capture_output=True,
-            check=False,
-        )
-        return proc.returncode, proc.stdout
-
-    rc, out = _git(["rev-parse", "HEAD"])
-    commit = out.decode("utf-8", errors="replace").strip() if rc == 0 else "0" * 40
-    rc_st, st_out = _git(["status", "--porcelain"])
-    dirty = bool(st_out.strip()) if rc_st == 0 else True
-    _, diff_out = _git(["diff", "HEAD"])
-    diff_sha = hashlib.sha256(diff_out).hexdigest()
-    return commit, dirty, diff_sha
+    return bc.git_repo_state(repo_root)
 
 
 def resolve_corpus_commit(repo_root, rev):
@@ -1115,6 +894,8 @@ def summarize_s6(pairs, min_quiet):
         "cargo_p90_ms": cp90,
         "ratio_xqua_over_cargo": fmt_ratio(xm, cm),
         "speedup_x": fmt_ratio(cm, xm),
+        "spread": bc.compute_sample_spread([p["xqua_ms"] for p in quiet]),
+        "cargo_spread": bc.compute_sample_spread([p["cargo_ms"] for p in quiet]),
         "replay_supported": replay_supported,
         "replayed_suites_median": med(replayed_vals),
         "verified_replayed_suites_median": med(verified_vals),
@@ -1180,6 +961,8 @@ def summarize_s7(pairs, min_quiet):
         "cargo_p90_ms": cp90,
         "ratio_xqua_over_cargo": fmt_ratio(xm, cm),
         "speedup_x": fmt_ratio(cm, xm),
+        "spread": bc.compute_sample_spread([p["xqua_ms"] for p in quiet]),
+        "cargo_spread": bc.compute_sample_spread([p["cargo_ms"] for p in quiet]),
         "executed_suites_median": med(executed_vals),
         "replayed_suites_median": med(replayed_vals),
         "io_fsyncs_median": med(fsync_vals),
@@ -1262,7 +1045,17 @@ def summarize_s9(cell_records, min_quiet, *, os_name=None):
                 if s.get("read_patch_backend")
             ]
 
-            cells[ckey] = {
+            cold_timings = [
+                s["receipt_timings"]
+                for s in (cold_quiet if cold_quiet else cold_samples)
+                if isinstance(s.get("receipt_timings"), dict)
+            ]
+            warm_timings = [
+                s["receipt_timings"]
+                for s in (warm_quiet if warm_quiet else warm_samples)
+                if isinstance(s.get("receipt_timings"), dict)
+            ]
+            cell_entry = {
                 "sandbox": sb,
                 "read_patch": rp,
                 "status": "measured",
@@ -1273,12 +1066,19 @@ def summarize_s9(cell_records, min_quiet, *, os_name=None):
                 "cold_median_ms": med(cold_ms),
                 "cold_p90_ms": p90(cold_ms),
                 "cold_io_fsyncs_median": med(cold_fsyncs),
+                "cold_spread": bc.compute_sample_spread(cold_ms),
                 "warm_quiet_runs": len(warm_quiet),
                 "warm_total_runs": len(warm_samples),
                 "warm_median_ms": med(warm_ms),
                 "warm_p90_ms": p90(warm_ms),
                 "warm_io_fsyncs_median": med(warm_fsyncs),
+                "warm_spread": bc.compute_sample_spread(warm_ms),
             }
+            if cold_timings:
+                cell_entry["cold_receipt_timings"] = cold_timings[-1]
+            if warm_timings:
+                cell_entry["warm_receipt_timings"] = warm_timings[-1]
+            cells[ckey] = cell_entry
 
     base = cells.get(s9_cell_key("off", "off")) or {}
     base_cold = base.get("cold_median_ms")
@@ -1319,6 +1119,8 @@ def summarize_s9(cell_records, min_quiet, *, os_name=None):
         "default_auto_auto_warm_median_ms": default_cell.get("warm_median_ms"),
         "default_cold_ratio_over_off_off": default_cell.get("cold_ratio_over_off_off"),
         "default_warm_ratio_over_off_off": default_cell.get("warm_ratio_over_off_off"),
+        "spread": default_cell.get("cold_spread") or bc.compute_sample_spread([]),
+        "warm_spread": default_cell.get("warm_spread") or bc.compute_sample_spread([]),
         "cells": cells,
         "skipped_cells": skipped_cells,
         "semantic_checks": {
@@ -1524,6 +1326,12 @@ def build_arg_parser():
         help="Daemon policy: off sets [daemon] enabled=false in XQUA_HOME/config.toml; auto enables & stops on exit (default: off)",
     )
     parser.add_argument(
+        "--incremental",
+        choices=bc.VALID_INCREMENTAL_MODES,
+        default="off",
+        help="Native engine incremental mode: off or auto (default: off)",
+    )
+    parser.add_argument(
         "--archive-dir",
         default=None,
         help="External directory (outside repo and XQUA_HOME) for results, checkpoints, and logs",
@@ -1636,6 +1444,7 @@ def resolve_and_validate_options(args, *, nproc=None):
         "quiet_wait_s": p_def["quiet_wait_s"],
         "fail_fast": bool(getattr(args, "fail_fast", False)),
         "daemon": args.daemon,
+        "incremental": getattr(args, "incremental", "off") or "off",
         "ci_rate": ci_rate,
         "setup_only": bool(args.setup_only),
         "smoke": bool(args.smoke),
@@ -1662,12 +1471,15 @@ def run_dry_run(opts, *, os_name=None, arch=None, env=None):
         exists_flag = os.path.exists(raw_bin)
         xqua_bin = validate_xqua_bin(raw_bin, os_name=sys_os, check_exists=exists_flag)
         bin_sha = sha256_file(xqua_bin) if exists_flag else "0" * 64
+        bin_has_hooks = has_test_hooks(xqua_bin) if exists_flag else False
         is_rel = True
     else:
         xqua_bin = "<unset:dry-run>"
         bin_sha = "0" * 64
+        bin_has_hooks = False
         is_rel = False
 
+    incr_mode = opts.get("incremental", "off")
     toolchain_channel = resolve_toolchain(opts["toolchain"], os_name=sys_os, arch=machine)
     commit, dirty, diff_sha = git_repo_state(REPO_ROOT)
     try:
@@ -1691,6 +1503,7 @@ def run_dry_run(opts, *, os_name=None, arch=None, env=None):
             "suite": "bench",
             "dry_run": True,
             "daemon_mode": opts["daemon"],
+            "incremental_mode": incr_mode,
             "commit": commit,
             "dirty": dirty,
             "diff_sha256": diff_sha,
@@ -1708,7 +1521,7 @@ def run_dry_run(opts, *, os_name=None, arch=None, env=None):
                 "version": "dry-run",
                 "sha256": bin_sha,
                 "is_release_path": is_rel,
-                "has_test_hooks": False,
+                "has_test_hooks": bin_has_hooks,
             },
             "started_at": started,
             "ended_at": started,
@@ -1738,6 +1551,7 @@ def run_dry_run(opts, *, os_name=None, arch=None, env=None):
         "smoke": opts["smoke"],
         "profile": opts.get("profile", "promote"),
         "daemon_mode": opts["daemon"],
+        "incremental_mode": incr_mode,
         "scenario_failures": {},
         "started_at": started,
         "ended_at": started,
@@ -1753,7 +1567,7 @@ def run_dry_run(opts, *, os_name=None, arch=None, env=None):
             "version": "dry-run",
             "sha256": bin_sha,
             "is_release_path": is_rel,
-            "has_test_hooks": False,
+            "has_test_hooks": bin_has_hooks,
         },
         "disk_gate_us": DISK_GATE_US,
         "fsync_probe": {"before": zero_probe, "after": zero_probe},
@@ -1767,6 +1581,7 @@ def run_dry_run(opts, *, os_name=None, arch=None, env=None):
     doc = pr.build_report([], meta, core_sids, opts["min_quiet"], opts["ci_rate"])
     doc["dry_run"] = True
     doc["daemon_mode"] = opts["daemon"]
+    doc["incremental_mode"] = incr_mode
 
     if extra_sids:
         extra = {}
@@ -1885,8 +1700,23 @@ class PortableRunner:
                     f"missing {tool} for toolchain {self.toolchain_channel}"
                 )
 
+    def _build_xqua_argv(self, subcmd, extra_args=()):
+        extra_strs = [str(a) for a in extra_args]
+        argv = [self.xqua_bin, subcmd, "--json"]
+        if (
+            self.opts.get("incremental") == "auto"
+            and subcmd in NATIVE_INCREMENTAL_SUBCMDS
+            and "--via" not in extra_strs
+            and not any(a.startswith("--via=") for a in extra_strs)
+            and "--incremental" not in extra_strs
+            and not any(a.startswith("--incremental=") for a in extra_strs)
+        ):
+            argv.extend(["--incremental", "auto"])
+        argv.extend(extra_strs)
+        return argv
+
     def run_xqua(self, cwd, out_json_path, subcmd, extra_args=()):
-        argv = [self.xqua_bin, subcmd, "--json"] + [str(a) for a in extra_args]
+        argv = self._build_xqua_argv(subcmd, extra_args)
         t0 = time.monotonic_ns()
         proc = subprocess.run(
             argv, cwd=cwd, env=self.xqua_env(), capture_output=True, text=True
@@ -2140,8 +1970,21 @@ class PortableRunner:
             return json.load(handle)["data"]
 
     def _make_pair_record(
-        self, sid, idx, x_ms, c_ms, first, q_sample, sem_ok, sem_detail, disk_probes=None
+        self,
+        sid,
+        idx,
+        x_ms,
+        c_ms,
+        first,
+        q_sample,
+        sem_ok,
+        sem_detail,
+        disk_probes=None,
+        receipt_timings=None,
     ):
+        detail = dict(sem_detail) if isinstance(sem_detail, dict) else sem_detail
+        if receipt_timings is not None and isinstance(detail, dict) and "receipt_timings" not in detail:
+            detail["receipt_timings"] = receipt_timings
         rec = {
             "scenario": sid,
             "pair_index": idx,
@@ -2149,11 +1992,13 @@ class PortableRunner:
             "cargo_ms": c_ms,
             "first": first,
             "quiet": bool(q_sample["quiet"]),
-            "idle": int(q_sample["idle"]),
-            "bo": int(q_sample["bo"]),
+            "idle": int(q_sample["idle"] or 0),
+            "bo": int(q_sample["bo"] or 0),
             "semantic_ok": bool(sem_ok),
-            "semantic_detail": sem_detail,
+            "semantic_detail": detail,
         }
+        if receipt_timings is not None:
+            rec["receipt_timings"] = receipt_timings
         if disk_probes is not None:
             before_us, after_us = disk_probes
             rec.update(
@@ -2191,18 +2036,38 @@ class PortableRunner:
                     first = "xqua"
                     rc_x, x_ms = self.run_xqua(s0_xqua, out_json, "check", ["-j", jobs])
                     if rc_x != 0:
-                        raise ScenarioRunFailure(f"S0 xqua nonzero on pair {i}")
+                        self._raise_scenario_failure(
+                            f"S0 xqua nonzero on pair {i}",
+                            actor="xqua_failed",
+                            phase="timed_pair",
+                            info=self.last_xqua_failure,
+                        )
                     rc_c, c_ms = self.run_plain_cargo(s0_cargo, cargo_tgt, "check", ["-j", jobs])
                     if rc_c != 0:
-                        raise ScenarioRunFailure(f"S0 cargo nonzero on pair {i}")
+                        self._raise_scenario_failure(
+                            f"S0 cargo nonzero on pair {i}",
+                            actor="baseline_failed",
+                            phase="timed_pair",
+                            info=self.last_cargo_failure,
+                        )
                 else:
                     first = "cargo"
                     rc_c, c_ms = self.run_plain_cargo(s0_cargo, cargo_tgt, "check", ["-j", jobs])
                     if rc_c != 0:
-                        raise ScenarioRunFailure(f"S0 cargo nonzero on pair {i}")
+                        self._raise_scenario_failure(
+                            f"S0 cargo nonzero on pair {i}",
+                            actor="baseline_failed",
+                            phase="timed_pair",
+                            info=self.last_cargo_failure,
+                        )
                     rc_x, x_ms = self.run_xqua(s0_xqua, out_json, "check", ["-j", jobs])
                     if rc_x != 0:
-                        raise ScenarioRunFailure(f"S0 xqua nonzero on pair {i}")
+                        self._raise_scenario_failure(
+                            f"S0 xqua nonzero on pair {i}",
+                            actor="xqua_failed",
+                            phase="timed_pair",
+                            info=self.last_xqua_failure,
+                        )
                 after_us = disk_probe(probe_file)
                 d = self._load_data(out_json)
                 executed = int(d.get("executed") or 0)
@@ -2217,6 +2082,7 @@ class PortableRunner:
                         executed > 0,
                         {"executed": executed, "units": d.get("units")},
                         (before_us, after_us),
+                        receipt_timings=bc.extract_receipt_timings(d),
                     )
                 )
                 if q_sample["quiet"] and before_us < DISK_GATE_US:
@@ -2243,13 +2109,23 @@ class PortableRunner:
             wt1_json = os.path.join(self.run_dir, "s1-warm-wt1.json")
             rc_x, _ = self.run_xqua(x_wts[1], wt1_json, "check", ["-j", jobs])
             if rc_x != 0:
-                raise PortableBenchError("S1 wt1 xqua warmup failed")
+                self._raise_scenario_failure(
+                    "S1 wt1 xqua warmup failed",
+                    actor="xqua_failed",
+                    phase="warmup",
+                    info=self.last_xqua_failure,
+                )
             ek_by_wt[1] = self._load_data(wt1_json).get("enginekey", "")
             rc_c, _ = self.run_plain_cargo(
                 c_wts[1], os.path.join(s1_root, "cargo-target-1"), "check", ["-j", jobs]
             )
             if rc_c != 0:
-                raise PortableBenchError("S1 wt1 cargo warmup failed")
+                self._raise_scenario_failure(
+                    "S1 wt1 cargo warmup failed",
+                    actor="baseline_failed",
+                    phase="warmup",
+                    info=self.last_cargo_failure,
+                )
 
             gated = 0
             for i in range(1, 2 * runs + 1):
@@ -2272,7 +2148,12 @@ class PortableRunner:
                         out_p = os.path.join(self.run_dir, f"s1-pair-{pair_num}-wt{k}.json")
                         rc, _ = self.run_xqua(x_wts[k], out_p, "check", ["-j", jobs])
                         if rc != 0:
-                            raise ScenarioRunFailure(f"S1 xqua wt{k} nonzero on pair {pair_num}")
+                            self._raise_scenario_failure(
+                                f"S1 xqua wt{k} nonzero on pair {pair_num}",
+                                actor="xqua_failed",
+                                phase="timed_pair",
+                                info=self.last_xqua_failure,
+                            )
                         ek_by_wt[k] = self._load_data(out_p).get("enginekey", "")
                         x_outs.append(out_p)
                     return int((time.monotonic_ns() - t0) // 1_000_000)
@@ -2287,7 +2168,12 @@ class PortableRunner:
                             ["-j", jobs],
                         )
                         if rc != 0:
-                            raise ScenarioRunFailure(f"S1 cargo wt{k} nonzero on pair {pair_num}")
+                            self._raise_scenario_failure(
+                                f"S1 cargo wt{k} nonzero on pair {pair_num}",
+                                actor="baseline_failed",
+                                phase="timed_pair",
+                                info=self.last_cargo_failure,
+                            )
                     return int((time.monotonic_ns() - t0) // 1_000_000)
 
                 if i % 2 == 1:
@@ -2305,17 +2191,27 @@ class PortableRunner:
                 tot_sh = 0
                 tot_ep = 0
                 tot_ex = 0
+                last_timings = None
                 for op in x_outs:
                     d = self._load_data(op)
                     sh_hits = int(d.get("shared_hits") or 0)
                     ep = int(d.get("executed_portable") or 0)
                     ex = int(d.get("executed") or 0)
+                    rt = bc.extract_receipt_timings(d)
+                    last_timings = rt
                     tot_sh += sh_hits
                     tot_ep += ep
                     tot_ex += ex
                     if sh_hits <= 0 or ep != 0:
                         sem_ok = False
-                    per_wt.append({"shared_hits": sh_hits, "executed_portable": ep, "executed": ex})
+                    per_wt.append(
+                        {
+                            "shared_hits": sh_hits,
+                            "executed_portable": ep,
+                            "executed": ex,
+                            "receipt_timings": rt,
+                        }
+                    )
 
                 pairs_out.append(
                     self._make_pair_record(
@@ -2333,6 +2229,7 @@ class PortableRunner:
                             "per_worktree": per_wt,
                         },
                         (before_us, after_us),
+                        receipt_timings=last_timings,
                     )
                 )
                 if q_sample["quiet"] and before_us < DISK_GATE_US:
@@ -2524,6 +2421,7 @@ class PortableRunner:
                             "tests_failed": failed,
                             "executed": d.get("executed"),
                         },
+                        receipt_timings=bc.extract_receipt_timings(d),
                     )
                 )
         finally:
@@ -2580,7 +2478,12 @@ class PortableRunner:
                     ):
                         rc, _ = self.run_xqua(s3_xqua, outp, sub, args)
                         if rc != 0:
-                            raise ScenarioRunFailure(f"S3 xqua {sub} nonzero on pair {pnum}")
+                            self._raise_scenario_failure(
+                                f"S3 xqua {sub} nonzero on pair {pnum}",
+                                actor="xqua_failed",
+                                phase="timed_pair",
+                                info=self.last_xqua_failure,
+                            )
                     return int((time.monotonic_ns() - t0) // 1_000_000)
 
                 def _cargo_cycle(pnum):
@@ -2592,7 +2495,12 @@ class PortableRunner:
                     ):
                         rc, _ = self.run_plain_cargo(s3_cargo, cargo_tgt, sub, args)
                         if rc != 0:
-                            raise ScenarioRunFailure(f"S3 cargo {sub} nonzero on pair {pnum}")
+                            self._raise_scenario_failure(
+                                f"S3 cargo {sub} nonzero on pair {pnum}",
+                                actor="baseline_failed",
+                                phase="timed_pair",
+                                info=self.last_cargo_failure,
+                            )
                     return int((time.monotonic_ns() - t0) // 1_000_000)
 
                 if i % 2 == 1:
@@ -2604,8 +2512,11 @@ class PortableRunner:
                     c_ms = _cargo_cycle(i)
                     x_ms = _xqua_cycle(i)
 
-                def _g(path):
-                    d = self._load_data(path)
+                dc = self._load_data(out_c)
+                db = self._load_data(out_b)
+                dl = self._load_data(out_l)
+
+                def _g(d):
                     io = d.get("io") or {}
                     return (
                         int(d.get("executed") or 0),
@@ -2613,9 +2524,12 @@ class PortableRunner:
                         int(io.get("fsyncs") or 0),
                     )
 
-                ce, cs, cf = _g(out_c)
-                be, bs, bf = _g(out_b)
-                le, ls, lf = _g(out_l)
+                ce, cs, cf = _g(dc)
+                be, bs, bf = _g(db)
+                le, ls, lf = _g(dl)
+                rt_c = bc.extract_receipt_timings(dc)
+                rt_b = bc.extract_receipt_timings(db)
+                rt_l = bc.extract_receipt_timings(dl)
                 sem_ok = (
                     ce == 0
                     and cs == 0
@@ -2639,164 +2553,279 @@ class PortableRunner:
                             "executed": ce + be + le,
                             "shared_hits": cs + bs + ls,
                             "io_fsyncs": max(cf, bf, lf),
-                            "check": {"executed": ce, "shared_hits": cs, "fsyncs": cf},
-                            "build": {"executed": be, "shared_hits": bs, "fsyncs": bf},
-                            "clippy": {"executed": le, "shared_hits": ls, "fsyncs": lf},
+                            "check": {"executed": ce, "shared_hits": cs, "fsyncs": cf, "receipt_timings": rt_c},
+                            "build": {"executed": be, "shared_hits": bs, "fsyncs": bf, "receipt_timings": rt_b},
+                            "clippy": {"executed": le, "shared_hits": ls, "fsyncs": lf, "receipt_timings": rt_l},
                         },
+                        receipt_timings=rt_l,
                     )
                 )
         finally:
             self.cleanup_scenario_dir(s3_root, [s3_xqua])
 
-    def run_s4(self, commit, run_a, run_b, pairs_out):
-        s4_root = os.path.join(self.base_dir, "s4")
-        s4_xqua = os.path.join(s4_root, "xqua")
-        s4_cargo = os.path.join(s4_root, "cargo")
-        cargo_tgt = os.path.join(s4_root, "cargo-target")
-        extract_git_tree(REPO_ROOT, commit, s4_xqua, self.toolchain_channel)
-        extract_git_tree(REPO_ROOT, commit, s4_cargo, self.toolchain_channel)
+    def run_s4a(self, commit, pairs_out):
+        s4a_root = os.path.join(self.base_dir, "s4a")
+        s4a_xqua = os.path.join(s4a_root, "xqua")
+        s4a_cargo = os.path.join(s4a_root, "cargo")
+        cargo_tgt = os.path.join(s4a_root, "cargo-target")
+        extract_git_tree(REPO_ROOT, commit, s4a_xqua, self.toolchain_channel)
+        extract_git_tree(REPO_ROOT, commit, s4a_cargo, self.toolchain_channel)
         orig_wire = os.path.join(self.originals_dir, "wire.rs")
+        jobs = self.opts["jobs"]
+        runs = self.opts["runs"]
+        try:
+            for d in (s4a_xqua, s4a_cargo):
+                shutil.copy2(orig_wire, os.path.join(d, WIRE_REL))
+            time.sleep(1.2)
+            rc_x, _ = self.run_xqua(
+                s4a_xqua, os.path.join(self.run_dir, "s4a-warm.json"), "check", ["-j", jobs]
+            )
+            if rc_x != 0:
+                self._raise_scenario_failure(
+                    "S4a xqua warmup failed",
+                    actor="xqua_failed",
+                    phase="warmup",
+                    info=self.last_xqua_failure,
+                )
+            rc_c, _ = self.run_plain_cargo(s4a_cargo, cargo_tgt, "check", ["-j", jobs])
+            if rc_c != 0:
+                self._raise_scenario_failure(
+                    "S4a cargo warmup failed",
+                    actor="baseline_failed",
+                    phase="warmup",
+                    info=self.last_cargo_failure,
+                )
+            time.sleep(1.2)
+
+            if self.opts.get("incremental") == "auto":
+                log("S4a: running untimed warm seed edit for --incremental auto")
+                for d in (s4a_xqua, s4a_cargo):
+                    dst = os.path.join(d, WIRE_REL)
+                    shutil.copy2(orig_wire, dst)
+                    with open(dst, "a", encoding="utf-8") as wf:
+                        wf.write("\n#[allow(dead_code)]\nconst PROMOTE_NONCE_S4A_SEED: u64 = 0;\n")
+                time.sleep(1.2)
+                rc_xs, _ = self.run_xqua(
+                    s4a_xqua, os.path.join(self.run_dir, "s4a-warm-seed.json"), "check", ["-j", jobs]
+                )
+                if rc_xs != 0:
+                    self._raise_scenario_failure(
+                        "S4a xqua incremental seed warmup failed",
+                        actor="xqua_failed",
+                        phase="warmup",
+                        info=self.last_xqua_failure,
+                    )
+                rc_cs, _ = self.run_plain_cargo(s4a_cargo, cargo_tgt, "check", ["-j", jobs])
+                if rc_cs != 0:
+                    self._raise_scenario_failure(
+                        "S4a cargo incremental seed warmup failed",
+                        actor="baseline_failed",
+                        phase="warmup",
+                        info=self.last_cargo_failure,
+                    )
+                time.sleep(1.2)
+
+            log(f"S4a: incremental leaf edit ({runs} pairs)")
+            for i in range(1, runs + 1):
+                for d in (s4a_xqua, s4a_cargo):
+                    dst = os.path.join(d, WIRE_REL)
+                    shutil.copy2(orig_wire, dst)
+                    with open(dst, "a", encoding="utf-8") as wf:
+                        wf.write(f"\n#[allow(dead_code)]\nconst PROMOTE_NONCE_S4A: u64 = {i};\n")
+                time.sleep(1.2)
+                q_sample = self._quiet_sample()
+                out_json = os.path.join(self.run_dir, f"s4a-pair-{i}.json")
+                if i % 2 == 1:
+                    first = "xqua"
+                    rc_x, x_ms = self.run_xqua(s4a_xqua, out_json, "check", ["-j", jobs])
+                    if rc_x != 0:
+                        self._raise_scenario_failure(
+                            f"S4a xqua nonzero on pair {i}",
+                            actor="xqua_failed",
+                            phase="timed_pair",
+                            info=self.last_xqua_failure,
+                        )
+                    rc_c, c_ms = self.run_plain_cargo(s4a_cargo, cargo_tgt, "check", ["-j", jobs])
+                    if rc_c != 0:
+                        self._raise_scenario_failure(
+                            f"S4a cargo nonzero on pair {i}",
+                            actor="baseline_failed",
+                            phase="timed_pair",
+                            info=self.last_cargo_failure,
+                        )
+                else:
+                    first = "cargo"
+                    rc_c, c_ms = self.run_plain_cargo(s4a_cargo, cargo_tgt, "check", ["-j", jobs])
+                    if rc_c != 0:
+                        self._raise_scenario_failure(
+                            f"S4a cargo nonzero on pair {i}",
+                            actor="baseline_failed",
+                            phase="timed_pair",
+                            info=self.last_cargo_failure,
+                        )
+                    rc_x, x_ms = self.run_xqua(s4a_xqua, out_json, "check", ["-j", jobs])
+                    if rc_x != 0:
+                        self._raise_scenario_failure(
+                            f"S4a xqua nonzero on pair {i}",
+                            actor="xqua_failed",
+                            phase="timed_pair",
+                            info=self.last_xqua_failure,
+                        )
+                d = self._load_data(out_json)
+                ex = int(d.get("executed") or 0)
+                pairs_out.append(
+                    self._make_pair_record(
+                        "S4a",
+                        i,
+                        x_ms,
+                        c_ms,
+                        first,
+                        q_sample,
+                        1 <= ex <= 2,
+                        {"executed": ex, "units": d.get("units")},
+                        receipt_timings=bc.extract_receipt_timings(d),
+                    )
+                )
+        finally:
+            self.cleanup_scenario_dir(s4a_root, [s4a_xqua])
+
+    def run_s4b(self, commit, pairs_out):
+        s4b_root = os.path.join(self.base_dir, "s4b")
+        s4b_xqua = os.path.join(s4b_root, "xqua")
+        s4b_cargo = os.path.join(s4b_root, "cargo")
+        cargo_tgt = os.path.join(s4b_root, "cargo-target")
+        extract_git_tree(REPO_ROOT, commit, s4b_xqua, self.toolchain_channel)
+        extract_git_tree(REPO_ROOT, commit, s4b_cargo, self.toolchain_channel)
         orig_build = os.path.join(self.originals_dir, "build.rs")
         jobs = self.opts["jobs"]
         runs = self.opts["runs"]
-        audit_units = None
-
-        def _warm():
-            for d in (s4_xqua, s4_cargo):
-                shutil.copy2(orig_wire, os.path.join(d, WIRE_REL))
+        try:
+            for d in (s4b_xqua, s4b_cargo):
                 shutil.copy2(orig_build, os.path.join(d, BUILD_RS_REL))
             time.sleep(1.2)
             rc_x, _ = self.run_xqua(
-                s4_xqua, os.path.join(self.run_dir, "s4-warm.json"), "check", ["-j", jobs]
+                s4b_xqua, os.path.join(self.run_dir, "s4b-warm.json"), "check", ["-j", jobs]
             )
             if rc_x != 0:
-                raise PortableBenchError("S4 xqua warmup failed")
-            rc_c, _ = self.run_plain_cargo(s4_cargo, cargo_tgt, "check", ["-j", jobs])
+                self._raise_scenario_failure(
+                    "S4b xqua warmup failed",
+                    actor="xqua_failed",
+                    phase="warmup",
+                    info=self.last_xqua_failure,
+                )
+            rc_c, _ = self.run_plain_cargo(s4b_cargo, cargo_tgt, "check", ["-j", jobs])
             if rc_c != 0:
-                raise PortableBenchError("S4 cargo warmup failed")
+                self._raise_scenario_failure(
+                    "S4b cargo warmup failed",
+                    actor="baseline_failed",
+                    phase="warmup",
+                    info=self.last_cargo_failure,
+                )
             time.sleep(1.2)
 
-        try:
-            if run_a:
-                _warm()
-                log(f"S4a: incremental leaf edit ({runs} pairs)")
-                for i in range(1, runs + 1):
-                    for d in (s4_xqua, s4_cargo):
-                        dst = os.path.join(d, WIRE_REL)
-                        shutil.copy2(orig_wire, dst)
-                        with open(dst, "a", encoding="utf-8") as wf:
-                            wf.write(f"\n#[allow(dead_code)]\nconst PROMOTE_NONCE_S4A: u64 = {i};\n")
-                    time.sleep(1.2)
-                    q_sample = self._quiet_sample()
-                    out_json = os.path.join(self.run_dir, f"s4a-pair-{i}.json")
-                    if i % 2 == 1:
-                        first = "xqua"
-                        rc_x, x_ms = self.run_xqua(s4_xqua, out_json, "check", ["-j", jobs])
-                        if rc_x != 0:
-                            raise ScenarioRunFailure(f"S4a xqua nonzero on pair {i}")
-                        rc_c, c_ms = self.run_plain_cargo(s4_cargo, cargo_tgt, "check", ["-j", jobs])
-                        if rc_c != 0:
-                            raise ScenarioRunFailure(f"S4a cargo nonzero on pair {i}")
-                    else:
-                        first = "cargo"
-                        rc_c, c_ms = self.run_plain_cargo(s4_cargo, cargo_tgt, "check", ["-j", jobs])
-                        if rc_c != 0:
-                            raise ScenarioRunFailure(f"S4a cargo nonzero on pair {i}")
-                        rc_x, x_ms = self.run_xqua(s4_xqua, out_json, "check", ["-j", jobs])
-                        if rc_x != 0:
-                            raise ScenarioRunFailure(f"S4a xqua nonzero on pair {i}")
-                    d = self._load_data(out_json)
-                    ex = int(d.get("executed") or 0)
-                    pairs_out.append(
-                        self._make_pair_record(
-                            "S4a",
-                            i,
-                            x_ms,
-                            c_ms,
-                            first,
-                            q_sample,
-                            1 <= ex <= 2,
-                            {"executed": ex, "units": d.get("units")},
-                        )
-                    )
-
-            if run_b:
-                _warm()
-                log(f"S4b: build-script output cutoff ({runs} pairs)")
-                last_x_exec = 0
-                for i in range(1, runs + 1):
-                    for d in (s4_xqua, s4_cargo):
-                        dst = os.path.join(d, BUILD_RS_REL)
-                        shutil.copy2(orig_build, dst)
-                        with open(dst, "a", encoding="utf-8") as bf:
-                            bf.write(f"\n// promote-nonce-{i}\n")
-                    time.sleep(1.2)
-                    q_sample = self._quiet_sample()
-                    out_json = os.path.join(self.run_dir, f"s4b-pair-{i}.json")
-                    if i % 2 == 1:
-                        first = "xqua"
-                        rc_x, x_ms = self.run_xqua(s4_xqua, out_json, "check", ["-j", jobs])
-                        if rc_x != 0:
-                            raise ScenarioRunFailure(f"S4b xqua nonzero on pair {i}")
-                        rc_c, c_ms = self.run_plain_cargo(s4_cargo, cargo_tgt, "check", ["-j", jobs])
-                        if rc_c != 0:
-                            raise ScenarioRunFailure(f"S4b cargo nonzero on pair {i}")
-                    else:
-                        first = "cargo"
-                        rc_c, c_ms = self.run_plain_cargo(s4_cargo, cargo_tgt, "check", ["-j", jobs])
-                        if rc_c != 0:
-                            raise ScenarioRunFailure(f"S4b cargo nonzero on pair {i}")
-                        rc_x, x_ms = self.run_xqua(s4_xqua, out_json, "check", ["-j", jobs])
-                        if rc_x != 0:
-                            raise ScenarioRunFailure(f"S4b xqua nonzero on pair {i}")
-                    d = self._load_data(out_json)
-                    ex = int(d.get("executed") or 0)
-                    last_x_exec = ex
-                    pairs_out.append(
-                        self._make_pair_record(
-                            "S4b",
-                            i,
-                            x_ms,
-                            c_ms,
-                            first,
-                            q_sample,
-                            2 <= ex <= 3,
-                            {"executed": ex, "units": d.get("units")},
-                        )
-                    )
-
-                dst_c = os.path.join(s4_cargo, BUILD_RS_REL)
-                shutil.copy2(orig_build, dst_c)
-                with open(dst_c, "a", encoding="utf-8") as bf:
-                    bf.write(f"\n// promote-nonce-audit-{self.stamp}\n")
+            log(f"S4b: build-script output cutoff ({runs} pairs)")
+            last_x_exec = 0
+            for i in range(1, runs + 1):
+                for d in (s4b_xqua, s4b_cargo):
+                    dst = os.path.join(d, BUILD_RS_REL)
+                    shutil.copy2(orig_build, dst)
+                    with open(dst, "a", encoding="utf-8") as bf:
+                        bf.write(f"\n// promote-nonce-{i}\n")
                 time.sleep(1.2)
-                audit_ndjson = os.path.join(self.run_dir, "s4b-cargo-audit.ndjson")
-                rc_aud, _ = self.run_plain_cargo(
-                    s4_cargo,
-                    cargo_tgt,
-                    "check",
-                    ["-j", jobs, "--message-format=json"],
-                    stdout_path=audit_ndjson,
+                q_sample = self._quiet_sample()
+                out_json = os.path.join(self.run_dir, f"s4b-pair-{i}.json")
+                if i % 2 == 1:
+                    first = "xqua"
+                    rc_x, x_ms = self.run_xqua(s4b_xqua, out_json, "check", ["-j", jobs])
+                    if rc_x != 0:
+                        self._raise_scenario_failure(
+                            f"S4b xqua nonzero on pair {i}",
+                            actor="xqua_failed",
+                            phase="timed_pair",
+                            info=self.last_xqua_failure,
+                        )
+                    rc_c, c_ms = self.run_plain_cargo(s4b_cargo, cargo_tgt, "check", ["-j", jobs])
+                    if rc_c != 0:
+                        self._raise_scenario_failure(
+                            f"S4b cargo nonzero on pair {i}",
+                            actor="baseline_failed",
+                            phase="timed_pair",
+                            info=self.last_cargo_failure,
+                        )
+                else:
+                    first = "cargo"
+                    rc_c, c_ms = self.run_plain_cargo(s4b_cargo, cargo_tgt, "check", ["-j", jobs])
+                    if rc_c != 0:
+                        self._raise_scenario_failure(
+                            f"S4b cargo nonzero on pair {i}",
+                            actor="baseline_failed",
+                            phase="timed_pair",
+                            info=self.last_cargo_failure,
+                        )
+                    rc_x, x_ms = self.run_xqua(s4b_xqua, out_json, "check", ["-j", jobs])
+                    if rc_x != 0:
+                        self._raise_scenario_failure(
+                            f"S4b xqua nonzero on pair {i}",
+                            actor="xqua_failed",
+                            phase="timed_pair",
+                            info=self.last_xqua_failure,
+                        )
+                d = self._load_data(out_json)
+                ex = int(d.get("executed") or 0)
+                last_x_exec = ex
+                pairs_out.append(
+                    self._make_pair_record(
+                        "S4b",
+                        i,
+                        x_ms,
+                        c_ms,
+                        first,
+                        q_sample,
+                        2 <= ex <= 3,
+                        {"executed": ex, "units": d.get("units")},
+                        receipt_timings=bc.extract_receipt_timings(d),
+                    )
                 )
-                cargo_exec = None
-                if rc_aud == 0 and os.path.isfile(audit_ndjson):
-                    non_fresh = 0
-                    with open(audit_ndjson, "r", encoding="utf-8") as af:
-                        for raw_ln in af:
-                            ln = raw_ln.strip()
-                            if not ln:
-                                continue
-                            try:
-                                msg = json.loads(ln)
-                            except json.JSONDecodeError:
-                                continue
-                            if msg.get("reason") == "compiler-artifact" and msg.get("fresh") is False:
-                                non_fresh += 1
-                    cargo_exec = non_fresh
-                audit_units = {"xqua_executed": last_x_exec, "cargo_executed": cargo_exec}
-            return audit_units
+
+            dst_c = os.path.join(s4b_cargo, BUILD_RS_REL)
+            shutil.copy2(orig_build, dst_c)
+            with open(dst_c, "a", encoding="utf-8") as bf:
+                bf.write(f"\n// promote-nonce-audit-{self.stamp}\n")
+            time.sleep(1.2)
+            audit_ndjson = os.path.join(self.run_dir, "s4b-cargo-audit.ndjson")
+            rc_aud, _ = self.run_plain_cargo(
+                s4b_cargo,
+                cargo_tgt,
+                "check",
+                ["-j", jobs, "--message-format=json"],
+                stdout_path=audit_ndjson,
+            )
+            cargo_exec = None
+            if rc_aud == 0 and os.path.isfile(audit_ndjson):
+                non_fresh = 0
+                with open(audit_ndjson, "r", encoding="utf-8") as af:
+                    for raw_ln in af:
+                        ln = raw_ln.strip()
+                        if not ln:
+                            continue
+                        try:
+                            msg = json.loads(ln)
+                        except json.JSONDecodeError:
+                            continue
+                        if msg.get("reason") == "compiler-artifact" and msg.get("fresh") is False:
+                            non_fresh += 1
+                cargo_exec = non_fresh
+            return {"xqua_executed": last_x_exec, "cargo_executed": cargo_exec}
         finally:
-            self.cleanup_scenario_dir(s4_root, [s4_xqua])
+            self.cleanup_scenario_dir(s4b_root, [s4b_xqua])
+
+    def run_s4(self, commit, run_a, run_b, pairs_out):
+        audit_units = None
+        if run_a:
+            self.run_s4a(commit, pairs_out)
+        if run_b:
+            audit_units = self.run_s4b(commit, pairs_out)
+        return audit_units
 
     def run_s6(self, commit):
         s6_root = os.path.join(self.base_dir, "s6")
@@ -2849,22 +2878,42 @@ class PortableRunner:
                     first = "xqua"
                     rc_x, x_ms = self.run_xqua(s6_xqua, out_json, "test", ["--workspace", "-j", jobs])
                     if rc_x != 0:
-                        raise ScenarioRunFailure(f"S6 xqua nonzero on pair {i}")
+                        self._raise_scenario_failure(
+                            f"S6 xqua nonzero on pair {i}",
+                            actor="xqua_failed",
+                            phase="timed_pair",
+                            info=self.last_xqua_failure,
+                        )
                     rc_c, c_ms = self.run_plain_cargo(
                         s6_cargo, cargo_tgt, "test", ["--workspace", "-j", jobs]
                     )
                     if rc_c != 0:
-                        raise ScenarioRunFailure(f"S6 cargo nonzero on pair {i}")
+                        self._raise_scenario_failure(
+                            f"S6 cargo nonzero on pair {i}",
+                            actor="baseline_failed",
+                            phase="timed_pair",
+                            info=self.last_cargo_failure,
+                        )
                 else:
                     first = "cargo"
                     rc_c, c_ms = self.run_plain_cargo(
                         s6_cargo, cargo_tgt, "test", ["--workspace", "-j", jobs]
                     )
                     if rc_c != 0:
-                        raise ScenarioRunFailure(f"S6 cargo nonzero on pair {i}")
+                        self._raise_scenario_failure(
+                            f"S6 cargo nonzero on pair {i}",
+                            actor="baseline_failed",
+                            phase="timed_pair",
+                            info=self.last_cargo_failure,
+                        )
                     rc_x, x_ms = self.run_xqua(s6_xqua, out_json, "test", ["--workspace", "-j", jobs])
                     if rc_x != 0:
-                        raise ScenarioRunFailure(f"S6 xqua nonzero on pair {i}")
+                        self._raise_scenario_failure(
+                            f"S6 xqua nonzero on pair {i}",
+                            actor="xqua_failed",
+                            phase="timed_pair",
+                            info=self.last_xqua_failure,
+                        )
 
                 d = self._load_data(out_json)
                 tests = d.get("tests") or {}
@@ -2897,6 +2946,7 @@ class PortableRunner:
                             "read_patch_backend": rp_backend,
                             "io_fsyncs": int(io.get("fsyncs") or 0),
                         },
+                        receipt_timings=bc.extract_receipt_timings(d),
                     )
                 )
             return summarize_s6(pairs, self.opts["min_quiet"])
@@ -2949,24 +2999,44 @@ class PortableRunner:
                         s7_xqua, out_json, "test", ["--workspace", "--no-test-cache", "-j", jobs]
                     )
                     if rc_x != 0:
-                        raise ScenarioRunFailure(f"S7 xqua nonzero on pair {i}")
+                        self._raise_scenario_failure(
+                            f"S7 xqua nonzero on pair {i}",
+                            actor="xqua_failed",
+                            phase="timed_pair",
+                            info=self.last_xqua_failure,
+                        )
                     rc_c, c_ms = self.run_plain_cargo(
                         s7_cargo, cargo_tgt, "test", ["--workspace", "-j", jobs]
                     )
                     if rc_c != 0:
-                        raise ScenarioRunFailure(f"S7 cargo nonzero on pair {i}")
+                        self._raise_scenario_failure(
+                            f"S7 cargo nonzero on pair {i}",
+                            actor="baseline_failed",
+                            phase="timed_pair",
+                            info=self.last_cargo_failure,
+                        )
                 else:
                     first = "cargo"
                     rc_c, c_ms = self.run_plain_cargo(
                         s7_cargo, cargo_tgt, "test", ["--workspace", "-j", jobs]
                     )
                     if rc_c != 0:
-                        raise ScenarioRunFailure(f"S7 cargo nonzero on pair {i}")
+                        self._raise_scenario_failure(
+                            f"S7 cargo nonzero on pair {i}",
+                            actor="baseline_failed",
+                            phase="timed_pair",
+                            info=self.last_cargo_failure,
+                        )
                     rc_x, x_ms = self.run_xqua(
                         s7_xqua, out_json, "test", ["--workspace", "--no-test-cache", "-j", jobs]
                     )
                     if rc_x != 0:
-                        raise ScenarioRunFailure(f"S7 xqua nonzero on pair {i}")
+                        self._raise_scenario_failure(
+                            f"S7 xqua nonzero on pair {i}",
+                            actor="xqua_failed",
+                            phase="timed_pair",
+                            info=self.last_xqua_failure,
+                        )
 
                 d = self._load_data(out_json)
                 tests = d.get("tests") or {}
@@ -2993,6 +3063,7 @@ class PortableRunner:
                             "replayed_suites": rep_tot,
                             "io_fsyncs": int(io.get("fsyncs") or 0),
                         },
+                        receipt_timings=bc.extract_receipt_timings(d),
                     )
                 )
             return summarize_s7(pairs, self.opts["min_quiet"])
@@ -3022,7 +3093,12 @@ class PortableRunner:
                         out_json = os.path.join(self.run_dir, f"s9-cold-{sb}-{rp}-{i}.json")
                         rc, ms = self.run_xqua(s9_xqua, out_json, "check", flags)
                         if rc != 0:
-                            raise ScenarioRunFailure(f"S9 cold ({ckey}) nonzero on run {i}")
+                            self._raise_scenario_failure(
+                                f"S9 cold ({ckey}) nonzero on run {i}",
+                                actor="xqua_failed",
+                                phase="timed_pair",
+                                info=self.last_xqua_failure,
+                            )
                         d = self._load_data(out_json)
                         ex = int(d.get("executed") or 0)
                         cold_list.append(
@@ -3031,6 +3107,7 @@ class PortableRunner:
                                 "quiet": bool(q_sample["quiet"]),
                                 "io_fsyncs": int((d.get("io") or {}).get("fsyncs") or 0),
                                 "read_patch_backend": d.get("read_patch_backend"),
+                                "receipt_timings": bc.extract_receipt_timings(d),
                                 "semantic_ok": ex > 0,
                                 "semantic_detail": {"executed": ex},
                             }
@@ -3044,13 +3121,23 @@ class PortableRunner:
                         flags,
                     )
                     if rc_s != 0:
-                        raise ScenarioRunFailure(f"S9 settle ({ckey}) nonzero")
+                        self._raise_scenario_failure(
+                            f"S9 settle ({ckey}) nonzero",
+                            actor="xqua_failed",
+                            phase="warmup",
+                            info=self.last_xqua_failure,
+                        )
                     for i in range(1, runs + 1):
                         q_sample = self._quiet_sample()
                         out_json = os.path.join(self.run_dir, f"s9-warm-{sb}-{rp}-{i}.json")
                         rc, ms = self.run_xqua(s9_xqua, out_json, "check", flags)
                         if rc != 0:
-                            raise ScenarioRunFailure(f"S9 warm ({ckey}) nonzero on run {i}")
+                            self._raise_scenario_failure(
+                                f"S9 warm ({ckey}) nonzero on run {i}",
+                                actor="xqua_failed",
+                                phase="timed_pair",
+                                info=self.last_xqua_failure,
+                            )
                         d = self._load_data(out_json)
                         ex = int(d.get("executed") or 0)
                         warm_list.append(
@@ -3059,6 +3146,7 @@ class PortableRunner:
                                 "quiet": bool(q_sample["quiet"]),
                                 "io_fsyncs": int((d.get("io") or {}).get("fsyncs") or 0),
                                 "read_patch_backend": d.get("read_patch_backend"),
+                                "receipt_timings": bc.extract_receipt_timings(d),
                                 "semantic_ok": ex == 0,
                                 "semantic_detail": {"executed": ex},
                             }
@@ -3132,18 +3220,24 @@ class PortableRunner:
             self._run_scenario_isolated(
                 "S3", lambda: self.run_s3(corpus_commit, pairs), pairs, scenario_failures, extra_results
             )
-        if "S4a" in requested or "S4b" in requested:
-            res_s4 = self._run_scenario_isolated(
-                "S4a" if "S4a" in requested else "S4b",
-                lambda: self.run_s4(
-                    corpus_commit, "S4a" in requested, "S4b" in requested, pairs
-                ),
+        if "S4a" in requested:
+            self._run_scenario_isolated(
+                "S4a",
+                lambda: self.run_s4a(corpus_commit, pairs),
                 pairs,
                 scenario_failures,
                 extra_results,
             )
-            if res_s4 is not None:
-                s4b_audit = res_s4
+        if "S4b" in requested:
+            res_s4b = self._run_scenario_isolated(
+                "S4b",
+                lambda: self.run_s4b(corpus_commit, pairs),
+                pairs,
+                scenario_failures,
+                extra_results,
+            )
+            if res_s4b is not None:
+                s4b_audit = res_s4b
         if "S6" in requested:
             self._run_scenario_isolated(
                 "S6", lambda: self.run_s6(corpus_commit), pairs, scenario_failures, extra_results, is_extra=True
@@ -3172,6 +3266,8 @@ class PortableRunner:
         _, clippy_v = _default_runner(["clippy-driver", "-V"], env=env)
         _, xqua_ver = _default_runner([self.xqua_bin, "version"], env=env)
 
+        incr_mode = self.opts.get("incremental", "off")
+        bin_has_hooks = has_test_hooks(self.xqua_bin)
         meta = {
             "commit": commit,
             "dirty": dirty,
@@ -3183,6 +3279,7 @@ class PortableRunner:
             "smoke": self.opts["smoke"],
             "profile": self.opts.get("profile", "promote"),
             "daemon_mode": self.opts["daemon"],
+            "incremental_mode": incr_mode,
             "scenario_failures": scenario_failures,
             "started_at": self.started_at,
             "ended_at": ended_at,
@@ -3200,7 +3297,7 @@ class PortableRunner:
                 "version": xqua_ver,
                 "sha256": sha256_file(self.xqua_bin),
                 "is_release_path": True,
-                "has_test_hooks": False,
+                "has_test_hooks": bin_has_hooks,
             },
             "disk_gate_us": DISK_GATE_US,
             "fsync_probe": {"before": fsync_before, "after": fsync_after},
@@ -3222,6 +3319,7 @@ class PortableRunner:
             pairs, meta, core_sids, self.opts["min_quiet"], self.opts["ci_rate"]
         )
         doc["daemon_mode"] = self.opts["daemon"]
+        doc["incremental_mode"] = incr_mode
         if extra_results:
             doc["extra_scenarios"] = extra_results
         enrich_validity_fields(doc)
@@ -3431,13 +3529,39 @@ class PortableRunner:
                     if i % 2 == 1:
                         first = "engine"
                         rc_e, e_ms = self.run_xqua(corpus, out_json, "check", ["-j", jobs])
+                        if rc_e != 0:
+                            self._raise_scenario_failure(
+                                f"{w} xqua nonzero exit on pair {i}",
+                                actor="xqua_failed",
+                                phase="timed_pair",
+                                info=self.last_xqua_failure,
+                            )
                         rc_c, c_ms = self.run_plain_cargo(plain, cold_tgt, "check", ["-j", jobs])
+                        if rc_c != 0:
+                            self._raise_scenario_failure(
+                                f"{w} cargo nonzero exit on pair {i}",
+                                actor="baseline_failed",
+                                phase="timed_pair",
+                                info=self.last_cargo_failure,
+                            )
                     else:
                         first = "cargo"
                         rc_c, c_ms = self.run_plain_cargo(plain, cold_tgt, "check", ["-j", jobs])
+                        if rc_c != 0:
+                            self._raise_scenario_failure(
+                                f"{w} cargo nonzero exit on pair {i}",
+                                actor="baseline_failed",
+                                phase="timed_pair",
+                                info=self.last_cargo_failure,
+                            )
                         rc_e, e_ms = self.run_xqua(corpus, out_json, "check", ["-j", jobs])
-                    if rc_e != 0 or rc_c != 0:
-                        raise ScenarioRunFailure(f"{w} nonzero exit on pair {i}")
+                        if rc_e != 0:
+                            self._raise_scenario_failure(
+                                f"{w} xqua nonzero exit on pair {i}",
+                                actor="xqua_failed",
+                                phase="timed_pair",
+                                info=self.last_xqua_failure,
+                            )
                     a_us = disk_probe(pair_probe_path)
                     d = self._load_data(out_json)
                     r = d.get("receipt") or {}
@@ -3450,12 +3574,13 @@ class PortableRunner:
                             "cargo_ms": c_ms,
                             "first": first,
                             "quiet": bool(q_sample["quiet"]),
-                            "idle": int(q_sample["idle"]),
-                            "bo": int(q_sample["bo"]),
+                            "idle": int(q_sample["idle"] or 0),
+                            "bo": int(q_sample["bo"] or 0),
                             "receipt_noop_ms": r.get("noop_ms"),
                             "io_fsyncs": io.get("fsyncs"),
                             "io_dirs_read": io.get("dirs_read"),
                             "receipt_io_fsyncs": rio.get("fsyncs"),
+                            "receipt_timings": bc.extract_receipt_timings(d),
                             "executed": d.get("executed"),
                             "fsync_before_us": b_us,
                             "fsync_after_us": a_us,
@@ -3485,15 +3610,32 @@ class PortableRunner:
                 for i in range(1, runs + 1):
                     q_sample = self._quiet_sample()
                     rc_e, e_ms = self.run_xqua(ws_dir, out_json, sub)
+                    if rc_e != 0:
+                        self._raise_scenario_failure(
+                            f"{w} xqua nonzero exit on pair {i}",
+                            actor="xqua_failed",
+                            phase="timed_pair",
+                            info=self.last_xqua_failure,
+                        )
                     if is_tiny:
                         rc_c, c_ms = _tiny_cargo(sub)
                     else:
                         rc_c, c_ms = self.run_plain_cargo(plain, plain_tgt, sub)
-                    if rc_e != 0 or rc_c != 0:
-                        raise ScenarioRunFailure(f"{w} nonzero exit on pair {i}")
+                    if rc_c != 0:
+                        self._raise_scenario_failure(
+                            f"{w} cargo nonzero exit on pair {i}",
+                            actor="baseline_failed",
+                            phase="timed_pair",
+                            info=self.last_cargo_failure,
+                        )
                     d = self._load_data(out_json)
                     if int(d.get("executed") or 0) != 0:
-                        raise ScenarioRunFailure(f"{w} pair {i}: warm no-op executed units")
+                        self._raise_scenario_failure(
+                            f"{w} pair {i}: warm no-op executed units",
+                            actor="xqua_failed",
+                            phase="semantic_check",
+                            info=self.last_xqua_failure,
+                        )
                     r = d.get("receipt") or {}
                     io = d.get("io") or {}
                     rio = r.get("io") or {}
@@ -3504,12 +3646,13 @@ class PortableRunner:
                             "cargo_ms": c_ms,
                             "first": "engine",
                             "quiet": bool(q_sample["quiet"]),
-                            "idle": int(q_sample["idle"]),
-                            "bo": int(q_sample["bo"]),
+                            "idle": int(q_sample["idle"] or 0),
+                            "bo": int(q_sample["bo"] or 0),
                             "receipt_noop_ms": r.get("noop_ms"),
                             "io_fsyncs": io.get("fsyncs"),
                             "io_dirs_read": io.get("dirs_read"),
                             "receipt_io_fsyncs": rio.get("fsyncs"),
+                            "receipt_timings": bc.extract_receipt_timings(d),
                             "executed": d.get("executed"),
                         }
                     )
@@ -3528,6 +3671,7 @@ class PortableRunner:
         doc = {
             "v": 1,
             "daemon_mode": self.opts["daemon"],
+            "incremental_mode": self.opts.get("incremental", "off"),
             "commit": head_commit,
             "dirty": dirty,
             "diff_sha256": diff_sha,
@@ -3546,6 +3690,7 @@ class PortableRunner:
                 "bin": self.xqua_bin,
                 "version": xqua_ver,
                 "sha256": sha256_file(self.xqua_bin),
+                "has_test_hooks": has_test_hooks(self.xqua_bin),
             },
             "started_at": self.started_at,
             "ended_at": ended_at,

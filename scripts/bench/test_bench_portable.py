@@ -1066,5 +1066,580 @@ class TestWave0HarnessBugFixes(unittest.TestCase):
         self.assertNotIn(EM_DASH, md)
 
 
+def _sample_oss_bench_artifact(
+    *,
+    commit="a" * 40,
+    xqua_sha="d" * 64,
+    dmi_product_name="c7i.metal-24xl",
+    has_failures=False,
+    all_cases_conclusive=True,
+    measurement_valid=True,
+    cold_xqua_ms=4200,
+    cold_cargo_ms=4000,
+    noop_xqua_ms=48,
+    noop_cargo_ms=140,
+):
+    return {
+        "v": 1,
+        "suite": "oss-bench",
+        "profile": "promote",
+        "incremental_mode": "off",
+        "dry_run": False,
+        "smoke": False,
+        "commit": commit,
+        "dirty": False,
+        "has_failures": has_failures,
+        "measurement_valid": measurement_valid,
+        "measurement_invalid_reasons": [] if measurement_valid else ["measurement_invalid"],
+        "reps": 5,
+        "jobs": 4,
+        "daemon_mode": "off",
+        "tools": ["cargo", "xqua"],
+        "cases": ["cold_warm_vendor", "noop"],
+        "host": {
+            "os": "Linux",
+            "arch": "x86_64",
+            "virt_kind": "none",
+            "dmi_product_name": dmi_product_name,
+            "bare_metal_linux": True,
+        },
+        "toolchain": {"channel": "1.97.1-x86_64-unknown-linux-gnu"},
+        "xqua": {
+            "bin": "/opt/xqua/target/release/xqua",
+            "version": "xqua 0.12.0",
+            "sha256": xqua_sha,
+            "is_release_path": True,
+            "has_test_hooks": False,
+        },
+        "projects": [
+            {
+                "name": "ripgrep",
+                "skipped": False,
+                "status": "ok",
+                "all_cases_conclusive": all_cases_conclusive,
+                "failures": [],
+                "cases": {
+                    "cold_warm_vendor": {
+                        "cargo": {
+                            "status": "ok",
+                            "conclusive": True,
+                            "median_ms": cold_cargo_ms,
+                            "p90_ms": cold_cargo_ms + 100,
+                            "ratio_over_cargo": "1.000",
+                        },
+                        "xqua": {
+                            "status": "ok",
+                            "conclusive": True,
+                            "median_ms": cold_xqua_ms,
+                            "p90_ms": cold_xqua_ms + 100,
+                            "ratio_over_cargo": bp.fmt_ratio(cold_xqua_ms, cold_cargo_ms),
+                        },
+                    },
+                    "noop": {
+                        "cargo": {
+                            "status": "ok",
+                            "conclusive": True,
+                            "median_ms": noop_cargo_ms,
+                            "p90_ms": noop_cargo_ms + 5,
+                            "ratio_over_cargo": "1.000",
+                        },
+                        "xqua": {
+                            "status": "ok",
+                            "conclusive": True,
+                            "median_ms": noop_xqua_ms,
+                            "p90_ms": noop_xqua_ms + 3,
+                            "ratio_over_cargo": bp.fmt_ratio(noop_xqua_ms, noop_cargo_ms),
+                        },
+                    },
+                },
+            }
+        ],
+    }
+
+
+class TestHarnessV21Upgrades(unittest.TestCase):
+    def test_prefix_test_hook_scan_and_ci_env_sanitization(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rel_dir = os.path.join(tmp, "target", "release")
+            os.makedirs(rel_dir)
+            # Hook outside the old 7-item tuple (e.g. XQUA_TEST_INCR_KILL or future hook).
+            hook_bin = os.path.join(rel_dir, "xqua")
+            with open(hook_bin, "wb") as handle:
+                handle.write(b"\x7fELF\x00XQUA_TEST_INCR_KILL\x00")
+            os.chmod(hook_bin, stat.S_IRWXU)
+            self.assertTrue(bp.has_test_hooks(hook_bin))
+            with self.assertRaises(bp.PortableBenchError) as ctx:
+                bp.validate_xqua_bin(hook_bin, os_name="Linux", check_exists=True)
+            self.assertIn("XQUA_TEST_INCR_KILL", str(ctx.exception))
+
+            home = os.path.join(tmp, "xqua-home")
+            os.makedirs(home)
+            parser = bp.build_arg_parser()
+            opts = bp.resolve_and_validate_options(parser.parse_args(["--smoke"]), nproc=4)
+            old_ci = os.environ.get("CI")
+            old_gha = os.environ.get("GITHUB_ACTIONS")
+            os.environ["CI"] = "true"
+            os.environ["GITHUB_ACTIONS"] = "true"
+            try:
+                runner = bp.PortableRunner(
+                    opts,
+                    "Linux",
+                    "x86_64",
+                    home,
+                    "/fake/target/release/xqua",
+                    "1.97.1-x86_64-unknown-linux-gnu",
+                )
+                x_env = runner.xqua_env()
+                c_env = runner.cargo_env()
+                for ci_key in (
+                    "CI",
+                    "GITHUB_ACTIONS",
+                    "BUILDKITE",
+                    "GITLAB_CI",
+                    "CIRCLECI",
+                    "JENKINS_URL",
+                    "TF_BUILD",
+                ):
+                    self.assertNotIn(ci_key, x_env)
+                    self.assertNotIn(ci_key, c_env)
+            finally:
+                if old_ci is None:
+                    os.environ.pop("CI", None)
+                else:
+                    os.environ["CI"] = old_ci
+                if old_gha is None:
+                    os.environ.pop("GITHUB_ACTIONS", None)
+                else:
+                    os.environ["GITHUB_ACTIONS"] = old_gha
+
+    def test_receipt_timings_and_spread_in_s6_s7_s9(self):
+        doc = _sample_v2_artifact(include_extra=True)
+        for sid in ("S6", "S7"):
+            sc = doc["extra_scenarios"][sid]
+            self.assertIn("spread", sc)
+            self.assertIn("cargo_spread", sc)
+            self.assertEqual(sc["spread"]["count"], 8)
+            self.assertIsNotNone(sc["spread"]["first_over_median_ratio"])
+        s9 = doc["extra_scenarios"]["S9"]
+        self.assertIn("spread", s9)
+        self.assertIn("warm_spread", s9)
+        auto_cell = s9["cells"]["sandbox=auto,read_patch=auto"]
+        self.assertEqual(auto_cell["cold_spread"]["count"], 8)
+        self.assertEqual(auto_cell["warm_spread"]["count"], 8)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = os.path.join(tmp, "xqua-home")
+            os.makedirs(home)
+            opts = bp.resolve_and_validate_options(
+                bp.build_arg_parser().parse_args(["--smoke"]), nproc=4
+            )
+            runner = bp.PortableRunner(
+                opts,
+                "Linux",
+                "x86_64",
+                home,
+                "/fake/target/release/xqua",
+                "1.97.1-x86_64-unknown-linux-gnu",
+            )
+            sample_data = {
+                "executed": 2,
+                "io": {"fsyncs": 3, "flushes": 4, "flush_ms": 11, "dirs_read": 9},
+                "receipt": {
+                    "coordinator_ms": 17,
+                    "crates_check_ms": 5,
+                    "vendor_verify_ms": 2,
+                    "units": [
+                        {
+                            "unit": "xqua-rs",
+                            "kind": "lib",
+                            "duration_ms": 120,
+                            "setup_ms": 4,
+                            "finish_ms": 3,
+                            "publish_ms": 2,
+                        }
+                    ],
+                },
+            }
+            rt = bp.bc.extract_receipt_timings(sample_data)
+            pair = runner._make_pair_record(
+                "S0",
+                1,
+                150,
+                160,
+                "xqua",
+                {"quiet": True, "idle": 95, "bo": 10},
+                True,
+                {"executed": 2},
+                disk_probes=(300, 320),
+                receipt_timings=rt,
+            )
+            self.assertEqual(pair["receipt_timings"]["coordinator_ms"], 17)
+            self.assertEqual(pair["receipt_timings"]["io_flushes"], 4)
+            self.assertEqual(pair["receipt_timings"]["unit_setup_ms_sum"], 4)
+            self.assertEqual(
+                pair["semantic_detail"]["receipt_timings"]["top_units"][0]["unit"],
+                "xqua-rs",
+            )
+
+    def test_incremental_flag_argv_and_s4a_warm_seed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = os.path.join(tmp, "userhome")
+            xqua_home = os.path.join(fake_home, ".cache", "xqua-incr-test")
+            os.makedirs(fake_home)
+            parser = bp.build_arg_parser()
+            opts_auto = bp.resolve_and_validate_options(
+                parser.parse_args(["--smoke", "--incremental", "auto"]), nproc=4
+            )
+            self.assertEqual(opts_auto["incremental"], "auto")
+
+            runner = bp.PortableRunner(
+                opts_auto,
+                "Linux",
+                "x86_64",
+                xqua_home,
+                "/fake/target/release/xqua",
+                "1.97.1-x86_64-unknown-linux-gnu",
+            )
+            # Native check/build/clippy/test receive --incremental auto before extra args.
+            self.assertEqual(
+                runner._build_xqua_argv("check", ["-j", 4]),
+                ["/fake/target/release/xqua", "check", "--json", "--incremental", "auto", "-j", "4"],
+            )
+            clippy_argv = runner._build_xqua_argv(
+                "clippy", ["--workspace", "-j", 4, "--", "-D", "warnings"]
+            )
+            self.assertLess(clippy_argv.index("--incremental"), clippy_argv.index("--"))
+            # --via cargo MUST NOT receive --incremental.
+            via_cargo_argv = runner._build_xqua_argv("check", ["--via", "cargo"])
+            self.assertNotIn("--incremental", via_cargo_argv)
+
+            # Dry-run records incremental_mode in output JSON.
+            env = dict(os.environ)
+            env["HOME"] = fake_home
+            env["USERPROFILE"] = fake_home
+            env["XQUA_HOME"] = xqua_home
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
+            env.pop("XQUA_BIN", None)
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    "-I",
+                    os.path.join(SCRIPT_DIR, "bench_portable.py"),
+                    "--dry-run",
+                    "--smoke",
+                    "--incremental",
+                    "auto",
+                    "--scenarios",
+                    "S0,S4a",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            out_files = [
+                f for f in os.listdir(os.path.join(xqua_home, "results")) if f.endswith(".json")
+            ]
+            with open(os.path.join(xqua_home, "results", out_files[0]), "r", encoding="utf-8") as hf:
+                dry_doc = json.load(hf)
+            self.assertEqual(dry_doc["incremental_mode"], "auto")
+
+            # Verify run_s4a executes 1 untimed warm seed edit before timed pairs when incremental=auto.
+            os.makedirs(runner.originals_dir, exist_ok=True)
+            with open(os.path.join(runner.originals_dir, "wire.rs"), "w", encoding="utf-8") as wf:
+                wf.write("pub fn seed() {}\n")
+            seen_labels = []
+
+            def fake_extract(_repo, _commit, dest, _tc):
+                os.makedirs(os.path.join(dest, os.path.dirname(bp.WIRE_REL)), exist_ok=True)
+                with open(os.path.join(dest, bp.WIRE_REL), "w", encoding="utf-8") as f:
+                    f.write("pub fn seed() {}\n")
+
+            def fake_run_xqua(_cwd, out_json_path, _subcmd, _extra=()):
+                seen_labels.append(os.path.basename(out_json_path))
+                with open(out_json_path, "w", encoding="utf-8") as f:
+                    json.dump({"data": {"executed": 1, "units": 27, "io": {"fsyncs": 3}}}, f)
+                return 0, 110
+
+            orig_extract = bp.extract_git_tree
+            orig_sleep = bp.time.sleep
+            bp.extract_git_tree = fake_extract
+            bp.time.sleep = lambda _s: None
+            runner.run_xqua = fake_run_xqua
+            runner.run_plain_cargo = lambda *_a, **_k: (0, 220)
+            runner._quiet_sample = lambda: {"quiet": True, "idle": 96, "bo": 10}
+            try:
+                s4a_pairs = []
+                runner.run_s4a("deadbeef", s4a_pairs)
+                self.assertIn("s4a-warm.json", seen_labels)
+                self.assertIn("s4a-warm-seed.json", seen_labels)
+                self.assertLess(
+                    seen_labels.index("s4a-warm-seed.json"),
+                    seen_labels.index("s4a-pair-1.json"),
+                )
+                self.assertEqual(len(s4a_pairs), 2)
+            finally:
+                bp.extract_git_tree = orig_extract
+                bp.time.sleep = orig_sleep
+
+    def test_decoupled_s4a_s4b_checkpoints_and_timed_pair_failure_attribution(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = os.path.join(tmp, "xqua-home")
+            os.makedirs(home)
+            opts = bp.resolve_and_validate_options(
+                bp.build_arg_parser().parse_args(["--smoke", "--scenarios", "S4a,S4b"]),
+                nproc=4,
+            )
+            runner = bp.PortableRunner(
+                opts,
+                "Linux",
+                "x86_64",
+                home,
+                "/fake/target/release/xqua",
+                "1.97.1-x86_64-unknown-linux-gnu",
+            )
+            os.makedirs(runner.originals_dir, exist_ok=True)
+            with open(os.path.join(runner.originals_dir, "wire.rs"), "w", encoding="utf-8") as wf:
+                wf.write("pub fn w() {}\n")
+            with open(os.path.join(runner.originals_dir, "build.rs"), "w", encoding="utf-8") as bf:
+                bf.write("fn main() {}\n")
+
+            def fake_extract(_repo, _commit, dest, _tc):
+                os.makedirs(os.path.join(dest, os.path.dirname(bp.WIRE_REL)), exist_ok=True)
+                os.makedirs(os.path.join(dest, os.path.dirname(bp.BUILD_RS_REL)), exist_ok=True)
+                with open(os.path.join(dest, bp.WIRE_REL), "w", encoding="utf-8") as f:
+                    f.write("pub fn w() {}\n")
+                with open(os.path.join(dest, bp.BUILD_RS_REL), "w", encoding="utf-8") as f:
+                    f.write("fn main() {}\n")
+
+            # Case 1: S4a fails on timed pair 1 (xqua_failed), S4b still runs and writes its own checkpoint.
+            def s4a_fail_xqua(_cwd, out_json_path, _sub, _extra=()):
+                bname = os.path.basename(out_json_path)
+                if bname == "s4a-pair-1.json":
+                    runner.last_xqua_failure = {
+                        "command": "xqua check --json -j 4",
+                        "exit_code": 101,
+                        "excerpt": "error[E0425]: planted S4a failure",
+                        "log_file": "/tmp/fail-s4a.log",
+                    }
+                    return 101, 50
+                with open(out_json_path, "w", encoding="utf-8") as f:
+                    json.dump({"data": {"executed": 2, "units": 27, "io": {"fsyncs": 3}}}, f)
+                runner.last_xqua_failure = None
+                return 0, 95
+
+            orig_extract = bp.extract_git_tree
+            orig_sleep = bp.time.sleep
+            bp.extract_git_tree = fake_extract
+            bp.time.sleep = lambda _s: None
+            runner.run_xqua = s4a_fail_xqua
+            runner.run_plain_cargo = lambda *_a, **_k: (0, 210)
+            runner._quiet_sample = lambda: {"quiet": True, "idle": 95, "bo": 5}
+            try:
+                pairs = []
+                scenario_failures = {}
+                extra_results = {}
+                runner._run_scenario_isolated(
+                    "S4a",
+                    lambda: runner.run_s4a("deadbeef", pairs),
+                    pairs,
+                    scenario_failures,
+                    extra_results,
+                )
+                s4b_audit = runner._run_scenario_isolated(
+                    "S4b",
+                    lambda: runner.run_s4b("deadbeef", pairs),
+                    pairs,
+                    scenario_failures,
+                    extra_results,
+                )
+                self.assertIn("S4a", scenario_failures)
+                self.assertNotIn("S4b", scenario_failures)
+                self.assertEqual(scenario_failures["S4a"]["actor"], "xqua_failed")
+                self.assertEqual(scenario_failures["S4a"]["phase"], "timed_pair")
+                self.assertEqual(scenario_failures["S4a"]["exit_code"], 101)
+                self.assertIn("planted S4a failure", scenario_failures["S4a"]["excerpt"])
+                self.assertEqual(scenario_failures["S4a"]["log_file"], "/tmp/fail-s4a.log")
+                self.assertIsNotNone(s4b_audit)
+                self.assertEqual(len([p for p in pairs if p["scenario"] == "S4b"]), 2)
+
+                ckpt_a = os.path.join(runner.checkpoints_dir, "scenario-S4a.json")
+                ckpt_b = os.path.join(runner.checkpoints_dir, "scenario-S4b.json")
+                self.assertTrue(os.path.isfile(ckpt_a))
+                self.assertTrue(os.path.isfile(ckpt_b))
+                with open(ckpt_a, "r", encoding="utf-8") as fa, open(
+                    ckpt_b, "r", encoding="utf-8"
+                ) as fb:
+                    self.assertEqual(json.load(fa)["status"], "failed")
+                    self.assertEqual(json.load(fb)["status"], "completed")
+            finally:
+                bp.extract_git_tree = orig_extract
+                bp.time.sleep = orig_sleep
+
+    def test_compare_os_verify_repro_promote_and_oss_bench(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(os.environ)
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
+
+            # 1. Promote v2 Day-1 vs Day-2 PASS (including sub-300ms warm S6 jitter <= 15 ms).
+            d1_prom = _sample_v2_artifact(
+                s0_xqua=11000,
+                s0_cargo=10800,
+                include_extra=True,
+                extra_host_fields={"dmi_product_name": "c7i.metal-24xl"},
+            )
+            d2_prom = _sample_v2_artifact(
+                s0_xqua=11300,  # ratio 1.046 vs 1.019 -> ~2.65% <= 5.0%
+                s0_cargo=10800,
+                include_extra=True,
+                extra_host_fields={"dmi_product_name": "c7i.metal-24xl"},
+            )
+            # Sub-300ms warm fallback check on S6: 120 ms vs 131 ms (ratio 0.014 vs 0.016 = +14.3%,
+            # but both medians <= 300 ms and |120 - 131| = 11 ms <= 15 ms -> PASS via warm_ms).
+            d1_prom["extra_scenarios"]["S6"]["xqua_median_ms"] = 120
+            d1_prom["extra_scenarios"]["S6"]["ratio_xqua_over_cargo"] = "0.014"
+            d2_prom["extra_scenarios"]["S6"]["xqua_median_ms"] = 131
+            d2_prom["extra_scenarios"]["S6"]["ratio_xqua_over_cargo"] = "0.016"
+
+            p1_path = os.path.join(tmp, "promote-day1.json")
+            p2_path = os.path.join(tmp, "promote-day2.json")
+            with open(p1_path, "w", encoding="utf-8") as f1, open(
+                p2_path, "w", encoding="utf-8"
+            ) as f2:
+                json.dump(d1_prom, f1)
+                json.dump(d2_prom, f2)
+
+            repro_md = os.path.join(tmp, "repro-promote.md")
+            repro_json = os.path.join(tmp, "repro-promote.json")
+            proc_ok = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    "-I",
+                    os.path.join(SCRIPT_DIR, "compare_os.py"),
+                    "--verify-repro",
+                    p1_path,
+                    p2_path,
+                    "--max-delta-pct",
+                    "5.0",
+                    "--max-warm-delta-ms",
+                    "15",
+                    "--out-md",
+                    repro_md,
+                    "--out-json",
+                    repro_json,
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr)
+            with open(repro_md, "r", encoding="utf-8") as mf, open(
+                repro_json, "r", encoding="utf-8"
+            ) as jf:
+                md_txt = mf.read()
+                rep_obj = json.load(jf)
+            self.assertNotIn(EM_DASH, md_txt)
+            self.assertIn("REPRODUCIBILITY: PASS", md_txt)
+            self.assertTrue(rep_obj["reproducible"])
+
+            # 2. Host DMI mismatch fails with exit 1 unless --allow-host-mismatch is passed.
+            d2_diff_host = _sample_v2_artifact(
+                s0_xqua=11100,
+                s0_cargo=10800,
+                extra_host_fields={"dmi_product_name": "m7i.metal-24xl"},
+            )
+            p2_host_path = os.path.join(tmp, "promote-day2-host.json")
+            with open(p2_host_path, "w", encoding="utf-8") as fh:
+                json.dump(d2_diff_host, fh)
+
+            proc_host_fail = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    "-I",
+                    os.path.join(SCRIPT_DIR, "compare_os.py"),
+                    "--verify-repro",
+                    p1_path,
+                    p2_host_path,
+                    "--out-md",
+                    os.path.join(tmp, "repro-host-fail.md"),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc_host_fail.returncode, 1)
+
+            proc_host_allow = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    "-I",
+                    os.path.join(SCRIPT_DIR, "compare_os.py"),
+                    "--verify-repro",
+                    p1_path,
+                    p2_host_path,
+                    "--allow-host-mismatch",
+                    "--out-md",
+                    os.path.join(tmp, "repro-host-allow.md"),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc_host_allow.returncode, 0, proc_host_allow.stderr)
+
+            # 3. oss-bench-*.json Day-1 vs Day-2 PASS and delta-exceeded FAIL.
+            oss1 = _sample_oss_bench_artifact(cold_xqua_ms=4200, noop_xqua_ms=48)
+            oss2_ok = _sample_oss_bench_artifact(cold_xqua_ms=4320, noop_xqua_ms=57)
+            oss2_bad = _sample_oss_bench_artifact(cold_xqua_ms=4900, noop_xqua_ms=48)
+            o1_path = os.path.join(tmp, "oss-day1.json")
+            o2_ok_path = os.path.join(tmp, "oss-day2-ok.json")
+            o2_bad_path = os.path.join(tmp, "oss-day2-bad.json")
+            for pth, obj in ((o1_path, oss1), (o2_ok_path, oss2_ok), (o2_bad_path, oss2_bad)):
+                with open(pth, "w", encoding="utf-8") as fo:
+                    json.dump(obj, fo)
+
+            proc_oss_ok = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    "-I",
+                    os.path.join(SCRIPT_DIR, "compare_os.py"),
+                    "--verify-repro",
+                    o1_path,
+                    o2_ok_path,
+                    "--out-md",
+                    os.path.join(tmp, "repro-oss-ok.md"),
+                    "--out-json",
+                    os.path.join(tmp, "repro-oss-ok.json"),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc_oss_ok.returncode, 0, proc_oss_ok.stderr)
+
+            proc_oss_bad = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    "-I",
+                    os.path.join(SCRIPT_DIR, "compare_os.py"),
+                    "--verify-repro",
+                    o1_path,
+                    o2_bad_path,
+                    "--out-md",
+                    os.path.join(tmp, "repro-oss-bad.md"),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc_oss_bad.returncode, 1)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,10 +1,18 @@
 #!/usr/bin/env python3
-"""Side-by-side cross-OS benchmark comparator for JSON v2 promote artifacts.
+"""Side-by-side cross-OS benchmark comparator and Day-1/Day-2 reproducibility verifier.
 
     python3 -B -I scripts/bench/compare_os.py \
       --inputs ubuntu=ubuntu.json macos=macos.json windows=windows.json \
       --out-md cross-os.md \
       [--out-json cross-os.json]
+
+    python3 -B -I scripts/bench/compare_os.py \
+      --verify-repro day1.json day2.json \
+      [--max-delta-pct 5.0] \
+      [--max-warm-delta-ms 15] \
+      [--allow-host-mismatch] \
+      [--out-md repro.md] \
+      [--out-json repro.json]
 
 Pure Python 3 standard library. Writes outputs exclusively with O_EXCL ("x")
 and enforces zero em dashes (U+2014).
@@ -15,8 +23,9 @@ import sys
 sys.dont_write_bytecode = True
 
 import argparse  # noqa: E402
-from decimal import Decimal, ROUND_HALF_UP  # noqa: E402
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP  # noqa: E402
 import json  # noqa: E402
+import math  # noqa: E402
 import os  # noqa: E402
 
 CANONICAL_MEASURED_ORDER = ("S0", "S1", "S2", "S3", "S4a", "S4b")
@@ -30,6 +39,8 @@ S9_CELL_ORDER = (
     "sandbox=require,read_patch=auto",
 )
 Q_GIB = Decimal("0.1")
+Q_PCT = Decimal("0.001")
+WARM_FALLBACK_THRESHOLD_MS = 300
 EM_DASH = chr(0x2014)
 
 
@@ -180,6 +191,7 @@ def build_comparison_summary(artifacts):
             "worktrees": doc.get("worktrees"),
             "jobs": doc.get("jobs"),
             "daemon_mode": doc.get("daemon_mode", "auto"),
+            "incremental_mode": doc.get("incremental_mode", "off"),
             "os": host.get("os"),
             "arch": host.get("arch"),
             "cpu_model": host.get("cpu_model"),
@@ -642,22 +654,548 @@ def write_text_exclusive(path, content):
         raise CompareError(f"cannot write output file {path}: {exc}") from exc
 
 
+# --- Day-1 vs Day-2 reproducibility verification (--verify-repro) ------------
+
+
+def _load_raw_json(label, path):
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, json.JSONDecodeError) as exc:
+        raise CompareError(f"cannot read {label} ({path}): {exc}") from exc
+    if not isinstance(data, dict):
+        raise CompareError(f"{label} ({path}): root must be a JSON object")
+    return data
+
+
+def _detect_repro_kind(label, doc):
+    if doc.get("v") == 2 and isinstance(doc.get("scenarios"), dict):
+        validate_v2_artifact(label, doc)
+        return "promote-bench"
+    if doc.get("suite") == "oss-bench":
+        for req_key, expected_type in (
+            ("host", dict),
+            ("xqua", dict),
+            ("projects", list),
+        ):
+            if not isinstance(doc.get(req_key), expected_type):
+                raise CompareError(
+                    f"{label}: oss-bench artifact missing or invalid '{req_key}'"
+                )
+        return "oss-bench"
+    raise CompareError(
+        f"{label}: unsupported artifact format (expected promote JSON v2 or suite='oss-bench')"
+    )
+
+
+def _extract_toolchain_channel(doc):
+    tc = doc.get("toolchain")
+    if isinstance(tc, dict) and tc.get("channel"):
+        return str(tc["channel"]).strip()
+    if doc.get("toolchain_channel"):
+        return str(doc["toolchain_channel"]).strip()
+    return None
+
+
+def _derive_oss_validity(doc):
+    projects = [p for p in (doc.get("projects") or []) if isinstance(p, dict)]
+    non_skipped = [p for p in projects if not p.get("skipped")]
+    all_conclusive = bool(non_skipped) and all(
+        p.get("all_cases_conclusive") is True for p in non_skipped
+    )
+    has_failures = bool(doc.get("has_failures"))
+    dry_run = bool(doc.get("dry_run"))
+
+    reasons = list(doc.get("measurement_invalid_reasons") or [])
+    if dry_run and "dry_run" not in reasons:
+        reasons.append("dry_run")
+    if has_failures and "has_failures" not in reasons:
+        reasons.append("has_failures")
+    if not all_conclusive and "cases_not_conclusive" not in reasons:
+        reasons.append("cases_not_conclusive")
+
+    if isinstance(doc.get("measurement_valid"), bool):
+        valid = bool(
+            doc["measurement_valid"]
+            and not has_failures
+            and all_conclusive
+            and not dry_run
+        )
+        if not valid and not reasons:
+            reasons.append("measurement_invalid")
+    else:
+        valid = (not has_failures) and all_conclusive and (not dry_run)
+    return valid, sorted(set(reasons))
+
+
+def _parse_dec(raw):
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        d = Decimal(str(raw))
+    except InvalidOperation:
+        return None
+    return d if d.is_finite() else None
+
+
+def _is_plain_int(val):
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _evaluate_repro_metric(
+    item_id,
+    r1_raw,
+    r2_raw,
+    x1_ms,
+    x2_ms,
+    max_delta_pct_dec,
+    max_warm_delta_ms,
+    *,
+    status_ok=True,
+):
+    r1 = _parse_dec(r1_raw)
+    r2 = _parse_dec(r2_raw)
+    rel_pct = None
+    ratio_ok = False
+
+    if status_ok and r1 is not None and r2 is not None:
+        if r1 == 0 and r2 == 0:
+            rel_pct = Decimal("0.000")
+            ratio_ok = True
+        elif r1 > 0:
+            rel_pct = (abs(r2 - r1) * Decimal(100)) / r1
+            ratio_ok = rel_pct <= max_delta_pct_dec
+
+    both_sub_300 = (
+        status_ok
+        and _is_plain_int(x1_ms)
+        and _is_plain_int(x2_ms)
+        and x1_ms <= WARM_FALLBACK_THRESHOLD_MS
+        and x2_ms <= WARM_FALLBACK_THRESHOLD_MS
+    )
+    abs_delta_ms = (
+        abs(x1_ms - x2_ms) if (_is_plain_int(x1_ms) and _is_plain_int(x2_ms)) else None
+    )
+    warm_ok = bool(
+        both_sub_300
+        and abs_delta_ms is not None
+        and abs_delta_ms <= max_warm_delta_ms
+    )
+
+    passed = bool(status_ok and (ratio_ok or warm_ok))
+    if not status_ok:
+        gate_used = "status_failed"
+    elif ratio_ok:
+        gate_used = "ratio_pct"
+    elif warm_ok:
+        gate_used = "warm_ms"
+    else:
+        gate_used = "exceeded"
+
+    return {
+        "id": item_id,
+        "day1_ratio": str(r1_raw) if r1_raw is not None else None,
+        "day2_ratio": str(r2_raw) if r2_raw is not None else None,
+        "rel_delta_pct": (
+            f"{rel_pct.quantize(Q_PCT, rounding=ROUND_HALF_UP):.3f}"
+            if rel_pct is not None
+            else None
+        ),
+        "day1_xqua_ms": x1_ms if _is_plain_int(x1_ms) else None,
+        "day2_xqua_ms": x2_ms if _is_plain_int(x2_ms) else None,
+        "abs_delta_ms": abs_delta_ms,
+        "passed": passed,
+        "gate_used": gate_used,
+    }
+
+
+def verify_reproducibility(
+    day1_doc,
+    day2_doc,
+    *,
+    day1_path="day1.json",
+    day2_path="day2.json",
+    max_delta_pct=5.0,
+    max_warm_delta_ms=15,
+    allow_host_mismatch=False,
+):
+    """Compare Day-1 vs Day-2 promote-bench or oss-bench artifacts for reproducibility."""
+    if not math.isfinite(max_delta_pct) or max_delta_pct < 0.0:
+        raise CompareError(f"--max-delta-pct must be finite and >= 0 (got {max_delta_pct})")
+    if not _is_plain_int(max_warm_delta_ms) or max_warm_delta_ms < 0:
+        raise CompareError(
+            f"--max-warm-delta-ms must be an integer >= 0 (got {max_warm_delta_ms})"
+        )
+
+    kind1 = _detect_repro_kind("day1", day1_doc)
+    kind2 = _detect_repro_kind("day2", day2_doc)
+    if kind1 != kind2:
+        raise CompareError(
+            f"cannot compare mismatched artifact types: day1 is {kind1}, day2 is {kind2}"
+        )
+
+    max_pct_dec = Decimal(str(max_delta_pct))
+
+    # 1. Provenance checks
+    prov_checks = []
+    c1 = day1_doc.get("commit")
+    c2 = day2_doc.get("commit")
+    if c1 is not None or c2 is not None:
+        c_ok = bool(c1 and c2 and str(c1) == str(c2))
+        prov_checks.append(
+            {"field": "commit", "day1": c1, "day2": c2, "passed": c_ok, "skipped": False}
+        )
+
+    sha1 = (day1_doc.get("xqua") or {}).get("sha256")
+    sha2 = (day2_doc.get("xqua") or {}).get("sha256")
+    sha_ok = bool(sha1 and sha2 and str(sha1) == str(sha2))
+    prov_checks.append(
+        {"field": "xqua.sha256", "day1": sha1, "day2": sha2, "passed": sha_ok, "skipped": False}
+    )
+
+    tc1 = _extract_toolchain_channel(day1_doc)
+    tc2 = _extract_toolchain_channel(day2_doc)
+    if tc1 is not None or tc2 is not None:
+        tc_ok = bool(tc1 and tc2 and tc1 == tc2)
+        prov_checks.append(
+            {
+                "field": "toolchain.channel",
+                "day1": tc1,
+                "day2": tc2,
+                "passed": tc_ok,
+                "skipped": False,
+            }
+        )
+
+    dmi1 = str((day1_doc.get("host") or {}).get("dmi_product_name") or "").strip()
+    dmi2 = str((day2_doc.get("host") or {}).get("dmi_product_name") or "").strip()
+    dmi_ok = True if allow_host_mismatch else (dmi1 == dmi2)
+    prov_checks.append(
+        {
+            "field": "host.dmi_product_name",
+            "day1": dmi1,
+            "day2": dmi2,
+            "passed": dmi_ok,
+            "skipped": bool(allow_host_mismatch),
+        }
+    )
+    provenance_passed = all(item["passed"] for item in prov_checks)
+
+    # 2. Validity checks
+    if kind1 == "promote-bench":
+        v1_ok, v1_reasons, _ = _derive_validity(day1_doc)
+        v2_ok, v2_reasons, _ = _derive_validity(day2_doc)
+    else:
+        v1_ok, v1_reasons = _derive_oss_validity(day1_doc)
+        v2_ok, v2_reasons = _derive_oss_validity(day2_doc)
+    validity = {
+        "day1_valid": v1_ok,
+        "day1_reasons": v1_reasons,
+        "day2_valid": v2_ok,
+        "day2_reasons": v2_reasons,
+        "passed": bool(v1_ok and v2_ok),
+    }
+
+    # 3. Metric checks across shared scenarios / cases
+    metrics = []
+    if kind1 == "promote-bench":
+        sc1_map = day1_doc.get("scenarios") or {}
+        sc2_map = day2_doc.get("scenarios") or {}
+        for sid in CANONICAL_MEASURED_ORDER:
+            if sid in sc1_map and sid in sc2_map:
+                s1 = sc1_map[sid]
+                s2 = sc2_map[sid]
+                st_ok = (
+                    s1.get("kind") == "measured"
+                    and s2.get("kind") == "measured"
+                    and s1.get("conclusive") is True
+                    and s2.get("conclusive") is True
+                )
+                metrics.append(
+                    _evaluate_repro_metric(
+                        sid,
+                        s1.get("ratio_xqua_over_cargo"),
+                        s2.get("ratio_xqua_over_cargo"),
+                        s1.get("xqua_median_ms"),
+                        s2.get("xqua_median_ms"),
+                        max_pct_dec,
+                        max_warm_delta_ms,
+                        status_ok=st_ok,
+                    )
+                )
+
+        ex1_map = day1_doc.get("extra_scenarios") or {}
+        ex2_map = day2_doc.get("extra_scenarios") or {}
+        for sid in ("S6", "S7"):
+            if sid in ex1_map and sid in ex2_map:
+                e1 = ex1_map[sid]
+                e2 = ex2_map[sid]
+                st_ok = (
+                    e1.get("kind") == "measured"
+                    and e2.get("kind") == "measured"
+                    and e1.get("conclusive") is True
+                    and e2.get("conclusive") is True
+                )
+                metrics.append(
+                    _evaluate_repro_metric(
+                        sid,
+                        e1.get("ratio_xqua_over_cargo"),
+                        e2.get("ratio_xqua_over_cargo"),
+                        e1.get("xqua_median_ms"),
+                        e2.get("xqua_median_ms"),
+                        max_pct_dec,
+                        max_warm_delta_ms,
+                        status_ok=st_ok,
+                    )
+                )
+        if "S9" in ex1_map and "S9" in ex2_map:
+            s9_1 = ex1_map["S9"]
+            s9_2 = ex2_map["S9"]
+            cells1 = s9_1.get("cells") or {}
+            cells2 = s9_2.get("cells") or {}
+            for ckey in S9_CELL_ORDER:
+                if ckey in cells1 and ckey in cells2:
+                    c1_obj = cells1[ckey]
+                    c2_obj = cells2[ckey]
+                    c_ok = bool(c1_obj.get("conclusive") and c2_obj.get("conclusive"))
+                    metrics.append(
+                        _evaluate_repro_metric(
+                            f"S9:{ckey}:cold",
+                            c1_obj.get("cold_ratio_over_off_off"),
+                            c2_obj.get("cold_ratio_over_off_off"),
+                            c1_obj.get("cold_median_ms"),
+                            c2_obj.get("cold_median_ms"),
+                            max_pct_dec,
+                            max_warm_delta_ms,
+                            status_ok=c_ok,
+                        )
+                    )
+                    metrics.append(
+                        _evaluate_repro_metric(
+                            f"S9:{ckey}:warm",
+                            c1_obj.get("warm_ratio_over_off_off"),
+                            c2_obj.get("warm_ratio_over_off_off"),
+                            c1_obj.get("warm_median_ms"),
+                            c2_obj.get("warm_median_ms"),
+                            max_pct_dec,
+                            max_warm_delta_ms,
+                            status_ok=c_ok,
+                        )
+                    )
+    else:
+        p1_by_name = {
+            p["name"]: p
+            for p in (day1_doc.get("projects") or [])
+            if isinstance(p, dict) and p.get("name") and not p.get("skipped")
+        }
+        p2_by_name = {
+            p["name"]: p
+            for p in (day2_doc.get("projects") or [])
+            if isinstance(p, dict) and p.get("name") and not p.get("skipped")
+        }
+        for pname, p1 in p1_by_name.items():
+            p2 = p2_by_name.get(pname)
+            if p2 is None:
+                continue
+            cases1 = p1.get("cases") or {}
+            cases2 = p2.get("cases") or {}
+            for cname, c1_tools in cases1.items():
+                c2_tools = cases2.get(cname)
+                if not isinstance(c1_tools, dict) or not isinstance(c2_tools, dict):
+                    continue
+                shared_xqua_tools = [
+                    t
+                    for t in c1_tools
+                    if t in c2_tools and t not in ("cargo", "sccache")
+                ]
+                for tool in shared_xqua_tools:
+                    t1 = c1_tools[tool]
+                    t2 = c2_tools[tool]
+                    if not isinstance(t1, dict) or not isinstance(t2, dict):
+                        continue
+                    st_ok = (
+                        t1.get("status") == "ok"
+                        and t2.get("status") == "ok"
+                        and t1.get("conclusive") is True
+                        and t2.get("conclusive") is True
+                    )
+                    metrics.append(
+                        _evaluate_repro_metric(
+                            f"{pname}:{cname}:{tool}",
+                            t1.get("ratio_over_cargo"),
+                            t2.get("ratio_over_cargo"),
+                            t1.get("median_ms"),
+                            t2.get("median_ms"),
+                            max_pct_dec,
+                            max_warm_delta_ms,
+                            status_ok=st_ok,
+                        )
+                    )
+
+    metrics_passed = bool(metrics) and all(m["passed"] for m in metrics)
+    failure_reasons = []
+    if not provenance_passed:
+        for p in prov_checks:
+            if not p["passed"]:
+                failure_reasons.append(f"provenance_mismatch:{p['field']}")
+    if not validity["passed"]:
+        if not validity["day1_valid"]:
+            failure_reasons.append("day1_measurement_invalid")
+        if not validity["day2_valid"]:
+            failure_reasons.append("day2_measurement_invalid")
+    if not metrics:
+        failure_reasons.append("no_shared_measured_items")
+    else:
+        for m in metrics:
+            if not m["passed"]:
+                failure_reasons.append(f"delta_exceeded:{m['id']}")
+
+    reproducible = bool(provenance_passed and validity["passed"] and metrics_passed)
+    return {
+        "v": 1,
+        "kind": "reproducibility_verification",
+        "artifact_suite": kind1,
+        "day1_path": day1_path,
+        "day2_path": day2_path,
+        "max_delta_pct": float(max_delta_pct),
+        "max_warm_delta_ms": int(max_warm_delta_ms),
+        "allow_host_mismatch": bool(allow_host_mismatch),
+        "reproducible": reproducible,
+        "failure_reasons": failure_reasons,
+        "provenance": {
+            "passed": provenance_passed,
+            "checks": prov_checks,
+        },
+        "validity": validity,
+        "metrics": {
+            "passed": metrics_passed,
+            "total_checked": len(metrics),
+            "passed_count": sum(1 for m in metrics if m["passed"]),
+            "failed_count": sum(1 for m in metrics if not m["passed"]),
+            "items": metrics,
+        },
+    }
+
+
+def render_repro_markdown(report):
+    lines = ["# xqua Day-1 vs Day-2 Reproducibility Report", ""]
+    if report["reproducible"]:
+        lines.append(
+            f"> **REPRODUCIBILITY: PASS** - Suite `{report['artifact_suite']}` passed all "
+            f"provenance, measurement validity, and delta gates "
+            f"(max_delta_pct={report['max_delta_pct']}%, "
+            f"max_warm_delta_ms={report['max_warm_delta_ms']} ms)."
+        )
+    else:
+        reasons = ", ".join(report["failure_reasons"]) or "failed"
+        lines.append(
+            f"> **REPRODUCIBILITY: FAIL** - Suite `{report['artifact_suite']}` failed "
+            f"reproducibility sign-off ({reasons})."
+        )
+    lines.append("")
+
+    lines.append("## Provenance Gate")
+    lines.append("")
+    lines.append("| Field | Day 1 | Day 2 | Status |")
+    lines.append("| --- | --- | --- | --- |")
+    for item in report["provenance"]["checks"]:
+        status = "SKIPPED (allowed)" if item["skipped"] else ("PASS" if item["passed"] else "FAIL")
+        lines.append(
+            f"| `{_md_cell(item['field'])}` | `{_md_cell(_fmt_val(item['day1']))}` | "
+            f"`{_md_cell(_fmt_val(item['day2']))}` | {_md_cell(status)} |"
+        )
+    lines.append("")
+
+    lines.append("## Measurement Validity Gate")
+    lines.append("")
+    lines.append("| Run | Path | Valid | Invalid Reasons |")
+    lines.append("| --- | --- | --- | --- |")
+    val = report["validity"]
+    r1_s = ",".join(val["day1_reasons"]) if val["day1_reasons"] else "none"
+    r2_s = ",".join(val["day2_reasons"]) if val["day2_reasons"] else "none"
+    lines.append(
+        f"| Day 1 | `{_md_cell(report['day1_path'])}` | "
+        f"{str(val['day1_valid']).lower()} | `{_md_cell(r1_s)}` |"
+    )
+    lines.append(
+        f"| Day 2 | `{_md_cell(report['day2_path'])}` | "
+        f"{str(val['day2_valid']).lower()} | `{_md_cell(r2_s)}` |"
+    )
+    lines.append("")
+
+    lines.append("## Scenario and Case Ratio Stability")
+    lines.append("")
+    lines.append(
+        "| Item | Day 1 Ratio | Day 2 Ratio | Rel Delta % | "
+        "Day 1 xqua ms | Day 2 xqua ms | Abs Delta ms | Gate | Verdict |"
+    )
+    lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+    for m in report["metrics"]["items"]:
+        verdict = "PASS" if m["passed"] else "FAIL"
+        pct_s = f"{m['rel_delta_pct']}%" if m["rel_delta_pct"] is not None else "n/a"
+        row = [
+            m["id"],
+            _fmt_val(m["day1_ratio"]),
+            _fmt_val(m["day2_ratio"]),
+            pct_s,
+            _fmt_val(m["day1_xqua_ms"]),
+            _fmt_val(m["day2_xqua_ms"]),
+            _fmt_val(m["abs_delta_ms"]),
+            m["gate_used"],
+            verdict,
+        ]
+        lines.append("| " + " | ".join(_md_cell(c) for c in row) + " |")
+    lines.append("")
+
+    md = "\n".join(lines).replace(EM_DASH, "-")
+    if not md.endswith("\n"):
+        md += "\n"
+    return md
+
+
 def build_arg_parser():
     parser = argparse.ArgumentParser(
-        description="Compare 1..N JSON v2 benchmark artifacts across operating systems."
+        description=(
+            "Compare 1..N JSON v2 benchmark artifacts across operating systems, "
+            "or verify Day-1 vs Day-2 reproducibility (--verify-repro)."
+        )
     )
     parser.add_argument(
         "--inputs",
         nargs="+",
-        required=True,
+        default=None,
         metavar="LABEL=PATH",
         help="One or more LABEL=PATH benchmark JSON v2 artifacts",
     )
     parser.add_argument(
+        "--verify-repro",
+        nargs=2,
+        default=None,
+        metavar=("DAY1_JSON", "DAY2_JSON"),
+        help="Verify Day-1 vs Day-2 reproducibility across two promote or oss-bench JSON artifacts",
+    )
+    parser.add_argument(
+        "--max-delta-pct",
+        type=float,
+        default=5.0,
+        help="Maximum allowed relative ratio delta percentage for --verify-repro (default: 5.0)",
+    )
+    parser.add_argument(
+        "--max-warm-delta-ms",
+        type=int,
+        default=15,
+        help="Allowed absolute ms delta when both medians are <= 300 ms (default: 15)",
+    )
+    parser.add_argument(
+        "--allow-host-mismatch",
+        action="store_true",
+        help="Allow host.dmi_product_name to differ during --verify-repro",
+    )
+    parser.add_argument(
         "--out-md",
-        required=True,
+        default=None,
         metavar="PATH",
-        help="Output Markdown comparison path (opened with O_EXCL)",
+        help="Output Markdown path (required with --inputs; opened with O_EXCL)",
     )
     parser.add_argument(
         "--out-json",
@@ -672,6 +1210,38 @@ def main(argv=None):
     parser = build_arg_parser()
     try:
         args = parser.parse_args(argv if argv is not None else sys.argv[1:])
+        if args.inputs and args.verify_repro:
+            raise CompareError("--inputs and --verify-repro are mutually exclusive")
+        if not args.inputs and not args.verify_repro:
+            raise CompareError("either --inputs or --verify-repro must be provided")
+
+        if args.verify_repro:
+            day1_path, day2_path = args.verify_repro
+            day1_doc = _load_raw_json("day1", day1_path)
+            day2_doc = _load_raw_json("day2", day2_path)
+            report = verify_reproducibility(
+                day1_doc,
+                day2_doc,
+                day1_path=day1_path,
+                day2_path=day2_path,
+                max_delta_pct=args.max_delta_pct,
+                max_warm_delta_ms=args.max_warm_delta_ms,
+                allow_host_mismatch=args.allow_host_mismatch,
+            )
+            md_text = render_repro_markdown(report)
+            if args.out_md:
+                write_text_exclusive(args.out_md, md_text)
+            else:
+                sys.stdout.write(md_text)
+            if args.out_json:
+                json_text = (
+                    json.dumps(report, sort_keys=True, indent=2).replace(EM_DASH, "-") + "\n"
+                )
+                write_text_exclusive(args.out_json, json_text)
+            return 0 if report["reproducible"] else 1
+
+        if not args.out_md:
+            raise CompareError("--out-md is required with --inputs")
         labeled_paths = parse_label_inputs(args.inputs)
         artifacts = load_artifacts(labeled_paths)
         summary = build_comparison_summary(artifacts)

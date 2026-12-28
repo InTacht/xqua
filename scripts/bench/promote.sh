@@ -14,6 +14,9 @@
 #       [--ci-rate-usd-per-min R] \
 #       [--toolchain CHANNEL] \
 #       [--daemon off|auto] \
+#       [--incremental off|auto] \
+#       [--profile promote|cloud-diagnostic] \
+#       [--archive-dir DIR] \
 #       [--setup-only] \
 #       [--smoke] \
 #       [--require-publishable] \
@@ -36,15 +39,25 @@ CORPUS_REV="HEAD"
 CI_RATE="0.008"
 TOOLCHAIN=""
 DAEMON_MODE="off"
+INCREMENTAL_MODE="off"
+PROFILE="promote"
 ARCHIVE_DIR=""
 SETUP_ONLY=0
 SMOKE=0
 REQUIRE_PUBLISHABLE=0
 ALLOW_TARGET_LOSS=0
+FAILED_SCENARIO=""
+FAILED_MESSAGE=""
+PROMOTE_REPORT_WRITTEN=0
 
 die() { echo "promote: $*" >&2; exit 2; }
 log() { echo "promote: $*" >&2; }
-fail_scenario() { echo "promote: FAIL $1 $2" >&2; exit 1; }
+fail_scenario() {
+  FAILED_SCENARIO="$1"
+  FAILED_MESSAGE="$2"
+  echo "promote: FAIL $1 $2" >&2
+  exit 1
+}
 
 need_val() {
   [ "$#" -ge 2 ] || die "$1 requires a value"
@@ -62,6 +75,8 @@ while [ "$#" -gt 0 ]; do
     --toolchain) need_val "$@"; [ -n "$2" ] || die "--toolchain must not be empty"; TOOLCHAIN="$2"; shift 2 ;;
     --archive-dir) need_val "$@"; [ -n "$2" ] || die "--archive-dir must not be empty"; ARCHIVE_DIR="$2"; shift 2 ;;
     --daemon) need_val "$@"; DAEMON_MODE="$2"; shift 2 ;;
+    --incremental) need_val "$@"; INCREMENTAL_MODE="$2"; shift 2 ;;
+    --profile) need_val "$@"; PROFILE="$2"; shift 2 ;;
     --setup-only) SETUP_ONLY=1; shift ;;
     --smoke) SMOKE=1; shift ;;
     --require-publishable) REQUIRE_PUBLISHABLE=1; shift ;;
@@ -70,6 +85,19 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
+case "$DAEMON_MODE" in
+  off|auto) ;;
+  *) die "--daemon must be off or auto: $DAEMON_MODE" ;;
+esac
+case "$INCREMENTAL_MODE" in
+  off|auto) ;;
+  *) die "--incremental must be off or auto: $INCREMENTAL_MODE" ;;
+esac
+case "$PROFILE" in
+  promote|cloud-diagnostic) ;;
+  *) die "--profile must be promote or cloud-diagnostic: $PROFILE" ;;
+esac
+
 NPROC="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)"
 if [ "$SMOKE" -eq 1 ]; then
   [ -n "$RUNS" ] || RUNS=2
@@ -77,12 +105,21 @@ if [ "$SMOKE" -eq 1 ]; then
   [ -n "$WORKTREES" ] || WORKTREES=2
   MIN_RUNS_FLOOR=1
   MIN_QUIET_FLOOR=1
+  QUIET_WAIT_SECS=15
+elif [ "$PROFILE" = "cloud-diagnostic" ]; then
+  [ -n "$RUNS" ] || RUNS=5
+  [ -n "$MIN_QUIET" ] || MIN_QUIET=1
+  [ -n "$WORKTREES" ] || WORKTREES=3
+  MIN_RUNS_FLOOR=1
+  MIN_QUIET_FLOOR=1
+  QUIET_WAIT_SECS=15
 else
   [ -n "$RUNS" ] || RUNS=10
   [ -n "$MIN_QUIET" ] || MIN_QUIET=8
   [ -n "$WORKTREES" ] || WORKTREES=3
   MIN_RUNS_FLOOR=8
   MIN_QUIET_FLOOR=8
+  QUIET_WAIT_SECS=90
 fi
 if [ -z "$JOBS" ]; then
   JOBS=$(( NPROC < 4 ? NPROC : 4 ))
@@ -99,10 +136,6 @@ is_uint "$JOBS" || die "--jobs must be an integer"
 [ "$MIN_QUIET" -le "$RUNS" ] || die "--min-quiet ($MIN_QUIET) must be <= --runs ($RUNS)"
 [ "$WORKTREES" -ge 2 ] && [ "$WORKTREES" -le 8 ] || die "--worktrees must be in 2..=8"
 [ "$JOBS" -ge 1 ] && [ "$JOBS" -le "$NPROC" ] || die "--jobs must be in 1..=$NPROC"
-case "$DAEMON_MODE" in
-  off|auto) ;;
-  *) die "--daemon must be off or auto: $DAEMON_MODE" ;;
-esac
 
 PYTHONDONTWRITEBYTECODE=1 python3 -B -I - "$CI_RATE" <<'EOF' || die "invalid --ci-rate-usd-per-min: $CI_RATE"
 from decimal import Decimal, InvalidOperation
@@ -152,31 +185,32 @@ case "$XQUA_BIN" in
   *) die "XQUA_BIN must be a release build (a path through target/release): $XQUA_BIN" ;;
 esac
 
-HAS_TEST_HOOKS="$(PYTHONDONTWRITEBYTECODE=1 python3 -B -I - "$XQUA_BIN" <<'EOF'
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+HAS_TEST_HOOKS="$(PYTHONDONTWRITEBYTECODE=1 python3 -B -I - "$ROOT/scripts/bench" "$XQUA_BIN" <<'EOF'
 import sys
-hooks = (
-    b"XQUA_TEST_HOOKS",
-    b"XQUA_TEST_RESULT_WINDOW_MS",
-    b"XQUA_TEST_ATTACH_NOTIFY_DIR",
-    b"XQUA_TEST_DAEMON_RESULT_WINDOW_MS",
-    b"XQUA_TEST_WORKER_PANIC",
-    b"XQUA_TEST_WAL_FAIL",
-    b"XQUA_TEST_DEV_KILL_AFTER",
-    b"XQUA_TEST_LOCAL_UNITS",
-    b"XQUA_TEST_NO_BARRIER",
-    b"XQUA_TEST_BOOT_ID",
-    b"XQUA_TEST_FAIL_UNIT",
-    b"XQUA_TEST_INCR_KILL",
-)
-with open(sys.argv[1], "rb") as f:
-    data = f.read()
-print("true" if any(h in data for h in hooks) else "false")
+sys.path.insert(0, sys.argv[1])
+import bench_common as bc
+print("true" if bc.has_test_hooks(sys.argv[2]) else "false")
 EOF
 )"
 
-ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+if [ -n "$ARCHIVE_DIR" ]; then
+  ARCHIVE_DIR="$(PYTHONDONTWRITEBYTECODE=1 python3 -B -I - "$ROOT/scripts/bench" "$ARCHIVE_DIR" "$ROOT" "$XQUA_HOME" <<'EOF'
+import sys
+sys.path.insert(0, sys.argv[1])
+import bench_common as bc
+try:
+    print(bc.validate_archive_dir(sys.argv[2], sys.argv[3], xqua_home=sys.argv[4]))
+except bc.BenchCommonError as exc:
+    print(f"promote: {exc}", file=sys.stderr)
+    sys.exit(2)
+EOF
+)" || exit 2
+fi
+
 export XQUA_HOME
-unset RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER RUSTC RUSTDOC CARGO_TARGET_DIR CARGO_BUILD_JOBS RUSTFLAGS CARGO_HOME
+unset RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER RUSTC RUSTDOC CARGO_TARGET_DIR CARGO_BUILD_JOBS RUSTFLAGS CARGO_HOME \
+  CI GITHUB_ACTIONS BUILDKITE GITLAB_CI CIRCLECI JENKINS_URL TF_BUILD
 if [ -n "$TOOLCHAIN" ]; then
   RUSTUP_TOOLCHAIN="$TOOLCHAIN"
 else
@@ -248,9 +282,27 @@ restore_fixtures() {
 }
 cleanup_promote() {
   restore_fixtures
-  if [ -n "$ARCHIVE_DIR" ] && [ -d "$RUN_DIR" ]; then
+  if [ "$PROMOTE_REPORT_WRITTEN" -eq 0 ] && [ -n "${RUN_DIR:-}" ] && [ -s "$RUN_DIR/pairs.ndjson" ]; then
+    local partial_out="$H/results/promote-$STAMP.json"
+    if [ ! -e "$partial_out" ]; then
+      ENDED_AT="${ENDED_AT:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
+      FSYNC_BEFORE="${FSYNC_BEFORE:-{\"max_us\":0,\"median_us\":0,\"n\":0,\"p90_us\":0}}"
+      FSYNC_AFTER="${FSYNC_AFTER:-$FSYNC_BEFORE}"
+      write_meta_json 2>/dev/null || true
+      if [ -s "$RUN_DIR/meta.json" ]; then
+        PYTHONDONTWRITEBYTECODE=1 python3 -B -I "$ROOT/scripts/bench/promote_report.py" \
+          --pairs "$RUN_DIR/pairs.ndjson" \
+          --meta "$RUN_DIR/meta.json" \
+          --scenarios "$SCENARIO_CSV" \
+          --out "$partial_out" \
+          --min-quiet "$MIN_QUIET" \
+          --ci-rate-usd-per-min "$CI_RATE" >/dev/null 2>&1 || true
+      fi
+    fi
+  fi
+  if [ -n "$ARCHIVE_DIR" ] && [ -d "${RUN_DIR:-}" ]; then
     mkdir -p "$ARCHIVE_DIR/logs"
-    for lf in engine.log cargo.log pairs.ndjson meta.json; do
+    for lf in engine.log cargo.log fetch.log pairs.ndjson meta.json; do
       [ -f "$RUN_DIR/$lf" ] && cp "$RUN_DIR/$lf" "$ARCHIVE_DIR/logs/$lf" 2>/dev/null || true
     done
     cp "$H"/results/promote-*.json "$ARCHIVE_DIR/" 2>/dev/null || true
@@ -266,11 +318,19 @@ trap 'exit 143' TERM
 pin() { printf '[toolchain]\nchannel = "%s"\n' "$RUSTUP_TOOLCHAIN" >"$1/rust-toolchain.toml"; }
 
 # engine <dir> <out.json> <subcmd> [args...]
-# Places --json immediately after <subcmd> so it always precedes any `--` separator.
+# Places --json (and --incremental auto when enabled, except on --via cargo)
+# immediately after <subcmd> so flags always precede any `--` separator.
 engine() {
-  local dir="$1" out="$2" sub="$3"
+  local dir="$1" out="$2" sub="$3" a via_cargo=0
   shift 3
-  (cd "$dir" && "$XQUA_BIN" "$sub" --json "$@") >"$out" 2>>"$RUN_DIR/engine.log"
+  for a in "$@"; do
+    [ "$a" = "--via" ] && via_cargo=1
+  done
+  local extra=()
+  if [ "$INCREMENTAL_MODE" = "auto" ] && [ "$via_cargo" -eq 0 ]; then
+    extra+=(--incremental auto)
+  fi
+  (cd "$dir" && "$XQUA_BIN" "$sub" --json "${extra[@]+"${extra[@]}"}" "$@") >"$out" 2>>"$RUN_DIR/engine.log"
 }
 
 plain_cargo() { # plain_cargo <ws> <target> <subcmd> [args...]
@@ -369,7 +429,7 @@ IDLE=0
 BO=0
 quiet_gate() {
   local i id bo
-  for i in $(seq 1 90); do
+  for i in $(seq 1 "$QUIET_WAIT_SECS"); do
     read -r id bo < <(vmstat 1 2 | tail -1 | awk '{print $15, $10}')
     IDLE="$id"
     BO="$bo"
@@ -839,6 +899,16 @@ EOF
 run_s4a() {
   local i s x_ms c_ms first out sem_out sem_ok sem_detail
   warm_s4
+  if [ "$INCREMENTAL_MODE" = "auto" ]; then
+    cp "$P/originals/wire.rs" "$S4_XQUA/$WIRE_REL"
+    cp "$P/originals/wire.rs" "$S4_CARGO/$WIRE_REL"
+    printf '\n#[allow(dead_code)]\nconst PROMOTE_NONCE_S4A_SEED: u64 = 0;\n' >>"$S4_XQUA/$WIRE_REL"
+    printf '\n#[allow(dead_code)]\nconst PROMOTE_NONCE_S4A_SEED: u64 = 0;\n' >>"$S4_CARGO/$WIRE_REL"
+    sleep 1.2
+    engine "$S4_XQUA" "$RUN_DIR/s4a-seed-xqua.json" check -j "$JOBS" || die "S4a incremental seed xqua"
+    plain_cargo "$S4_CARGO" "$P/s4/cargo-target" check -j "$JOBS" || die "S4a incremental seed cargo"
+    sleep 1.2
+  fi
   log "S4a: incremental leaf edit in $WIRE_REL ($RUNS pairs)"
   for i in $(seq 1 "$RUNS"); do
     cp "$P/originals/wire.rs" "$S4_XQUA/$WIRE_REL"
@@ -938,64 +1008,43 @@ EOF
   restore_fixtures
 }
 
-# --- main execution. ---------------------------------------------------------
-setup
-if [ "$SETUP_ONLY" -eq 1 ]; then
-  log "setup done in $P"
-  exit 0
-fi
+write_meta_json() {
+  local commit dirty diff_sha corpus_commit
+  commit="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo 0000000000000000000000000000000000000000)"
+  dirty=false
+  [ -z "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ] || dirty=true
+  diff_sha="$(git -C "$ROOT" diff HEAD 2>/dev/null | sha256sum | cut -d' ' -f1)"
+  corpus_commit="$(cat "$P/corpus-commit" 2>/dev/null || echo "$commit")"
 
-FSYNC_BEFORE="$(fsync_probe)"
-: >"$RUN_DIR/pairs.ndjson"
-
-for sid in "${SCENARIO_LIST[@]}"; do
-  case "$sid" in
-    S0) run_s0 ;;
-    S1) run_s1 ;;
-    S2) run_s2 ;;
-    S3) run_s3 ;;
-    S4a) run_s4a ;;
-    S4b) run_s4b ;;
-    S5) ;; # derived_proxy computed by promote_report.py
-  esac
-done
-
-FSYNC_AFTER="$(fsync_probe)"
-ENDED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-
-COMMIT="$(git -C "$ROOT" rev-parse HEAD)"
-DIRTY=false
-[ -z "$(git -C "$ROOT" status --porcelain)" ] || DIRTY=true
-DIFF_SHA="$(git -C "$ROOT" diff HEAD | sha256sum | cut -d' ' -f1)"
-CORPUS_COMMIT="$(cat "$P/corpus-commit")"
-
-PYTHONDONTWRITEBYTECODE=1 python3 -B -I - \
-  "$ROOT/scripts/bench" \
-  "$RUN_DIR/meta.json" \
-  "$H" "$RUN_DIR" "$XQUA_BIN" "$IS_RELEASE_PATH" "$HAS_TEST_HOOKS" \
-  "$COMMIT" "$DIRTY" "$DIFF_SHA" "$CORPUS_COMMIT" \
-  "$RUNS" "$WORKTREES" "$JOBS" "$SMOKE" "$DAEMON_MODE" \
-  "$STARTED_AT" "$ENDED_AT" "$DISK_GATE_US" \
-  "$FSYNC_BEFORE" "$FSYNC_AFTER" \
-  "$RUSTUP_TOOLCHAIN" "$S1_DISK_XQUA" "$S1_DISK_CARGO" \
-  "$S4B_AUDIT_XQUA" "$S4B_AUDIT_CARGO" <<'EOF'
-import json, os, platform, subprocess, sys
+  PYTHONDONTWRITEBYTECODE=1 python3 -B -I - \
+    "$ROOT/scripts/bench" \
+    "$RUN_DIR/meta.json" \
+    "$H" "$RUN_DIR" "$XQUA_BIN" "$IS_RELEASE_PATH" "$HAS_TEST_HOOKS" \
+    "$commit" "$dirty" "$diff_sha" "$corpus_commit" \
+    "$RUNS" "$WORKTREES" "$JOBS" "$SMOKE" "$DAEMON_MODE" "$INCREMENTAL_MODE" "$PROFILE" \
+    "$STARTED_AT" "$ENDED_AT" "$DISK_GATE_US" \
+    "$FSYNC_BEFORE" "$FSYNC_AFTER" \
+    "$RUSTUP_TOOLCHAIN" "$S1_DISK_XQUA" "$S1_DISK_CARGO" \
+    "$S4B_AUDIT_XQUA" "$S4B_AUDIT_CARGO" \
+    "$FAILED_SCENARIO" "$FAILED_MESSAGE" <<'EOF'
+import json, os, subprocess, sys
 
 (
     bench_dir,
     meta_path,
     h, run_dir, xqua_bin, is_rel, has_hooks,
     commit, dirty, diff_sha, corpus_commit,
-    runs, worktrees, jobs, smoke, daemon_mode,
+    runs, worktrees, jobs, smoke, daemon_mode, incremental_mode, profile,
     started_at, ended_at, disk_gate_us,
     fsync_before, fsync_after,
     toolchain_channel, s1_xqua, s1_cargo,
     s4b_xqua, s4b_cargo,
+    failed_sid, failed_msg,
 ) = sys.argv[1:]
 
 if bench_dir not in sys.path:
     sys.path.insert(0, bench_dir)
-import promote_report as pr
+import bench_common as bc
 
 def sh(args):
     try:
@@ -1004,71 +1053,13 @@ def sh(args):
     except OSError:
         return 127, ""
 
-def read_text(path):
-    try:
-        with open(path, "r", encoding="utf-8", errors="ignore") as f:
-            return f.read()
-    except OSError:
-        return ""
-
 def du(path):
     if not os.path.exists(path):
         return 0
     rc, out = sh(["du", "-sb", path])
     return int(out.split()[0]) if rc == 0 and out else 0
 
-os_name = platform.system()
-arch = platform.machine()
-_, uname = sh(["uname", "-a"])
-cpuinfo = read_text("/proc/cpuinfo")
-cpu_model = ""
-has_hypervisor_flag = False
-for line in cpuinfo.splitlines():
-    if not cpu_model and line.lower().startswith("model name"):
-        cpu_model = line.split(":", 1)[1].strip()
-    if line.lower().startswith("flags"):
-        flags = line.split(":", 1)[1].split()
-        if "hypervisor" in flags:
-            has_hypervisor_flag = True
-
-mem_bytes = 0
-for line in read_text("/proc/meminfo").splitlines():
-    if line.startswith("MemTotal:"):
-        mem_bytes = int(line.split()[1]) * 1024
-        break
-
-_, fs_type = sh(["stat", "-f", "-c", "%T", h])
-proc_version = read_text("/proc/version").lower()
-wsl = (
-    "microsoft" in proc_version
-    or "wsl" in proc_version
-    or bool(os.environ.get("WSL_DISTRO_NAME"))
-    or bool(os.environ.get("WSL_INTEROP"))
-)
-
-rc_ct, ct_out = sh(["systemd-detect-virt", "--container"])
-container = (
-    os.path.exists("/.dockerenv")
-    or os.path.exists("/run/.containerenv")
-    or (rc_ct == 0 and ct_out not in ("", "none", "wsl"))
-)
-
-dmi_texts = {
-    "sys_vendor": read_text("/sys/class/dmi/id/sys_vendor"),
-    "product_name": read_text("/sys/class/dmi/id/product_name"),
-    "board_vendor": read_text("/sys/class/dmi/id/board_vendor"),
-    "bios_vendor": read_text("/sys/class/dmi/id/bios_vendor"),
-}
-dmi_product_name = dmi_texts["product_name"].strip()
-rc_vm, vm_out = sh(["systemd-detect-virt", "--vm"])
-virt_kind = pr.classify_virt_kind(rc_vm, vm_out, dmi_texts, has_hypervisor_flag)
-
-bare_metal_linux = (
-    os_name == "Linux"
-    and not wsl
-    and not container
-    and virt_kind == "none"
-)
+host = bc.collect_host_metadata(h)
 
 _, rustc_vv = sh(["rustc", "-vV"])
 _, cargo_v = sh(["cargo", "-V"])
@@ -1087,22 +1078,11 @@ meta = {
     "jobs": int(jobs),
     "smoke": smoke == "1",
     "daemon_mode": daemon_mode,
+    "incremental_mode": incremental_mode,
+    "profile": profile,
     "started_at": started_at,
     "ended_at": ended_at,
-    "host": {
-        "os": os_name,
-        "arch": arch,
-        "uname": uname,
-        "cpu_model": cpu_model,
-        "nproc": os.cpu_count() or 1,
-        "mem_bytes": mem_bytes,
-        "fs_type": fs_type,
-        "wsl": wsl,
-        "container": container,
-        "virt_kind": virt_kind,
-        "dmi_product_name": dmi_product_name,
-        "bare_metal_linux": bare_metal_linux,
-    },
+    "host": host,
     "toolchain": {
         "channel": toolchain_channel,
         "rustc_vv": rustc_vv,
@@ -1134,13 +1114,50 @@ if s4b_xqua != "null" or s4b_cargo != "null":
         "xqua_executed": None if s4b_xqua == "null" else int(s4b_xqua),
         "cargo_executed": None if s4b_cargo == "null" else int(s4b_cargo),
     }
+if failed_sid:
+    actor = "baseline_failed" if "cargo" in failed_msg.lower() else "xqua_failed"
+    meta["scenario_failures"] = {
+        failed_sid: {
+            "actor": actor,
+            "phase": "timed_pair",
+            "message": failed_msg,
+        }
+    }
 
 with open(meta_path, "w", encoding="utf-8") as f:
     json.dump(meta, f, sort_keys=True)
 EOF
+}
+
+# --- main execution. ---------------------------------------------------------
+setup
+if [ "$SETUP_ONLY" -eq 1 ]; then
+  log "setup done in $P"
+  exit 0
+fi
+
+FSYNC_BEFORE="$(fsync_probe)"
+: >"$RUN_DIR/pairs.ndjson"
+
+for sid in "${SCENARIO_LIST[@]}"; do
+  case "$sid" in
+    S0) run_s0 ;;
+    S1) run_s1 ;;
+    S2) run_s2 ;;
+    S3) run_s3 ;;
+    S4a) run_s4a ;;
+    S4b) run_s4b ;;
+    S5) ;; # derived_proxy computed by promote_report.py
+  esac
+done
+
+FSYNC_AFTER="$(fsync_probe)"
+ENDED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+write_meta_json
 
 OUT="$H/results/promote-$STAMP.json"
 [ ! -e "$OUT" ] || die "$OUT already exists"
+PROMOTE_REPORT_WRITTEN=1
 
 REPORT_ARGS=(
   --pairs "$RUN_DIR/pairs.ndjson"

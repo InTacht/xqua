@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
 """Cross-OS external OSS Rust benchmark runner (xqua vs cargo vs cargo + sccache).
 
-Benchmarks external Rust repositories across Ubuntu Linux, macOS Apple Silicon
-(arm64), and Windows x64 MSVC with matched parallelism (-j J), offline vendor
-parity, virgin vs warm-vendor cold-build split, fair disk accounting, untimed
-causal telemetry (--json --why-rerun), and immediate worktree cleanup for
-disk-constrained Cloud VMs.
+Benchmarks external Rust repositories across Ubuntu Linux (including bare-metal
+AWS .metal hosts), macOS Apple Silicon (arm64), and Windows x64 MSVC with
+matched parallelism (-j J), offline vendor parity, virgin vs warm-vendor
+cold-build split, fair disk accounting, quiet-gated medians with noisy-sample
+retry budget, per-case atomic checkpoints, untimed v0.12.0 causal telemetry
+(--json --why-rerun), optional --cases subsetting and --incremental auto, and
+immediate worktree cleanup for disk-constrained Cloud VMs.
 
 Pure Python 3 standard library only. Zero em dashes anywhere.
 """
 
 import argparse
 from datetime import datetime, timezone
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal
 import hashlib
 import json
 import os
@@ -64,6 +66,8 @@ DEFAULT_TOOLS_CSV = "cargo,sccache,xqua"
 VALID_TOOLS = ("cargo", "sccache", "xqua", "xqua-plain")
 VALID_DAEMON_MODES = ("off", "auto")
 SCCACHE_DEFAULT_CACHE_SIZE = "20G"
+DEFAULT_TOOLCHAIN_VERSION = bc.DEFAULT_TOOLCHAIN_VERSION
+NOISY_RETRY_BUDGET = 2
 
 BUILD_CASES = (
     "cold_virgin",
@@ -80,21 +84,34 @@ TEST_CASES = (
     "test_cold",
     "test_replay",
 )
-
-TEST_HOOK_MARKERS = (
-    b"XQUA_TEST_HOOKS",
-    b"XQUA_TEST_RESULT_WINDOW_MS",
-    b"XQUA_TEST_ATTACH_NOTIFY_DIR",
-    b"XQUA_TEST_DAEMON_RESULT_WINDOW_MS",
-    b"XQUA_TEST_WORKER_PANIC",
-    b"XQUA_TEST_WAL_FAIL",
-    b"XQUA_TEST_DEV_KILL_AFTER",
+ALL_CASES = BUILD_CASES + TEST_CASES
+EDIT_CASES = (
+    "edit_top",
+    "edit_top_immediate",
+    "edit_top_settled",
+    "edit_base",
+)
+NEEDS_WARM_WS1_CASES = (
+    "noop",
+    "edit_top",
+    "edit_top_immediate",
+    "edit_top_settled",
+    "edit_base",
+    "undo_edit",
+    "second_checkout",
 )
 
 Q_RATIO = Decimal("0.001")
 Q_GB = Decimal("0.01")
 SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+# Re-export shared pure-stdlib helpers from bench_common (zero duplication).
+med = bc.med
+p90 = bc.p90
+fmt_ratio = bc.fmt_ratio
+resolve_default_toolchain = bc.resolve_default_toolchain
+extract_failure_excerpt = bc.extract_failure_excerpt
 
 
 class BenchOssError(Exception):
@@ -108,28 +125,6 @@ def utc_now_iso():
 def utc_stamp():
     now = datetime.now(timezone.utc)
     return f"{now.strftime('%Y%m%dT%H%M%S')}{now.microsecond:06d}Z-{os.getpid()}"
-
-
-def med(values):
-    if not values:
-        return None
-    ordered = sorted(values)
-    return ordered[(len(ordered) + 1) // 2 - 1]
-
-
-def p90(values):
-    if not values:
-        return None
-    ordered = sorted(values)
-    idx = (90 * len(ordered) + 99) // 100 - 1
-    return ordered[min(max(idx, 0), len(ordered) - 1)]
-
-
-def fmt_ratio(num, den):
-    if num is None or den is None or den <= 0:
-        return None
-    val = (Decimal(num) / Decimal(den)).quantize(Q_RATIO, rounding=ROUND_HALF_UP)
-    return f"{val:.3f}"
 
 
 def check_supported_platform(os_name=None, arch=None):
@@ -162,6 +157,41 @@ def parse_tools(raw):
                 f"unknown tool in --tools: {tool} (expected {', '.join(VALID_TOOLS)})"
             )
     return tools
+
+
+def parse_cases(raw_cases, *, no_tests=False):
+    """Resolve active OSS benchmark cases (--cases overrides --no-tests)."""
+    if raw_cases is None:
+        return list(BUILD_CASES) if no_tests else list(ALL_CASES)
+    items = parse_csv_items(raw_cases, "--cases")
+    for case_name in items:
+        if case_name not in ALL_CASES:
+            raise BenchOssError(
+                f"unknown case in --cases: {case_name} (expected {', '.join(ALL_CASES)})"
+            )
+    return items
+
+
+def resolve_min_quiet_reps(
+    reps,
+    *,
+    explicit_min_quiet_reps=None,
+    smoke=False,
+    profile="promote",
+):
+    """Resolve minimum quiet repetitions required for a case to be conclusive."""
+    if reps < 1:
+        raise BenchOssError(f"--reps must be >= 1: {reps}")
+    if explicit_min_quiet_reps is not None:
+        mq = int(explicit_min_quiet_reps)
+        if mq < 1 or mq > reps:
+            raise BenchOssError(
+                f"--min-quiet-reps ({mq}) must be in 1..={reps}"
+            )
+        return mq
+    if smoke or profile == "cloud-diagnostic":
+        return 1
+    return max(1, (4 * int(reps) + 4) // 5)
 
 
 def resolve_project_specs(
@@ -304,68 +334,44 @@ def validate_scratch_root(raw_path, home_dir=None):
     return candidate
 
 
-def _force_writable(func, path, _exc_info):
-    try:
-        os.chmod(path, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
-    except OSError:
-        pass
-    try:
-        func(path)
-    except OSError:
-        pass
-
-
 def remove_tree_force(path):
-    target = Path(path)
-    if not target.exists():
-        return
-    for root, dirs, files in os.walk(str(target)):
-        for d_name in dirs:
-            p = os.path.join(root, d_name)
-            try:
-                os.chmod(p, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
-            except OSError:
-                pass
-        for f_name in files:
-            p = os.path.join(root, f_name)
-            try:
-                os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
-            except OSError:
-                pass
-    shutil.rmtree(str(target), onerror=_force_writable)
+    bc.rmtree_force(path)
 
 
 def write_exclusive_text(path, content):
-    out_path = Path(path)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        with open(out_path, "x", encoding="utf-8", newline="\n") as handle:
-            handle.write(content)
-    except FileExistsError as exc:
-        raise BenchOssError(f"refusing to overwrite existing artifact (O_EXCL): {out_path}") from exc
-    except OSError as exc:
-        raise BenchOssError(f"cannot write output file {out_path}: {exc}") from exc
+        return bc.write_exclusive_text(path, content)
+    except bc.BenchCommonError as exc:
+        raise BenchOssError(str(exc)) from exc
 
 
 def write_exclusive_json(path, doc):
+    try:
+        return bc.write_exclusive_json(path, doc, indent=2, sort_keys=True)
+    except bc.BenchCommonError as exc:
+        raise BenchOssError(str(exc)) from exc
+
+
+def write_atomic_checkpoint(checkpoint_path, doc):
+    """Atomically persist a per-case checkpoint JSON via temp file + fsync + os.replace."""
+    out_path = Path(checkpoint_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_path.with_name(f".{out_path.name}.tmp.{os.getpid()}")
     payload = json.dumps(doc, sort_keys=True, indent=2) + "\n"
-    write_exclusive_text(path, payload)
-
-
-DEFAULT_TOOLCHAIN_VERSION = "1.97.1"
-
-
-def resolve_default_toolchain(os_name=None, arch=None):
-    """Return pinned 1.97.1-<host_triple> matching bench_portable.py."""
-    sys_os = os_name if os_name is not None else platform.system()
-    m_low = (arch if arch is not None else platform.machine()).lower()
-    if sys_os == "Darwin":
-        return f"{DEFAULT_TOOLCHAIN_VERSION}-aarch64-apple-darwin"
-    if sys_os == "Windows":
-        return f"{DEFAULT_TOOLCHAIN_VERSION}-x86_64-pc-windows-msvc"
-    if m_low in ("aarch64", "arm64"):
-        return f"{DEFAULT_TOOLCHAIN_VERSION}-aarch64-unknown-linux-gnu"
-    return f"{DEFAULT_TOOLCHAIN_VERSION}-x86_64-unknown-linux-gnu"
+    try:
+        with open(tmp_path, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(str(tmp_path), str(out_path))
+    except OSError as exc:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise BenchOssError(f"cannot write checkpoint {out_path}: {exc}") from exc
+    return str(out_path)
 
 
 def ensure_toolchain_pin(ws_dir, channel):
@@ -392,20 +398,16 @@ def _normalize_color_env(env):
 
 def build_cargo_env(base_env, cargo_home, *, toolchain_channel=None):
     env = dict(base_env)
-    for forbidden in (
+    for forbidden in bc.SANITIZE_ENV_VARS:
+        env.pop(forbidden, None)
+    for extra in (
         "XQUA_HOME",
         "XQUA_NO_DAEMON",
-        "RUSTC_WRAPPER",
-        "RUSTC_WORKSPACE_WRAPPER",
-        "RUSTC",
-        "RUSTDOC",
         "SCCACHE_DIR",
         "SCCACHE_CACHE_SIZE",
         "CARGO_INCREMENTAL",
-        "CARGO_TARGET_DIR",
-        "CARGO_BUILD_JOBS",
     ):
-        env.pop(forbidden, None)
+        env.pop(extra, None)
     _normalize_color_env(env)
     if toolchain_channel:
         env["RUSTUP_TOOLCHAIN"] = str(toolchain_channel)
@@ -435,24 +437,19 @@ def build_xqua_env(base_env, xqua_home, *, daemon_mode="off", toolchain_channel=
     if daemon_mode not in VALID_DAEMON_MODES:
         raise BenchOssError(f"invalid daemon_mode: {daemon_mode}")
     env = dict(base_env)
-    for forbidden in (
-        "RUSTC_WRAPPER",
-        "RUSTC_WORKSPACE_WRAPPER",
-        "RUSTC",
-        "RUSTDOC",
+    for forbidden in bc.SANITIZE_ENV_VARS:
+        env.pop(forbidden, None)
+    for extra in (
         "SCCACHE_DIR",
         "SCCACHE_CACHE_SIZE",
         "CARGO_INCREMENTAL",
-        "CARGO_TARGET_DIR",
-        "CARGO_BUILD_JOBS",
-        "CARGO_HOME",
+        "XQUA_NO_DAEMON",
     ):
-        env.pop(forbidden, None)
+        env.pop(extra, None)
     _normalize_color_env(env)
     if toolchain_channel:
         env["RUSTUP_TOOLCHAIN"] = str(toolchain_channel)
     env["XQUA_HOME"] = str(xqua_home)
-    env.pop("XQUA_NO_DAEMON", None)
     return env
 
 
@@ -603,7 +600,10 @@ def discover_edit_targets(ws_dir):
             d for d in dirnames if d not in skip_dirs and not d.startswith(".")
         )
         rel_dir = Path(dirpath).resolve().relative_to(ws_root)
-        if any(part in ("tests", "benches", "examples", "fuzz", "fixtures", "testdata") for part in rel_dir.parts):
+        if any(
+            part in ("tests", "benches", "examples", "fuzz", "fixtures", "testdata")
+            for part in rel_dir.parts
+        ):
             continue
         if "Cargo.toml" not in filenames:
             continue
@@ -624,7 +624,7 @@ def discover_edit_targets(ws_dir):
             if dep_abs == ws_root or ws_root in dep_abs.parents:
                 dep_dirs.add(dep_abs)
 
-        bin_Candidates = []
+        bin_candidates = []
         lib_candidates = []
 
         # Inspect explicit [[bin]] or [lib] custom paths (such as ripgrep crates/core/main.rs).
@@ -634,7 +634,7 @@ def discover_edit_targets(ws_dir):
             if p_match:
                 cand = (manifest_path.parent / p_match.group(1)).resolve()
                 if cand.is_file():
-                    bin_Candidates.append(cand)
+                    bin_candidates.append(cand)
         lib_section = re.search(r"(?ms)^\s*\[lib\](.*?)(?=^\s*\[|\Z)", text)
         if lib_section:
             p_match = re.search(r'(?m)^\s*path\s*=\s*"([^"]+)"', lib_section.group(1))
@@ -644,13 +644,13 @@ def discover_edit_targets(ws_dir):
                     lib_candidates.append(cand)
 
         std_main = (manifest_path.parent / "src" / "main.rs").resolve()
-        if std_main.is_file() and std_main not in bin_Candidates:
-            bin_Candidates.append(std_main)
+        if std_main.is_file() and std_main not in bin_candidates:
+            bin_candidates.append(std_main)
         std_lib = (manifest_path.parent / "src" / "lib.rs").resolve()
         if std_lib.is_file() and std_lib not in lib_candidates:
             lib_candidates.append(std_lib)
 
-        if not bin_Candidates and not lib_candidates:
+        if not bin_candidates and not lib_candidates:
             src_dir = manifest_path.parent / "src"
             if src_dir.is_dir():
                 rs_files = sorted(src_dir.rglob("*.rs"))
@@ -663,7 +663,7 @@ def discover_edit_targets(ws_dir):
                 "dir": manifest_path.parent.resolve(),
                 "is_root": manifest_path.parent.resolve() == ws_root,
                 "dep_dirs": dep_dirs,
-                "bins": bin_Candidates,
+                "bins": bin_candidates,
                 "libs": lib_candidates,
             }
         )
@@ -731,7 +731,6 @@ def discover_edit_targets(ws_dir):
                 break
 
     if base_path is None or base_path == top_path:
-        # Look for another .rs module inside the workspace so edit_base is distinct when possible.
         other_rs = sorted(
             p.resolve()
             for p in ws_root.rglob("*.rs")
@@ -748,114 +747,12 @@ def discover_edit_targets(ws_dir):
     }
 
 
-def sample_host_load():
-    """Cross-OS quiet gate and load logger (Linux vmstat, macOS iostat/loadavg, Windows CIM)."""
-    sys_name = platform.system()
-    ncpu = max(os.cpu_count() or 1, 1)
-    load_1m = None
-    if hasattr(os, "getloadavg"):
-        try:
-            load_1m = round(os.getloadavg()[0], 3)
-        except OSError:
-            load_1m = None
-
-    if sys_name == "Linux" and shutil.which("vmstat"):
-        try:
-            proc = subprocess.run(
-                ["vmstat", "1", "2"],
-                capture_output=True,
-                text=True,
-                timeout=6,
-            )
-            lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
-            if proc.returncode == 0 and lines:
-                cols = lines[-1].split()
-                if len(cols) >= 15:
-                    bo = int(cols[9])
-                    idle = int(cols[14])
-                    return {
-                        "quiet": idle >= 85 and bo < 2000,
-                        "idle_pct": idle,
-                        "bo": bo,
-                        "load_1m": load_1m,
-                        "source": "linux_vmstat",
-                    }
-        except (OSError, ValueError, subprocess.SubprocessError):
-            pass
-
-    if sys_name == "Darwin":
-        if shutil.which("iostat"):
-            try:
-                proc = subprocess.run(
-                    ["iostat", "-c", "2", "-w", "1"],
-                    capture_output=True,
-                    text=True,
-                    timeout=6,
-                )
-                lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
-                if proc.returncode == 0 and len(lines) >= 3:
-                    cols = lines[-1].split()
-                    # macOS iostat tail ends with: us sy id 1m 5m 15m
-                    if len(cols) >= 6:
-                        idle = int(float(cols[-4]))
-                        return {
-                            "quiet": idle >= 75,
-                            "idle_pct": idle,
-                            "bo": 0,
-                            "load_1m": load_1m,
-                            "source": "macos_iostat",
-                        }
-            except (OSError, ValueError, subprocess.SubprocessError):
-                pass
-        if load_1m is not None:
-            est_idle = max(0, min(100, int(round(100.0 * (1.0 - (load_1m / float(ncpu)))))))
-            return {
-                "quiet": est_idle >= 70,
-                "idle_pct": est_idle,
-                "bo": 0,
-                "load_1m": load_1m,
-                "source": "posix_loadavg",
-            }
-
-    if sys_name == "Windows":
-        ps_bin = shutil.which("powershell") or shutil.which("pwsh")
-        if ps_bin:
-            try:
-                proc = subprocess.run(
-                    [
-                        ps_bin,
-                        "-NoProfile",
-                        "-Command",
-                        "(Get-CimInstance Win32_PerfFormattedData_PerfOS_Processor -Filter \"Name='_Total'\").PercentIdleTime",
-                    ],
-                    capture_output=True,
-                    text=True,
-                    timeout=8,
-                )
-                val = proc.stdout.strip()
-                if proc.returncode == 0 and val:
-                    idle = int(float(val))
-                    return {
-                        "quiet": idle >= 80,
-                        "idle_pct": idle,
-                        "bo": 0,
-                        "load_1m": None,
-                        "source": "windows_cim_processor",
-                    }
-            except (OSError, ValueError, subprocess.SubprocessError):
-                pass
-
-    return {
-        "quiet": True,
-        "idle_pct": None,
-        "bo": 0,
-        "load_1m": load_1m,
-        "source": "fallback_unprobed",
-    }
-
-
 def wait_for_quiet_gate(max_attempts=None, *, sleep_secs=1.0, os_name=None):
-    attempts = int(max_attempts) if max_attempts is not None else bc.PROFILE_DEFAULTS["promote"]["quiet_wait_s"]
+    attempts = (
+        int(max_attempts)
+        if max_attempts is not None
+        else bc.PROFILE_DEFAULTS["promote"]["quiet_wait_s"]
+    )
     return bc.wait_for_quiet_gate(
         os_name=os_name,
         max_attempts=attempts,
@@ -864,15 +761,62 @@ def wait_for_quiet_gate(max_attempts=None, *, sleep_secs=1.0, os_name=None):
     )
 
 
-def collect_host_metadata():
-    return {
-        "os": platform.system(),
-        "arch": platform.machine(),
-        "release": platform.release(),
-        "platform": platform.platform(),
-        "python_version": platform.python_version(),
-        "nproc": os.cpu_count() or 1,
-    }
+def collect_host_metadata(probe_dir=None, **kwargs):
+    """Collect full cross-OS host provenance via bench_common (includes DMI/.metal)."""
+    return bc.collect_host_metadata(probe_dir=probe_dir, **kwargs)
+
+
+def evaluate_oss_measurement_validity(
+    *,
+    host,
+    dirty,
+    smoke,
+    dry_run,
+    profile,
+    xqua_info,
+    has_failures,
+    project_reports,
+):
+    """Pure fail-closed bare-metal Linux validity predicate for oss-bench artifacts."""
+    reasons = []
+    if dry_run:
+        reasons.append("dry_run")
+    if smoke:
+        reasons.append("smoke_run")
+    if profile != "promote":
+        reasons.append("profile_not_promote")
+
+    h = host or {}
+    if h.get("os") != "Linux":
+        reasons.append("host_not_linux")
+    if h.get("wsl") is True:
+        reasons.append("host_wsl")
+    if h.get("container") is True:
+        reasons.append("host_container")
+    if h.get("virt_kind") not in (None, "none"):
+        reasons.append("host_virtualized")
+    if not h.get("bare_metal_linux", False) and not any(
+        r in reasons
+        for r in ("host_not_linux", "host_wsl", "host_container", "host_virtualized")
+    ):
+        reasons.append("host_not_bare_metal_linux")
+
+    if dirty:
+        reasons.append("repo_dirty")
+    if (xqua_info or {}).get("has_test_hooks") is True:
+        reasons.append("binary_has_test_hooks")
+    if has_failures:
+        reasons.append("has_failures")
+
+    non_skipped = [p for p in (project_reports or ()) if not p.get("skipped")]
+    if not non_skipped and not dry_run:
+        reasons.append("no_executed_projects")
+    for proj in non_skipped:
+        if proj.get("all_cases_conclusive") is not True:
+            reasons.append(f"project_inconclusive:{proj.get('name', 'unknown')}")
+
+    deduped = sorted(set(reasons))
+    return (len(deduped) == 0, deduped)
 
 
 def resolve_xqua_binary(require_exists=True):
@@ -889,8 +833,11 @@ def resolve_xqua_binary(require_exists=True):
     for cand in candidates:
         if cand.is_file() and os.access(str(cand), os.X_OK):
             resolved = cand.resolve()
-            data = resolved.read_bytes()
-            has_hooks = any(marker in data for marker in TEST_HOOK_MARKERS)
+            try:
+                has_hooks = bc.has_test_hooks(resolved)
+                data = resolved.read_bytes()
+            except (OSError, bc.BenchCommonError) as exc:
+                raise BenchOssError(str(exc)) from exc
             if has_hooks and require_exists:
                 raise BenchOssError(
                     f"refusing benchmark binary containing XQUA_TEST_* hooks: {resolved}"
@@ -926,7 +873,7 @@ def resolve_xqua_binary(require_exists=True):
 
 
 def extract_causal_telemetry(tool, case_name, raw_json_text):
-    """Extract causal --json --why-rerun telemetry from an untimed xqua post-pass."""
+    """Extract causal --json --why-rerun and v0.12.0 receipt step timings."""
     try:
         envelope = json.loads(raw_json_text)
     except json.JSONDecodeError as exc:
@@ -937,22 +884,35 @@ def extract_causal_telemetry(tool, case_name, raw_json_text):
             "error": str(exc),
         }
     data = envelope.get("data") or {}
-    receipt = data.get("receipt") or {}
-    io_obj = data.get("io") or {}
-    receipt_io = receipt.get("io") or {}
+    timings = bc.extract_receipt_timings(envelope)
     why_rerun = data.get("why_rerun")
     return {
         "tool": tool,
         "case": case_name,
         "parse_ok": True,
         "ok": bool(envelope.get("ok", False)),
-        "vendor_verify_ms": receipt.get("vendor_verify_ms"),
-        "io_fsyncs": io_obj.get("fsyncs"),
+        "noop_ms": timings["noop_ms"],
+        "coordinator_ms": timings["coordinator_ms"],
+        "crates_check_ms": timings["crates_check_ms"],
+        "crates_write_ms": timings["crates_write_ms"],
+        "crates_wait_ms": timings["crates_wait_ms"],
+        "vendor_verify_ms": timings["vendor_verify_ms"],
+        "io_fsyncs": timings["io_fsyncs"],
+        "io_flushes": timings["io_flushes"],
+        "io_flush_ms": timings["io_flush_ms"],
+        "io_dirs_read": timings["io_dirs_read"],
         "io": {
-            "fsyncs": io_obj.get("fsyncs"),
-            "dirs_read": io_obj.get("dirs_read"),
+            "fsyncs": timings["io_fsyncs"],
+            "flushes": timings["io_flushes"],
+            "flush_ms": timings["io_flush_ms"],
+            "dirs_read": timings["io_dirs_read"],
         },
-        "receipt_io_fsyncs": receipt_io.get("fsyncs"),
+        "receipt_io_fsyncs": timings["receipt_io_fsyncs"],
+        "unit_setup_ms_sum": timings["unit_setup_ms_sum"],
+        "unit_finish_ms_sum": timings["unit_finish_ms_sum"],
+        "unit_publish_ms_sum": timings["unit_publish_ms_sum"],
+        "top_units": timings["top_units"],
+        "receipt_timings": timings,
         "executed": data.get("executed"),
         "fresh": data.get("fresh"),
         "racy": data.get("racy"),
@@ -962,26 +922,6 @@ def extract_causal_telemetry(tool, case_name, raw_json_text):
         "read_patch_backend": data.get("read_patch_backend"),
         "why_rerun": why_rerun if isinstance(why_rerun, list) else [],
     }
-
-
-def extract_failure_excerpt(combined_text, *, max_tail_chars=1600, max_diag_lines=25):
-    """Preserve diagnostic lines (FAILED/panicked/error[) even when followed by long passing tails."""
-    text = (combined_text or "").strip()
-    if not text:
-        return ""
-    diag_lines = [
-        line
-        for line in text.splitlines()
-        if ("FAILED" in line or "panicked at" in line or "error[" in line)
-    ]
-    tail = text[-max_tail_chars:]
-    if not diag_lines:
-        return tail
-    selected = diag_lines[:max_diag_lines]
-    diag_block = "\n".join(selected)
-    if diag_block in tail:
-        return tail
-    return f"[diagnostic lines]\n{diag_block}\n[tail]\n{tail}"
 
 
 def run_cmd_checked(argv, *, cwd, env, label, fail_log_dir=None):
@@ -996,18 +936,16 @@ def run_cmd_checked(argv, *, cwd, env, label, fail_log_dir=None):
     elapsed_ms = (time.monotonic_ns() - t0) // 1_000_000
     if proc.returncode != 0:
         combined = (proc.stderr or "") + "\n" + (proc.stdout or "")
-        log_note = ""
-        if fail_log_dir is not None:
-            try:
-                log_dir = Path(fail_log_dir)
-                log_dir.mkdir(parents=True, exist_ok=True)
-                safe_label = re.sub(r"[^A-Za-z0-9_.-]+", "_", label).strip("_") or "cmd"
-                log_path = log_dir / f"fail-{safe_label}.log"
-                log_path.write_text(combined, encoding="utf-8")
-                log_note = f" (full log: {log_path})"
-            except OSError:
-                pass
-        excerpt = extract_failure_excerpt(combined)
+        log_path = bc.write_failure_log(
+            fail_log_dir,
+            label,
+            argv,
+            proc.returncode,
+            stdout=proc.stdout,
+            stderr=proc.stderr,
+        )
+        log_note = f" (full log: {log_path})" if log_path else ""
+        excerpt = bc.extract_failure_excerpt(combined)
         raise BenchOssError(
             f"{label} failed with exit {proc.returncode}: {' '.join(argv)}{log_note}\n{excerpt}"
         )
@@ -1039,7 +977,6 @@ def reset_and_warm_sccache(sccache_bin, sccache_dir, env):
         timeout=15,
     )
     if proc.returncode != 0:
-        # sccache returns non-zero if a server is already running; verify --show-stats works.
         stats = subprocess.run(
             [sccache_bin, "--show-stats"],
             env=env,
@@ -1083,7 +1020,6 @@ def clone_or_copy_project(spec, dest_src):
                 text=True,
             )
             if clone.returncode != 0:
-                # Fallback for commit SHAs not addressable via --branch.
                 run_cmd_checked(
                     ["git", "clone", url, str(dest)],
                     cwd=dest.parent,
@@ -1124,22 +1060,76 @@ def copy_clean_checkout(template_src, checkout_dir):
     )
 
 
-def summarize_tool_samples(samples_ms, cargo_median_ms=None):
-    median_ms = med(samples_ms)
-    p90_ms = p90(samples_ms)
+def summarize_tool_samples(
+    samples_ms,
+    cargo_median_ms=None,
+    *,
+    quiet_flags=None,
+    min_quiet_reps=None,
+    target_reps=None,
+):
+    """Summarize samples using quiet-gated median/p90 when quiet samples exist."""
+    samples = list(samples_ms or ())
+    if quiet_flags is None:
+        q_flags = [True] * len(samples)
+    else:
+        q_flags = [bool(flag) for flag in quiet_flags]
+        if len(q_flags) != len(samples):
+            raise BenchOssError(
+                f"quiet_flags length ({len(q_flags)}) != samples_ms length ({len(samples)})"
+            )
+
+    quiet_samples = [ms for ms, is_q in zip(samples, q_flags) if is_q]
+    quiet_reps = len(quiet_samples)
+    if quiet_reps > 0:
+        judged_samples = quiet_samples
+        judged_on = "quiet"
+    else:
+        judged_samples = list(samples)
+        judged_on = "ungated" if samples else "quiet"
+
+    median_ms = bc.med(judged_samples)
+    p90_ms = bc.p90(judged_samples)
+    ungated_median_ms = bc.med(samples)
+    spread = bc.compute_sample_spread(judged_samples)
+
+    req_reps = int(target_reps) if target_reps is not None else len(samples)
+    req_quiet = int(min_quiet_reps) if min_quiet_reps is not None else req_reps
+    conclusive = bool(
+        req_reps > 0 and quiet_reps >= req_quiet and len(samples) >= req_reps
+    )
+
     return {
-        "reps": len(samples_ms),
-        "samples_ms": list(samples_ms),
+        "reps": req_reps,
+        "total_reps": len(samples),
+        "quiet_reps": quiet_reps,
+        "min_quiet_reps": req_quiet,
+        "quiet_flags": q_flags,
+        "judged_on": judged_on,
+        "conclusive": conclusive,
+        "samples_ms": samples,
         "median_ms": median_ms,
+        "ungated_median_ms": ungated_median_ms,
         "p90_ms": p90_ms,
-        "min_ms": min(samples_ms) if samples_ms else None,
-        "max_ms": max(samples_ms) if samples_ms else None,
-        "ratio_over_cargo": fmt_ratio(median_ms, cargo_median_ms),
-        "speedup_vs_cargo_x": fmt_ratio(cargo_median_ms, median_ms),
+        "min_ms": min(judged_samples) if judged_samples else None,
+        "max_ms": max(judged_samples) if judged_samples else None,
+        "spread": spread,
+        "ratio_over_cargo": bc.fmt_ratio(median_ms, cargo_median_ms),
+        "speedup_vs_cargo_x": bc.fmt_ratio(cargo_median_ms, median_ms),
     }
 
 
-def tool_command_for_case(tool, case_name, jobs, xqua_bin, *, causal_json=False):
+def tool_command_for_case(
+    tool,
+    case_name,
+    jobs,
+    xqua_bin,
+    *,
+    causal_json=False,
+    incremental_mode="off",
+):
+    if incremental_mode not in bc.VALID_INCREMENTAL_MODES:
+        raise BenchOssError(f"invalid incremental_mode: {incremental_mode}")
     is_test = case_name in TEST_CASES
     sub = "test" if is_test else "build"
     if tool in ("cargo", "sccache"):
@@ -1153,6 +1143,8 @@ def tool_command_for_case(tool, case_name, jobs, xqua_bin, *, causal_json=False)
         argv.extend(["--json", "--why-rerun"])
     if tool == "xqua-plain":
         argv.extend(["--read-patch", "off"])
+    if incremental_mode == "auto":
+        argv.extend(["--incremental", "auto"])
     argv.extend(["-j", str(jobs)])
     if is_test:
         argv.append("--no-fail-fast")
@@ -1165,14 +1157,20 @@ def execute_project_live(
     tools,
     cases,
     reps,
+    min_quiet_reps=None,
     jobs,
     daemon_mode,
+    incremental_mode="off",
     work_root,
     xqua_info,
     toolchain_channel=None,
     fail_log_dir=None,
+    checkpoint_dir=None,
     quiet_wait_s=90,
     fail_fast=False,
+    cmd_runner=None,
+    quiet_gate_fn=None,
+    sleep_fn=None,
 ):
     proj_name = spec["name"]
     proj_work = Path(work_root) / proj_name
@@ -1180,11 +1178,20 @@ def execute_project_live(
     xqua_bin = xqua_info["bin"]
     sccache_bin = shutil.which("sccache") or "sccache"
     effective_toolchain = toolchain_channel or resolve_default_toolchain()
+    effective_min_quiet = (
+        int(min_quiet_reps)
+        if min_quiet_reps is not None
+        else resolve_min_quiet_reps(reps)
+    )
+    run_checked = cmd_runner if cmd_runner is not None else run_cmd_checked
+    gate_wait = quiet_gate_fn if quiet_gate_fn is not None else wait_for_quiet_gate
+    sleeper = sleep_fn if sleep_fn is not None else time.sleep
 
-    if ("cargo" in tools or "sccache" in tools) and not shutil.which("cargo"):
-        raise BenchOssError("cargo binary not found on PATH")
-    if "sccache" in tools and not shutil.which("sccache"):
-        raise BenchOssError("sccache binary not found on PATH")
+    if cmd_runner is None:
+        if ("cargo" in tools or "sccache" in tools) and not shutil.which("cargo"):
+            raise BenchOssError("cargo binary not found on PATH")
+        if "sccache" in tools and not shutil.which("sccache"):
+            raise BenchOssError("sccache binary not found on PATH")
 
     template_src = proj_work / "template_src"
     resolved_commit = clone_or_copy_project(spec, template_src)
@@ -1194,7 +1201,7 @@ def execute_project_live(
     cargo_boot_home = proj_work / "cargo_boot_home"
     cargo_boot_home.mkdir(parents=True, exist_ok=True)
     if not (template_src / "Cargo.lock").is_file():
-        run_cmd_checked(
+        run_checked(
             ["cargo", "generate-lockfile"],
             cwd=template_src,
             env=build_cargo_env(
@@ -1211,7 +1218,7 @@ def execute_project_live(
     cargo_fetch_snap = proj_work / "cargo_fetch_snapshot"
     if "cargo" in tools or "sccache" in tools:
         cargo_fetch_snap.mkdir(parents=True, exist_ok=True)
-        run_cmd_checked(
+        run_checked(
             ["cargo", "fetch", "--locked"],
             cwd=template_src,
             env=build_cargo_env(
@@ -1231,7 +1238,8 @@ def execute_project_live(
             daemon_mode="off",
             toolchain_channel=effective_toolchain,
         )
-        run_cmd_checked(
+        bc.configure_home_daemon(xqua_fetch_snap, "off")
+        run_checked(
             [xqua_bin, "fetch", "--manifest-path", str(template_src / "Cargo.toml")],
             cwd=template_src,
             env=fetch_env,
@@ -1258,6 +1266,10 @@ def execute_project_live(
             "cargo_home": None,
             "sccache_dir": None,
             "xqua_home": None,
+            "home_seeded": False,
+            "ws1_warmed": False,
+            "sccache_warmed": False,
+            "incremental_seeded_files": set(),
         }
         if tool == "cargo":
             ctx["cargo_home"] = t_root / "cargo_home"
@@ -1285,9 +1297,92 @@ def execute_project_live(
             )
         contexts[tool] = ctx
 
+    def start_or_reset_sccache(ctx):
+        if cmd_runner is not None:
+            remove_tree_force(ctx["sccache_dir"])
+            Path(ctx["sccache_dir"]).mkdir(parents=True, exist_ok=True)
+        else:
+            reset_and_warm_sccache(sccache_bin, ctx["sccache_dir"], ctx["env"])
+        ctx["sccache_warmed"] = True
+
     def restore_ws1_sources(ctx):
         (ctx["ws1"] / edit_targets["top_file"]).write_text(orig_top, encoding="utf-8")
         (ctx["ws1"] / edit_targets["base_file"]).write_text(orig_base, encoding="utf-8")
+
+    def ensure_fetched_home_seeded(ctx):
+        """Ensure tool home is populated from offline fetch snapshot when --cases skips cold_virgin."""
+        tool = ctx["tool"]
+        if tool in ("xqua", "xqua-plain"):
+            if not ctx["home_seeded"]:
+                prepare_cold_virgin_xqua_home(ctx["xqua_home"], xqua_fetch_snap)
+                bc.configure_home_daemon(ctx["xqua_home"], daemon_mode)
+                ctx["home_seeded"] = True
+        elif tool == "cargo":
+            if not ctx["home_seeded"]:
+                prepare_cold_virgin_cargo_home(ctx["cargo_home"], cargo_fetch_snap)
+                ctx["home_seeded"] = True
+        else:
+            if not ctx["home_seeded"]:
+                prepare_cold_virgin_cargo_home(ctx["cargo_home"], cargo_fetch_snap)
+                ctx["home_seeded"] = True
+            if not ctx["sccache_warmed"]:
+                start_or_reset_sccache(ctx)
+
+    def ensure_ws1_warm_baseline(ctx):
+        """Ensure ws1 has been built at least once before warm/edit/second_checkout subsets."""
+        ensure_fetched_home_seeded(ctx)
+        if not ctx["ws1_warmed"]:
+            restore_ws1_sources(ctx)
+            run_checked(
+                tool_command_for_case(
+                    ctx["tool"],
+                    "noop",
+                    jobs,
+                    xqua_bin,
+                    incremental_mode=incremental_mode,
+                ),
+                cwd=ctx["ws1"],
+                env=ctx["env"],
+                label=f"{proj_name} {ctx['tool']} subset baseline warm",
+                fail_log_dir=fail_log_dir,
+            )
+            sleeper(1.2)
+            ctx["ws1_warmed"] = True
+
+    def ensure_incremental_edit_seeded(ctx, case_name):
+        """Run 1 untimed warm seed edit before rep 1 of edit cases when --incremental auto."""
+        if incremental_mode != "auto" or case_name not in EDIT_CASES:
+            return
+        is_base = case_name == "edit_base"
+        rel_file = edit_targets["base_file"] if is_base else edit_targets["top_file"]
+        if rel_file in ctx["incremental_seeded_files"]:
+            return
+        ensure_ws1_warm_baseline(ctx)
+        restore_ws1_sources(ctx)
+        orig_text = orig_base if is_base else orig_top
+        vis = "pub " if is_base else ""
+        (ctx["ws1"] / rel_file).write_text(
+            f"{orig_text}\n/// bench incremental warm seed\n"
+            f"#[allow(dead_code, missing_docs)]\n{vis}const XQUA_OSS_INCR_SEED: u64 = 0;\n",
+            encoding="utf-8",
+        )
+        sleeper(1.2)
+        run_checked(
+            tool_command_for_case(
+                ctx["tool"],
+                "noop",
+                jobs,
+                xqua_bin,
+                incremental_mode=incremental_mode,
+            ),
+            cwd=ctx["ws1"],
+            env=ctx["env"],
+            label=f"{proj_name} {ctx['tool']} {case_name} incremental warm seed",
+            fail_log_dir=fail_log_dir,
+        )
+        sleeper(1.2)
+        restore_ws1_sources(ctx)
+        ctx["incremental_seeded_files"].add(rel_file)
 
     def prepare_case_state(ctx, case_name, rep_idx):
         tool = ctx["tool"]
@@ -1297,69 +1392,105 @@ def execute_project_live(
         if case_name == "cold_virgin":
             restore_ws1_sources(ctx)
             remove_tree_force(ws1 / "target")
+            ctx["ws1_warmed"] = False
+            ctx["incremental_seeded_files"].clear()
             if tool in ("xqua", "xqua-plain"):
-                if daemon_mode == "auto":
+                if daemon_mode == "auto" and cmd_runner is None:
                     stop_xqua_daemon(xqua_bin, ctx["env"])
                 prepare_cold_virgin_xqua_home(ctx["xqua_home"], xqua_fetch_snap)
+                bc.configure_home_daemon(ctx["xqua_home"], daemon_mode)
+                ctx["home_seeded"] = True
             elif tool == "cargo":
                 prepare_cold_virgin_cargo_home(ctx["cargo_home"], cargo_fetch_snap)
+                ctx["home_seeded"] = True
             else:
                 prepare_cold_virgin_cargo_home(ctx["cargo_home"], cargo_fetch_snap)
-                reset_and_warm_sccache(sccache_bin, ctx["sccache_dir"], ctx["env"])
+                ctx["home_seeded"] = True
+                start_or_reset_sccache(ctx)
             return ws1
 
         if case_name in ("cold_warm_vendor", "test_cold"):
             restore_ws1_sources(ctx)
             remove_tree_force(ws1 / "target")
+            ctx["ws1_warmed"] = False
+            ctx["incremental_seeded_files"].clear()
+            ensure_fetched_home_seeded(ctx)
             if tool in ("xqua", "xqua-plain"):
                 if not (ctx["xqua_home"] / "build" / "vendor").exists():
-                    prepare_cold_virgin_xqua_home(ctx["xqua_home"], xqua_fetch_snap)
-                    run_cmd_checked(
-                        tool_command_for_case(tool, "noop", jobs, xqua_bin),
+                    run_checked(
+                        tool_command_for_case(
+                            tool,
+                            "noop",
+                            jobs,
+                            xqua_bin,
+                            incremental_mode=incremental_mode,
+                        ),
                         cwd=ws1,
                         env=ctx["env"],
                         label=f"{proj_name} {tool} warm vendor seed",
+                        fail_log_dir=fail_log_dir,
                     )
+                    remove_tree_force(ws1 / "target")
                 prepare_cold_warm_vendor_xqua_home(ctx["xqua_home"])
             elif tool == "cargo":
                 if not (ctx["cargo_home"] / "registry" / "src").exists():
-                    prepare_cold_virgin_cargo_home(ctx["cargo_home"], cargo_fetch_snap)
-                    run_cmd_checked(
+                    run_checked(
                         ["cargo", "check", "--locked", "--offline", "-j", str(jobs)],
                         cwd=ws1,
                         env=ctx["env"],
                         label=f"{proj_name} cargo warm vendor seed",
+                        fail_log_dir=fail_log_dir,
                     )
                     remove_tree_force(ws1 / "target")
             else:
                 if not (ctx["cargo_home"] / "registry" / "src").exists():
-                    prepare_cold_virgin_cargo_home(ctx["cargo_home"], cargo_fetch_snap)
-                    reset_and_warm_sccache(sccache_bin, ctx["sccache_dir"], ctx["env"])
-                    run_cmd_checked(
+                    start_or_reset_sccache(ctx)
+                    run_checked(
                         ["cargo", "check", "--locked", "--offline", "-j", str(jobs)],
                         cwd=ws1,
                         env=ctx["env"],
                         label=f"{proj_name} sccache warm vendor seed",
+                        fail_log_dir=fail_log_dir,
                     )
                     remove_tree_force(ws1 / "target")
-                reset_and_warm_sccache(sccache_bin, ctx["sccache_dir"], ctx["env"])
+                start_or_reset_sccache(ctx)
             return ws1
+
+        if case_name in NEEDS_WARM_WS1_CASES:
+            ensure_ws1_warm_baseline(ctx)
+
+        if case_name in EDIT_CASES and rep_idx == 1:
+            ensure_incremental_edit_seeded(ctx, case_name)
 
         if case_name == "noop":
             if rep_idx == 1:
                 restore_ws1_sources(ctx)
-                run_cmd_checked(
-                    tool_command_for_case(tool, "noop", jobs, xqua_bin),
+                run_checked(
+                    tool_command_for_case(
+                        tool,
+                        "noop",
+                        jobs,
+                        xqua_bin,
+                        incremental_mode=incremental_mode,
+                    ),
                     cwd=ws1,
                     env=ctx["env"],
                     label=f"{proj_name} {tool} noop warmup",
+                    fail_log_dir=fail_log_dir,
                 )
-                time.sleep(1.2)
-                run_cmd_checked(
-                    tool_command_for_case(tool, "noop", jobs, xqua_bin),
+                sleeper(1.2)
+                run_checked(
+                    tool_command_for_case(
+                        tool,
+                        "noop",
+                        jobs,
+                        xqua_bin,
+                        incremental_mode=incremental_mode,
+                    ),
                     cwd=ws1,
                     env=ctx["env"],
                     label=f"{proj_name} {tool} noop settle",
+                    fail_log_dir=fail_log_dir,
                 )
             return ws1
 
@@ -1372,10 +1503,15 @@ def execute_project_live(
             return ws1
 
         if case_name == "edit_top_immediate":
-            # Build clean baseline right before mutating with zero sleep so mtime is racy.
             restore_ws1_sources(ctx)
-            run_cmd_checked(
-                tool_command_for_case(tool, "noop", jobs, xqua_bin),
+            run_checked(
+                tool_command_for_case(
+                    tool,
+                    "noop",
+                    jobs,
+                    xqua_bin,
+                    incremental_mode=incremental_mode,
+                ),
                 cwd=ws1,
                 env=ctx["env"],
                 label=f"{proj_name} {tool} immediate pre-build",
@@ -1389,65 +1525,90 @@ def execute_project_live(
 
         if case_name == "edit_top_settled":
             restore_ws1_sources(ctx)
-            run_cmd_checked(
-                tool_command_for_case(tool, "noop", jobs, xqua_bin),
+            run_checked(
+                tool_command_for_case(
+                    tool,
+                    "noop",
+                    jobs,
+                    xqua_bin,
+                    incremental_mode=incremental_mode,
+                ),
                 cwd=ws1,
                 env=ctx["env"],
                 label=f"{proj_name} {tool} settled pre-build",
                 fail_log_dir=fail_log_dir,
             )
-            time.sleep(1.2)
+            sleeper(1.2)
             (ws1 / edit_targets["top_file"]).write_text(
                 f"{orig_top}\n/// bench edit\n#[allow(dead_code, missing_docs)]\nconst XQUA_OSS_SETTLED: u64 = {2000 + rep_idx};\n",
                 encoding="utf-8",
             )
-            time.sleep(1.2)
+            sleeper(1.2)
             return ws1
 
         if case_name == "edit_base":
             restore_ws1_sources(ctx)
-            time.sleep(1.2)
+            sleeper(1.2)
             (ws1 / edit_targets["base_file"]).write_text(
                 f"{orig_base}\n/// bench edit\n#[allow(dead_code, missing_docs)]\npub const XQUA_OSS_BASE_EDIT: u64 = {3000 + rep_idx};\n",
                 encoding="utf-8",
             )
-            time.sleep(1.2)
+            sleeper(1.2)
             return ws1
 
         if case_name == "undo_edit":
-            # Ensure clean state A was built, mutate to B and build, then restore A.
             restore_ws1_sources(ctx)
-            run_cmd_checked(
-                tool_command_for_case(tool, "noop", jobs, xqua_bin),
+            run_checked(
+                tool_command_for_case(
+                    tool,
+                    "noop",
+                    jobs,
+                    xqua_bin,
+                    incremental_mode=incremental_mode,
+                ),
                 cwd=ws1,
                 env=ctx["env"],
                 label=f"{proj_name} {tool} undo state-A warm",
                 fail_log_dir=fail_log_dir,
             )
-            time.sleep(1.2)
+            sleeper(1.2)
             (ws1 / edit_targets["top_file"]).write_text(
                 f"{orig_top}\n/// bench edit\n#[allow(dead_code, missing_docs)]\nconst XQUA_OSS_UNDO_MUT: u64 = {4000 + rep_idx};\n",
                 encoding="utf-8",
             )
-            time.sleep(1.2)
-            run_cmd_checked(
-                tool_command_for_case(tool, "noop", jobs, xqua_bin),
+            sleeper(1.2)
+            run_checked(
+                tool_command_for_case(
+                    tool,
+                    "noop",
+                    jobs,
+                    xqua_bin,
+                    incremental_mode=incremental_mode,
+                ),
                 cwd=ws1,
                 env=ctx["env"],
                 label=f"{proj_name} {tool} undo state-B build",
+                fail_log_dir=fail_log_dir,
             )
-            time.sleep(1.2)
+            sleeper(1.2)
             restore_ws1_sources(ctx)
-            time.sleep(1.2)
+            sleeper(1.2)
             return ws1
 
         if case_name == "second_checkout":
             restore_ws1_sources(ctx)
-            run_cmd_checked(
-                tool_command_for_case(tool, "noop", jobs, xqua_bin),
+            run_checked(
+                tool_command_for_case(
+                    tool,
+                    "noop",
+                    jobs,
+                    xqua_bin,
+                    incremental_mode=incremental_mode,
+                ),
                 cwd=ws1,
                 env=ctx["env"],
                 label=f"{proj_name} {tool} checkout1 warm",
+                fail_log_dir=fail_log_dir,
             )
             copy_clean_checkout(template_src, ws2)
             if tool in ("xqua", "xqua-plain"):
@@ -1456,12 +1617,16 @@ def execute_project_live(
                     ws2_real = os.path.realpath(str(ws2))
                     for owner_file in owners_dir.glob("*.json"):
                         try:
-                            root_val = json.loads(owner_file.read_text(encoding="utf-8")).get("root", "")
+                            root_val = json.loads(
+                                owner_file.read_text(encoding="utf-8")
+                            ).get("root", "")
                         except (OSError, json.JSONDecodeError):
                             continue
                         if root_val and os.path.realpath(root_val) == ws2_real:
                             ek = owner_file.stem
-                            remove_tree_force(ctx["xqua_home"] / "build" / "engine" / "dirs" / ek)
+                            remove_tree_force(
+                                ctx["xqua_home"] / "build" / "engine" / "dirs" / ek
+                            )
                             try:
                                 owner_file.unlink()
                             except OSError:
@@ -1469,15 +1634,23 @@ def execute_project_live(
             return ws2
 
         if case_name == "test_replay":
+            ensure_fetched_home_seeded(ctx)
             if rep_idx == 1:
                 restore_ws1_sources(ctx)
-                run_cmd_checked(
-                    tool_command_for_case(tool, "test_replay", jobs, xqua_bin),
+                run_checked(
+                    tool_command_for_case(
+                        tool,
+                        "test_replay",
+                        jobs,
+                        xqua_bin,
+                        incremental_mode=incremental_mode,
+                    ),
                     cwd=ws1,
                     env=ctx["env"],
                     label=f"{proj_name} {tool} test_replay warmup",
+                    fail_log_dir=fail_log_dir,
                 )
-                time.sleep(1.2)
+                sleeper(1.2)
             return ws1
 
         raise BenchOssError(f"unhandled benchmark case: {case_name}")
@@ -1489,62 +1662,107 @@ def execute_project_live(
     project_failures = []
     failed_tools_by_case = {}
     all_cases_conclusive = True
+    max_attempts_per_case = reps + NOISY_RETRY_BUDGET
 
     try:
         for case_name in cases:
             per_tool_samples = {t: [] for t in tools}
+            per_tool_quiet_flags = {t: [] for t in tools}
             per_tool_quiet = {t: 0 for t in tools}
             per_tool_errors = {}
             per_tool_skipped = {}
+            case_failures = []
             failed_tools_by_case[case_name] = set()
 
             for tool in tools:
-                if case_name == "test_replay" and tool in failed_tools_by_case.get("test_cold", set()):
+                if case_name == "test_replay" and tool in failed_tools_by_case.get(
+                    "test_cold", set()
+                ):
                     per_tool_skipped[tool] = "depends_on_failed:test_cold"
 
-            for rep in range(1, reps + 1):
-                # Rotate tool order each rep to cancel thermal/cache drift.
-                shift = (rep - 1) % len(tools)
+            for attempt in range(1, max_attempts_per_case + 1):
+                if attempt > reps:
+                    needs_retry = [
+                        t
+                        for t in tools
+                        if t not in per_tool_errors
+                        and t not in per_tool_skipped
+                        and per_tool_quiet[t] < effective_min_quiet
+                    ]
+                    if not needs_retry:
+                        break
+
+                shift = (attempt - 1) % len(tools)
                 ordered_tools = tools[shift:] + tools[:shift]
                 for tool in ordered_tools:
                     if tool in per_tool_errors or tool in per_tool_skipped:
+                        continue
+                    if (
+                        attempt > reps
+                        and len(per_tool_samples[tool]) >= reps
+                        and per_tool_quiet[tool] >= effective_min_quiet
+                    ):
                         continue
                     ctx = contexts[tool]
                     if ctx.get("xqua_home") is not None:
                         bc.configure_home_daemon(ctx["xqua_home"], daemon_mode)
                     try:
                         if case_name == "edit_top_immediate":
-                            gate_sample = wait_for_quiet_gate(max_attempts=quiet_wait_s)
-                            load_samples.append({"case": case_name, "rep": rep, "tool": tool, **gate_sample})
-                            run_cwd = prepare_case_state(ctx, case_name, rep)
+                            gate_sample = gate_wait(max_attempts=quiet_wait_s)
+                            load_samples.append(
+                                {
+                                    "case": case_name,
+                                    "rep": attempt,
+                                    "tool": tool,
+                                    **gate_sample,
+                                }
+                            )
+                            run_cwd = prepare_case_state(ctx, case_name, attempt)
                         else:
-                            run_cwd = prepare_case_state(ctx, case_name, rep)
-                            gate_sample = wait_for_quiet_gate(max_attempts=quiet_wait_s)
-                            load_samples.append({"case": case_name, "rep": rep, "tool": tool, **gate_sample})
-                        argv = tool_command_for_case(tool, case_name, jobs, xqua_bin)
-                        elapsed_ms, _ = run_cmd_checked(
+                            run_cwd = prepare_case_state(ctx, case_name, attempt)
+                            gate_sample = gate_wait(max_attempts=quiet_wait_s)
+                            load_samples.append(
+                                {
+                                    "case": case_name,
+                                    "rep": attempt,
+                                    "tool": tool,
+                                    **gate_sample,
+                                }
+                            )
+                        argv = tool_command_for_case(
+                            tool,
+                            case_name,
+                            jobs,
+                            xqua_bin,
+                            incremental_mode=incremental_mode,
+                        )
+                        elapsed_ms, _ = run_checked(
                             argv,
                             cwd=run_cwd,
                             env=ctx["env"],
-                            label=f"{proj_name} {case_name} {tool} rep {rep}",
+                            label=f"{proj_name} {case_name} {tool} rep {attempt}",
                             fail_log_dir=fail_log_dir,
                         )
+                        if case_name in ("cold_virgin", "cold_warm_vendor"):
+                            ctx["ws1_warmed"] = True
+                        is_quiet = bool(gate_sample.get("quiet") is True)
                         per_tool_samples[tool].append(elapsed_ms)
-                        if gate_sample.get("quiet") is True:
+                        per_tool_quiet_flags[tool].append(is_quiet)
+                        if is_quiet:
                             per_tool_quiet[tool] += 1
                     except BenchOssError as exc:
                         err_msg = str(exc)
                         per_tool_errors[tool] = err_msg
                         failed_tools_by_case[case_name].add(tool)
-                        project_failures.append(
-                            {
-                                "project": proj_name,
-                                "case": case_name,
-                                "tool": tool,
-                                "rep": rep,
-                                "error": err_msg,
-                            }
-                        )
+                        f_item = {
+                            "project": proj_name,
+                            "case": case_name,
+                            "tool": tool,
+                            "rep": attempt,
+                            "error": err_msg,
+                        }
+                        case_failures.append(f_item)
+                        project_failures.append(f_item)
                         if fail_fast:
                             raise
 
@@ -1560,11 +1778,20 @@ def execute_project_live(
                         sccache_dir=ctx["sccache_dir"],
                     )
 
-            cargo_med = (
-                med(per_tool_samples["cargo"])
-                if "cargo" in per_tool_samples and per_tool_samples["cargo"]
-                else None
-            )
+            cargo_med = None
+            if (
+                "cargo" in per_tool_samples
+                and "cargo" not in per_tool_errors
+                and "cargo" not in per_tool_skipped
+                and per_tool_samples["cargo"]
+            ):
+                cargo_med = summarize_tool_samples(
+                    per_tool_samples["cargo"],
+                    quiet_flags=per_tool_quiet_flags["cargo"],
+                    min_quiet_reps=effective_min_quiet,
+                    target_reps=reps,
+                )["median_ms"]
+
             summarized = {}
             for tool in tools:
                 if tool in per_tool_skipped:
@@ -1573,47 +1800,57 @@ def execute_project_live(
                         "status": "skipped",
                         "reason": per_tool_skipped[tool],
                         "reps": reps,
+                        "total_reps": 0,
+                        "quiet_reps": 0,
+                        "min_quiet_reps": effective_min_quiet,
+                        "quiet_flags": [],
+                        "judged_on": "quiet",
+                        "conclusive": False,
                         "samples_ms": [],
                         "median_ms": None,
+                        "ungated_median_ms": None,
                         "p90_ms": None,
-                        "quiet_reps": 0,
-                        "total_reps": 0,
-                        "conclusive": False,
+                        "min_ms": None,
+                        "max_ms": None,
+                        "spread": bc.compute_sample_spread([]),
                         "ratio_over_cargo": None,
                         "speedup_vs_cargo_x": None,
                     }
                     continue
                 if tool in per_tool_errors:
                     all_cases_conclusive = False
-                    summarized[tool] = {
-                        "status": "failed",
-                        "error": per_tool_errors[tool],
-                        "reps": reps,
-                        "samples_ms": per_tool_samples[tool],
-                        "median_ms": med(per_tool_samples[tool]) if per_tool_samples[tool] else None,
-                        "p90_ms": p90(per_tool_samples[tool]) if per_tool_samples[tool] else None,
-                        "quiet_reps": per_tool_quiet[tool],
-                        "total_reps": len(per_tool_samples[tool]),
-                        "conclusive": False,
-                        "ratio_over_cargo": None,
-                        "speedup_vs_cargo_x": None,
-                    }
+                    partial = summarize_tool_samples(
+                        per_tool_samples[tool],
+                        cargo_med,
+                        quiet_flags=per_tool_quiet_flags[tool],
+                        min_quiet_reps=effective_min_quiet,
+                        target_reps=reps,
+                    )
+                    partial["status"] = "failed"
+                    partial["error"] = per_tool_errors[tool]
+                    partial["conclusive"] = False
+                    partial["ratio_over_cargo"] = None
+                    partial["speedup_vs_cargo_x"] = None
+                    summarized[tool] = partial
                     continue
-                samples = per_tool_samples[tool]
-                entry = summarize_tool_samples(samples, cargo_med)
-                is_conc = len(samples) >= reps and per_tool_quiet[tool] == len(samples)
-                if not is_conc:
+
+                entry = summarize_tool_samples(
+                    per_tool_samples[tool],
+                    cargo_med,
+                    quiet_flags=per_tool_quiet_flags[tool],
+                    min_quiet_reps=effective_min_quiet,
+                    target_reps=reps,
+                )
+                if not entry["conclusive"]:
                     all_cases_conclusive = False
                 entry["status"] = "ok"
-                entry["quiet_reps"] = per_tool_quiet[tool]
-                entry["total_reps"] = len(samples)
-                entry["conclusive"] = is_conc
                 if case_name == "second_checkout" and tool in disk_footprint:
                     entry["disk_bytes"] = disk_footprint[tool]
                 summarized[tool] = entry
             case_results[case_name] = summarized
 
             # Untimed causal post-pass (--json --why-rerun) for every healthy xqua* variant.
+            case_causal = {}
             for tool in tools:
                 if tool not in ("xqua", "xqua-plain"):
                     continue
@@ -1621,36 +1858,70 @@ def execute_project_live(
                     continue
                 ctx = contexts[tool]
                 try:
-                    run_cwd = prepare_case_state(ctx, case_name, reps + 1)
+                    run_cwd = prepare_case_state(ctx, case_name, max_attempts_per_case + 1)
                     causal_argv = tool_command_for_case(
-                        tool, case_name, jobs, xqua_bin, causal_json=True
+                        tool,
+                        case_name,
+                        jobs,
+                        xqua_bin,
+                        causal_json=True,
+                        incremental_mode=incremental_mode,
                     )
-                    _, proc = run_cmd_checked(
+                    _, proc = run_checked(
                         causal_argv,
                         cwd=run_cwd,
                         env=ctx["env"],
                         label=f"{proj_name} {case_name} {tool} causal post-pass",
                         fail_log_dir=fail_log_dir,
                     )
-                    causal_telemetry.setdefault(tool, {})[case_name] = extract_causal_telemetry(
-                        tool, case_name, proc.stdout
-                    )
+                    tel = extract_causal_telemetry(tool, case_name, proc.stdout)
+                    causal_telemetry.setdefault(tool, {})[case_name] = tel
+                    case_causal[tool] = tel
                 except BenchOssError as exc:
-                    project_failures.append(
-                        {
-                            "project": proj_name,
-                            "case": case_name,
-                            "tool": tool,
-                            "rep": "causal",
-                            "error": str(exc),
-                        }
-                    )
+                    f_item = {
+                        "project": proj_name,
+                        "case": case_name,
+                        "tool": tool,
+                        "rep": "causal",
+                        "error": str(exc),
+                    }
+                    case_failures.append(f_item)
+                    project_failures.append(f_item)
+
+            if checkpoint_dir is not None:
+                ckpt_path = (
+                    Path(checkpoint_dir)
+                    / "checkpoints"
+                    / f"oss-{proj_name}-{case_name}.json"
+                )
+                write_atomic_checkpoint(
+                    ckpt_path,
+                    {
+                        "v": SUITE_VERSION,
+                        "suite": "oss-bench-checkpoint",
+                        "project": proj_name,
+                        "case": case_name,
+                        "completed_at": utc_now_iso(),
+                        "reps": reps,
+                        "min_quiet_reps": effective_min_quiet,
+                        "jobs": jobs,
+                        "daemon_mode": daemon_mode,
+                        "incremental_mode": incremental_mode,
+                        "results": summarized,
+                        "second_checkout_disk": (
+                            disk_footprint if case_name == "second_checkout" else {}
+                        ),
+                        "causal_telemetry": case_causal,
+                        "failures": case_failures,
+                    },
+                )
     finally:
-        for tool, ctx in contexts.items():
-            if tool == "sccache":
-                stop_sccache_server(sccache_bin, ctx["env"])
-            elif tool in ("xqua", "xqua-plain") and daemon_mode == "auto":
-                stop_xqua_daemon(xqua_bin, ctx["env"])
+        if cmd_runner is None:
+            for tool, ctx in contexts.items():
+                if tool == "sccache":
+                    stop_sccache_server(sccache_bin, ctx["env"])
+                elif tool in ("xqua", "xqua-plain") and daemon_mode == "auto":
+                    stop_xqua_daemon(xqua_bin, ctx["env"])
 
     return {
         "name": proj_name,
@@ -1660,6 +1931,8 @@ def execute_project_live(
         "resolved_commit": resolved_commit,
         "toolchain_channel": effective_toolchain,
         "toolchain_pinned_by_harness": toolchain_pinned_by_harness,
+        "incremental_mode": incremental_mode,
+        "min_quiet_reps": effective_min_quiet,
         "skipped": False,
         "skipped_reason": None,
         "status": "failed" if project_failures else "ok",
@@ -1673,7 +1946,18 @@ def execute_project_live(
     }
 
 
-def build_dry_run_project_entry(spec, *, tools, cases, reps, jobs, daemon_mode, disk_gate):
+def build_dry_run_project_entry(
+    spec,
+    *,
+    tools,
+    cases,
+    reps,
+    min_quiet_reps,
+    jobs,
+    daemon_mode,
+    incremental_mode,
+    disk_gate,
+):
     if not disk_gate["allowed"]:
         return {
             "name": spec["name"],
@@ -1685,6 +1969,7 @@ def build_dry_run_project_entry(spec, *, tools, cases, reps, jobs, daemon_mode, 
             "skipped_reason": disk_gate["skipped_reason"],
             "required_free_gb": disk_gate["required_free_gb"],
             "available_free_gb": disk_gate["available_free_gb"],
+            "all_cases_conclusive": False,
             "cases": {},
             "second_checkout_disk": {},
             "causal_telemetry": {},
@@ -1695,13 +1980,24 @@ def build_dry_run_project_entry(spec, *, tools, cases, reps, jobs, daemon_mode, 
         planned_cases[case_name] = {
             tool: {
                 "reps": reps,
+                "min_quiet_reps": min_quiet_reps,
+                "quiet_flags": [],
+                "judged_on": "quiet",
                 "samples_ms": [],
                 "median_ms": None,
+                "ungated_median_ms": None,
                 "p90_ms": None,
+                "spread": bc.compute_sample_spread([]),
                 "ratio_over_cargo": None,
                 "speedup_vs_cargo_x": None,
                 "planned_command": " ".join(
-                    tool_command_for_case(tool, case_name, jobs, "xqua")
+                    tool_command_for_case(
+                        tool,
+                        case_name,
+                        jobs,
+                        "xqua",
+                        incremental_mode=incremental_mode,
+                    )
                 ),
             }
             for tool in tools
@@ -1716,12 +2012,27 @@ def build_dry_run_project_entry(spec, *, tools, cases, reps, jobs, daemon_mode, 
                     "case": case_name,
                     "planned_command": " ".join(
                         tool_command_for_case(
-                            tool, case_name, jobs, "xqua", causal_json=True
+                            tool,
+                            case_name,
+                            jobs,
+                            "xqua",
+                            causal_json=True,
+                            incremental_mode=incremental_mode,
                         )
                     ),
                     "fields": [
+                        "coordinator_ms",
+                        "crates_check_ms",
+                        "crates_write_ms",
+                        "crates_wait_ms",
                         "vendor_verify_ms",
                         "io.fsyncs",
+                        "io.flushes",
+                        "io.flush_ms",
+                        "unit_setup_ms_sum",
+                        "unit_finish_ms_sum",
+                        "unit_publish_ms_sum",
+                        "top_units",
                         "executed",
                         "racy",
                         "shared_hits",
@@ -1739,6 +2050,7 @@ def build_dry_run_project_entry(spec, *, tools, cases, reps, jobs, daemon_mode, 
         "resolved_commit": "DRY_RUN",
         "skipped": False,
         "skipped_reason": None,
+        "all_cases_conclusive": False,
         "required_free_gb": disk_gate["required_free_gb"],
         "available_free_gb": disk_gate["available_free_gb"],
         "cold_split": {
@@ -1756,6 +2068,8 @@ def build_dry_run_project_entry(spec, *, tools, cases, reps, jobs, daemon_mode, 
         if "sccache" in tools
         else None,
         "daemon_mode": daemon_mode,
+        "incremental_mode": incremental_mode,
+        "min_quiet_reps": min_quiet_reps,
         "cases": planned_cases,
         "second_checkout_disk": {
             tool: {
@@ -1777,12 +2091,22 @@ def build_dry_run_project_entry(spec, *, tools, cases, reps, jobs, daemon_mode, 
 
 
 def render_markdown_report(doc):
+    inc_mode = doc.get("incremental_mode", "off")
+    min_q = doc.get("min_quiet_reps", doc.get("reps"))
+    m_valid = doc.get("measurement_valid", False)
+    m_reasons = doc.get("measurement_invalid_reasons") or []
+    reasons_str = "none" if not m_reasons else ", ".join(m_reasons)
+
     lines = [
         "# External OSS Rust Benchmark Report",
         "",
-        f"- Mode: `{'dry-run' if doc['dry_run'] else ('smoke' if doc['smoke'] else 'measured')}`",
-        f"- Host: `{doc['host']['os']} {doc['host']['arch']}` (`nproc={doc['host']['nproc']}`)",
-        f"- Parallelism: `-j {doc['jobs']}`, repetitions: `{doc['reps']}`, daemon: `{doc['daemon_mode']}`",
+        f"- Mode: `{'dry-run' if doc['dry_run'] else ('smoke' if doc['smoke'] else 'measured')}` "
+        f"(profile: `{doc.get('profile', 'promote')}`)",
+        f"- Measurement valid: `{str(bool(m_valid)).lower()}` (reasons: `{reasons_str}`)",
+        f"- Host: `{doc['host']['os']} {doc['host']['arch']}` "
+        f"(`nproc={doc['host']['nproc']}`, `virt_kind={doc['host'].get('virt_kind', 'unknown')}`)",
+        f"- Parallelism: `-j {doc['jobs']}`, repetitions: `{doc['reps']}` "
+        f"(`min_quiet_reps={min_q}`), daemon: `{doc['daemon_mode']}`, incremental: `{inc_mode}`",
         f"- Tools: `{', '.join(doc['tools'])}`",
         f"- Cases: `{', '.join(doc['cases'])}`",
         f"- Started UTC: `{doc['started_at']}`, ended UTC: `{doc['ended_at']}`",
@@ -1790,7 +2114,8 @@ def render_markdown_report(doc):
         "## Fairness Controls",
         "",
         "- Cold-build split separates `cold_virgin` (fresh `$XQUA_HOME` including crate directory materialization) from `cold_warm_vendor` (wipes `target/` and `build/shared/` while keeping post-fetch vendor crates intact, matching `cargo` with pre-populated `CARGO_HOME`).",
-        "- Matched `-j` job count across every tool; `sccache` runs with `RUSTC_WRAPPER=sccache`, `CARGO_INCREMENTAL=0`, isolated `SCCACHE_DIR`, `SCCACHE_CACHE_SIZE=20G`, and warm server start.",
+        "- Matched `-j` job count across every tool; `CI` and wrapper environment variables are sanitized; `sccache` runs with `RUSTC_WRAPPER=sccache`, `CARGO_INCREMENTAL=0`, isolated `SCCACHE_DIR`, `SCCACHE_CACHE_SIZE=20G`, and warm server start.",
+        "- Medians and p90s are judged over quiet samples (`judged_on: quiet`), allowing up to `reps + 2` attempts when a sample is noisy.",
         "- Second-checkout disk accounting compares `SCCACHE_DIR + target/` against `XQUA_HOME/build + target/` and `cargo` `target/` directories.",
         "",
     ]
@@ -1864,16 +2189,22 @@ def render_markdown_report(doc):
         if causal_map and not doc["dry_run"]:
             lines.append("### Untimed Causal Telemetry (`--json --why-rerun`)")
             lines.append("")
-            lines.append("| Tool | Case | vendor_verify_ms | io.fsyncs | executed | racy | shared_hits |")
-            lines.append("| --- | --- | --- | --- | --- | --- | --- |")
+            lines.append(
+                "| Tool | Case | coordinator_ms | crates_check_ms | vendor_verify_ms | io.fsyncs | io.flushes | io.flush_ms | executed | racy | shared_hits |"
+            )
+            lines.append(
+                "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
+            )
             for tool, by_case in causal_map.items():
                 for case_name in doc["cases"]:
                     tel = by_case.get(case_name)
                     if not tel:
                         continue
                     lines.append(
-                        f"| `{tool}` | `{case_name}` | {tel.get('vendor_verify_ms')} | "
-                        f"{tel.get('io_fsyncs')} | {tel.get('executed')} | "
+                        f"| `{tool}` | `{case_name}` | {tel.get('coordinator_ms')} | "
+                        f"{tel.get('crates_check_ms')} | {tel.get('vendor_verify_ms')} | "
+                        f"{tel.get('io_fsyncs')} | {tel.get('io_flushes')} | "
+                        f"{tel.get('io_flush_ms')} | {tel.get('executed')} | "
                         f"{tel.get('racy')} | {tel.get('shared_hits')} |"
                     )
             lines.append("")
@@ -1915,10 +2246,21 @@ def build_arg_parser():
         help=f"Comma-separated tools (default: {DEFAULT_TOOLS_CSV}; optional xqua-plain for --read-patch off)",
     )
     parser.add_argument(
+        "--cases",
+        default=None,
+        help="Optional comma-separated subset of benchmark cases (overrides --no-tests)",
+    )
+    parser.add_argument(
         "--reps",
         type=int,
         default=None,
         help="Measured repetitions per case (default: 5, or 1 in --smoke)",
+    )
+    parser.add_argument(
+        "--min-quiet-reps",
+        type=int,
+        default=None,
+        help="Minimum quiet repetitions required for conclusiveness (default: 1 in --smoke/cloud-diagnostic, else ceil(0.8 * reps))",
     )
     parser.add_argument(
         "--jobs",
@@ -1936,7 +2278,13 @@ def build_arg_parser():
         "--daemon",
         choices=VALID_DAEMON_MODES,
         default="off",
-        help="xquad daemon mode: off (default, sets XQUA_NO_DAEMON=1) or auto",
+        help="xquad daemon mode: off (default, sets [daemon] enabled=false) or auto",
+    )
+    parser.add_argument(
+        "--incremental",
+        choices=bc.VALID_INCREMENTAL_MODES,
+        default="off",
+        help="xqua native incremental mode: off (default) or auto (passes --incremental auto to xqua and warm-seeds edit cases)",
     )
     parser.add_argument(
         "--toolchain",
@@ -1957,12 +2305,12 @@ def build_arg_parser():
     parser.add_argument(
         "--no-tests",
         action="store_true",
-        help="Skip test_cold and test_replay cases",
+        help="Skip test_cold and test_replay cases (overridden when --cases is passed)",
     )
     parser.add_argument(
         "--out-dir",
         default=None,
-        help="Output directory for O_EXCL JSON and Markdown artifacts (required unless --dry-run)",
+        help="Output directory for O_EXCL JSON, Markdown, and per-case checkpoints (required unless --dry-run)",
     )
     parser.add_argument(
         "--smoke",
@@ -1987,6 +2335,12 @@ def run_bench_oss(argv=None, *, free_disk_gb_override=None, emit_stdout=True):
     reps = args.reps if args.reps is not None else (1 if args.smoke else 5)
     if reps < 1:
         raise BenchOssError(f"--reps must be >= 1: {reps}")
+    min_quiet_reps = resolve_min_quiet_reps(
+        reps,
+        explicit_min_quiet_reps=args.min_quiet_reps,
+        smoke=bool(args.smoke),
+        profile=args.profile,
+    )
     if args.jobs < 1:
         raise BenchOssError(f"--jobs must be >= 1: {args.jobs}")
     if args.min_free_gb < 0:
@@ -2005,10 +2359,12 @@ def run_bench_oss(argv=None, *, free_disk_gb_override=None, emit_stdout=True):
         min_free_gb=args.min_free_gb,
     )
     tools = parse_tools(args.tools)
-    cases = list(BUILD_CASES) if args.no_tests else list(BUILD_CASES + TEST_CASES)
+    cases = parse_cases(args.cases, no_tests=bool(args.no_tests))
+    effective_toolchain = args.toolchain or resolve_default_toolchain()
 
     needs_xqua = any(t in ("xqua", "xqua-plain") for t in tools)
     xqua_info = resolve_xqua_binary(require_exists=(needs_xqua and not args.dry_run))
+    commit, dirty, diff_sha256 = bc.git_repo_state(REPO_ROOT)
 
     stamp = utc_stamp()
     started_at = utc_now_iso()
@@ -2025,9 +2381,20 @@ def run_bench_oss(argv=None, *, free_disk_gb_override=None, emit_stdout=True):
         cleanup_scratch_base = True
 
     disk_probe_target = Path(args.out_dir).resolve() if args.out_dir else scratch_base
+    host_meta = collect_host_metadata(
+        probe_dir=(work_root if not args.dry_run else disk_probe_target)
+    )
+    fsync_before = None
+    fsync_after = None
     project_reports = []
 
     try:
+        if not args.dry_run:
+            work_root.mkdir(parents=True, exist_ok=True)
+            fsync_before = bc.fsync_probe(
+                work_root / "fsync-probe-before.bin", samples=50
+            )
+
         for spec in project_specs:
             avail_gb = (
                 float(free_disk_gb_override)
@@ -2045,8 +2412,10 @@ def run_bench_oss(argv=None, *, free_disk_gb_override=None, emit_stdout=True):
                         tools=tools,
                         cases=cases,
                         reps=reps,
+                        min_quiet_reps=min_quiet_reps,
                         jobs=args.jobs,
                         daemon_mode=args.daemon,
+                        incremental_mode=args.incremental,
                         disk_gate=disk_gate,
                     )
                 )
@@ -2062,6 +2431,7 @@ def run_bench_oss(argv=None, *, free_disk_gb_override=None, emit_stdout=True):
                         "resolved_commit": None,
                         "skipped": True,
                         "skipped_reason": disk_gate["skipped_reason"],
+                        "all_cases_conclusive": False,
                         "required_free_gb": disk_gate["required_free_gb"],
                         "available_free_gb": disk_gate["available_free_gb"],
                         "cases": {},
@@ -2079,12 +2449,15 @@ def run_bench_oss(argv=None, *, free_disk_gb_override=None, emit_stdout=True):
                     tools=tools,
                     cases=cases,
                     reps=reps,
+                    min_quiet_reps=min_quiet_reps,
                     jobs=args.jobs,
                     daemon_mode=args.daemon,
+                    incremental_mode=args.incremental,
                     work_root=work_root,
                     xqua_info=xqua_info,
-                    toolchain_channel=args.toolchain,
+                    toolchain_channel=effective_toolchain,
                     fail_log_dir=args.out_dir,
+                    checkpoint_dir=args.out_dir,
                     quiet_wait_s=quiet_wait_s,
                     fail_fast=args.fail_fast,
                 )
@@ -2107,7 +2480,14 @@ def run_bench_oss(argv=None, *, free_disk_gb_override=None, emit_stdout=True):
                     "skipped_reason": None,
                     "status": "failed",
                     "all_cases_conclusive": False,
-                    "failures": [{"project": spec["name"], "case": "setup", "tool": "all", "error": str(exc)}],
+                    "failures": [
+                        {
+                            "project": spec["name"],
+                            "case": "setup",
+                            "tool": "all",
+                            "error": str(exc),
+                        }
+                    ],
                     "required_free_gb": disk_gate["required_free_gb"],
                     "available_free_gb": disk_gate["available_free_gb"],
                     "cases": {},
@@ -2125,32 +2505,70 @@ def run_bench_oss(argv=None, *, free_disk_gb_override=None, emit_stdout=True):
             finally:
                 # Cloud-VM hygiene: delete work/<project> immediately after each project.
                 remove_tree_force(proj_work_dir)
+
+        if not args.dry_run:
+            work_root.mkdir(parents=True, exist_ok=True)
+            fsync_after = bc.fsync_probe(
+                work_root / "fsync-probe-after.bin", samples=50
+            )
     finally:
         remove_tree_force(work_root)
         if cleanup_scratch_base:
             remove_tree_force(scratch_base)
 
     ended_at = utc_now_iso()
-    has_failures = any(p.get("status") == "failed" or bool(p.get("failures")) for p in project_reports)
+    has_failures = any(
+        p.get("status") == "failed" or bool(p.get("failures")) for p in project_reports
+    )
+    non_skipped = [p for p in project_reports if not p.get("skipped")]
+    all_cases_conclusive = bool(non_skipped) and all(
+        p.get("all_cases_conclusive") is True for p in non_skipped
+    )
+    measurement_valid, measurement_invalid_reasons = evaluate_oss_measurement_validity(
+        host=host_meta,
+        dirty=dirty,
+        smoke=bool(args.smoke),
+        dry_run=bool(args.dry_run),
+        profile=args.profile,
+        xqua_info=xqua_info,
+        has_failures=has_failures,
+        project_reports=project_reports,
+    )
+
     doc = {
         "v": SUITE_VERSION,
         "suite": "oss-bench",
+        "commit": commit,
+        "dirty": dirty,
+        "diff_sha256": diff_sha256,
         "profile": args.profile,
         "dry_run": bool(args.dry_run),
         "smoke": bool(args.smoke),
         "has_failures": has_failures,
+        "all_cases_conclusive": all_cases_conclusive,
+        "measurement_valid": measurement_valid,
+        "measurement_invalid_reasons": measurement_invalid_reasons,
         "reps": reps,
+        "min_quiet_reps": min_quiet_reps,
         "jobs": args.jobs,
         "min_free_gb": float(args.min_free_gb),
         "flow_min_free_gb": FLOW_MIN_FREE_GB,
         "daemon_mode": args.daemon,
-        "no_tests": bool(args.no_tests),
+        "incremental_mode": args.incremental,
+        "no_tests": bool(args.no_tests and args.cases is None),
+        "toolchain": {
+            "channel": effective_toolchain,
+        },
         "tools": tools,
         "cases": cases,
         "started_at": started_at,
         "ended_at": ended_at,
-        "host": collect_host_metadata(),
+        "host": host_meta,
         "xqua": xqua_info,
+        "fsync_probe": {
+            "before": fsync_before,
+            "after": fsync_after,
+        },
         "projects": project_reports,
     }
     md_text = render_markdown_report(doc)
