@@ -120,9 +120,10 @@ The sandbox has limits that some tests cannot work with: they get no terminal, c
 On Linux, a sandboxed run with `network = false` gets its own network namespace with its own loopback interface. This holds for Rust test suites and doctests, tasks, gates, `xqua run`, and `xqua exec`. There is no setting for it. Each test suite is a run of its own, so two suites can use the same port.
 
 - **What works**: the processes of a run reach each other over TCP and UDP on `127.0.0.1` and `::1`, and over Unix sockets.
-- **What does not**: other hosts, DNS included, and the TCP, UDP, and abstract Unix services of this machine. Nothing outside the run reaches its servers. A run that needs any of these needs `--network` or `network = true`, with the same [approval](workspaces-and-sessions.md#approval-for-sandbox-off-and-network-access) as before.
+- **What does not**: other hosts over IP, and the TCP, UDP, and abstract Unix services of this machine. Nothing outside the run reaches its servers. A run that needs any of these needs `--network` or `network = true`, with the same [approval](workspaces-and-sessions.md#approval-for-sandbox-off-and-network-access) as before.
 - **What a run sees**: its user id and group id stay the same. Files of other users, root included, show the owner `65534`, and so do its extra groups. `lo` is the only interface. Ports below 1024 and unprivileged ping follow the defaults of a new namespace, not the settings of the host.
-- **Name lookup**: with only `lo`, `getaddrinfo` of glibc fails, also for `127.0.0.1`, when a program sets `AI_ADDRCONFIG` and one address family. Without the flag, or without a fixed family, it works.
+- **What stays reachable**: services of this machine behind Unix sockets with a path. A local name service may be one of them.
+- **Name lookup**: an ordinary lookup of another host with `getaddrinfo` fails, because it asks a DNS server over IP. With only `lo`, `getaddrinfo` of glibc also fails for `127.0.0.1` when a program sets `AI_ADDRCONFIG` and one address family. Without the flag, or without a fixed family, that address works.
 - **Compilers, build scripts**, `xqua fmt`, `xqua lock`, `xqua prove`, remote execution, and the tests of JavaScript, Python, and Go get no network of their own. TCP stays refused for them.
 
 Some systems do not allow a private network. Then all TCP is refused, loopback included, and UDP stays open, as in 0.11.2. xqua never opens the loopback of the machine instead. If a private network cannot be set up although it worked shortly before, for example because no namespace is left, xqua starts the program with that rule; the program has not run before that.
@@ -138,7 +139,13 @@ Some systems do not allow a private network. Then all TCP is refused, loopback i
 
 `xqua doctor` shows under `closed_network` which case holds and which step failed. `own_loopback` in the JSON of `xqua run`, `xqua exec`, and `xqua task run`, and in `data.tests` of `xqua test`, says whether the run had its own loopback, and the note about a failed suite names the step. `sandbox = "require"` accepts both cases.
 
-On Ubuntu 24.04, this profile in `/etc/apparmor.d/xqua` allows the `xqua` binary, and no other program, to make user namespaces. Put in the path of your binary, and load the file with `sudo apparmor_parser -r /etc/apparmor.d/xqua`. xqua does not install it. The sysctl `kernel.apparmor_restrict_unprivileged_userns=0` does the same for all programs, so it is broader than needed.
+`own_loopback` in the JSON of `xqua run`, `xqua exec`, and `xqua task run`, and in `data.tests` of `xqua test`, says whether the run had its own loopback:
+
+- **Tests**: `true` means that every sandboxed suite and doctest that ran had one. It is `false` when one of them had none, and when none ran, for example because all results were reused. `data.tests` leaves `false` out. Tests of JavaScript, Python, and Go have none, so a task that also runs those reports `false`.
+- **Tasks and gates that run `xqua`** ([how they run](workspaces-and-sessions.md#tasks-and-gates-that-run-xqua)): the value is that of the suites of `xqua test`, or of the binary of `xqua exec`. The other commands start only compilers and tools, so it is `false`.
+- **Not known**: a task leaves the field out when its `xqua test` or `xqua exec` ended without saying it, for example with an error before the first suite.
+
+On Ubuntu 24.04, this profile in `/etc/apparmor.d/xqua` allows the `xqua` binary to make user namespaces. Programs that `xqua` starts may keep this profile; we have not measured that. Put in the path of your binary, and load the file with `sudo apparmor_parser -r /etc/apparmor.d/xqua`. xqua does not install it. The sysctl `kernel.apparmor_restrict_unprivileged_userns=0` allows it to all programs of the machine, so it is broader.
 
 ```text
 abi <abi/4.0>,

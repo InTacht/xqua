@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 - `xqua-os` and `xqua-cli`: on Linux, sandboxed runs with the network off get a private network with its own loopback. This holds for Rust test suites, tasks, gates, `xqua run`, and `xqua exec`. Their processes now reach each other over TCP, UDP, and Unix sockets, which 0.11.2 refused for TCP. No setting turns it on, and no approval changes. See [Connections inside a run with the network off](docs/build-engine.md#connections-inside-a-run-with-the-network-off).
   - **Impact**, where the system allows a private network:
-    - UDP to other hosts and to services of the machine, DNS included, stops working. So do connections to abstract Unix sockets of the machine. Unix sockets with a path work as before.
+    - UDP to other hosts and to services of the machine stops working, and with it ordinary name lookups with `getaddrinfo`. So do connections to abstract Unix sockets of the machine. Unix sockets with a path work as before, so services behind them stay reachable; a local name service may be one of them.
     - Files of other users, root included, show the owner `65534`, and so do extra groups. Programs that check such owners can refuse them: Perl's `File::Temp` at level `MEDIUM` refuses `/tmp`, and an `sshd` with `StrictModes` that a test starts can refuse its files. `chgrp` to an extra group fails.
     - `lo` is the only network interface. Tests that look for another interface or address fail. Ports below 1024 and unprivileged ping follow the defaults of a new namespace, not the settings of the host.
     - Tests that expect loopback to fail now find it open. A user's own `[test] network = false` also allows connections inside a suite.

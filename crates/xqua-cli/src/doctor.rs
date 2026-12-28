@@ -314,7 +314,8 @@ fn closed_network() -> String {
         Err(error) => return error.to_string(),
     };
     if status.own_loopback() {
-        "own loopback; the processes of a sandboxed run reach each other, nothing outside it"
+        "own loopback; the processes of a sandboxed run reach each other, and nothing outside it \
+         over IP; Unix sockets with a path stay reachable"
             .to_string()
     } else if let Some(error) = status.loopback_error() {
         format!(
