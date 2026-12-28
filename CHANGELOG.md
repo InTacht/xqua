@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-28
+
 ### Breaking Changes
 
 - `xqua-os` and `xqua-cli`: on Linux, sandboxed runs with the network off get a private network with its own loopback. This holds for Rust test suites, tasks, gates, `xqua run`, and `xqua exec`. Their processes now reach each other over TCP, UDP, and Unix sockets, which 0.11.2 refused for TCP. No setting turns it on, and no approval changes. See [Connections inside a run with the network off](docs/build-engine.md#connections-inside-a-run-with-the-network-off).
