@@ -2805,7 +2805,6 @@ pub(crate) fn is_absent_io(err: &io::Error) -> bool {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
     use std::fs;
 
     use super::*;
