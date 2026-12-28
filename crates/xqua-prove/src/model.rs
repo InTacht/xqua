@@ -748,6 +748,7 @@ pub fn build_prove_sandbox_policy(
         ro_override_paths: Vec::new(),
         rw_files: vec![dev_null()],
         network: false,
+        own_loopback: false,
         held_dirs: Vec::new(),
     })
 }

@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- `xqua-os` and `xqua-cli`: on Linux, sandboxed runs with the network off get a private network with its own loopback. This holds for Rust test suites, tasks, gates, `xqua run`, and `xqua exec`. Their processes now reach each other over TCP, UDP, and Unix sockets, which 0.11.2 refused for TCP. No setting turns it on, and no approval changes. See [Connections inside a run with the network off](docs/build-engine.md#connections-inside-a-run-with-the-network-off).
+  - **Impact**, where the system allows a private network:
+    - UDP to other hosts and to services of the machine stops working, and with it ordinary name lookups with `getaddrinfo`. So do connections to abstract Unix sockets of the machine. Unix sockets with a path work as before, so services behind them stay reachable; a local name service may be one of them.
+    - Files of other users, root included, show the owner `65534`, and so do extra groups. Programs that check such owners can refuse them: Perl's `File::Temp` at level `MEDIUM` refuses `/tmp`, and an `sshd` with `StrictModes` that a test starts can refuse its files. `chgrp` to an extra group fails.
+    - `lo` is the only network interface. Tests that look for another interface or address fail. Ports below 1024 and unprivileged ping follow the defaults of a new namespace, not the settings of the host.
+    - Tests that expect loopback to fail now find it open. A user's own `[test] network = false` also allows connections inside a suite.
+    - A stored failure of a run with the network off runs once more, because refused loopback can have been its cause. A stored success stays valid, also when the command skipped work without loopback; `--no-cache` runs it again.
+  - **Mitigation / Migration**: most projects need no change. A run that needs DNS, UDP, or a service of the machine needs `--network`, or `network = true` on the task or gate and its name under `[[grants]]` in your `config.toml`; for `xqua test`, set `[test] network = true`. On Ubuntu 24.04, in Docker, and for root, all works as in 0.11.2 until the system allows private networks; the docs have an AppArmor profile for Ubuntu.
+  - **Rollback**: run `xqua daemon stop && xqua upgrade --version 0.11.2`. The home and all records stay valid there. 0.11.2 refuses loopback again.
+
+### Added
+
+- `xqua-cli` and `xqua-engine`: `own_loopback` in the JSON of `xqua run`, `xqua exec`, `xqua task run`, and in `data.tests` of `xqua test` says whether a run had its own loopback. For tests, also in a task or gate, `true` means that every sandboxed suite that ran had one. A task leaves the field out when the `xqua` that it runs ended without saying it. `xqua doctor` has a new line `closed_network`. The note about a failed suite says when connections inside the run were refused too, and which step failed.
+
 ### Changed
 
 - `xqua-build`: a finished compile or test no longer waits for the next look of the thread that watches for Ctrl-C, which looks every 20 ms. This saves about 10 ms per process on all systems.

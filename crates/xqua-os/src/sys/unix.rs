@@ -154,6 +154,17 @@ impl SysChild {
         crate::sandbox::SandboxStatus,
         crate::readpatch::TraceHandle,
     )> {
+        crate::sys::or_without_loopback(|failed| Self::spawn_supervised_once(spec, failed))
+    }
+
+    fn spawn_supervised_once(
+        spec: &crate::process::SupervisedCommand<'_>,
+        failed: Option<crate::sandbox::LoopbackError>,
+    ) -> io::Result<(
+        Self,
+        crate::sandbox::SandboxStatus,
+        crate::readpatch::TraceHandle,
+    )> {
         use crate::readpatch::{
             ReadPatchBackend, ReadPatchMode, TraceHandle, TraceOutcome, TraceRequest,
         };
@@ -182,7 +193,8 @@ impl SysChild {
         let supervisor = supervisorprogram(spec.supervisor)?;
         let prepared = match spec.sandbox {
             Some(policy) => {
-                crate::sys::prepare_sandbox(policy, spec.grants, spec.tool_path, Some(&supervisor))?
+                let (grants, tool) = (spec.grants, spec.tool_path);
+                crate::sys::prepare_sandbox(policy, grants, tool, Some(&supervisor), failed)?
             }
             None if spec.grants.is_some() => return Err(crate::sys::grants_without_sandbox()),
             None => crate::sys::PreparedSandbox::inactive(),
@@ -243,11 +255,8 @@ impl SysChild {
             let (trace_r, trace_w) = supervision_pipe()?;
             let trace_fd = trace_w.as_raw_fd();
             inherit_in_child(&mut command, &trace_w);
-            let ll_fd_arg = match prepared.ruleset_fd() {
-                Some(ll_fd) => {
-                    inherit_fd_in_child(&mut command, ll_fd);
-                    ll_fd.to_string()
-                }
+            let ll_fd_arg = match prepared.pass_ruleset(&mut command) {
+                Some(ll_fd) => ll_fd.to_string(),
                 None => "-1".to_string(),
             };
             let fg_flag = if foreground { "1" } else { "0" };
@@ -265,7 +274,7 @@ impl SysChild {
                 .arg(&spec.argv[0])
                 .arg(spec.tool_path)
                 .args(&spec.argv[1..]);
-            let mut child = command.spawn()?;
+            let mut child = command.spawn().map_err(|e| prepared.start_error(e))?;
             drop(prepared);
             drop(read);
             drop(trace_w);
@@ -338,7 +347,7 @@ impl SysChild {
                 .arg(spec.tool_path)
                 .args(&spec.argv[1..]);
             prepared.install(&mut command);
-            let mut child = command.spawn()?;
+            let mut child = command.spawn().map_err(|e| prepared.start_error(e))?;
             drop(prepared);
             drop(read);
             drop(env_read);
@@ -440,7 +449,7 @@ pub fn inherit_in_child(cmd: &mut Command, file: &File) {
     inherit_fd_in_child(cmd, file.as_raw_fd());
 }
 
-fn inherit_fd_in_child(cmd: &mut Command, fd: RawFd) {
+pub(super) fn inherit_fd_in_child(cmd: &mut Command, fd: RawFd) {
     // SAFETY: the closure runs between fork and exec and calls only fcntl,
     // which is async-signal-safe; `fd` stays open in the parent until the
     // spawn returns, so the child's copy is valid.

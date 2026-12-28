@@ -1,7 +1,11 @@
 //! Platform code. This is the only module tree allowed `unsafe`.
 
 mod landlock;
+#[cfg(target_os = "linux")]
+mod own_net;
 pub(crate) use landlock::grants_without_sandbox;
+#[cfg(unix)]
+pub(crate) use landlock::or_without_loopback;
 pub(crate) mod seatbelt;
 pub(crate) mod trace;
 pub(crate) mod windows_sandbox;

@@ -187,6 +187,10 @@ jobs:
           xqua check -p xqua-cli --no-default-features
           xqua check -p xqua-rs --features tokio_shim --all-targets
           xqua check -p xqua-rs --features dual_runtime --all-targets
+      - name: Allow user namespaces
+        # The tests of a run's own loopback need them, and fail in CI without them.
+        if: needs.changes.outputs.rust == 'true'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Test
         if: needs.changes.outputs.rust == 'true'
         run: |
@@ -198,6 +202,15 @@ jobs:
           xqua test --workspace --exclude xqua-cli --exclude xqua-os
           xqua test -p xqua-os --read-patch off
           xqua test -p xqua-cli --bins
+      - name: Test without private networks
+        # The default of Ubuntu 24.04: TCP has to stay refused, loopback included.
+        if: needs.changes.outputs.rust == 'true'
+        run: |
+          set -euo pipefail
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=1
+          xqua test -p xqua-cli --test sandbox --read-patch off -- --ignored --exact own_loopback::restricted_system_keeps_tcp_closed | tee "$RUNNER_TEMP/restricted.txt"
+          grep -q '1 passed' "$RUNNER_TEMP/restricted.txt"
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Simulation smoke
         if: needs.changes.outputs.rust == 'true'
         run: xqua exec -p xqua-cli --bin xqua -- sim --suite all
@@ -266,12 +279,12 @@ jobs:
             hooks: ""
           - part: 3
             default: >-
-              sandbox cargo_bridge gate_settings native_clippy perf_budget
+              cargo_bridge gate_settings native_clippy perf_budget
               task shim warm_intel_daemon scope_gate js_ecosystem
               python_ecosystem init loops
             untraced: >-
-              untrusted_repo external_path_deps remote_cas remote_exec
-              edit_once
+              sandbox untrusted_repo external_path_deps remote_cas
+              remote_exec edit_once
             hooks: >-
               scheduler journal_wal capacity_bench native_test
     runs-on: ubuntu-24.04
@@ -516,17 +529,18 @@ jobs:
         shell: bash
         # The test profile, so the test steps reuse these units.
         run: xqua build --profile test -p xqua-cli
+      - name: Allow user namespaces
+        # The sandbox suite makes bind mounts in one, sandboxed runs get a network
+        # of their own in one, and Ubuntu 24.04 restricts them for programs without
+        # an AppArmor profile.
+        if: needs.changes.outputs.rust == 'true' && runner.os == 'Linux'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Test simulation and portable engine crates
         if: needs.changes.outputs.rust == 'true'
         shell: bash
         run: |
           xqua test -p xqua-cas -p xqua-record
           xqua test -p xqua-rs -p xqua-sim -p xqua-sim-packs -p xqua-os -p xqua-home -p xqua-intel -p xqua-daemon -p xqua-eco-rust -p xqua-build -p xqua-bridge -p xqua-engine -p xqua-remote -p xqua-prove
-      - name: Allow user namespaces
-        # The sandbox suite makes bind mounts in one, and Ubuntu 24.04 restricts
-        # them for programs without an AppArmor profile.
-        if: needs.changes.outputs.rust == 'true' && runner.os == 'Linux'
-        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Test portable native engine CLI
         if: needs.changes.outputs.rust == 'true'
         shell: bash

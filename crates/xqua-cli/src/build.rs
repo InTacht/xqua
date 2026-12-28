@@ -3776,6 +3776,7 @@ fn bridge_sandbox(
         ro_override_paths: Vec::new(),
         rw_files: vec![xqua_os::dev_null()],
         network,
+        own_loopback: false,
         held_dirs: Vec::new(),
     }
 }

@@ -13,7 +13,7 @@ use xqua_cas::{
     hash::{hash, hex_trunc},
 };
 use xqua_home::Home;
-use xqua_os::{Error, FileMode, Host, ReadPatchStatus, Result, SandboxStatus};
+use xqua_os::{Error, FileMode, Host, ReadPatchStatus, Result};
 use xqua_workspace::{ProveFuzzEngine, ProveFuzzSpec, ProveTargetKind};
 
 use crate::{
@@ -358,13 +358,7 @@ fn record_trace_summary(
     summary: &mut TraceSummary,
 ) -> Result<()> {
     summary.sandbox = traced.outcome.sandbox.clone();
-    summary.net_enforced = matches!(
-        traced.sandbox_status,
-        SandboxStatus::Enforced {
-            net_enforced: true,
-            ..
-        }
-    );
+    summary.net_enforced = traced.sandbox_status.net_enforced();
     let allowed_rw = [scratch_dir];
     let (captured, impurities) = materialize_prove_read_patch(
         home,

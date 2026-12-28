@@ -8,7 +8,7 @@ use std::{
 use xqua_build::{ProcessOutcome, default_env};
 use xqua_cas::{Cas, canonical_json};
 use xqua_home::Home;
-use xqua_os::{Error, Host, ReadPatchStatus, Result, SandboxStatus};
+use xqua_os::{Error, Host, ReadPatchStatus, Result};
 use xqua_workspace::{ProveFormalSpec, RustFormalBackend};
 
 use crate::model::{
@@ -316,13 +316,7 @@ pub fn run_rust_formal(
         obligations_unverified,
         log_blob: Some(log_blob.as_str().to_string()),
         sandbox: traced.outcome.sandbox,
-        net_enforced: matches!(
-            traced.sandbox_status,
-            SandboxStatus::Enforced {
-                net_enforced: true,
-                ..
-            }
-        ),
+        net_enforced: traced.sandbox_status.net_enforced(),
         read_patch_status: captured.status.as_str().to_string(),
         read_patch_backend: captured.backend.label().to_string(),
         read_patch_blob,

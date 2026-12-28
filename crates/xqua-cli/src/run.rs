@@ -70,7 +70,9 @@ pub struct RunArgs {
     /// Input verification mode: auto, require, or off. Refused with --gate.
     #[arg(long = "read-patch", value_name = "MODE")]
     pub read_patch: Option<String>,
-    /// Allow TCP bind and connect. Refused with --gate.
+    /// Allow network access outside the run. Without it, the sandbox refuses TCP, and
+    /// also UDP and DNS on macOS and where Linux gives the run its own loopback.
+    /// Refused with --gate.
     #[arg(long)]
     pub network: bool,
     /// Disable remote CAS for this invocation.
@@ -1319,6 +1321,7 @@ impl UncachedRun {
             host: spec.host.clone(),
             sandbox: ran.sandbox.clone(),
             network: gate.spec.network,
+            own_loopback: ran.own_loopback == Some(true),
             read_patch_status: "untraced".to_string(),
             read_patch_backend: String::new(),
             read_patch_blob: String::new(),
@@ -1970,6 +1973,7 @@ fn run_engine_gate(
         host: format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS),
         sandbox: done.run.sandbox.clone(),
         network: gate.spec.network,
+        own_loopback: done.run.tests.as_ref().is_some_and(|t| t.own_loopback),
         read_patch_status: gate_read_patch_status(
             &done.run.read_patch_mode,
             &done.run.read_patch_backend,
@@ -2169,6 +2173,7 @@ fn run_prove_gate(
         host: format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS),
         sandbox: gate.spec.sandbox.as_str().to_string(),
         network: gate.spec.network,
+        own_loopback: false,
         read_patch_status: "verified".to_string(),
         read_patch_backend: "xqua-prove".to_string(),
         read_patch_blob: String::new(),
@@ -2763,6 +2768,7 @@ pub fn result_value(result: &RunResult) -> Value {
         "checkout": result.record.checkout,
         "sandbox": sandbox,
         "network": result.record.network,
+        "own_loopback": result.record.own_loopback,
         "read_patch_status": read_patch_status,
         "read_patch_backend": read_patch_backend,
         "read_patch_blob": result.record.read_patch_blob,
@@ -2889,6 +2895,7 @@ pub(crate) fn action_sandbox(
         ro_override_paths: Vec::new(),
         rw_files: vec![xqua_os::dev_null()],
         network,
+        own_loopback: true,
         held_dirs: Vec::new(),
     })
 }
@@ -3065,6 +3072,7 @@ mod tests {
             stderr_truncated: false,
             duration_ms: 0,
             sandbox: "unsupported".to_string(),
+            own_loopback: Some(false),
         };
         let keys = ["granted-x".to_string(), String::new(), String::new()];
         let run = UncachedRun::new(
@@ -3110,6 +3118,7 @@ mod tests {
             doctests_failed: 0,
             no_run: false,
             sandbox: String::new(),
+            own_loopback: false,
             sandbox_note: None,
             suites_executed: 0,
             suites_replayed,
