@@ -265,7 +265,7 @@ jobs:
             default: >-
               exec scheduler engine_cross_flags intel session_snapshots
               progress target_dir signing_proof fmt cargoless_toolchain
-              bridge_wsl lock_update cli session_leases
+              bridge_wsl lock_update cli session_leases events
             untraced: >-
               readpatch shared_cache js_tsgo_flow
             hooks: ""
