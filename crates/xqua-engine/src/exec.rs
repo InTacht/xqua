@@ -39,6 +39,7 @@ use crate::{
     diag::{self, FixCandidate},
     flags::{self, DroppedRoot},
     graph::{CompileKind, Target, UnitGraph, UnitMode},
+    incremental::{self, Barrier, FailureKind, IncrDir, Incremental, Marks, OffWhy, Origin},
     keys::{
         self, ABSENT, BS_KEY, BsPre, ENV_UNKEYED, PreParts, RUSTC_KEY, RustcPre, SCRIPT_OUT,
         Tokens, UNSET,
@@ -239,6 +240,12 @@ pub struct UnitReport {
     /// True when satisfied from a remote shared-unit cache.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub remote_hit: bool,
+    /// How often a trace stopped the unit's processes, for a traced one that ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_stops: Option<u64>,
+    /// `clean`, or `local` when this unit or something it was built on may differ from
+    /// a clean result. A `local` unit is never shared, and its `key` covers its bytes.
+    pub origin: &'static str,
 }
 
 /// What one engine run did.
@@ -668,10 +675,15 @@ struct Slot {
     sandbox: String,
     #[serde(default)]
     sandbox_network: bool,
+    /// Left out when clean, as in the slots of older versions.
+    #[serde(default, skip_serializing_if = "Origin::is_clean")]
+    origin: Origin,
 }
 
 struct ExecJob {
     unit: usize,
+    /// The result is local, so a success gets no record that `xqua remote push` sends.
+    local: bool,
     spec: ActionSpec,
     workdir: PathBuf,
     pipelined: bool,
@@ -821,6 +833,13 @@ struct Defer {
     backoff_ms: u64,
 }
 
+/// The pre key of a prepared unit, and where its result goes.
+struct Placed {
+    pre: String,
+    parts: PreParts,
+    placement: Option<Placement>,
+}
+
 /// Per-unit shared-store facts for the receipt.
 #[derive(Clone, Debug, Default)]
 struct SharedFacts {
@@ -949,6 +968,23 @@ struct Coordinator<'r> {
     remote_probed: Vec<bool>,
     remote_fetching_run: Vec<Option<RunEntry>>,
     lockfile_readers: BTreeSet<String>,
+    incremental: Incremental,
+    marks: Marks,
+    /// Of each unit that this attempt may compile incrementally: its folder.
+    incr_dir: Vec<Option<IncrDir>>,
+    /// The pre key and its parts that such a unit has then.
+    pre_incr: Vec<Option<(String, PreParts)>>,
+    /// The units that this attempt compiles with their folders.
+    incr: Vec<bool>,
+    failures: Vec<FailureKind>,
+    /// What failed units with a local result below them have to say. It is printed only
+    /// if no second attempt follows.
+    held_output: Vec<Held>,
+    /// Of each unit's own compile, or of the slot it was fresh from. It is final before
+    /// a unit above is prepared.
+    origin: Vec<Origin>,
+    /// The memo of [`Coordinator::on_local`], filled only when an origin is local.
+    on_local: Vec<Option<bool>>,
 }
 
 fn is_terminal(state: State) -> bool {
@@ -1072,7 +1108,7 @@ impl PreparedEngine {
             sentinels.push(ws_sentinel);
             ws_clock_dir = Some(dir);
         }
-        let stat = StatCache::load(
+        let mut stat = StatCache::load(
             &layout.target_profile_dir.join("statcache"),
             sentinels,
             gate,
@@ -1086,6 +1122,12 @@ impl PreparedEngine {
                 .chain([home.root().to_path_buf()]),
         );
         layout.store_runs = store.root().join("r");
+        match plan.incremental {
+            Incremental::On { boot } => {
+                incremental::enter(host, home, &plan, &layout, boot, &mut stat)?;
+            }
+            Incremental::Off(_) => {}
+        }
         let toolchain_root = plan
             .inputs
             .toolchain
@@ -1116,216 +1158,62 @@ impl PreparedEngine {
             )?),
             None => None,
         };
-        let mut co = Coordinator {
+        let held_roots = plan.hold_roots(host)?;
+        let noop_start = host.clock.mono_ns();
+        let setting = AttemptSetting {
             host,
+            home,
             cas,
-            home_root: home.root().to_path_buf(),
-            layout: layout.clone(),
-            map: rustc_args::build_map(&plan.graph),
-            tokens,
-            gate,
-            stat,
-            crates: &vendor,
-            states: vec![State::Waiting; n],
-            produced: vec![None; n],
-            runs: vec![None; n],
-            upstream: vec![String::new(); n],
-            directives: vec![None; n],
-            pre: vec![String::new(); n],
-            pre_parts: vec![PreParts::default(); n],
-            key: vec![String::new(); n],
-            invocations: vec![None; n],
-            reports: (0..n)
-                .map(|unit| UnitReport {
-                    unit: plan.graph.label(unit),
-                    kind: unit_kind(&plan.graph, unit),
-                    mode: plan.graph.units[unit].key.mode.as_str(),
-                    pre: String::new(),
-                    key: String::new(),
-                    fresh: false,
-                    racy: false,
-                    action_key: None,
-                    duration_ms: 0,
-                    setup_ms: 0,
-                    finish_ms: 0,
-                    publish_ms: 0,
-                    stable_path_eligible: false,
-                    state: "pending",
-                    scope: "checkout",
-                    placement: None,
-                    shared: None,
-                    shared_lookup: None,
-                    shared_reject: None,
-                    shared_withheld_path: None,
-                    claim_wait_ms: 0,
-                    claim_bypassed: false,
-                    shared_from: None,
-                    read_patch_status: String::new(),
-                    read_patch_entries: 0,
-                    read_patch_outside_root_samples: Vec::new(),
-                    sandbox_dropped_roots: Vec::new(),
-                    rerun_reason: None,
-                    remote_hit: false,
-                })
-                .collect(),
-            remaining: remaining_path(&plan.graph),
-            capacity,
-            grants: (0..n).map(|_| None).collect(),
-            publishing: 0,
-            failure: None,
-            linker: BTreeMap::new(),
-            rustc_tool,
-            clippy_tool,
-            worker_ranks: BTreeSet::new(),
+            sched,
+            config,
+            plan: &plan,
+            vendor: &vendor,
             store: &store,
-            home_cpu: config.jobs_cpu.max(1),
-            claim_wait_ns: config
-                .build_shared_claim_wait_secs
-                .saturating_mul(1_000_000_000),
-            scope: vec![Scope::Checkout; n],
-            placement: vec![None; n],
-            run_out: vec![PathBuf::new(); n],
-            unpublished: vec![false; n],
-            claims: (0..n).map(|_| None).collect(),
-            moved_temp: vec![false; n],
-            deferred: vec![None; n],
-            facts: vec![SharedFacts::default(); n],
-            producer: Producer {
-                checkout_id: plan.ctx.checkout_id.clone(),
-                session: plan
-                    .ctx
-                    .session
-                    .clone()
-                    .unwrap_or_else(|| "cli".to_string()),
-                purpose: plan.ctx.purpose.as_str().to_string(),
-                run: format!("{}-{started_at}", plan.enginekey),
-            },
-            notes: Vec::new(),
-            fetching: vec![None; n],
-            pending_slot: vec![None; n],
-            held_roots: plan.hold_roots(host)?,
+            layout: &layout,
+            tokens: &tokens,
+            rustc_tool: &rustc_tool,
+            clippy_tool: clippy_tool.as_ref(),
+            capacity: &capacity,
+            held_roots: &held_roots,
+            clock_dir: &clock_dir,
+            ws_clock_dir: ws_clock_dir.as_ref(),
             sandbox_mode,
             sandbox_scope,
             sandbox_network,
             sandbox_label: predicted.label(),
-            observed_sandbox: Some(predicted.label()),
-            progress: ProgressReporter::stderr(progress, host.clock),
-            completed: 0,
-            idle_ns: 0,
-            dispatched_at_ns: vec![None; n],
-            raw_diags: Vec::new(),
-            fix_candidates: Vec::new(),
-            fallback_stderr: String::new(),
             read_patch_mode,
-            cached_read_patch_probe: None,
-            observed_read_patch_backend: None,
-            why_rerun: plan.args.why_rerun,
-            remote: remote.clone(),
+            remote: remote.as_ref(),
+            cancel: &cancel,
+            progress,
+            started_at,
+        };
+        let carried = Carried {
+            stat,
+            notes: Vec::new(),
             remote_stats,
-            remote_probed: vec![false; n],
-            remote_fetching_run: vec![None; n],
-            lockfile_readers: BTreeSet::new(),
-            plan: &plan,
         };
-        let noop_start = host.clock.mono_ns();
-        let session = plan
-            .ctx
-            .session
-            .clone()
-            .unwrap_or_else(|| "cli".to_string());
-        let checkout = plan.ctx.checkout_id.clone();
-        let (job_tx, job_rx) = mpsc::channel::<Job>();
-        let job_rx = Arc::new(Mutex::new(job_rx));
-        let (ev_tx, ev_rx) = mpsc::channel::<Event>();
-        let spawned = std::sync::atomic::AtomicBool::new(false);
-        let capacity = co.capacity.clone();
-        let (clock_dir, ws_clock_dir) = (&clock_dir, ws_clock_dir.as_ref());
-        let mut driven_ns = 0;
-        let loop_result = std::thread::scope(|scope| {
-            let mut ev_tx = Some(ev_tx);
-            let mut ensure = || -> Result<()> {
-                if spawned.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                    return Ok(());
-                }
-                let ev_tx = ev_tx.take().expect("event sender");
-                capacity
-                    .ensure_jobserver()
-                    .map_err(io("engine.jobserver"))?;
-                for worker in 0..plan.jobs {
-                    let job_rx = Arc::clone(&job_rx);
-                    let ev_tx = ev_tx.clone();
-                    let cancel = cancel.clone();
-                    let session = session.clone();
-                    let checkout = checkout.clone();
-                    let clocks = WorkerClocks {
-                        worktree: clock_dir,
-                        ws_worktree: ws_clock_dir,
-                        name: format!("{}-w{worker}", plan.enginekey),
-                        store: store.sentinel(&format!("{}-w{worker}", plan.enginekey)),
-                    };
-                    let store = &store;
-                    let remote = remote.as_deref();
-                    let home_root = home.root();
-                    let vendor_dir = plan.inputs.crates.root();
-                    let workspace_root = plan.inputs.workspace_root.as_path();
-                    scope.spawn(move || {
-                        worker_loop(
-                            host,
-                            sched,
-                            store,
-                            remote,
-                            home_root,
-                            vendor_dir,
-                            workspace_root,
-                            &job_rx,
-                            ev_tx,
-                            cancel,
-                            &session,
-                            &checkout,
-                            &clocks,
-                        )
-                    });
-                }
-                drop(ev_tx);
-                Ok(())
+        let mut attempt = setting.attempt(carried, plan.incremental);
+        let mut repeat = None;
+        // Written out, and with a setting that is off, so there is never a third one.
+        if setting.may_repeat(&attempt) {
+            let co = attempt.co;
+            repeat = Some(co.repeat_facts());
+            // The failed attempt is over: its workers are joined and its claims are gone.
+            incremental::discard_local(host, &layout)?;
+            let carried = Carried {
+                stat: co.stat,
+                notes: co.notes,
+                remote_stats: co.remote_stats,
             };
-            let result = co.drive(&job_tx, &ev_rx, &cancel, &mut ensure);
-            driven_ns = host.clock.mono_ns().saturating_sub(noop_start);
-            // Drop `ensure` and its unmoved `ev_tx` before draining `ev_rx`;
-            // otherwise an error returned before workers spawn self-deadlocks.
-            drop(ensure);
-            drop(ev_tx);
-            drop(job_tx);
-            // Drain events of units that were running when the loop returned
-            // with an error; the scope joins every worker.
-            if result.is_err() {
-                cancel.cancel();
-                while ev_rx.recv().is_ok() {}
-            }
-            result
-        });
-        // Every worker is joined. A run that ended in order holds no grant
-        // (I1.3); one that failed returns what its units still held.
-        let leaked = co.capacity.live();
-        co.grants.clear();
-        let loop_result = loop_result.and_then(|()| {
-            if leaked == 0 {
-                Ok(())
-            } else {
-                Err(Error::invariant(
-                    "engine.grant_leak",
-                    format!("{leaked} capacity grants were live when the run ended"),
-                ))
-            }
-        });
-        // A signal ends the reading of a large folder early, with this error.
-        let loop_result = match loop_result {
-            Err(error) if error.code == "engine.hash" && xqua_os::termination_requested() => {
-                co.failure.get_or_insert((130, "cancelled", None));
-                Ok(())
-            }
-            other => other,
-        };
+            attempt = setting.attempt(carried, Incremental::Off(OffWhy::Repeat));
+        } else {
+            attempt.co.print_held();
+        }
+        let Attempt {
+            mut co,
+            result: loop_result,
+            driven_ns,
+        } = attempt;
         let uplifted = if loop_result.is_ok()
             && co.failure.is_none()
             && matches!(plan.args.mode, Mode::Build | Mode::Test | Mode::Rustc)
@@ -1345,6 +1233,7 @@ impl PreparedEngine {
                 return Err(err);
             }
         };
+        let local = co.seal_local();
         let noop_ms = (host.clock.mono_ns().saturating_sub(noop_start)) / 1_000_000;
         let coordinator_ms = driven_ns.saturating_sub(co.idle_ns) / 1_000_000;
         let (mut exit, mut state, diagnosis) = co.failure.clone().unwrap_or((0, "exited", None));
@@ -1389,6 +1278,7 @@ impl PreparedEngine {
                     &co.directives,
                     &co.run_out,
                     &co.key,
+                    &local,
                     &co.tokens,
                     &mut co.stat,
                     sched,
@@ -1435,6 +1325,7 @@ impl PreparedEngine {
         co.stat.save().map_err(io("engine.statcache"))?;
         for unit in 0..n {
             co.reports[unit].state = state_name(co.states[unit]);
+            co.reports[unit].origin = Origin::of(local[unit]).as_str();
             let facts = std::mem::take(&mut co.facts[unit]);
             co.reports[unit].scope = co.scope[unit].as_str();
             co.reports[unit].placement = co.placement[unit].map(Placement::name);
@@ -1579,6 +1470,7 @@ impl PreparedEngine {
                 jobserver: co.capacity.kind(),
                 sandbox: &sandbox,
                 diagnostics: &diagnostics,
+                incremental: co.incremental.receipt(repeat),
                 read_patch_mode: &read_patch_mode_str,
                 read_patch_backend: &read_patch_backend,
                 read_patch_verified,
@@ -1663,6 +1555,317 @@ impl PreparedEngine {
             why_rerun,
             remote: co.remote_stats,
         })
+    }
+}
+
+/// What every attempt of one run shares.
+struct AttemptSetting<'a> {
+    host: &'a Host<'a>,
+    home: &'a Home,
+    cas: &'a Cas<'a>,
+    sched: &'a Scheduler<'a>,
+    config: &'a Config,
+    plan: &'a EnginePlan,
+    vendor: &'a CrateHold,
+    store: &'a Store,
+    layout: &'a Layout,
+    tokens: &'a Tokens,
+    rustc_tool: &'a ToolId,
+    clippy_tool: Option<&'a ToolId>,
+    capacity: &'a Capacity,
+    held_roots: &'a [Arc<HeldDir>],
+    clock_dir: &'a HeldDir,
+    ws_clock_dir: Option<&'a HeldDir>,
+    sandbox_mode: SandboxMode,
+    sandbox_scope: Option<&'static str>,
+    sandbox_network: bool,
+    sandbox_label: String,
+    read_patch_mode: ReadPatchMode,
+    remote: Option<&'a Arc<dyn RemoteSharedStore>>,
+    cancel: &'a xqua_build::CancelToken,
+    progress: ProgressLevel,
+    started_at: u64,
+}
+
+/// What one attempt passes on to the next.
+struct Carried {
+    stat: StatCache,
+    notes: Vec<Note>,
+    remote_stats: Option<RemoteRunStats>,
+}
+
+/// Output that waits for the decision about a second attempt.
+enum Held {
+    /// What a unit's process wrote.
+    Output(usize, Box<ResultRecord>),
+    Line(String),
+}
+
+/// One pass over the graph, with every worker joined.
+struct Attempt<'a> {
+    co: Coordinator<'a>,
+    result: Result<()>,
+    driven_ns: u64,
+}
+
+impl<'a> AttemptSetting<'a> {
+    /// Whether a clean attempt can succeed where this one failed.
+    fn may_repeat(&self, attempt: &Attempt<'_>) -> bool {
+        let co = &attempt.co;
+        let cancelled = self.cancel.is_cancelled()
+            || xqua_os::termination_requested()
+            || co.failure.as_ref().is_some_and(|(exit, ..)| *exit == 130);
+        co.incremental.is_on()
+            && attempt.result.is_ok()
+            && !cancelled
+            && !co.failures.contains(&FailureKind::Source)
+            && co.suspect().is_some()
+    }
+
+    /// Build every unit that is not fresh.
+    fn attempt(&'a self, carried: Carried, incremental: Incremental) -> Attempt<'a> {
+        let &AttemptSetting {
+            host,
+            home,
+            cas,
+            sched,
+            config,
+            plan,
+            store,
+            cancel,
+            clock_dir,
+            ws_clock_dir,
+            ..
+        } = self;
+        let n = plan.graph.units.len();
+        let gate = plan.ctx.purpose == Purpose::Gate;
+        let mut co = Coordinator {
+            host,
+            cas,
+            home_root: home.root().to_path_buf(),
+            layout: self.layout.clone(),
+            map: rustc_args::build_map(&plan.graph),
+            tokens: self.tokens.clone(),
+            gate,
+            stat: carried.stat,
+            crates: self.vendor,
+            states: vec![State::Waiting; n],
+            produced: vec![None; n],
+            runs: vec![None; n],
+            upstream: vec![String::new(); n],
+            directives: vec![None; n],
+            pre: vec![String::new(); n],
+            pre_parts: vec![PreParts::default(); n],
+            key: vec![String::new(); n],
+            invocations: vec![None; n],
+            reports: (0..n)
+                .map(|unit| UnitReport {
+                    unit: plan.graph.label(unit),
+                    kind: unit_kind(&plan.graph, unit),
+                    mode: plan.graph.units[unit].key.mode.as_str(),
+                    pre: String::new(),
+                    key: String::new(),
+                    fresh: false,
+                    racy: false,
+                    action_key: None,
+                    duration_ms: 0,
+                    setup_ms: 0,
+                    finish_ms: 0,
+                    publish_ms: 0,
+                    stable_path_eligible: false,
+                    state: "pending",
+                    scope: "checkout",
+                    placement: None,
+                    shared: None,
+                    shared_lookup: None,
+                    shared_reject: None,
+                    shared_withheld_path: None,
+                    claim_wait_ms: 0,
+                    claim_bypassed: false,
+                    shared_from: None,
+                    read_patch_status: String::new(),
+                    read_patch_entries: 0,
+                    read_patch_outside_root_samples: Vec::new(),
+                    sandbox_dropped_roots: Vec::new(),
+                    rerun_reason: None,
+                    remote_hit: false,
+                    trace_stops: None,
+                    origin: Origin::Clean.as_str(),
+                })
+                .collect(),
+            remaining: remaining_path(&plan.graph),
+            capacity: self.capacity.clone(),
+            grants: (0..n).map(|_| None).collect(),
+            publishing: 0,
+            failure: None,
+            linker: BTreeMap::new(),
+            rustc_tool: self.rustc_tool.clone(),
+            clippy_tool: self.clippy_tool.cloned(),
+            worker_ranks: BTreeSet::new(),
+            store,
+            home_cpu: config.jobs_cpu.max(1),
+            claim_wait_ns: config
+                .build_shared_claim_wait_secs
+                .saturating_mul(1_000_000_000),
+            scope: vec![Scope::Checkout; n],
+            placement: vec![None; n],
+            run_out: vec![PathBuf::new(); n],
+            unpublished: vec![false; n],
+            claims: (0..n).map(|_| None).collect(),
+            moved_temp: vec![false; n],
+            deferred: vec![None; n],
+            facts: vec![SharedFacts::default(); n],
+            producer: Producer {
+                checkout_id: plan.ctx.checkout_id.clone(),
+                session: plan
+                    .ctx
+                    .session
+                    .clone()
+                    .unwrap_or_else(|| "cli".to_string()),
+                purpose: plan.ctx.purpose.as_str().to_string(),
+                run: format!("{}-{}", plan.enginekey, self.started_at),
+            },
+            notes: carried.notes,
+            fetching: vec![None; n],
+            pending_slot: vec![None; n],
+            held_roots: self.held_roots.to_vec(),
+            sandbox_mode: self.sandbox_mode,
+            sandbox_scope: self.sandbox_scope,
+            sandbox_network: self.sandbox_network,
+            sandbox_label: self.sandbox_label.clone(),
+            observed_sandbox: Some(self.sandbox_label.clone()),
+            progress: ProgressReporter::stderr(self.progress, host.clock),
+            completed: 0,
+            idle_ns: 0,
+            dispatched_at_ns: vec![None; n],
+            raw_diags: Vec::new(),
+            fix_candidates: Vec::new(),
+            fallback_stderr: String::new(),
+            read_patch_mode: self.read_patch_mode,
+            cached_read_patch_probe: None,
+            observed_read_patch_backend: None,
+            why_rerun: plan.args.why_rerun,
+            remote: self.remote.cloned(),
+            remote_stats: carried.remote_stats,
+            remote_probed: vec![false; n],
+            remote_fetching_run: vec![None; n],
+            lockfile_readers: BTreeSet::new(),
+            incremental,
+            marks: Marks::read(incremental.is_on()),
+            incr_dir: (0..n)
+                .map(|unit| incremental.dir_for(plan, self.layout, unit))
+                .collect(),
+            pre_incr: vec![None; n],
+            incr: vec![false; n],
+            failures: Vec::new(),
+            held_output: Vec::new(),
+            origin: vec![Origin::Clean; n],
+            on_local: vec![None; n],
+            plan,
+        };
+        co.mark_local_units();
+        let start_ns = host.clock.mono_ns();
+        let session = plan
+            .ctx
+            .session
+            .clone()
+            .unwrap_or_else(|| "cli".to_string());
+        let checkout = plan.ctx.checkout_id.clone();
+        let (job_tx, job_rx) = mpsc::channel::<Job>();
+        let job_rx = Arc::new(Mutex::new(job_rx));
+        let (ev_tx, ev_rx) = mpsc::channel::<Event>();
+        let spawned = std::sync::atomic::AtomicBool::new(false);
+        let capacity = co.capacity.clone();
+        let mut driven_ns = 0;
+        let loop_result = std::thread::scope(|scope| {
+            let mut ev_tx = Some(ev_tx);
+            let mut ensure = || -> Result<()> {
+                if spawned.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    return Ok(());
+                }
+                let ev_tx = ev_tx.take().expect("event sender");
+                capacity
+                    .ensure_jobserver()
+                    .map_err(io("engine.jobserver"))?;
+                for worker in 0..plan.jobs {
+                    let job_rx = Arc::clone(&job_rx);
+                    let ev_tx = ev_tx.clone();
+                    let cancel = cancel.clone();
+                    let session = session.clone();
+                    let checkout = checkout.clone();
+                    let clocks = WorkerClocks {
+                        worktree: clock_dir,
+                        ws_worktree: ws_clock_dir,
+                        name: format!("{}-w{worker}", plan.enginekey),
+                        store: store.sentinel(&format!("{}-w{worker}", plan.enginekey)),
+                    };
+                    let remote = self.remote.map(|remote| &**remote);
+                    let home_root = home.root();
+                    let vendor_dir = plan.inputs.crates.root();
+                    let workspace_root = plan.inputs.workspace_root.as_path();
+                    scope.spawn(move || {
+                        worker_loop(
+                            host,
+                            sched,
+                            store,
+                            remote,
+                            home_root,
+                            vendor_dir,
+                            workspace_root,
+                            &job_rx,
+                            ev_tx,
+                            cancel,
+                            &session,
+                            &checkout,
+                            &clocks,
+                        )
+                    });
+                }
+                drop(ev_tx);
+                Ok(())
+            };
+            let result = co.drive(&job_tx, &ev_rx, cancel, &mut ensure);
+            driven_ns = host.clock.mono_ns().saturating_sub(start_ns);
+            // Drop `ensure` and its unmoved `ev_tx` before draining `ev_rx`;
+            // otherwise an error returned before workers spawn self-deadlocks.
+            drop(ensure);
+            drop(ev_tx);
+            drop(job_tx);
+            // Drain events of units that were running when the loop returned
+            // with an error; the scope joins every worker.
+            if result.is_err() {
+                cancel.cancel();
+                while ev_rx.recv().is_ok() {}
+            }
+            result
+        });
+        // Every worker is joined. A run that ended in order holds no grant
+        // (I1.3); one that failed returns what its units still held.
+        let leaked = co.capacity.live();
+        co.grants.clear();
+        let loop_result = loop_result.and_then(|()| {
+            if leaked == 0 {
+                Ok(())
+            } else {
+                Err(Error::invariant(
+                    "engine.grant_leak",
+                    format!("{leaked} capacity grants were live when the run ended"),
+                ))
+            }
+        });
+        // A signal ends the reading of a large folder early, with this error.
+        let loop_result = match loop_result {
+            Err(error) if error.code == "engine.hash" && xqua_os::termination_requested() => {
+                co.failure.get_or_insert((130, "cancelled", None));
+                Ok(())
+            }
+            other => other,
+        };
+        Attempt {
+            co,
+            result: loop_result,
+            driven_ns,
+        }
     }
 }
 
@@ -1929,7 +2132,7 @@ fn run_job(
                 buf: Vec::new(),
                 watching: job.pipelined,
             };
-            let outcome = sched.execute(RunRequest {
+            let request = RunRequest {
                 spec: job.spec,
                 workdir: job.workdir,
                 session: session.to_string(),
@@ -1948,7 +2151,12 @@ fn run_job(
                 crate_reads: job.crate_reads,
                 staged_snapshots: None,
                 looks: Some(Arc::clone(&looks)),
-            });
+            };
+            let outcome = if job.local {
+                sched.execute_local(request)
+            } else {
+                sched.execute(request)
+            };
             if matches!(outcome, Ok(Outcome::Replayed(_))) {
                 // Another process ran it, and may have started before the clock.
                 t0.clear();
@@ -2176,6 +2384,13 @@ fn remaining_path(graph: &UnitGraph) -> Vec<usize> {
         }
     }
     longest
+}
+
+/// The key of a local result: its own key, the digests of its outputs, and the keys of
+/// the local results right below it, which cover those further down.
+fn local_key(key: &str, bytes: &[Option<String>; 2], below: &BTreeSet<&str>) -> String {
+    let fields = [key.as_bytes(), &keys::canon(bytes), &keys::canon(below)];
+    keys::key(keys::LOCAL_KEY, &fields)
 }
 
 impl Coordinator<'_> {
@@ -2458,7 +2673,7 @@ impl Coordinator<'_> {
                             })
                         }
                         Some(found) => self.resolve(unit, found)?,
-                        None => Some(self.job(unit)?),
+                        None => Some(self.start(unit)?),
                     };
                     match job {
                         Some(job) => {
@@ -2591,6 +2806,8 @@ impl Coordinator<'_> {
             } => {
                 self.worker_ranks.extend(ranks);
                 self.end_dispatch(unit)?;
+                #[cfg(feature = "test-hooks")]
+                let result = self.fail_hook(unit, result)?;
                 let record = match *result {
                     Ok(record) => record,
                     Err(error) if error.code == RUN_CANCELLED => {
@@ -2606,7 +2823,7 @@ impl Coordinator<'_> {
                             self.observed_read_patch_backend = Some("seccomp-trace-v1".to_string());
                         }
                         let code = error.code;
-                        self.fail(
+                        let kind = self.fail(
                             unit,
                             error.exit,
                             "exited",
@@ -2614,12 +2831,8 @@ impl Coordinator<'_> {
                             UnitOutcome::FailedCode(&code),
                             None,
                         )?;
-                        eprintln!(
-                            "error[{}]: {}: {}",
-                            code,
-                            self.graph().label(unit),
-                            error.message
-                        );
+                        let label = self.graph().label(unit);
+                        self.say(kind, format!("error[{code}]: {label}: {}", error.message));
                         return Ok(());
                     }
                 };
@@ -2640,6 +2853,7 @@ impl Coordinator<'_> {
                 } else if self.unit_needs_trace(unit) {
                     self.reports[unit].read_patch_status = record.read_patch_status.clone();
                     self.reports[unit].read_patch_entries = record.read_patch_entries;
+                    self.reports[unit].trace_stops = Some(record.trace_stops);
                     if !record.read_patch_backend.is_empty() {
                         self.observed_read_patch_backend = Some(record.read_patch_backend.clone());
                     }
@@ -2647,7 +2861,27 @@ impl Coordinator<'_> {
                 match record.outcome {
                     ProcessOutcome::Exited { exit: 0 } => {
                         let started_ns = self.host.clock.mono_ns();
-                        let publication = self.finish_ok(unit, &record, &t0, &looks)?;
+                        let publication = match self.finish_ok(unit, &record, &t0, &looks) {
+                            // Reading what an incremental compile left can fail because
+                            // of its folder.
+                            Err(error) if self.incr[unit] && self.running(unit) => {
+                                self.claims[unit] = None;
+                                let code = error.code;
+                                let kind = self.fail(
+                                    unit,
+                                    error.exit,
+                                    "exited",
+                                    Some(code.clone()),
+                                    UnitOutcome::FailedCode(&code),
+                                    Some(record.duration_ms),
+                                )?;
+                                let label = self.graph().label(unit);
+                                let line = format!("error[{code}]: {label}: {}", error.message);
+                                self.say(kind, line);
+                                None
+                            }
+                            finished => finished?,
+                        };
                         self.reports[unit].finish_ms = ms_since(self.host, started_ns);
                         if let Some(job) = publication {
                             self.publishing += 1;
@@ -2665,6 +2899,19 @@ impl Coordinator<'_> {
                     }
                     outcome => {
                         self.claims[unit] = None;
+                        // Without an incremental attempt nobody asks, and nothing is read.
+                        let blamed = self.local(unit)
+                            && self.kind(unit) == Kind::Compile
+                            && !self.uses_local_code(unit)
+                            && incremental::blames_source(
+                                &outcome,
+                                &String::from_utf8_lossy(&self.blob(&record.stderr_blob)),
+                            );
+                        let kind = if blamed {
+                            FailureKind::Source
+                        } else {
+                            self.failure_kind(unit, false)
+                        };
                         let (exit, state, unit_outcome) = match outcome {
                             ProcessOutcome::Signaled { signal } => {
                                 (128 + signal, "signaled", UnitOutcome::FailedSignal(signal))
@@ -2674,23 +2921,22 @@ impl Coordinator<'_> {
                                 (101, "exited", UnitOutcome::FailedExit(exit))
                             }
                         };
-                        self.fail(
-                            unit,
-                            exit,
-                            state,
-                            None,
-                            unit_outcome,
-                            Some(record.duration_ms),
-                        )?;
-                        self.print_output(unit, &record, true);
-                        for root in &self.reports[unit].sandbox_dropped_roots {
-                            eprintln!(
+                        let ms = Some(record.duration_ms);
+                        self.fail_as(kind, unit, exit, state, None, unit_outcome, ms)?;
+                        if matches!(kind, FailureKind::Suspect(_)) {
+                            self.held_output.push(Held::Output(unit, Box::new(record)));
+                        } else {
+                            self.print_output(unit, &record, true);
+                        }
+                        for root in self.reports[unit].sandbox_dropped_roots.clone() {
+                            let line = format!(
                                 "note: {}: the sandbox denies {} (from {}) because {}; move it elsewhere if the script needs it",
                                 self.reports[unit].unit,
                                 root.path.display(),
                                 root.variable,
                                 root.reason.describe(),
                             );
+                            self.say(kind, line);
                         }
                         Ok(())
                     }
@@ -4068,19 +4314,19 @@ impl Coordinator<'_> {
                     }
                     Lookup::Miss => {
                         self.claims[unit] = Some(claim);
-                        self.job(unit).map(Some)
+                        self.start(unit).map(Some)
                     }
                     Lookup::Poisoned => {
                         self.fall_back(unit, FallbackWhy::Poisoned)?;
-                        self.job(unit).map(Some)
+                        self.start(unit).map(Some)
                     }
                     Lookup::Local => {
                         self.fall_back(unit, FallbackWhy::Local)?;
-                        self.job(unit).map(Some)
+                        self.start(unit).map(Some)
                     }
                     Lookup::OtherKey => {
                         self.fall_back(unit, FallbackWhy::OtherKey)?;
-                        self.job(unit).map(Some)
+                        self.start(unit).map(Some)
                     }
                 }
             }
@@ -4187,6 +4433,7 @@ impl Coordinator<'_> {
             read_patch: entry.read_patch.clone(),
             sandbox: entry.sandbox.clone(),
             sandbox_network: entry.sandbox_network,
+            origin: Origin::of(self.local(unit)),
         };
         self.write_slot(unit, &slot)?;
         self.directives[unit] = Some(directives);
@@ -4269,6 +4516,7 @@ impl Coordinator<'_> {
             read_patch: slot_read_patch,
             sandbox: entry.sandbox.clone(),
             sandbox_network: entry.sandbox_network,
+            origin: Origin::of(self.local(unit)),
         };
         self.write_slot(unit, &slot)?;
         self.produced[unit] = Some(Produced {
@@ -4364,6 +4612,73 @@ impl Coordinator<'_> {
         out.into_iter().collect()
     }
 
+    /// Mark the units that a test wants to be local.
+    fn mark_local_units(&mut self) {
+        for unit in 0..self.origin.len() {
+            if self.marks.args(self.graph(), unit).is_some() {
+                self.origin[unit] = Origin::Local;
+            }
+        }
+    }
+
+    /// True when a unit's result is local: its own compile was, or anything it was built
+    /// on is. Asked only when the origins of all units below are final, so when it is
+    /// prepared or later.
+    fn local(&mut self, unit: usize) -> bool {
+        // Only an attempt that is on can have one.
+        self.incremental.is_on() && (self.origin[unit] == Origin::Local || self.on_local(unit))
+    }
+
+    /// True when any unit below is local. This follows every edge, unlike `closure`,
+    /// which leaves out that from a script run to its program and that from an
+    /// integration test to the programs it starts.
+    fn on_local(&mut self, unit: usize) -> bool {
+        if let Some(known) = self.on_local[unit] {
+            return known;
+        }
+        let found = {
+            let graph = &self.plan.graph;
+            graph.units[unit]
+                .deps
+                .iter()
+                .any(|dep| self.local(dep.unit))
+        };
+        self.on_local[unit] = Some(found);
+        found
+    }
+
+    /// Which units are local. The key of a finished one becomes a digest of its bytes,
+    /// too, and of the local units below: other bytes can come from the same inputs, and
+    /// a doctest is keyed by the keys of the libraries it links.
+    fn seal_local(&mut self) -> Vec<bool> {
+        let mut local = vec![false; self.states.len()];
+        if !self.incremental.is_on() {
+            return local;
+        }
+        let plan = self.plan;
+        for &unit in &plan.graph.order {
+            local[unit] = self.local(unit);
+            if !local[unit] || self.states[unit] != State::Done {
+                continue;
+            }
+            // The keys of these cover what is below them.
+            let deps = plan.graph.units[unit].deps.iter().map(|dep| dep.unit);
+            let below: BTreeSet<&str> = deps
+                .filter(|&dep| local[dep])
+                .map(|dep| self.key[dep].as_str())
+                .collect();
+            let bytes = match (&self.produced[unit], &self.runs[unit]) {
+                (Some(made), _) => [made.rmeta.clone(), made.link.clone()],
+                (None, Some(run)) => [Some(run.digest()), None],
+                (None, None) => [None, None],
+            };
+            let key = local_key(&self.key[unit], &bytes, &below);
+            self.key[unit] = key.clone();
+            self.reports[unit].key = key;
+        }
+        local
+    }
+
     /// Static portability: registry units (non-clippy `Lib`, `BuildScript`,
     /// `Run`) and path compile units (`Lib`, `Bin`, `BuildScript` across
     /// `Check`, `Build`, `Clippy`) whose closure, read runs, and flags stay portable.
@@ -4448,6 +4763,7 @@ impl Coordinator<'_> {
         let checkout = self.keyed_scope(&self.plan.ctx.checkout_id);
         let shared_scope = self.keyed_scope(PORTABLE_SCOPE);
         let static_portable = self.static_portable(unit);
+        let local_input = self.local(unit) && self.marks.stands(Barrier::Place);
         if u.key.target == Target::Run {
             let unit_tokens = ext_tokens.as_ref().unwrap_or(&self.tokens);
             let compile = graph.script_compile(unit);
@@ -4529,6 +4845,7 @@ impl Coordinator<'_> {
                         self.reads_fallback(unit),
                         self.store.poisoned(Kind::Run, &shared_pre),
                         self.store.local(&shared_pre),
+                        local_input,
                     ),
                 };
                 if placement == Placement::Shared {
@@ -4795,7 +5112,7 @@ impl Coordinator<'_> {
             None => b"none",
         };
         let effective_target = unit_target(self.plan, unit);
-        let pre_in = |scope: &str| {
+        let pre_in = |domain: &str, scope: &str| {
             let rp = RustcPre {
                 toolchain_id: &self.plan.inputs.toolchain.identity.id,
                 target: effective_target,
@@ -4811,10 +5128,12 @@ impl Coordinator<'_> {
                 vendor_pkg_dir: &vendor_key,
                 caller_reads: &caller_reads,
             };
-            (rp.key(), rp.parts())
+            (rp.key_in(domain), rp.parts())
         };
+        let incremental = self.incr_dir[unit].is_some();
+        self.pre_incr[unit] = incremental.then(|| pre_in(keys::RUSTC_PRE_INCR, &checkout));
         let (pre, parts, scope, placement) = if portable {
-            let (shared_pre, shared_parts) = pre_in(&shared_scope);
+            let (shared_pre, shared_parts) = pre_in(keys::RUSTC_PRE, &shared_scope);
             let placement = match force {
                 Some(why) => Placement::Fallback(why),
                 None => shared::place(
@@ -4823,16 +5142,17 @@ impl Coordinator<'_> {
                     self.reads_fallback(unit),
                     self.store.poisoned(Kind::Compile, &shared_pre),
                     false,
+                    local_input,
                 ),
             };
             if placement == Placement::Shared {
                 (shared_pre, shared_parts, Scope::Portable, Some(placement))
             } else {
-                let (fb_pre, fb_parts) = pre_in(&checkout);
+                let (fb_pre, fb_parts) = pre_in(keys::RUSTC_PRE, &checkout);
                 (fb_pre, fb_parts, Scope::Portable, Some(placement))
             }
         } else {
-            let (co_pre, co_parts) = pre_in(&checkout);
+            let (co_pre, co_parts) = pre_in(keys::RUSTC_PRE, &checkout);
             (co_pre, co_parts, Scope::Checkout, None)
         };
         self.invocations[unit] = Some(invocation);
@@ -5431,6 +5751,29 @@ impl Coordinator<'_> {
                 details: Vec::new(),
             }));
         }
+        if slot.origin == Origin::Local && !self.incremental.is_on() {
+            return Ok(Freshness::Stale(RerunReason {
+                code: "local_off".to_string(),
+                details: Vec::new(),
+            }));
+        }
+        let pre_incr = self.pre_incr[unit].as_ref();
+        if pre_incr.is_none_or(|(pre, _)| *pre != slot.pre) {
+            return self.check_slot(unit, slot);
+        }
+        let clean = self.place_incremental(unit);
+        let checked = self.check_slot(unit, slot);
+        if !matches!(checked, Ok(Freshness::Fresh)) {
+            // The store is asked with the clean key first.
+            self.restore(unit, clean);
+        }
+        checked
+    }
+
+    /// Whether what `slot` records still holds under the unit's present key.
+    fn check_slot(&mut self, unit: usize, slot: Slot) -> Result<Freshness> {
+        let graph = &self.plan.graph;
+        let is_run = graph.units[unit].key.target == Target::Run;
         if slot.pre != self.pre[unit] {
             let details = if self.why_rerun {
                 slot.pre_parts
@@ -5620,6 +5963,9 @@ impl Coordinator<'_> {
                 self.replay_diagnostics(unit);
             }
         }
+        if slot.origin == Origin::Local {
+            self.origin[unit] = Origin::Local;
+        }
         self.key[unit] = slot.key.clone();
         self.reports[unit].key = slot.key;
         self.reports[unit].fresh = true;
@@ -5673,7 +6019,7 @@ impl Coordinator<'_> {
             .action_key
             .is_some()
             .then_some(self.reports[unit].duration_ms);
-        self.fail(
+        let kind = self.fail(
             unit,
             101,
             "exited",
@@ -5681,9 +6027,10 @@ impl Coordinator<'_> {
             UnitOutcome::FailedExit(101),
             duration_ms,
         )?;
-        let manifest = &self.graph().pkg(unit).manifest;
         for error in &directives.errors {
-            eprintln!("error: {}@{}: {error}", manifest.name, manifest.version);
+            let manifest = &self.graph().pkg(unit).manifest;
+            let line = format!("error: {}@{}: {error}", manifest.name, manifest.version);
+            self.say(kind, line);
         }
         Ok(true)
     }
@@ -5751,6 +6098,54 @@ impl Coordinator<'_> {
                     format!("{} is not a build directory of xqua", dir.display()),
                 )
             })
+    }
+
+    /// The job of a unit that nothing can give a result for. Once it is built again, it
+    /// gets an empty folder and is still compiled clean, so that a first edit is shared.
+    /// With a folder, it is compiled incrementally.
+    fn start(&mut self, unit: usize) -> Result<Job> {
+        if let Some(dir) = self.incr_dir[unit].clone() {
+            if dir.path().is_dir() {
+                self.claims[unit] = None;
+                self.deferred[unit] = None;
+                self.place_incremental(unit);
+                self.origin[unit] = Origin::Local;
+                self.incr[unit] = true;
+            } else if self.built_before(unit) {
+                let made = self.host.fs.create_dir_all(dir.path());
+                made.map_err(io("engine.incremental"))?;
+            }
+        }
+        self.job(unit)
+    }
+
+    /// Whether this checkout has a slot or an output of the unit. A racy result has no
+    /// slot.
+    fn built_before(&self, unit: usize) -> bool {
+        self.slot_path(unit).exists() || self.output_paths(unit).values().any(|path| path.exists())
+    }
+
+    /// Give a prepared unit the key and placement of an incremental compile. Returns
+    /// what it had.
+    fn place_incremental(&mut self, unit: usize) -> Placed {
+        let (pre, parts) = self.pre_incr[unit].clone().unwrap_or_default();
+        let placement = self.placement[unit];
+        let portable = placement.map(|_| Placement::Fallback(FallbackWhy::Incremental));
+        let new = Placed {
+            pre,
+            parts,
+            placement: portable,
+        };
+        self.restore(unit, new)
+    }
+
+    fn restore(&mut self, unit: usize, placed: Placed) -> Placed {
+        self.reports[unit].pre = placed.pre.clone();
+        Placed {
+            pre: std::mem::replace(&mut self.pre[unit], placed.pre),
+            parts: std::mem::replace(&mut self.pre_parts[unit], placed.parts),
+            placement: std::mem::replace(&mut self.placement[unit], placed.placement),
+        }
     }
 
     /// The action spec of a unit about to run. A shared unit gets its fixed
@@ -5821,6 +6216,11 @@ impl Coordinator<'_> {
             let art = rustc_args::artifacts(graph, &self.layout, unit);
             let root = self.require_owned(&art.out_dir)?;
             held.push(HeldDir::create_below(root, &art.out_dir).map_err(io("engine.out_dir"))?);
+            if let Some(dir) = self.incr_dir[unit].as_ref().filter(|_| self.incr[unit]) {
+                let root = self.require_owned(dir.path())?;
+                let dir = HeldDir::create_below(root, dir.path());
+                held.push(dir.map_err(io("engine.incremental"))?);
+            }
             #[cfg(windows)]
             unlink_stale_link_outputs(&art);
             // Only code that runs in the compiler can read them.
@@ -5858,8 +6258,11 @@ impl Coordinator<'_> {
             .then(|| self.registry_reads(unit))
             .flatten()
             .map(|reads| reads.crates);
-        #[allow(unused_mut)]
         let mut argv = invocation.argv.clone();
+        argv.extend(self.marks.args(graph, unit).into_iter().flatten());
+        if let Some(dir) = self.incr_dir[unit].as_ref().filter(|_| self.incr[unit]) {
+            argv.extend(dir.args());
+        }
         let mut sandbox = self.unit_policy(unit, is_run);
         for dir in held {
             sandbox.hold(dir);
@@ -5894,6 +6297,7 @@ impl Coordinator<'_> {
         }
         Ok(Job::Exec(Box::new(ExecJob {
             unit,
+            local: self.local(unit),
             spec: ActionSpec {
                 tool,
                 argv,
@@ -5941,6 +6345,9 @@ impl Coordinator<'_> {
             rw.push(self.run_out[unit].clone());
         } else {
             rw.push(rustc_args::artifacts(self.graph(), &self.layout, unit).out_dir);
+            if let Some(dir) = self.incr_dir[unit].as_ref().filter(|_| self.incr[unit]) {
+                rw.push(dir.path().to_path_buf());
+            }
             if self.graph().is_integration_test(unit) && self.plan.withheld_target_dir().is_none() {
                 rw.push(self.plan.target_dir().join("tmp"));
             }
@@ -6026,6 +6433,10 @@ impl Coordinator<'_> {
     /// are capped, as cargo hides them), and raw non-JSON lines.
     fn print_output(&mut self, unit: usize, record: &ResultRecord, failed: bool) {
         let stderr = self.blob(&record.stderr_blob);
+        let mut stderr = String::from_utf8_lossy(&stderr).into_owned();
+        if let Some(dir) = self.incr_dir[unit].as_ref().filter(|_| self.incr[unit]) {
+            stderr = incremental::without_own_warnings(&stderr, dir);
+        }
         let pkg_idx = self.graph().units[unit].key.pkg;
         let registry = self.graph().packages[pkg_idx].registry.is_some();
         let pkg_dir = self
@@ -6037,7 +6448,7 @@ impl Coordinator<'_> {
         let mut diag = Vec::new();
         let mut text = String::new();
         let mut non_json = String::new();
-        for line in String::from_utf8_lossy(&stderr).lines() {
+        for line in stderr.lines() {
             if !is_run && line.starts_with('{') {
                 if let Ok(value) = serde_json::from_str::<Value>(line)
                     && value.get("$message_type").and_then(Value::as_str) == Some("diagnostic")
@@ -6136,6 +6547,138 @@ impl Coordinator<'_> {
             .unwrap_or_default()
     }
 
+    /// Whether a local result can be why `unit` failed. An error of the engine itself is
+    /// about the local result only if the unit runs one or has a folder.
+    fn failure_kind(&mut self, unit: usize, engine: bool) -> FailureKind {
+        let touches = self.kind(unit) == Kind::Run || self.incr[unit];
+        if self.local(unit) && (touches || !engine) {
+            FailureKind::Suspect(unit)
+        } else {
+            FailureKind::Other
+        }
+    }
+
+    /// Whether a local macro or build script may have written a part of the source that
+    /// the compiler sees in `unit` or in a library below. A damaged one panics, does not
+    /// load, or writes something wrong, and the error then points at good source.
+    fn uses_local_code(&mut self, unit: usize) -> bool {
+        let graph = &self.plan.graph;
+        let mut units = self.closure(unit);
+        units.push(unit);
+        let below = units.iter().flat_map(|&unit| &graph.units[unit].deps);
+        let code: Vec<usize> = below
+            .map(|dep| dep.unit)
+            .filter(|&dep| self.kind(dep) == Kind::Run || graph.pkg(dep).is_proc_macro())
+            .collect();
+        code.into_iter().any(|dep| self.local(dep))
+    }
+
+    fn running(&self, unit: usize) -> bool {
+        matches!(self.states[unit], State::Running | State::MetaReady)
+    }
+
+    /// `XQUA_TEST_FAIL_UNIT=<crate>:<link|ice|signal|source|engine|finish>` replaces
+    /// how a compile of the crate ended in an attempt that is on. The compile did run, so
+    /// the units above have used its early metadata. With `finish` it did well, but its
+    /// result cannot be read.
+    #[cfg(feature = "test-hooks")]
+    fn fail_hook(
+        &self,
+        unit: usize,
+        result: Box<Result<ResultRecord>>,
+    ) -> Result<Box<Result<ResultRecord>>> {
+        let Some(hook) = incremental::hook("XQUA_TEST_FAIL_UNIT") else {
+            return Ok(result);
+        };
+        let (name, how) = hook.split_once(':').unwrap_or((&hook, ""));
+        let hit = self.incremental.is_on()
+            && self.kind(unit) == Kind::Compile
+            && self.graph().crate_name(unit) == name;
+        let mut record = match *result {
+            Ok(record) if hit => record,
+            other => return Ok(Box::new(other)),
+        };
+        let span = json!({"is_primary": true, "file_name": "src/lib.rs"});
+        let (exit, level, spans) = match how {
+            "engine" => return Ok(Box::new(Err(Error::invariant("engine.hook", "injected")))),
+            "finish" => {
+                let files = rustc_args::artifacts(self.graph(), &self.layout, unit);
+                std::fs::remove_file(files.dep_info).map_err(io("engine.hook"))?;
+                return Ok(Box::new(Ok(record)));
+            }
+            "source" => (1, "error", json!([span])),
+            "ice" => (101, "error: internal compiler error", json!([])),
+            _ => (1, "error", json!([])),
+        };
+        record.outcome = match how {
+            "signal" => ProcessOutcome::Signaled { signal: 11 },
+            _ => ProcessOutcome::Exited { exit },
+        };
+        let text = json!({
+            "$message_type": "diagnostic", "message": "injected", "code": null, "level": level,
+            "spans": spans, "children": [], "rendered": format!("{level}: injected {how}\n"),
+        });
+        record.stderr_blob = self.cas.put_blob(text.to_string().as_bytes())?.to_string();
+        Ok(Box::new(Ok(record)))
+    }
+
+    fn suspect(&self) -> Option<usize> {
+        self.failures.iter().find_map(|kind| match kind {
+            FailureKind::Suspect(unit) => Some(*unit),
+            _ => None,
+        })
+    }
+
+    /// Print a line about a failed unit, or hold it back while a repeat is possible.
+    fn say(&mut self, kind: FailureKind, line: String) {
+        match kind {
+            FailureKind::Suspect(_) => self.held_output.push(Held::Line(line)),
+            _ => eprintln!("{line}"),
+        }
+    }
+
+    /// Print what was held back.
+    fn print_held(&mut self) {
+        for held in std::mem::take(&mut self.held_output) {
+            match held {
+                Held::Output(unit, record) => self.print_output(unit, &record, true),
+                Held::Line(line) => eprintln!("{line}"),
+            }
+        }
+    }
+
+    /// Say that the build starts again, and why, for the receipt.
+    fn repeat_facts(&self) -> Value {
+        let unit = self.suspect().unwrap_or_default();
+        let label = self.graph().label(unit);
+        eprintln!("note: {label} failed in an incremental build; building once more without it");
+        let mut text = String::new();
+        for held in &self.held_output {
+            match held {
+                Held::Output(_, record) => {
+                    let stderr = self.blob(&record.stderr_blob);
+                    for line in String::from_utf8_lossy(&stderr).lines() {
+                        let value = serde_json::from_str::<Value>(line).unwrap_or_default();
+                        let diagnostic = value["$message_type"] == "diagnostic";
+                        match value["rendered"].as_str() {
+                            Some(rendered) if diagnostic => text.push_str(rendered),
+                            _ if value.is_object() => {}
+                            _ => text.push_str(line),
+                        }
+                        text.push('\n');
+                    }
+                }
+                Held::Line(line) => text.push_str(line),
+            }
+            text.push('\n');
+        }
+        let mut first_error = String::new();
+        diag::append_fallback_stderr(&mut first_error, &text);
+        let (exit, state, code) = self.failure.clone().unwrap_or_default();
+        let reason = code.unwrap_or_else(|| format!("{state} {exit}"));
+        json!({"unit": label, "reason": reason, "first_error": first_error})
+    }
+
     fn fail(
         &mut self,
         unit: usize,
@@ -6144,7 +6687,22 @@ impl Coordinator<'_> {
         code: Option<String>,
         outcome: UnitOutcome<'_>,
         duration_ms: Option<u64>,
-    ) -> Result<()> {
+    ) -> Result<FailureKind> {
+        let kind = self.failure_kind(unit, code.is_some());
+        self.fail_as(kind, unit, exit, state, code, outcome, duration_ms)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fail_as(
+        &mut self,
+        kind: FailureKind,
+        unit: usize,
+        exit: i32,
+        state: &'static str,
+        code: Option<String>,
+        outcome: UnitOutcome<'_>,
+        duration_ms: Option<u64>,
+    ) -> Result<FailureKind> {
         let prev = self.states[unit];
         self.set(unit, Ev::ExitFailed)?;
         let elapsed = self.take_elapsed_ms(unit);
@@ -6155,7 +6713,8 @@ impl Coordinator<'_> {
         if self.failure.is_none() {
             self.failure = Some((exit, state, code));
         }
-        Ok(())
+        self.failures.push(kind);
+        Ok(kind)
     }
 
     /// Exit 0: digest inputs under the compile-window rule, digest outputs,
@@ -6251,7 +6810,7 @@ impl Coordinator<'_> {
                 Err(error) => {
                     self.claims[unit] = None;
                     let code = error.code;
-                    self.fail(
+                    let kind = self.fail(
                         unit,
                         error.exit,
                         "exited",
@@ -6259,7 +6818,7 @@ impl Coordinator<'_> {
                         UnitOutcome::FailedCode(&code),
                         Some(record.duration_ms),
                     )?;
-                    eprintln!("error[{code}]: {}", error.message);
+                    self.say(kind, format!("error[{code}]: {}", error.message));
                     return Ok(None);
                 }
             };
@@ -6589,6 +7148,7 @@ impl Coordinator<'_> {
         };
         // Once, after the last input was hashed: a folder can be swapped in between.
         let racy = racy.get() || looks.path_moved(inputs.take());
+        let local = self.local(unit);
         let racy_vendor = racy_vendor.get() || racy_vendor_dep;
         self.reports[unit].key = self.key[unit].clone();
         self.reports[unit].racy = racy;
@@ -6615,6 +7175,7 @@ impl Coordinator<'_> {
             read_patch: slot_read_patch,
             sandbox: record.sandbox.clone(),
             sandbox_network: record.network,
+            origin: Origin::of(local),
         };
         // The key counts on the trace to show every read of a registry unit.
         let untraced = needs_trace
@@ -6638,7 +7199,9 @@ impl Coordinator<'_> {
             return Ok(None);
         }
         let absent = is_run && slot.manifest.values().any(|digest| digest == ABSENT);
-        let withheld = if self.read_patch_mode == ReadPatchMode::Off {
+        let withheld = if local && self.marks.stands(Barrier::Finish) {
+            Some("withheld:incremental")
+        } else if self.read_patch_mode == ReadPatchMode::Off {
             Some("withheld:readpatch_off")
         } else if racy {
             Some("withheld:racy")
@@ -7514,6 +8077,33 @@ fn unlink_stale_link_outputs(art: &rustc_args::Artifacts) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_old_slot_reads_clean() {
+        let old = json!({
+            "v": 1, "pre": "p", "manifest": {}, "env_deps": {}, "key": "k",
+            "outputs": {}, "action_key": "a",
+        });
+        let mut slot: Slot = serde_json::from_value(old).expect("old slot");
+        assert_eq!(slot.origin, Origin::Clean);
+        let text = String::from_utf8(keys::canon(&slot)).expect("text");
+        assert!(!text.contains("origin"), "{text}");
+        slot.origin = Origin::Local;
+        let read: Slot = serde_json::from_slice(&keys::canon(&slot)).expect("slot");
+        assert_eq!(read.origin, Origin::Local);
+    }
+
+    #[test]
+    fn test_local_key_covers_its_bytes_and_all_below() {
+        let bytes = |meta: &str, link: &str| [Some(meta.to_string()), Some(link.to_string())];
+        // The object code of the base differs, its metadata does not.
+        let base = local_key("b", &bytes("m", "1"), &BTreeSet::new());
+        let other = local_key("b", &bytes("m", "2"), &BTreeSet::new());
+        assert_ne!(base, other);
+        let above = |below: &str| local_key("t", &bytes("m", "l"), &BTreeSet::from([below]));
+        assert_ne!(above(&base), above(&other));
+        assert_eq!(above(&base), above(&base));
+    }
 
     #[cfg(unix)]
     #[test]

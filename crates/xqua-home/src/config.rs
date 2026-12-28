@@ -207,6 +207,36 @@ pub struct GoConfig {
     pub race: bool,
 }
 
+/// `[build] incremental`: whether dev runs may compile workspace crates with
+/// `-C incremental` after repeated edits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IncrementalMode {
+    /// Every compile starts from nothing.
+    #[default]
+    Off,
+    /// From the second edit of a crate on.
+    Auto,
+}
+
+impl IncrementalMode {
+    /// Parse a CLI or config spelling.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "off" => Some(Self::Off),
+            "auto" => Some(Self::Auto),
+            _ => None,
+        }
+    }
+
+    /// Stable spelling (`off` or `auto`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Auto => "auto",
+        }
+    }
+}
+
 /// Home-wide `[prove]` configuration in `config.toml`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProveConfig {
@@ -702,6 +732,8 @@ pub struct Config {
     pub build_sandbox: SandboxMode,
     /// Read-patch input verification mode for cached actions and native builds.
     pub build_read_patch: ReadPatchMode,
+    /// Incremental compiles of workspace crates in dev runs.
+    pub build_incremental: IncrementalMode,
     /// Intel commit-index disk budget in bytes (0 disables caching).
     pub intel_budget_bytes: u64,
     /// Maximum cached commit indexes (0 disables caching).
@@ -790,6 +822,7 @@ impl Default for Config {
             build_shared_gc_interval_secs: 3600,
             build_sandbox: SandboxMode::Auto,
             build_read_patch: ReadPatchMode::Auto,
+            build_incremental: IncrementalMode::Off,
             intel_budget_bytes: 512 * 1024 * 1024,
             intel_max_commits: 64,
             intel_max_file_bytes: 4 * 1024 * 1024,
@@ -1203,6 +1236,7 @@ impl Config {
                 ReadPatchMode::Auto,
                 ReadPatchMode::parse,
             )?;
+            config.build_incremental = incremental_field(build)?;
             unknown_keys(
                 build,
                 &[
@@ -1219,6 +1253,7 @@ impl Config {
                     "shared_gc_interval_secs",
                     "sandbox",
                     "read_patch",
+                    "incremental",
                 ],
                 "build",
                 &mut warnings,
@@ -1431,7 +1466,8 @@ impl Config {
              shared_gc_wait_secs = {}\nshared_gc_busy_skips = {}\n\
              shared_gc_interval_secs = {}\n\
              sandbox = \"{}\"\n\
-             read_patch = \"{}\"\n\n\
+             read_patch = \"{}\"\n\
+             incremental = \"{}\"\n\n\
              [intel]\nbudget_bytes = {}\nmax_commits = {}\n\
              max_file_bytes = {}\nmax_files = {}\n\n\
              [remote]\nurl = {}\nmode = \"{}\"\ntoken_env = {}\n\
@@ -1485,6 +1521,7 @@ impl Config {
             self.build_shared_gc_interval_secs,
             self.build_sandbox.as_str(),
             self.build_read_patch.as_str(),
+            self.build_incremental.as_str(),
             self.intel_budget_bytes,
             self.intel_max_commits,
             self.intel_max_file_bytes,
@@ -2217,6 +2254,14 @@ fn mode_field<T>(table: &Table, key: &str, default: T, parse: fn(&str) -> Option
     }
 }
 
+fn incremental_field(table: &Table) -> Result<IncrementalMode> {
+    let Some(item) = table.get("incremental") else {
+        return Ok(IncrementalMode::default());
+    };
+    let mode = item.as_str().and_then(IncrementalMode::parse);
+    mode.ok_or_else(|| Error::operational("config.type", "incremental must be off or auto"))
+}
+
 fn remote_mode_field(table: &Table, key: &str, default: RemoteMode) -> Result<RemoteMode> {
     match table.get(key) {
         None => Ok(default),
@@ -2552,6 +2597,28 @@ mod tests {
         ] {
             let err = Config::parse(bad).expect_err("invalid read_patch refused");
             assert_eq!(err.code, "config.type");
+        }
+    }
+
+    #[test]
+    fn test_home_config_incremental() {
+        let (plain, _) = Config::parse(b"[build]\n").expect("plain");
+        assert_eq!(plain.build_incremental, IncrementalMode::Off);
+        for (raw, want) in [
+            ("off", IncrementalMode::Off),
+            ("auto", IncrementalMode::Auto),
+        ] {
+            let text = format!("[build]\nincremental = \"{raw}\"\n");
+            let (config, warnings) = Config::parse(text.as_bytes()).expect("known");
+            assert!(warnings.is_empty(), "{warnings:?}");
+            assert_eq!(config.build_incremental, want);
+            let (again, _) = Config::parse(config.render().as_bytes()).expect("render");
+            assert_eq!(again.build_incremental, want);
+        }
+        for bad in ["\"on\"", "\"require\"", "true", "1"] {
+            let text = format!("[build]\nincremental = {bad}\n");
+            let error = Config::parse(text.as_bytes()).expect_err(bad);
+            assert_eq!(error.code, "config.type");
         }
     }
 

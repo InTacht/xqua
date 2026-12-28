@@ -41,6 +41,7 @@ use crate::{
     GateTestCacheMode,
     exec::WhyRerunEntry,
     graph::{Target, UnitGraph},
+    incremental::{Barrier, Marks},
     keys::{self, Tokens},
     plan::EnginePlan,
     quarantine::{self, FlakeLedger},
@@ -1667,6 +1668,7 @@ fn evaluate_executed_capture(
     effective_rp_mode: ReadPatchMode,
     parsed: &ParsedOutput,
     capture: &ExecutedCapture,
+    local_files: Option<&LocalFiles>,
 ) -> Result<EvaluatedRun> {
     let seatbelt_net_enforced = matches!(
         capture.sandbox_status,
@@ -1885,7 +1887,11 @@ fn evaluate_executed_capture(
             suite_kind: suite_kind.to_string(),
             unit: unit_label.to_string(),
             target: plan.target.clone(),
-            replay_scope: suite_key.replay_scope.clone(),
+            replay_scope: if local_files.is_some_and(|files| files.read_by(&capture.trace)) {
+                "local".to_string()
+            } else {
+                suite_key.replay_scope.clone()
+            },
             test_args: suite_key.test_args.clone(),
             env_digest: suite_key.env_digest.clone(),
             passed: parsed.passed,
@@ -2099,6 +2105,69 @@ pub(crate) fn os_sandbox_rank(mode: SandboxMode) -> u8 {
     }
 }
 
+/// The scope of a suite's result. One that ran local code is local, also where the
+/// confinement of macOS makes every other one portable.
+fn suite_scope(confined: bool, replay_scope: &'static str, local: bool) -> &'static str {
+    match (local, confined) {
+        (true, _) => "local",
+        (false, true) => "portable",
+        (false, false) => replay_scope,
+    }
+}
+
+/// The files that a suite can read to depend on a local unit without an edge to it: it
+/// can start a program of the target directory by its path.
+struct LocalFiles {
+    dirs: Vec<PathBuf>,
+    /// The scratch directory of all suites, which is in the target directory.
+    tmp: PathBuf,
+}
+
+impl LocalFiles {
+    /// `None` without a local unit.
+    fn of(
+        plan: &EnginePlan,
+        layout: &Layout,
+        outs: &[PathBuf],
+        tmp: &Path,
+        local_units: &[bool],
+    ) -> Option<Self> {
+        let mut dirs = vec![plan.target_dir().to_path_buf()];
+        for unit in (0..local_units.len()).filter(|&unit| local_units[unit]) {
+            if plan.graph.units[unit].key.target == Target::Run {
+                dirs.extend(outs.get(unit).cloned());
+                continue;
+            }
+            let made = rustc_args::artifacts(&plan.graph, layout, unit);
+            let made = [made.rmeta, made.link, made.cdylib, made.staticlib];
+            dirs.extend(made.into_iter().flatten());
+        }
+        dirs.extend(
+            dirs.clone()
+                .iter()
+                .filter_map(|dir| std::fs::canonicalize(dir).ok()),
+        );
+        let tmp = tmp.to_path_buf();
+        let stands = Marks::read(false).stands(Barrier::Reads);
+        (stands && local_units.contains(&true)).then_some(Self { dirs, tmp })
+    }
+
+    /// Whether `trace` names one of them. If it does not say what was read, one may be.
+    fn read_by(&self, trace: &TraceOutcome) -> bool {
+        let TraceOutcome::Captured { events, .. } = trace else {
+            return true;
+        };
+        let names = |path: &Path| {
+            let below = |dir: &PathBuf| path.starts_with(dir) && !path.starts_with(&self.tmp);
+            self.dirs.iter().any(below)
+        };
+        events.iter().any(|event| {
+            let path = PathBuf::from(String::from_utf8_lossy(&event.abs_path).into_owned());
+            names(&path) || std::fs::canonicalize(&path).is_ok_and(|real| names(&real))
+        })
+    }
+}
+
 /// Run compiled test binaries (parallel by default) and doctests sequentially
 /// in Cargo order, with hermetic CAS/remote caching, impurity sensing, and
 /// flake quarantine.
@@ -2113,6 +2182,7 @@ pub(crate) fn run(
     runs: &[Option<Directives>],
     outs: &[PathBuf],
     unit_keys: &[String],
+    local_units: &[bool],
     tokens: &Tokens,
     stat: &mut StatCache,
     sched: &Scheduler<'_>,
@@ -2188,11 +2258,7 @@ pub(crate) fn run(
     } else {
         Vec::new()
     };
-    let suite_replay_scope = if confined_enabled {
-        "portable"
-    } else {
-        replay_scope
-    };
+    let suite_replay_scope = |local: bool| suite_scope(confined_enabled, replay_scope, local);
     let sandbox_posture = (
         test_sandbox_mode.as_str(),
         test_network,
@@ -2273,6 +2339,7 @@ pub(crate) fn run(
     let needs_tmp =
         !graph.doctests.is_empty() || test_units.iter().any(|&u| graph.is_integration_test(u));
     let tmp = plan.target_dir().join("tmp");
+    let local_files = LocalFiles::of(plan, layout, outs, &tmp, local_units);
     if needs_tmp {
         xqua_bridge::validate_target_dir_chain(
             plan.containment_root(),
@@ -2415,12 +2482,13 @@ pub(crate) fn run(
                 isolation_mode: base_env.isolation_mode,
                 env_allowlist: &test_cfg.env_allowlist,
                 sandbox_posture,
-                replay_scope: suite_replay_scope,
+                replay_scope: suite_replay_scope(local_units[unit]),
                 confinement_tag: confinement_tag.as_deref(),
             },
             stat,
         )?;
         separate_untracked_records(&mut suite_key, &external_pkgs);
+        suite_key.accepts_local = local_files.is_some();
         let allowed_external_ro = build_allowed_external_ro(
             plan,
             layout,
@@ -2583,6 +2651,12 @@ pub(crate) fn run(
                 &placeholder_scratch,
             );
         }
+        let deps = dt.deps.iter().map(|dep| dep.unit);
+        let runs_read = dt.to_link.iter().chain(&dt.plugins).copied();
+        let local = deps
+            .chain(runs_read)
+            .chain([dt.lib_unit])
+            .any(|unit| local_units[unit]);
         let mut extern_digests = BTreeMap::new();
         if let Some(key) = unit_keys.get(dt.lib_unit) {
             extern_digests.insert(dt.crate_name.clone(), key.clone());
@@ -2627,12 +2701,13 @@ pub(crate) fn run(
                 isolation_mode: base_env.isolation_mode,
                 env_allowlist: &test_cfg.env_allowlist,
                 sandbox_posture,
-                replay_scope: suite_replay_scope,
+                replay_scope: suite_replay_scope(local),
                 confinement_tag: confinement_tag.as_deref(),
             },
             stat,
         )?;
         separate_untracked_records(&mut suite_key, &external_pkgs);
+        suite_key.accepts_local = local_files.is_some();
         let allowed_external_ro = build_allowed_external_ro(
             plan,
             layout,
@@ -3148,6 +3223,7 @@ pub(crate) fn run(
                         effective_rp_mode,
                         &parsed,
                         &cap,
+                        local_files.as_ref(),
                     )?;
                     if observed_read_patch_backend.is_none()
                         && evaluated.read_patch_backend != "off"
@@ -3574,6 +3650,7 @@ pub(crate) fn run(
                         effective_rp_mode,
                         &parsed,
                         &cap,
+                        local_files.as_ref(),
                     )?;
                     if observed_read_patch_backend.is_none()
                         && evaluated.read_patch_backend != "off"
@@ -4132,6 +4209,18 @@ fn run_parallel_suites(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_local_suite_scope_wins_over_confinement() {
+        for confined in [false, true] {
+            for scope in ["portable", "local"] {
+                assert_eq!(suite_scope(confined, scope, true), "local");
+            }
+        }
+        assert_eq!(suite_scope(true, "local", false), "portable");
+        assert_eq!(suite_scope(false, "local", false), "local");
+        assert_eq!(suite_scope(false, "portable", false), "portable");
+    }
 
     #[test]
     fn own_loopback_needs_every_sandboxed_suite() {

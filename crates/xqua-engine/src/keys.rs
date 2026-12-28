@@ -18,6 +18,11 @@ pub(crate) const BS_KEY: &str = "xqua/bs/v1";
 pub(crate) const LINKER: &str = "xqua/linker/v1";
 pub(crate) const SCRIPT_OUT: &str = "xqua/script-out/v1";
 pub(crate) const DIR_TREE: &str = "xqua/engine-tree/v1";
+/// [`RUSTC_PRE`] of a unit that is compiled with `-C incremental`. Its scope is always
+/// the checkout. Versions that do not know it compile such a unit again.
+pub(crate) const RUSTC_PRE_INCR: &str = "xqua/rustc-pre-incr/v1";
+/// The key of a local result, see `Coordinator::seal_local`.
+pub(crate) const LOCAL_KEY: &str = "xqua/local-key/v1";
 pub(crate) const PRE_PART: &str = "xqua/pre-part/v1";
 
 /// The marker for an absent file, directory, or environment value.
@@ -274,9 +279,10 @@ pub(crate) struct RustcPre<'a> {
 }
 
 impl RustcPre<'_> {
-    pub(crate) fn key(&self) -> String {
+    /// `domain` is [`RUSTC_PRE`] or [`RUSTC_PRE_INCR`].
+    pub(crate) fn key_in(&self, domain: &str) -> String {
         key(
-            RUSTC_PRE,
+            domain,
             &[
                 self.toolchain_id.as_bytes(),
                 self.target.as_bytes(),
@@ -479,7 +485,7 @@ mod tests {
                 vendor_pkg_dir: &self.vendor,
                 caller_reads: &self.caller,
             }
-            .key()
+            .key_in(RUSTC_PRE)
         }
 
         fn parts(&self) -> PreParts {

@@ -29,7 +29,7 @@ use xqua_cas::{
     hash::{hash, hex_encode},
 };
 use xqua_eco_js::{EcosystemFilter, EcosystemKind, discover_workspace};
-use xqua_home::{Home, TestSandboxMode};
+use xqua_home::{Home, IncrementalMode, TestSandboxMode};
 use xqua_os::{Error, Host, ReadPatchMode, Result, SandboxMode};
 use xqua_record::{
     Actor, CommandSpec, EventLog, EvidenceBody, EvidenceLog, Receipts, Subject, VerificationSummary,
@@ -60,6 +60,10 @@ pub struct BridgeCliArgs {
     /// Input verification mode: auto, require, or off.
     #[arg(long = "read-patch", value_name = "MODE")]
     pub read_patch: Option<String>,
+    /// Compile workspace crates incrementally after repeated edits, in place of
+    /// `[build] incremental`: auto or off. The results stay in this checkout.
+    #[arg(long, value_name = "MODE")]
+    pub incremental: Option<String>,
     /// OS sandbox of this run in place of `[build] sandbox`: auto, require, or
     /// off. For `test` it names the sandbox of the test binaries, which is off
     /// (trace) unless you turn it on; there it can strengthen the build but never
@@ -103,6 +107,8 @@ pub struct BridgeCli {
     pub parse_error: Option<(&'static str, String)>,
     /// `--read-patch <auto|require|off>` override.
     pub read_patch: Option<ReadPatchMode>,
+    /// `--incremental <auto|off>` override.
+    pub incremental: Option<IncrementalMode>,
     /// `--no-remote`.
     pub no_remote: bool,
     /// `--remote-require`.
@@ -213,6 +219,7 @@ fn split_argv_inner(raw: &[OsString], allow_run: bool) -> Option<BridgeCli> {
     let mut affected = false;
     let mut base = None;
     let mut read_patch = None;
+    let mut incremental = None;
     let mut no_remote = false;
     let mut remote_require = false;
     let mut eco = EcosystemFilter::Auto;
@@ -329,6 +336,26 @@ fn split_argv_inner(raw: &[OsString], allow_run: bool) -> Option<BridgeCli> {
                 None => {}
             }
             index += 1;
+        } else if token == "--incremental" || token.starts_with("--incremental=") {
+            let value = match token.split_once('=') {
+                Some((_, value)) => Some(value),
+                None => {
+                    let next = raw.get(index + 1).filter(|next| *next != "--");
+                    index += usize::from(next.is_some());
+                    next.map(String::as_str)
+                }
+            };
+            index += 1;
+            match value.and_then(IncrementalMode::parse) {
+                Some(mode) => incremental = Some(mode),
+                None if parse_error.is_none() => {
+                    parse_error = Some((
+                        "build.bad_incremental",
+                        "incremental must be auto or off".to_string(),
+                    ));
+                }
+                None => {}
+            }
         } else if token == "--no-failure-context" {
             no_failure_context = true;
             index += 1;
@@ -460,6 +487,7 @@ fn split_argv_inner(raw: &[OsString], allow_run: bool) -> Option<BridgeCli> {
         base,
         parse_error,
         read_patch,
+        incremental,
         no_remote,
         remote_require,
         cwd: None,
@@ -974,6 +1002,9 @@ fn run_rust_bridge(
         if let Some(mode) = cli.read_patch {
             engine.set_read_patch(mode);
         }
+        if let Some(mode) = cli.incremental {
+            engine.set_incremental(mode);
+        }
         if let Some(mode) = cli.sandbox {
             engine.set_test_sandbox_override(mode);
         }
@@ -1000,6 +1031,12 @@ fn run_rust_bridge(
             "unsupported build invocation; use --via cargo or drop --via for the native engine",
         )
     })?;
+    if cli.incremental.is_some() {
+        return Err(Error::operational(
+            "conformance.unsupported",
+            "--incremental is for the native engine; cargo reads CARGO_INCREMENTAL",
+        ));
+    }
     // A cargo build dir does not record how its contents were confined, and
     // cargo builds and tests in one process, so one run cannot differ.
     let configured = home.config(host)?.build_sandbox;
@@ -3002,6 +3039,9 @@ pub fn execute_engine_with_opts(
     if let Some(mp) = &canon_mp {
         effective_args.set_manifest_path(mp.clone());
     }
+    if xqua_daemon::is_ci() {
+        effective_args.set_incremental_off(xqua_engine::OffWhy::Ci);
+    }
     let policy_dir_buf = canon_mp
         .as_deref()
         .and_then(|p| p.parent())
@@ -4822,6 +4862,9 @@ impl xqua_os::Fs for WalFailFs<'_> {
     fn remove_file(&self, p: &Path) -> std::io::Result<()> {
         self.inner.remove_file(p)
     }
+    fn remove_dir_all(&self, p: &Path) -> std::io::Result<()> {
+        self.inner.remove_dir_all(p)
+    }
     fn write_below(
         &self,
         root: Option<&Path>,
@@ -5031,6 +5074,7 @@ mod tests {
                 base: None,
                 parse_error: None,
                 read_patch: None,
+                incremental: None,
                 no_remote: false,
                 remote_require: false,
                 cwd: None,
@@ -5077,6 +5121,7 @@ mod tests {
                 base: None,
                 parse_error: None,
                 read_patch: None,
+                incremental: None,
                 no_remote: false,
                 remote_require: false,
                 cwd: None,
@@ -5106,6 +5151,7 @@ mod tests {
                 base: None,
                 parse_error: None,
                 read_patch: None,
+                incremental: None,
                 no_remote: false,
                 remote_require: false,
                 cwd: None,
@@ -5136,6 +5182,7 @@ mod tests {
                 base: None,
                 parse_error: None,
                 read_patch: None,
+                incremental: None,
                 no_remote: false,
                 remote_require: false,
                 cwd: None,
@@ -5167,6 +5214,7 @@ mod tests {
                 base: None,
                 parse_error: None,
                 read_patch: None,
+                incremental: None,
                 no_remote: false,
                 remote_require: false,
                 cwd: None,
@@ -5207,6 +5255,7 @@ mod tests {
                 base: None,
                 parse_error: None,
                 read_patch: None,
+                incremental: None,
                 no_remote: false,
                 remote_require: false,
                 cwd: None,

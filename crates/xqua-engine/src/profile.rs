@@ -202,7 +202,12 @@ impl Profile {
     }
 }
 
-fn chain<'a>(profiles: &'a Profiles, name: &ProfileName) -> (bool, Vec<&'a ProfileToml>) {
+/// The tables that apply to `name`, the most general first, and whether they come from
+/// `release`.
+pub(crate) fn chain<'a>(
+    profiles: &'a Profiles,
+    name: &ProfileName,
+) -> (bool, Vec<&'a ProfileToml>) {
     let mut rev: Vec<&'a ProfileToml> = Vec::new();
     let mut visited: BTreeSet<ProfileName> = BTreeSet::new();
     let mut cur = name.clone();

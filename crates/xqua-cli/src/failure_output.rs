@@ -31,7 +31,7 @@ const TEST_COUNTS: [&str; 9] = [
 
 /// Fields of `data.receipt` that the documentation describes. A field that is
 /// documented later belongs here, too.
-const RECEIPT_KEEPS: [&str; 11] = [
+const RECEIPT_KEEPS: [&str; 12] = [
     "vendor_verify_ms",
     "crates_write_ms",
     "crates_wait_ms",
@@ -39,6 +39,7 @@ const RECEIPT_KEEPS: [&str; 11] = [
     "noop_ms",
     "coordinator_ms",
     "io",
+    "incremental",
     "jobserver",
     "racy",
     "sandbox",
@@ -101,7 +102,11 @@ fn shorten_receipt(receipt: &mut Map<String, Value>) {
         for name in UNIT_DROPS {
             unit.remove(name);
         }
-        unit.retain(|name, value| name == "duration_ms" || !is_default(value));
+        unit.retain(|name, value| match name.as_str() {
+            "duration_ms" => true,
+            "origin" => value != "clean",
+            _ => !is_default(value),
+        });
     }
 }
 
@@ -229,7 +234,13 @@ mod tests {
         let data = |engine: &str, exit: i32, failed: u32| {
             json!({
                 "engine": engine, "exit": exit, "diagnosis": null, "state": "exited",
-                "receipt": {"state": "exited", "units": [{"key": "k", "fresh": false}]},
+                "receipt": {
+                    "state": "exited", "incremental": {"on": true},
+                    "units": [
+                        {"key": "k", "fresh": false, "origin": "clean"},
+                        {"key": "k", "fresh": false, "origin": "local"},
+                    ],
+                },
                 "tests": {"failed": failed, "doctests_failed": 0, "flaky_suites": 0},
             })
         };
@@ -245,7 +256,7 @@ mod tests {
             out,
             json!({
                 "engine": "native", "exit": 101, "state": "exited",
-                "receipt": {"units": [{}]},
+                "receipt": {"incremental": {"on": true}, "units": [{}, {"origin": "local"}]},
                 "tests": {"failed": 1, "doctests_failed": 0},
             })
         );

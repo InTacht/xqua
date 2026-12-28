@@ -19,7 +19,7 @@ use xqua_os::{Error, Host, Result, replace_unsynced};
 
 use crate::{
     graph::{CompileKind, Target},
-    keys,
+    incremental, keys,
     plan::EnginePlan,
     rustc_args::{self, Layout},
 };
@@ -175,6 +175,11 @@ fn collect_unit_paths(plan: &EnginePlan, layout: &Layout, unit: usize) -> Vec<St
                 push(&path);
             }
         }
+    }
+
+    let folder = incremental::unit_dir(&plan.graph, layout, unit);
+    if folder.is_dir() {
+        push(&folder);
     }
 
     let units_dir = layout.units_for(u.key.kind);
@@ -344,9 +349,21 @@ pub(crate) fn record_and_prune(
         }
     }
 
-    // Pass 2: if this single engine dir still exceeds `budget_bytes`, trim
-    // oldest non-current tracked generations, then untracked legacy artifacts.
+    // Pass 2: if this single engine dir still exceeds `budget_bytes`, drop the folders
+    // of incremental compiles, which only save time, then the oldest non-current
+    // tracked generations, then untracked legacy artifacts.
     let mut current_bytes = tree_bytes(engine_dir);
+    let folders = incremental_folders(engine_dir);
+    if current_bytes > budget_bytes && !folders.is_empty() {
+        if !barrier_called {
+            host.barrier()?;
+            barrier_called = true;
+        }
+        let (cnt, bytes) = remove_rel_paths(engine_dir, &folders, &BTreeSet::new());
+        total_removed += cnt;
+        total_reclaimed = total_reclaimed.saturating_add(bytes);
+        current_bytes = current_bytes.saturating_sub(bytes);
+    }
     if current_bytes > budget_bytes {
         let mut non_current: Vec<(u64, String, String, String)> = Vec::new();
         for (slot, list) in &generations.slots {
@@ -467,6 +484,8 @@ pub(crate) fn prune_engine_dir(
         }
     }
 
+    prune_candidates.extend(incremental_folders(engine_dir));
+
     // Legacy / untracked artifact grouping across every `<profile_dir>`.
     for profile_dir in discover_profile_dirs(engine_dir) {
         collect_legacy_deps_victims(
@@ -512,6 +531,26 @@ pub(crate) fn prune_engine_dir(
         save_generations(host, home, engine_dir, &generations)?;
     }
     Ok(report)
+}
+
+/// The folders of incremental compiles in every profile directory.
+fn incremental_folders(engine_dir: &Path) -> Vec<String> {
+    discover_profile_dirs(engine_dir)
+        .iter()
+        .map(|dir| dir.join(incremental::DIR))
+        .filter(|dir| dir.is_dir())
+        .filter_map(|dir| rel_forward(engine_dir, &dir))
+        .collect()
+}
+
+/// Remove those folders of an engine directory whose lock the caller holds.
+pub(crate) fn drop_incremental(host: &Host<'_>, engine_dir: &Path) -> Result<()> {
+    let folders = incremental_folders(engine_dir);
+    if !folders.is_empty() {
+        host.barrier()?;
+        remove_rel_paths(engine_dir, &folders, &BTreeSet::new());
+    }
+    Ok(())
 }
 
 fn discover_profile_dirs(engine_dir: &Path) -> Vec<PathBuf> {

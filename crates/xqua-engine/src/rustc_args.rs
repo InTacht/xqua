@@ -1717,6 +1717,7 @@ mod tests {
         EnginePlan {
             args,
             manifest_dir: None,
+            incremental: crate::incremental::Incremental::Off(crate::OffWhy::Config),
             ctx,
             inputs: PlanInputs {
                 workspace_root: root.clone(),

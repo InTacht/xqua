@@ -59,6 +59,9 @@ pub struct ResultRecord {
     /// wait for a job slot. Part of no stored record: 0 for one that is loaded.
     #[serde(skip)]
     pub setup_ms: u64,
+    /// How often a trace stopped the process. Part of no stored record.
+    #[serde(skip)]
+    pub trace_stops: u64,
     /// Session that requested the action.
     pub session: String,
     /// Checkout used.

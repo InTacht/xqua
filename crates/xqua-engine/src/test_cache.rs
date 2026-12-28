@@ -35,6 +35,9 @@ pub struct TestSuiteKey {
     pub key: String,
     pub env_digest: String,
     pub replay_scope: String,
+    /// In a run with local units, a result that is local for another reason than the key
+    /// says serves this checkout.
+    pub accepts_local: bool,
     pub test_args: Vec<String>,
     /// Present only for Seatbelt-confined suites; keeps those records local-only in Wave 6A.
     pub confinement_tag: Option<String>,
@@ -326,6 +329,7 @@ pub(crate) fn compute_bin_test_key(
         key,
         env_digest,
         replay_scope: inputs.replay_scope.to_string(),
+        accepts_local: false,
         test_args: canon_args,
         confinement_tag: inputs.confinement_tag.map(str::to_string),
     })
@@ -409,6 +413,7 @@ pub(crate) fn compute_doctest_key(
         key,
         env_digest,
         replay_scope: inputs.replay_scope.to_string(),
+        accepts_local: false,
         test_args: canon_args,
         confinement_tag: inputs.confinement_tag.map(str::to_string),
     })
@@ -637,7 +642,10 @@ pub(crate) fn lookup_cached_suite(
                 &record,
                 is_gate,
                 sandbox_mode,
-                &suite_key.replay_scope,
+                match suite_key.accepts_local {
+                    true => "local",
+                    false => &suite_key.replay_scope,
+                },
                 allow_confined,
                 open_network_label,
             ) {
@@ -1232,6 +1240,7 @@ mod tests {
         store_local_record(&cas, &rec, &rp_bytes, b"", b"").unwrap();
 
         let suite_key = TestSuiteKey {
+            accepts_local: false,
             key: key.clone(),
             env_digest: rec.env_digest.clone(),
             replay_scope: "local".to_string(),
@@ -1393,6 +1402,7 @@ mod tests {
             );
 
             let suite_key = TestSuiteKey {
+                accepts_local: false,
                 key,
                 env_digest: record.env_digest.clone(),
                 replay_scope: "portable".to_string(),
@@ -1688,6 +1698,7 @@ mod tests {
         cas.put_record(&key, &canonical_json(&confined_rec).unwrap())
             .unwrap();
         let suite_key = TestSuiteKey {
+            accepts_local: false,
             key: key.clone(),
             env_digest: confined_rec.env_digest.clone(),
             replay_scope: "portable".to_string(),
@@ -1728,6 +1739,7 @@ mod tests {
 
         // lookup_cached_suite skips remote pull when confinement_tag is Some.
         let confined_key = TestSuiteKey {
+            accepts_local: false,
             key: "0".repeat(64),
             confinement_tag: Some("confined:seatbelt-v1:pkg:xyz".to_string()),
             ..suite_key.clone()

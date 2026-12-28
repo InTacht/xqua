@@ -35,6 +35,7 @@ use crate::{
     features::{self, Request},
     flags,
     graph::{self, BuildInputs, Package, RegistryPkg, UnitGraph},
+    incremental::{self, Incremental},
     keys,
     profile::ProfileName,
     rustc_args,
@@ -170,6 +171,8 @@ pub struct EnginePlan {
     pub(crate) cfgs_digest: String,
     /// Effective ReadPatch verification mode (`args.read_patch` or `config.build_read_patch`).
     pub(crate) read_patch: ReadPatchMode,
+    /// Whether this run compiles incrementally, decided once.
+    pub(crate) incremental: Incremental,
     /// Validated effective target directory.
     pub(crate) target_dir: ResolvedTargetDir,
     /// Canonical containment root when `ctx.session.is_some() || ctx.purpose == Purpose::Gate`.
@@ -765,6 +768,26 @@ pub fn plan_with_cwd(
     let rustfmt = Some(rustdoc.with_file_name(format!("rustfmt{}", std::env::consts::EXE_SUFFIX)))
         .filter(|path| path.is_file());
     let read_patch = args.read_patch.unwrap_or(config.build_read_patch);
+    let incremental = Incremental::decide(
+        &incremental::Asked {
+            mode: args.incremental.unwrap_or(config.build_incremental),
+            purpose: ctx.purpose,
+            off: args.incremental_off,
+            cargo_env: xqua_os::env_get(&caller_env, "CARGO_INCREMENTAL"),
+            release: crate::profile::chain(&root.profiles, &profile).0,
+        },
+        &incremental::Machine {
+            boot: &incremental::boot,
+            is_local: &|| {
+                let kind = host.fs.fs_kind(&engine_dir);
+                kind.is_ok_and(|kind| kind == xqua_os::FsKind::Local)
+            },
+            has_room: &|| {
+                let free = xqua_os::free_bytes(home.root()).ok().flatten();
+                free.is_none_or(|free| free >= config.build_low_disk_bytes)
+            },
+        },
+    );
     Ok(EnginePlan {
         args: args.clone(),
         manifest_dir,
@@ -794,6 +817,7 @@ pub fn plan_with_cwd(
         write_plan_cache,
         cfgs_digest,
         read_patch,
+        incremental,
         target_dir,
         containment_root,
         flags,

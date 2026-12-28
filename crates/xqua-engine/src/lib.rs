@@ -20,6 +20,7 @@ mod gc;
 mod generations;
 pub mod go;
 mod graph;
+mod incremental;
 pub mod js;
 mod keys;
 mod lints;
@@ -74,6 +75,7 @@ pub use go::{
     test_go,
 };
 pub use graph::UnitGraph;
+pub use incremental::OffWhy;
 pub use js::{
     JsMode, JsOwnerRecord, JsPrepared, JsReadPatch, JsRun, JsRunOptions, JsUnitReport, fix_pass_js,
     js_nm_key, prepare_js, run_js,

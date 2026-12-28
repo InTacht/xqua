@@ -904,7 +904,9 @@ fn materialize(
         } => {
             return Err(map_setup_error(kind, errno, &reason));
         }
-        TraceOutcome::Captured { backend, events } => (backend, events),
+        TraceOutcome::Captured {
+            backend, events, ..
+        } => (backend, events),
     };
 
     if mode == ReadPatchMode::Off {
@@ -2871,6 +2873,7 @@ mod tests {
             (cfg.sense_impurities, cfg.sysfs) = (true, sysfs);
             let outcome = TraceOutcome::Captured {
                 backend: ReadPatchBackend::SeccompTraceV1,
+                stops: 0,
                 events: vec![RawTraceEvent {
                     kind,
                     abs_path: ws.join(path).to_string_lossy().into_owned().into_bytes(),
@@ -3328,6 +3331,7 @@ mod tests {
         let captured = materialize_read_patch(
             TraceOutcome::Captured {
                 backend: ReadPatchBackend::SeccompTraceV1,
+                stops: 0,
                 events,
             },
             ReadPatchMode::Auto,
@@ -3458,6 +3462,7 @@ mod tests {
         let captured = materialize_read_patch(
             TraceOutcome::Captured {
                 backend: ReadPatchBackend::SeccompTraceV1,
+                stops: 0,
                 events,
             },
             ReadPatchMode::Auto,
@@ -3488,6 +3493,7 @@ mod tests {
         let ext = materialize_read_patch(
             TraceOutcome::Captured {
                 backend: ReadPatchBackend::SeccompTraceV1,
+                stops: 0,
                 events: ext_events,
             },
             ReadPatchMode::Auto,
@@ -3518,6 +3524,7 @@ mod tests {
         let wc_inside = materialize_read_patch(
             TraceOutcome::Captured {
                 backend: ReadPatchBackend::SeccompTraceV1,
+                stops: 0,
                 events: vec![
                     RawTraceEvent {
                         kind: RawTraceKind::WriteCreate,
@@ -3570,6 +3577,7 @@ mod tests {
         let wc_ext = materialize_read_patch(
             TraceOutcome::Captured {
                 backend: ReadPatchBackend::SeccompTraceV1,
+                stops: 0,
                 events: vec![RawTraceEvent {
                     kind: RawTraceKind::WriteCreate,
                     abs_path: wc_ext_path_bytes,
@@ -3601,6 +3609,7 @@ mod tests {
                     let captured = if traced {
                         let outcome = TraceOutcome::Captured {
                             backend: ReadPatchBackend::SeccompTraceV1,
+                            stops: 0,
                             events: vec![RawTraceEvent {
                                 kind,
                                 abs_path: path.to_string_lossy().into_owned().into_bytes(),
@@ -3668,6 +3677,7 @@ mod tests {
         let racy = |kind, path: &Path, looks: Option<&Looks>| {
             let outcome = TraceOutcome::Captured {
                 backend: ReadPatchBackend::SeccompTraceV1,
+                stops: 0,
                 events: vec![RawTraceEvent {
                     kind,
                     abs_path: path.to_string_lossy().into_owned().into_bytes(),
@@ -3722,6 +3732,7 @@ mod tests {
         let file_cap = materialize_read_patch(
             TraceOutcome::Captured {
                 backend: ReadPatchBackend::SeccompTraceV1,
+                stops: 0,
                 events: vec![RawTraceEvent {
                     kind: RawTraceKind::Path,
                     abs_path: tracked.to_string_lossy().into_owned().into_bytes(),
@@ -3739,6 +3750,7 @@ mod tests {
         let dir_cap = materialize_read_patch(
             TraceOutcome::Captured {
                 backend: ReadPatchBackend::SeccompTraceV1,
+                stops: 0,
                 events: vec![RawTraceEvent {
                     kind: RawTraceKind::Path,
                     abs_path: fresh_dir.to_string_lossy().into_owned().into_bytes(),
@@ -3787,6 +3799,7 @@ mod tests {
         let clean_dir_exists = materialize_read_patch(
             TraceOutcome::Captured {
                 backend: ReadPatchBackend::SeccompTraceV1,
+                stops: 0,
                 events: vec![RawTraceEvent {
                     kind: RawTraceKind::Path,
                     abs_path: out_dir.to_string_lossy().into_owned().into_bytes(),
@@ -3814,6 +3827,7 @@ mod tests {
         let bad_ino_cap = materialize_read_patch(
             TraceOutcome::Captured {
                 backend: ReadPatchBackend::SeccompTraceV1,
+                stops: 0,
                 events: vec![RawTraceEvent {
                     kind: RawTraceKind::Path,
                     abs_path: out_dir.to_string_lossy().into_owned().into_bytes(),
@@ -3830,6 +3844,7 @@ mod tests {
         let racy_pre_cap = materialize_read_patch(
             TraceOutcome::Captured {
                 backend: ReadPatchBackend::SeccompTraceV1,
+                stops: 0,
                 events: vec![RawTraceEvent {
                     kind: RawTraceKind::Path,
                     abs_path: out_dir.to_string_lossy().into_owned().into_bytes(),
@@ -3845,6 +3860,7 @@ mod tests {
         let dir_list_cap = materialize_read_patch(
             TraceOutcome::Captured {
                 backend: ReadPatchBackend::SeccompTraceV1,
+                stops: 0,
                 events: vec![RawTraceEvent {
                     kind: RawTraceKind::Dir,
                     abs_path: out_dir.to_string_lossy().into_owned().into_bytes(),
@@ -3874,6 +3890,7 @@ mod tests {
         let skip_self_bin = materialize_read_patch(
             TraceOutcome::Captured {
                 backend: ReadPatchBackend::SeccompTraceV1,
+                stops: 0,
                 events: vec![RawTraceEvent {
                     kind: RawTraceKind::Path,
                     abs_path: self_bin.to_string_lossy().into_owned().into_bytes(),
@@ -3890,6 +3907,7 @@ mod tests {
         let dir_self_bin = materialize_read_patch(
             TraceOutcome::Captured {
                 backend: ReadPatchBackend::SeccompTraceV1,
+                stops: 0,
                 events: vec![RawTraceEvent {
                     kind: RawTraceKind::Dir,
                     abs_path: self_bin.to_string_lossy().into_owned().into_bytes(),
@@ -3911,6 +3929,7 @@ mod tests {
         let root_path_cap = materialize_read_patch(
             TraceOutcome::Captured {
                 backend: ReadPatchBackend::SeccompTraceV1,
+                stops: 0,
                 events: vec![RawTraceEvent {
                     kind: RawTraceKind::Path,
                     abs_path: ws.to_string_lossy().into_owned().into_bytes(),
@@ -3927,6 +3946,7 @@ mod tests {
         let root_dir_cap = materialize_read_patch(
             TraceOutcome::Captured {
                 backend: ReadPatchBackend::SeccompTraceV1,
+                stops: 0,
                 events: vec![RawTraceEvent {
                     kind: RawTraceKind::Dir,
                     abs_path: ws.to_string_lossy().into_owned().into_bytes(),
@@ -3946,6 +3966,7 @@ mod tests {
         let racy_cap = materialize_read_patch(
             TraceOutcome::Captured {
                 backend: ReadPatchBackend::SeccompTraceV1,
+                stops: 0,
                 events: vec![RawTraceEvent {
                     kind: RawTraceKind::Path,
                     abs_path: undeclared.to_string_lossy().into_owned().into_bytes(),
@@ -3978,6 +3999,7 @@ mod tests {
         let cap = materialize_read_patch(
             TraceOutcome::Captured {
                 backend: ReadPatchBackend::SeccompTraceV1,
+                stops: 0,
                 events,
             },
             ReadPatchMode::Auto,
@@ -4079,6 +4101,7 @@ mod tests {
         let cap = materialize_read_patch(
             TraceOutcome::Captured {
                 backend: ReadPatchBackend::SeccompTraceV1,
+                stops: 0,
                 events,
             },
             ReadPatchMode::Auto,
@@ -4163,6 +4186,7 @@ mod tests {
             let captured = materialize(
                 TraceOutcome::Captured {
                     backend: ReadPatchBackend::SeccompTraceV1,
+                    stops: 0,
                     events,
                 },
                 ReadPatchMode::Auto,
@@ -4830,6 +4854,7 @@ mod tests {
         let clean_cap = materialize_read_patch(
             TraceOutcome::Captured {
                 backend: ReadPatchBackend::SeccompTraceV1,
+                stops: 0,
                 events: vec![RawTraceEvent {
                     kind: RawTraceKind::Path,
                     abs_path: ws
@@ -4873,6 +4898,7 @@ mod tests {
         let ext_cap = materialize_read_patch(
             TraceOutcome::Captured {
                 backend: ReadPatchBackend::SeccompTraceV1,
+                stops: 0,
                 events: ext_events,
             },
             ReadPatchMode::Auto,
@@ -5023,6 +5049,7 @@ mod tests {
         let clean = materialize_read_patch(
             TraceOutcome::Captured {
                 backend: ReadPatchBackend::SeccompTraceV1,
+                stops: 0,
                 events: clean_events,
             },
             ReadPatchMode::Auto,
@@ -5040,6 +5067,7 @@ mod tests {
         let home_leak = materialize_read_patch(
             TraceOutcome::Captured {
                 backend: ReadPatchBackend::SeccompTraceV1,
+                stops: 0,
                 events: vec![RawTraceEvent {
                     kind: RawTraceKind::Path,
                     abs_path: home_secret_dir
@@ -5060,6 +5088,7 @@ mod tests {
         let absent_terminfo = materialize_read_patch(
             TraceOutcome::Captured {
                 backend: ReadPatchBackend::SeccompTraceV1,
+                stops: 0,
                 events: vec![RawTraceEvent {
                     kind: RawTraceKind::Path,
                     abs_path: ext_terminfo
@@ -5085,6 +5114,7 @@ mod tests {
         let existing_terminfo = materialize_read_patch(
             TraceOutcome::Captured {
                 backend: ReadPatchBackend::SeccompTraceV1,
+                stops: 0,
                 events: vec![RawTraceEvent {
                     kind: RawTraceKind::Path,
                     abs_path: ext_terminfo
@@ -5158,6 +5188,7 @@ mod tests {
         let impure = materialize_read_patch(
             TraceOutcome::Captured {
                 backend: ReadPatchBackend::SeccompTraceV1,
+                stops: 0,
                 events: impure_events,
             },
             ReadPatchMode::Auto,
@@ -5331,6 +5362,7 @@ mod tests {
         let clean = materialize_read_patch(
             TraceOutcome::Captured {
                 backend: ReadPatchBackend::SeccompTraceV1,
+                stops: 0,
                 events: events.clone(),
             },
             ReadPatchMode::Auto,
@@ -5346,6 +5378,7 @@ mod tests {
         let mixed = materialize_read_patch(
             TraceOutcome::Captured {
                 backend: ReadPatchBackend::SeccompTraceV1,
+                stops: 0,
                 events: events.clone(),
             },
             ReadPatchMode::Auto,
@@ -5361,6 +5394,7 @@ mod tests {
         let bad_stat = materialize_read_patch(
             TraceOutcome::Captured {
                 backend: ReadPatchBackend::SeccompTraceV1,
+                stops: 0,
                 events: events.clone(),
             },
             ReadPatchMode::Auto,
@@ -5375,6 +5409,7 @@ mod tests {
         let bad_blob = materialize_read_patch(
             TraceOutcome::Captured {
                 backend: ReadPatchBackend::SeccompTraceV1,
+                stops: 0,
                 events,
             },
             ReadPatchMode::Auto,

@@ -90,6 +90,7 @@ pub(crate) struct Facts<'a> {
     pub(crate) jobserver: &'static str,
     pub(crate) sandbox: &'a str,
     pub(crate) diagnostics: &'a xqua_build::DiagnosticsReport,
+    pub(crate) incremental: Value,
     pub(crate) read_patch_mode: &'a str,
     pub(crate) read_patch_backend: &'a str,
     pub(crate) read_patch_verified: usize,
@@ -217,6 +218,7 @@ pub(crate) fn write(
         "ended_at": facts.ended_at,
         "outcome": {"state": facts.state, "exit": facts.exit},
         "diagnosis": facts.diagnosis,
+        "incremental": facts.incremental,
         "worker_ranks": facts.worker_ranks,
     });
     let shared_gc: Vec<Value> = facts

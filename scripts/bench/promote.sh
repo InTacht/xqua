@@ -147,6 +147,11 @@ hooks = (
     b"XQUA_TEST_WORKER_PANIC",
     b"XQUA_TEST_WAL_FAIL",
     b"XQUA_TEST_DEV_KILL_AFTER",
+    b"XQUA_TEST_LOCAL_UNITS",
+    b"XQUA_TEST_NO_BARRIER",
+    b"XQUA_TEST_BOOT_ID",
+    b"XQUA_TEST_FAIL_UNIT",
+    b"XQUA_TEST_INCR_KILL",
 )
 with open(sys.argv[1], "rb") as f:
     data = f.read()

@@ -288,7 +288,9 @@ build_cli() {
   # even appear in it.
   if grep -qaF -e XQUA_TEST_HOOKS -e XQUA_TEST_RESULT_WINDOW_MS \
     -e XQUA_TEST_ATTACH_NOTIFY_DIR -e XQUA_TEST_DAEMON_RESULT_WINDOW_MS \
-    -e XQUA_TEST_WORKER_PANIC -e XQUA_TEST_WAL_FAIL -e XQUA_TEST_DEV_KILL_AFTER "$stage/$name"; then
+    -e XQUA_TEST_WORKER_PANIC -e XQUA_TEST_WAL_FAIL -e XQUA_TEST_DEV_KILL_AFTER \
+    -e XQUA_TEST_LOCAL_UNITS -e XQUA_TEST_NO_BARRIER \
+    -e XQUA_TEST_BOOT_ID -e XQUA_TEST_FAIL_UNIT -e XQUA_TEST_INCR_KILL "$stage/$name"; then
     echo "release: $triple binary contains a test-only hook name" >&2
     exit 1
   fi

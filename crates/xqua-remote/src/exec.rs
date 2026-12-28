@@ -1422,7 +1422,9 @@ pub fn execute_request(
                 )
             }
         },
-        TraceOutcome::Captured { backend, events } => (
+        TraceOutcome::Captured {
+            backend, events, ..
+        } => (
             "verified".to_string(),
             backend.label().to_string(),
             events.len() as u64,

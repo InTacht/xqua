@@ -551,7 +551,14 @@ impl<'a> Scheduler<'a> {
 
     /// Run or attach to one action.
     pub fn execute(&self, request: RunRequest) -> Result<Outcome> {
-        self.execute_inner(request, false)
+        self.execute_inner(request, false, true)
+            .map(|(outcome, _)| outcome)
+    }
+
+    /// As [`Self::execute`], for a result that must not leave this checkout: a success
+    /// gets no record, so nothing can push it to a remote, an older `xqua` included.
+    pub fn execute_local(&self, request: RunRequest) -> Result<Outcome> {
+        self.execute_inner(request, false, false)
             .map(|(outcome, _)| outcome)
     }
 
@@ -563,7 +570,7 @@ impl<'a> Scheduler<'a> {
         &self,
         request: RunRequest,
     ) -> Result<(Outcome, Option<RankedFile>)> {
-        self.execute_inner(request, true)
+        self.execute_inner(request, true, true)
     }
 
     /// Push a finished result record to the configured remote cache (if any).
@@ -615,6 +622,7 @@ impl<'a> Scheduler<'a> {
         &self,
         request: RunRequest,
         hold_lock: bool,
+        record_success: bool,
     ) -> Result<(Outcome, Option<RankedFile>)> {
         let entered_ns = self.host.clock.mono_ns();
         self.host.barrier()?;
@@ -904,6 +912,10 @@ impl<'a> Scheduler<'a> {
             (None, None)
         };
 
+        let trace_stops = match &run.trace {
+            TraceOutcome::Captured { stops, .. } => *stops,
+            _ => 0,
+        };
         let (read_patch_status, read_patch_backend, read_patch_blob, read_patch_entries) =
             if matches!(run.outcome.outcome, ProcessOutcome::Exited { .. }) {
                 let exclude_under_root: Vec<PathBuf> = spec
@@ -1010,6 +1022,7 @@ impl<'a> Scheduler<'a> {
             ended_at,
             duration_ms: run.outcome.duration_ms,
             setup_ms,
+            trace_stops,
             session,
             checkout,
             host: spec.host.clone(),
@@ -1038,14 +1051,19 @@ impl<'a> Scheduler<'a> {
         {
             thread::sleep(Duration::from_millis(ms));
         }
-        store_result(&cas, &record)?;
+        let success = matches!(record.outcome, ProcessOutcome::Exited { exit: 0 });
+        if record_success || !success {
+            store_result(&cas, &record)?;
+        }
         let _ = self.host.fs.remove_file(&marker);
         if hold_lock {
             return Ok((Outcome::Executed(record), Some(lock_file)));
         }
         // Release rank 28 before remote push so waiting local peers can replay immediately.
         drop(lock_file);
-        self.push_remote_record(&record)?;
+        if record_success {
+            self.push_remote_record(&record)?;
+        }
         Ok((Outcome::Executed(record), None))
     }
 
@@ -2453,6 +2471,7 @@ mod tests {
             ended_at: started_at,
             duration_ms: 0,
             setup_ms: 0,
+            trace_stops: 0,
             session: "s".to_string(),
             checkout: "c".to_string(),
             host: "h".to_string(),

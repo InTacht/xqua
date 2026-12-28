@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ### Added
 
+- `xqua-engine` and `xqua-cli`: incremental compilation of workspace crates, off by default. Turn it on with `[build] incremental = "auto"` in the `config.toml` of the xqua home, or with `--incremental auto` for one run. From the second edit of a crate on, the compiler uses its earlier work. Such results stay in their checkout: they are never in the shared store, a remote cache, or a gate. If one of them can be the reason for a failed build, `xqua` builds once more without them. Earlier versions can use the same home in turns; they ignore the new results and only warn about the setting. See [Incremental compilation](docs/build-engine.md#incremental-compilation).
 - `xqua-cli` and `xqua-engine`: `own_loopback` in the JSON of `xqua run`, `xqua exec`, `xqua task run`, and in `data.tests` of `xqua test` says whether a run had its own loopback. For tests, also in a task or gate, `true` means that every sandboxed suite that ran had one. A task leaves the field out when the `xqua` that it runs ended without saying it. `xqua doctor` has a new line `closed_network`. The note about a failed suite says when connections inside the run were refused too, and which step failed.
 
 ### Changed
@@ -33,6 +34,7 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 - `xqua-bridge`: the check of the registry crates lists each crate once instead of three times, and twice if it had to wait.
 - `xqua-engine`, `xqua-bridge`, `xqua-build`, and `xqua-os`: the build receipt says where the time went. `crates_write_ms`, `crates_wait_ms`, and `crates_check_ms` split `vendor_verify_ms`, `coordinator_ms` is the work of the thread that starts all units, `io` has `flushes` and `flush_ms`, and each unit that ran has `setup_ms`, `finish_ms`, and `publish_ms`. See [Times in the receipt](docs/build-engine.md#times-in-the-receipt).
 - `xqua-cli`: when a test fails, the output of `xqua test --json` is about a third as long as before, and the compact MCP result about two thirds. They leave out what they say twice and fields at their default value; MCP `detail: "full"`, the receipt file, and, for `failure_context`, the sealed evidence still have all fields. The test, its place, the message, both sides of the diff, and the code are still there. Passing runs and compile errors have not changed. A script that reads another field of a failed test run may have to read it from there. See "Short output of a failing test" under [Supported Surface](docs/build-engine.md#supported-surface).
+- `xqua-engine`: each unit in the build receipt has an `origin`. It is `local` for a unit that was compiled incrementally or was built on one that was, and `clean` for all others. `incremental` says whether the run could make local results, and why not. A traced unit has `trace_stops`, which counts how often the trace stopped its processes.
 
 ### Fixed
 
