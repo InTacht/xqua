@@ -814,11 +814,11 @@ fn stage_blob_file(
             }
             #[cfg(windows)]
             {
-                if mode == 0o444 {
-                    if let Err(err) = fs.set_readonly(&stage, true) {
-                        let _ = remove_file_safe(fs, &stage, true);
-                        return Err(Error::from_io(ERR_IO, err));
-                    }
+                if mode == 0o444
+                    && let Err(err) = fs.set_readonly(&stage, true)
+                {
+                    let _ = remove_file_safe(fs, &stage, true);
+                    return Err(Error::from_io(ERR_IO, err));
                 }
             }
         }
