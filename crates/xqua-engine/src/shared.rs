@@ -827,7 +827,9 @@ impl Store {
         std::fs::write(dir.join(format!("{key}.poisoned")), b"").map_err(io("build.store_write"))
     }
 
-    /// Mark a run local: an absent `rerun-if-changed` path is always stale.
+    /// Mark a run local, under its claim: its result is not published, and the
+    /// build that made it may still read the root. Other builds run it in their
+    /// checkouts until GC, which waits for every build, removes root and marker.
     pub(crate) fn mark_local(&self, bs_pre: &str) -> Result<()> {
         self.mark_pending();
         let dir = self.pre_dir(Kind::Run, bs_pre);

@@ -6668,19 +6668,19 @@ impl Coordinator<'_> {
             if why == "withheld:outside_pkg" {
                 self.reports[unit].shared_withheld_path = outside_pkg;
             }
-            self.claims[unit] = None;
             if is_run {
-                // Its outputs serve this run only; its readers fall back.
+                // Its outputs serve this run only; its readers fall back. They
+                // read the root until this build ends, so before the claim goes,
+                // the marker sends other builds to their checkouts.
                 self.unpublished[unit] = true;
                 let _ = std::fs::remove_file(self.slot_path(unit));
-                if absent {
-                    self.store.mark_local(&self.pre[unit])?;
-                }
+                self.store.mark_local(&self.pre[unit])?;
             } else if racy || untraced || crate_changed || moved_temp {
                 let _ = std::fs::remove_file(self.slot_path(unit));
             } else {
                 self.write_slot(unit, &slot)?;
             }
+            self.claims[unit] = None;
             self.set(unit, Ev::ExitOk)?;
             return Ok(None);
         }

@@ -354,7 +354,7 @@ Each unit in the `--json` receipt that was looked up in `build/shared` carries `
 | `trace_unusable`, `version_mismatch`, `outside_root`, `racy_capture`, `unexpected_writes`, `network_attempts`, `nondet_probes` | The recorded trace cannot prove its inputs. |
 | `poisoned`, `local`, `entry_unreadable` | The entry is marked unusable, always stale, or damaged. |
 
-A unit that executed but was not published carries `"shared": "withheld:<why>"`. For `withheld:outside_pkg`, `shared_withheld_path` names the first input outside the package: relative to the workspace root when it is inside the workspace, else absolute.
+A unit that executed but was not published carries `"shared": "withheld:<why>"`. The rest of that build still reads the `OUT_DIR` of such a build script in the shared store, so a build that starts the script at the same time runs it in its own checkout (`fallback:local`). For `withheld:outside_pkg`, `shared_withheld_path` names the first input outside the package: relative to the workspace root when it is inside the workspace, else absolute.
 
 An `untraced` compile entry is not a dead end. The unit executes traced under the same key, and when its outputs are equal, publication adds the trace to the entry (`"shared": "traced"`), so later runs that need a trace reuse it. Different outputs poison the key as usual. `ceiling: an untraced build-script run entry is refused without being upgraded, revisit: if a supported Linux host can publish one`. The trace is added to the local store only: a remote cache receives new entries, never an upgraded one. `ceiling: an untraced remote entry stays untraced, so each home that fetches it executes the unit traced once, revisit: when the remote store can replace an entry record`.
 
