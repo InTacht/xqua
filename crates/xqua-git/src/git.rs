@@ -1052,6 +1052,72 @@ impl<'a> Git<'a> {
         self.ls_tree(worktree, "HEAD")
     }
 
+    /// Every untracked, gitignored file path in `worktree`.
+    pub fn list_ignored_untracked(&self, worktree: &Path) -> Result<BTreeSet<String>> {
+        self.ls_files_nul(
+            worktree,
+            &[
+                "ls-files",
+                "--others",
+                "--ignored",
+                "--exclude-standard",
+                "-z",
+            ],
+        )
+        .map(|paths| paths.into_iter().collect())
+    }
+
+    /// Every untracked, non-ignored file path in `worktree`.
+    pub fn list_untracked_non_ignored(&self, worktree: &Path) -> Result<Vec<String>> {
+        self.ls_files_nul(
+            worktree,
+            &["ls-files", "--others", "--exclude-standard", "-z"],
+        )
+    }
+
+    /// Every file path in `commit`'s tree, recursive.
+    pub fn list_commit_paths(&self, worktree: &Path, commit: &str) -> Result<BTreeSet<String>> {
+        validate_oid(commit)?;
+        let args = [
+            "-C".to_string(),
+            safe_path_arg(worktree)?,
+            "ls-tree".to_string(),
+            "-r".to_string(),
+            "--name-only".to_string(),
+            "-z".to_string(),
+            commit.to_string(),
+        ];
+        let output = self.run(&args, None)?;
+        if !output.status.success() {
+            return Err(self.command_error(&args, &output));
+        }
+        let text = std::str::from_utf8(&output.stdout).map_err(|_| {
+            Error::invariant("repo.git_failed", "git ls-tree emitted non-UTF-8 output")
+        })?;
+        Ok(text
+            .split('\0')
+            .filter(|entry| !entry.is_empty())
+            .map(str::to_string)
+            .collect())
+    }
+
+    fn ls_files_nul(&self, worktree: &Path, extra_args: &[&str]) -> Result<Vec<String>> {
+        let mut args = vec!["-C".to_string(), safe_path_arg(worktree)?];
+        args.extend(extra_args.iter().map(|s| (*s).to_string()));
+        let output = self.run(&args, None)?;
+        if !output.status.success() {
+            return Err(self.command_error(&args, &output));
+        }
+        let text = std::str::from_utf8(&output.stdout).map_err(|_| {
+            Error::invariant("repo.git_failed", "git ls-files emitted non-UTF-8 output")
+        })?;
+        Ok(text
+            .split('\0')
+            .filter(|entry| !entry.is_empty())
+            .map(str::to_string)
+            .collect())
+    }
+
     /// Blob contents for `oids`, read with one `git cat-file --batch`.
     pub fn blobs(&self, worktree: &Path, oids: &[String]) -> Result<Vec<Vec<u8>>> {
         if oids.is_empty() {
