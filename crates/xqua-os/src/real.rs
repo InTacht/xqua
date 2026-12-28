@@ -779,7 +779,7 @@ pub fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
         if cleared_from {
             restore_readonly_file(from);
         }
-        return Err(last_err);
+        Err(last_err)
     }
     #[cfg(not(windows))]
     {

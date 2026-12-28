@@ -1151,6 +1151,16 @@ fn build_allowed_external_ro(
             allowed.push(path);
         }
     }
+    if let Some(engine_profile) = layout.target_deps.parent() {
+        for path in bin_exes.values() {
+            if let Some(file_name) = path.file_name() {
+                let staged = engine_profile.join(file_name);
+                if !allowed.contains(&staged) {
+                    allowed.push(staged);
+                }
+            }
+        }
+    }
     for dir in plugin_search_dirs {
         if !allowed.contains(dir) {
             allowed.push(dir.clone());

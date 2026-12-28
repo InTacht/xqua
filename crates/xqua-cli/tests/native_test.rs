@@ -2339,3 +2339,53 @@ fn corpus_dogfood_xqua() {
     assert_eq!(nr_data["executed"], 0, "{nr_data}");
     assert_eq!(nr_data["tests"]["no_run"], true, "{nr_data}");
 }
+
+#[test]
+fn integration_test_can_spawn_sibling_parent_bin() {
+    let dir = xqua_test_support::scratch("native-test-sibling-bin");
+    let home = dir.join("home");
+    let ws = dir.join("ws");
+    std::fs::create_dir_all(ws.join("src")).expect("src");
+    std::fs::create_dir_all(ws.join("tests")).expect("tests");
+    std::fs::write(
+        ws.join("Cargo.toml"),
+        "[package]\nname = \"sibbin\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .expect("Cargo.toml");
+    std::fs::write(
+        ws.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"sibbin\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("Cargo.lock");
+    std::fs::write(
+        ws.join("rust-toolchain.toml"),
+        format!("[toolchain]\nchannel = \"{TOOLCHAIN}\"\n"),
+    )
+    .expect("rust-toolchain.toml");
+    std::fs::write(
+        ws.join("src/main.rs"),
+        "fn main() { println!(\"sibling-ok\"); }\n",
+    )
+    .expect("main.rs");
+    std::fs::write(
+        ws.join("tests/spawn_sibling.rs"),
+        r#"
+#[test]
+fn spawns_parent_bin() {
+    let exe = std::env::current_exe().expect("current_exe");
+    let bin_name = format!("sibbin{}", std::env::consts::EXE_SUFFIX);
+    let sib = exe.parent().expect("deps").join("..").join(bin_name);
+    let out = std::process::Command::new(&sib).output().expect("spawn sibling");
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "sibling-ok");
+}
+"#,
+    )
+    .expect("integration test");
+
+    let tested = xqua(&home, &ws, &["test", "--json"]);
+    ok(&tested, "test with sibling ../bin");
+    let data = json(&tested)["data"].clone();
+    assert_eq!(data["tests"]["failed"], 0, "{data}");
+    assert_eq!(data["tests"]["passed"], 1, "{data}");
+}

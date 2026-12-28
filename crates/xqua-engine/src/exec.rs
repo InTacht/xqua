@@ -1323,18 +1323,18 @@ impl PreparedEngine {
             None
         };
         co.stat.save().map_err(io("engine.statcache"))?;
-        for unit in 0..n {
-            co.reports[unit].state = state_name(co.states[unit]);
-            co.reports[unit].origin = Origin::of(local[unit]).as_str();
+        for (unit, report) in co.reports.iter_mut().enumerate().take(n) {
+            report.state = state_name(co.states[unit]);
+            report.origin = Origin::of(local[unit]).as_str();
             let facts = std::mem::take(&mut co.facts[unit]);
-            co.reports[unit].scope = co.scope[unit].as_str();
-            co.reports[unit].placement = co.placement[unit].map(Placement::name);
-            co.reports[unit].shared = facts.result;
-            co.reports[unit].shared_lookup = facts.lookup;
-            co.reports[unit].shared_reject = facts.reject;
-            co.reports[unit].claim_wait_ms = facts.claim_wait_ms;
-            co.reports[unit].claim_bypassed = facts.bypassed;
-            co.reports[unit].shared_from = facts.from;
+            report.scope = co.scope[unit].as_str();
+            report.placement = co.placement[unit].map(Placement::name);
+            report.shared = facts.result;
+            report.shared_lookup = facts.lookup;
+            report.shared_reject = facts.reject;
+            report.claim_wait_ms = facts.claim_wait_ms;
+            report.claim_bypassed = facts.bypassed;
+            report.shared_from = facts.from;
         }
         notes.append(&mut co.notes);
         let diagnostics = diag::finalize_report(std::mem::take(&mut co.raw_diags));
@@ -1828,6 +1828,7 @@ impl<'a> AttemptSetting<'a> {
             driven_ns = host.clock.mono_ns().saturating_sub(start_ns);
             // Drop `ensure` and its unmoved `ev_tx` before draining `ev_rx`;
             // otherwise an error returned before workers spawn self-deadlocks.
+            #[allow(clippy::drop_non_drop)]
             drop(ensure);
             drop(ev_tx);
             drop(job_tx);

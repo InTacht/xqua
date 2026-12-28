@@ -313,6 +313,15 @@ pub fn ensure_auto(home: &Home, config: &xqua_home::Config) -> DaemonAvailabilit
     )
 }
 
+#[doc(hidden)]
+pub fn ensure_auto_with_env(
+    home: &Home,
+    config: &xqua_home::Config,
+    get_env: impl Fn(&str) -> Option<String>,
+) -> DaemonAvailability {
+    ensure_auto_with(home, config, get_env, || spawn_daemon(home).map(Some))
+}
+
 pub(crate) fn ensure_auto_with(
     home: &Home,
     config: &xqua_home::Config,
@@ -1133,6 +1142,19 @@ pub fn query_intel(
         |name| std::env::var(name).ok(),
         || spawn_daemon(home).map(Some),
     )
+}
+
+#[doc(hidden)]
+pub fn query_intel_with_env(
+    home: &Home,
+    config: &xqua_home::Config,
+    allow_auto_start: bool,
+    req: &xqua_intel::IntelRpcRequest,
+    get_env: impl Fn(&str) -> Option<String>,
+) -> Result<Option<xqua_intel::IntelRpcResponse>> {
+    query_intel_with(home, config, allow_auto_start, req, get_env, || {
+        spawn_daemon(home).map(Some)
+    })
 }
 
 fn query_intel_with(

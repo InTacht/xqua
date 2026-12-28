@@ -239,7 +239,9 @@ fn is_hardlink_fallback_error(err: &io::Error) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use super::*;
+    #[cfg(unix)]
     use crate::RealFs;
 
     #[cfg(unix)]

@@ -505,7 +505,7 @@ fn parse_notify_buffer(
     ignore_prefixes: &[PathBuf],
 ) -> Vec<WatchEvent> {
     let mut out = Vec::new();
-    let max_bytes = bytes_len.min(buf.len() * std::mem::size_of::<u32>());
+    let max_bytes = bytes_len.min(std::mem::size_of_val(buf));
     let base_ptr = buf.as_ptr() as *const u8;
     let header_min = std::mem::size_of::<FILE_NOTIFY_INFORMATION>();
     let name_offset = std::mem::offset_of!(FILE_NOTIFY_INFORMATION, FileName);
@@ -524,7 +524,7 @@ fn parse_notify_buffer(
         let Some(name_end) = name_start.checked_add(name_bytes) else {
             break;
         };
-        if name_end > max_bytes || name_bytes % 2 != 0 {
+        if name_end > max_bytes || !name_bytes.is_multiple_of(2) {
             break;
         }
         let u16_len = name_bytes / 2;

@@ -520,7 +520,7 @@ fn test_daemon_secret_file_lifecycle() {
     fs::remove_file(secret_path(&home)).expect("remove");
     let config = Config::default();
     let started = Instant::now();
-    let refused = xqua_daemon::ensure_auto(&home, &config);
+    let refused = xqua_daemon::ensure_auto_with_env(&home, &config, |_| None);
     assert!(!matches!(refused, DaemonAvailability::Ready), "{refused:?}");
     assert!(started.elapsed() < Duration::from_secs(1), "clients waited");
     while xqua_daemon::is_running(&home) {
@@ -589,7 +589,7 @@ fn test_warm_daemon_failure_context_rpc_and_v1_fallback() {
 
     // No daemon running and no auto-start: in-process fallback, nothing spawned.
     assert!(
-        xqua_daemon::query_intel(&home, &cfg, false, &req)
+        xqua_daemon::query_intel_with_env(&home, &cfg, false, &req, |_| None)
             .expect("offline")
             .is_none()
     );
@@ -610,7 +610,7 @@ fn test_warm_daemon_failure_context_rpc_and_v1_fallback() {
     );
     drop(stream);
 
-    let warm = xqua_daemon::query_intel(&home, &cfg, false, &req)
+    let warm = xqua_daemon::query_intel_with_env(&home, &cfg, false, &req, |_| None)
         .expect("warm")
         .expect("served by xquad");
     let host = Host::real();
@@ -1519,7 +1519,7 @@ fn test_daemon_version_mismatch_busy_via_ensure_auto() {
         ..Default::default()
     };
     let adopt = matches!(
-        xqua_daemon::auto_start_policy(&cfg),
+        xqua_daemon::auto_start_policy_with(&cfg, |_| None),
         xqua_daemon::DaemonPolicy::AutoStart
     );
     let j = thread::spawn(move || {
@@ -1565,7 +1565,7 @@ fn test_daemon_version_mismatch_busy_via_ensure_auto() {
         }
     });
 
-    let avail = xqua_daemon::ensure_auto(&home, &cfg);
+    let avail = xqua_daemon::ensure_auto_with_env(&home, &cfg, |_| None);
     stop.store(true, Ordering::SeqCst);
     j.join().expect("join");
     assert_eq!(

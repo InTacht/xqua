@@ -524,7 +524,7 @@ fn test_cli_toolchain_resolve_show_locked() {
     // An uninstalled channel refuses exit 2.
     std::fs::write(
         ws.join("rust-toolchain.toml"),
-        "[toolchain]\nchannel = \"9.9.9-x86_64-unknown-linux-gnu\"\n",
+        "[toolchain]\nchannel = \"9.9.9\"\n",
     )
     .expect("toolchain file");
     let missing = xqua_env(&home, &ws, &["toolchain", "resolve"], &env);
