@@ -104,6 +104,29 @@ pub enum SessionCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Delete one snapshot from a session.
+    #[command(name = "snapshot-rm")]
+    SnapshotRm {
+        /// Session id.
+        id: String,
+        /// Snapshot id.
+        snapshot_id: String,
+        /// Print the JSON envelope.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Prune old snapshots from a session, keeping the newest `--keep` entries.
+    #[command(name = "snapshot-prune")]
+    SnapshotPrune {
+        /// Session id.
+        id: String,
+        /// Number of newest snapshots to keep.
+        #[arg(long, default_value_t = 0)]
+        keep: usize,
+        /// Print the JSON envelope.
+        #[arg(long)]
+        json: bool,
+    },
     /// Restore an active session's worktrees to a committed snapshot.
     Restore {
         /// Session id.
@@ -298,6 +321,8 @@ impl SessionArgs {
             SessionCmd::Status { .. } => "session.status",
             SessionCmd::Snapshot { .. } => "session.snapshot",
             SessionCmd::Snapshots { .. } => "session.snapshots",
+            SessionCmd::SnapshotRm { .. } => "session.snapshot.rm",
+            SessionCmd::SnapshotPrune { .. } => "session.snapshot.prune",
             SessionCmd::Restore { .. } => "session.restore",
             SessionCmd::Fork { .. } => "session.fork",
             SessionCmd::Stats { .. } => "session.stats",
@@ -339,6 +364,8 @@ impl SessionArgs {
             | SessionCmd::Status { json, .. }
             | SessionCmd::Snapshot { json, .. }
             | SessionCmd::Snapshots { json, .. }
+            | SessionCmd::SnapshotRm { json, .. }
+            | SessionCmd::SnapshotPrune { json, .. }
             | SessionCmd::Restore { json, .. }
             | SessionCmd::Fork { json, .. }
             | SessionCmd::Stats { json, .. }
@@ -405,6 +432,35 @@ pub fn run(home: &Home, host: &Host<'_>, args: &SessionArgs) -> Result<Output> {
             let id = session_id(id)?;
             let snaps = sessions.snapshots(id.as_str())?;
             Ok(snapshots_output(&id, &snaps))
+        }
+        SessionCmd::SnapshotRm {
+            id, snapshot_id, ..
+        } => {
+            let id = session_id(id)?;
+            sessions.remove_snapshot(id.as_str(), snapshot_id)?;
+            let data = json!({
+                "session": id.as_str(),
+                "snapshot_id": snapshot_id,
+                "removed": true,
+            });
+            let human = format!("removed snapshot {snapshot_id} from {}", id.as_str());
+            Ok(Output::new(data, human))
+        }
+        SessionCmd::SnapshotPrune { id, keep, .. } => {
+            let id = session_id(id)?;
+            let removed = sessions.prune_snapshots(id.as_str(), *keep)?;
+            let data = json!({
+                "session": id.as_str(),
+                "keep": keep,
+                "removed": removed,
+            });
+            let human = format!(
+                "pruned {} snapshot(s) from {} (kept {})",
+                removed.len(),
+                id.as_str(),
+                keep
+            );
+            Ok(Output::new(data, human))
         }
         SessionCmd::Restore {
             id, snapshot_id, ..

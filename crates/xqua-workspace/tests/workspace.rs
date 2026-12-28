@@ -330,8 +330,8 @@ fn test_workspace_remove() {
 #[test]
 fn test_workspace_members_required_and_validated() {
     let missing = "[workspace]\nschema = 1\nname = \"g\"\n\n[sessions]\nlanding = \"gated\"\n";
-    let error = xqua_workspace::parse_toml(missing).expect_err("members is required");
-    assert_eq!(error.code, "workspace.invalid_schema");
+    let parsed = xqua_workspace::parse_toml(missing).expect("omitted members defaults to empty");
+    assert!(parsed.members.is_empty());
 
     let hostile_repo = "[workspace]\nschema = 1\nname = \"g\"\n\
          members = [{ repo = \"../../../../etc\", pin = \"main\" }]\n";

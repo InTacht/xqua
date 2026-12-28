@@ -228,6 +228,10 @@ impl<'a> Sessions<'a> {
                 Ok(record)
             }
             Err(error) => {
+                if !is_crash(&error) {
+                    let _ = self.sweep_pending_new_orphans(&id);
+                    let _ = self.files.trash_dir(&id);
+                }
                 let _ = self
                     .events()
                     .append("session.new.failed", actor, subject, json!({}));
@@ -260,7 +264,7 @@ impl<'a> Sessions<'a> {
     pub fn gate(&self, id: &str) -> Result<SessionRecord> {
         let id = SessionId::parse(id.to_string())?;
         let record = self.load_sid(&id)?;
-        if record.state != SessionState::Active {
+        if !matches!(record.state, SessionState::Active | SessionState::Gated) {
             return Err(invalid_transition(&record, "gate"));
         }
         if record.kind != SessionKind::Work {
@@ -276,7 +280,16 @@ impl<'a> Sessions<'a> {
             let workspace = self.workspaces().load(&record.workspace)?;
             let mut current = self.files.read(&id)?.ok_or_else(|| not_found(&id))?;
             self.refresh_heads(&mut current)?;
-            let changed = self.verify_scope(&mut current, &workspace)?;
+            if record.state == SessionState::Gated
+                && current
+                    .repos
+                    .iter()
+                    .zip(record.repos.iter())
+                    .all(|(a, b)| a.commit == b.commit && a.tree == b.tree)
+            {
+                return Err(invalid_transition(&record, "gate"));
+            }
+            let changed = self.verify_scope_inner(&mut current, &workspace, false)?;
             self.verify_leases(&current, &changed, false)?;
             self.verify_gates(&current, &workspace, 1, true)?;
             {
@@ -773,12 +786,88 @@ impl<'a> Sessions<'a> {
         self.files.list_snapshots(&id)
     }
 
-    /// Restore an `Active` work session's worktrees to a recorded snapshot while preserving gitignored caches.
+    /// Delete one snapshot for a session, freeing a slot below `MAX_SNAPSHOTS_PER_SESSION`.
+    pub fn remove_snapshot(&self, id: &str, snapshot_id: &str) -> Result<()> {
+        let id = SessionId::parse(id.to_string())?;
+        let snap_id = SnapshotId::parse(snapshot_id.to_string())?;
+        let record = self.load_sid(&id)?;
+        if record.kind != SessionKind::Work
+            || !matches!(
+                record.state,
+                SessionState::Created | SessionState::Active | SessionState::Gated
+            )
+        {
+            return Err(invalid_transition(&record, "snapshot"));
+        }
+        if self.files.read_pending(&id)?.is_some() {
+            return Err(Error::operational(
+                "session.interrupted",
+                format!(
+                    "session {} has a pending transition; run session recover",
+                    id.as_str()
+                ),
+            ));
+        }
+        let _lock = self.files.lock(&id)?;
+        self.files.delete_snapshot(&id, &snap_id)?;
+        let _ = self.events().append(
+            "session.snapshot.removed",
+            self.actor(id.as_str()),
+            self.subject(&record),
+            json!({"snapshot_id": snap_id.as_str()}),
+        );
+        Ok(())
+    }
+
+    /// Prune oldest snapshots for a session, keeping at most `keep` most recent ones.
+    pub fn prune_snapshots(&self, id: &str, keep: usize) -> Result<Vec<String>> {
+        let id = SessionId::parse(id.to_string())?;
+        let record = self.load_sid(&id)?;
+        if record.kind != SessionKind::Work
+            || !matches!(
+                record.state,
+                SessionState::Created | SessionState::Active | SessionState::Gated
+            )
+        {
+            return Err(invalid_transition(&record, "snapshot"));
+        }
+        if self.files.read_pending(&id)?.is_some() {
+            return Err(Error::operational(
+                "session.interrupted",
+                format!(
+                    "session {} has a pending transition; run session recover",
+                    id.as_str()
+                ),
+            ));
+        }
+        let _lock = self.files.lock(&id)?;
+        let snaps = self.files.list_snapshots(&id)?;
+        let remove_count = snaps.len().saturating_sub(keep);
+        let mut removed = Vec::with_capacity(remove_count);
+        for snap in snaps.into_iter().take(remove_count) {
+            let snap_id = SnapshotId::parse(snap.id.clone())?;
+            self.files.delete_snapshot(&id, &snap_id)?;
+            removed.push(snap.id);
+        }
+        if !removed.is_empty() {
+            let _ = self.events().append(
+                "session.snapshot.pruned",
+                self.actor(id.as_str()),
+                self.subject(&record),
+                json!({"removed": removed, "keep": keep}),
+            );
+        }
+        Ok(removed)
+    }
+
+    /// Restore an `Active` or `Gated` work session's worktrees to a recorded snapshot while preserving gitignored caches.
     pub fn restore(&self, id: &str, snapshot_id: &str) -> Result<SessionRecord> {
         let id = SessionId::parse(id.to_string())?;
         let snap_id = SnapshotId::parse(snapshot_id.to_string())?;
         let record = self.load_sid(&id)?;
-        if record.kind != SessionKind::Work || record.state != SessionState::Active {
+        if record.kind != SessionKind::Work
+            || !matches!(record.state, SessionState::Active | SessionState::Gated)
+        {
             return Err(invalid_transition(&record, "restore"));
         }
         if self.files.read_pending(&id)?.is_some() {
@@ -843,7 +932,9 @@ impl<'a> Sessions<'a> {
         let phase_b: Result<SessionRecord> = (|| {
             let _lock = self.files.lock(&id)?;
             let mut stored = self.load_sid(&id)?;
-            if stored.kind != SessionKind::Work || stored.state != SessionState::Active {
+            if stored.kind != SessionKind::Work
+                || !matches!(stored.state, SessionState::Active | SessionState::Gated)
+            {
                 return Err(invalid_transition(&stored, "restore"));
             }
             if self.files.read_pending(&id)?.is_some() {
@@ -909,6 +1000,7 @@ impl<'a> Sessions<'a> {
                 repo_rec.high_risk_paths.clear();
             }
             self.step("session.restore.2")?;
+            stored.state = SessionState::Active;
             stored.updated_at = self.now();
             self.files.write(&stored)?;
             self.files.remove_pending(&id)?;
@@ -1483,6 +1575,15 @@ impl<'a> Sessions<'a> {
         labels: &[String],
         base: Option<&str>,
     ) -> Result<Vec<AllocEntry>> {
+        if workspace.members.is_empty() {
+            return Err(Error::usage(
+                "session.workspace_empty",
+                format!(
+                    "workspace {} has no members; run `xqua workspace add <path or URL> --pin <pin>`",
+                    workspace.name
+                ),
+            ));
+        }
         let git = self.git();
         let mut labelled: Vec<(Member, RepoMeta, String)> = Vec::new();
         let mut used: BTreeSet<String> = BTreeSet::new();
@@ -1696,6 +1797,15 @@ impl<'a> Sessions<'a> {
 
     /// Scope check over each repo diff. Returns the diffs for the lease check.
     fn verify_scope(&self, record: &mut SessionRecord, workspace: &Workspace) -> Result<RepoDiffs> {
+        self.verify_scope_inner(record, workspace, record.state == SessionState::Gated)
+    }
+
+    fn verify_scope_inner(
+        &self,
+        record: &mut SessionRecord,
+        workspace: &Workspace,
+        enforce_frozen_high_risk: bool,
+    ) -> Result<RepoDiffs> {
         if glob_set(&record.protected_globs) != glob_set(&workspace.scope.protected)
             || glob_set(&record.high_risk_globs) != glob_set(&workspace.scope.high_risk)
         {
@@ -1718,8 +1828,19 @@ impl<'a> Sessions<'a> {
             let meta = git.open_meta(&repo_id)?;
             let changed = git.diff_paths(&meta, &repo.base_commit, &repo.commit)?;
             let class = classify_paths(&policy, &changed);
+            let protected_hits = if !class.protected_hits.is_empty()
+                && !repo.base_ref.starts_with("commit:")
+                && let Ok(target_tip) = git.resolve(&meta, &repo.base_ref)
+                && let Ok(compare_base) = git.merge_base(&meta, &target_tip, &repo.commit)
+                && compare_base != repo.base_commit
+            {
+                let target_changed = git.diff_paths(&meta, &compare_base, &repo.commit)?;
+                classify_paths(&policy, &target_changed).protected_hits
+            } else {
+                class.protected_hits
+            };
             changed_by_repo.push((repo.repo_id.clone(), changed));
-            for path in class.protected_hits {
+            for path in protected_hits {
                 if multi {
                     protected.push(format!("{}:{path}", repo.repo_id));
                 } else {
@@ -1737,7 +1858,7 @@ impl<'a> Sessions<'a> {
             )
             .with_detail_list("paths", protected));
         }
-        if record.state == SessionState::Gated {
+        if enforce_frozen_high_risk {
             for (repo, hits) in record.repos.iter().zip(computed.iter()) {
                 let mut stored = repo.high_risk_paths.clone();
                 let mut hits = hits.clone();
@@ -2707,8 +2828,7 @@ impl<'a> Sessions<'a> {
         parent: &SessionRecord,
         from_snap_id: Option<&SnapshotId>,
     ) -> Result<Vec<ForkSource>> {
-        let mut parent_repos = parent.repos.clone();
-        parent_repos.sort_by(|a, b| a.repo_id.cmp(&b.repo_id));
+        let parent_repos = &parent.repos;
 
         if let Some(snap_id) = from_snap_id {
             let parent_sid = SessionId::parse(parent.id.clone())?;
@@ -2726,22 +2846,31 @@ impl<'a> Sessions<'a> {
             }
             let verified = build_restore_plan(cas, git, parent, &snap)?;
             let mut out = Vec::with_capacity(parent_repos.len());
-            for (repo, (repo_snap, _entries)) in parent_repos.iter().zip(verified) {
+            for repo in parent_repos {
+                let (repo_snap, _) = verified
+                    .iter()
+                    .find(|(rs, _)| rs.repo_id == repo.repo_id)
+                    .ok_or_else(|| {
+                        Error::invariant(
+                            "session.snapshot_corrupt",
+                            format!("repo {} missing from snapshot {}", repo.repo_id, snap.id),
+                        )
+                    })?;
                 out.push(ForkSource {
                     repo_id: repo.repo_id.clone(),
                     label: worktree_label(repo),
                     base_ref: repo.base_ref.clone(),
                     base_commit: repo.base_commit.clone(),
-                    head_commit: repo_snap.head_commit,
-                    overlay_tree: repo_snap.overlay_tree,
-                    deleted: repo_snap.deleted,
+                    head_commit: repo_snap.head_commit.clone(),
+                    overlay_tree: repo_snap.overlay_tree.clone(),
+                    deleted: repo_snap.deleted.clone(),
                 });
             }
             return Ok(out);
         }
 
         let mut out = Vec::with_capacity(parent_repos.len());
-        for repo in &parent_repos {
+        for repo in parent_repos {
             let repo_snap = capture_repo_overlay(cas, git, self.host.fs, repo)?;
             out.push(ForkSource {
                 repo_id: repo.repo_id.clone(),

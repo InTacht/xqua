@@ -326,6 +326,8 @@ impl CliMcpHandler {
             | SessionCmd::Status { id, .. }
             | SessionCmd::Snapshot { id, .. }
             | SessionCmd::Snapshots { id, .. }
+            | SessionCmd::SnapshotRm { id, .. }
+            | SessionCmd::SnapshotPrune { id, .. }
             | SessionCmd::Restore { id, .. }
             | SessionCmd::Stats { id, .. }
             | SessionCmd::Gate { id, .. }
