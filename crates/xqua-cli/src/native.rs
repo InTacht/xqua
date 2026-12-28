@@ -39,6 +39,10 @@ const PREFIX: &str = "--xqua-internal-native";
 /// The remote settings of the parent, which can hold a token.
 const REMOTE_ENV: &str = "XQUA_NATIVE_REMOTE";
 
+/// The file in the temporary directory of a native run that says whether its suites or
+/// its binary had their own loopback. No sandbox policy grants that directory.
+const OWN_LOOPBACK_FILE: &str = "own-loopback";
+
 /// The label of a command that runs no project code.
 const NOT_APPLICABLE: &str = "not_applicable";
 
@@ -396,6 +400,7 @@ pub(crate) struct NativeRequest<'a> {
 /// A command that passed every check. Only [`check`] makes one.
 #[derive(Debug)]
 pub(crate) struct NativeCommand {
+    verb: NativeVerb,
     argv: Vec<String>,
     cwd: PathBuf,
     env: BTreeMap<String, String>,
@@ -615,6 +620,7 @@ pub(crate) fn check(
         xqua_os::env_upsert(&mut env, REMOTE_ENV, req.remote.to_native()?);
     }
     Ok(NativeCommand {
+        verb,
         argv,
         cwd,
         env,
@@ -740,18 +746,40 @@ pub(crate) fn run(
         sink,
     })?;
     outcome.sandbox = command.label.clone();
+    outcome.own_loopback = if matches!(command.verb, NativeVerb::Test | NativeVerb::Exec) {
+        let said = host.fs.read(&scratch.path().join(OWN_LOOPBACK_FILE));
+        said.ok().and_then(|said| match said.as_slice() {
+            b"true" => Some(true),
+            b"false" => Some(false),
+            _ => None,
+        })
+    } else {
+        // Compilers and tools never get one.
+        Some(false)
+    };
     Ok(outcome)
+}
+
+/// In a native run, tell the parent what `data`, the result of a test or exec command,
+/// says about the own loopback. A mixed workspace has a list of `tests`: its other
+/// languages have no own loopback, so the answer is `false`. If the file cannot be
+/// written, the parent does not know the answer.
+pub(crate) fn report_own_loopback(host: &Host<'_>, data: &serde_json::Value) {
+    if child().is_none() {
+        return;
+    }
+    let own = data["own_loopback"] == true || data["tests"]["own_loopback"] == true;
+    let file = std::env::temp_dir().join(OWN_LOOPBACK_FILE);
+    let _ = host.fs.write_new(
+        &file,
+        own.to_string().as_bytes(),
+        xqua_os::FileMode::Private,
+    );
 }
 
 /// What project code can do under `status` although the entry does not allow it.
 fn unlimited(status: &SandboxStatus, network: bool) -> Option<&'static str> {
-    let net_enforced = matches!(
-        status,
-        SandboxStatus::Enforced {
-            net_enforced: true,
-            ..
-        }
-    );
+    let net_enforced = status.net_enforced();
     match (!status.is_enforced(), !network && !net_enforced) {
         (true, true) => Some(
             "does not limit paths or the network on this system, so code of the project can change the xqua home and use the network",
@@ -1503,9 +1531,9 @@ mod tests {
 
     #[test]
     fn unlimited_names_paths_and_the_network() {
-        let landlock = |abi, net_enforced| SandboxStatus::Enforced {
+        let landlock = |abi, closed| SandboxStatus::Enforced {
             backend: SandboxBackend::Landlock { abi },
-            net_enforced,
+            net: xqua_os::NetState::without_loopback(closed),
         };
         let windows = SandboxStatus::Fallback {
             kind: xqua_os::WINDOWS_FALLBACK_LABEL,

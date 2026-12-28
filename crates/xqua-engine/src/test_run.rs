@@ -33,8 +33,8 @@ use xqua_home::{
     TestSandboxMode,
 };
 use xqua_os::{
-    Error, HeldDir, Host, ReadPatchBackend, ReadPatchMode, ReadPatchStatus, Result, SandboxBackend,
-    SandboxMode, SandboxPolicy, SandboxStatus, TraceOutcome, TraceRequest,
+    Error, HeldDir, Host, NetState, ReadPatchBackend, ReadPatchMode, ReadPatchStatus, Result,
+    SandboxBackend, SandboxMode, SandboxPolicy, SandboxStatus, TraceOutcome, TraceRequest,
 };
 
 use crate::{
@@ -107,6 +107,10 @@ pub struct TestSummary {
     /// the build. Empty when none ran.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub sandbox: String,
+    /// True when sandboxed suites or doctests ran and each had its own loopback while
+    /// the network was off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own_loopback: bool,
     /// What the sandbox may have to do with a failure, and settings of `xqua.toml`
     /// that were not applied. One note per line, as on stderr.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1219,6 +1223,7 @@ pub(crate) fn build_test_sandbox_policy(
         ro_override_paths: Vec::new(),
         rw_files: vec![xqua_os::dev_null()],
         network: test_network,
+        own_loopback: true,
         held_dirs: Vec::new(),
     })
 }
@@ -1617,6 +1622,7 @@ fn build_confined_sandbox_policy(
         ro_override_paths,
         rw_files: vec![xqua_os::dev_null()],
         network: false,
+        own_loopback: false,
         held_dirs: Vec::new(),
     };
     if estimate_sbpl_bytes(&policy) > MAX_SBPL_BYTES {
@@ -1668,7 +1674,7 @@ fn evaluate_executed_capture(
         capture.sandbox_status,
         SandboxStatus::Enforced {
             backend: SandboxBackend::Seatbelt,
-            net_enforced: true,
+            net: NetState::Closed(_),
         }
     );
     let captured = if let Some(conf_cfg) = confined {
@@ -1753,13 +1759,7 @@ fn evaluate_executed_capture(
         .as_ref()
         .map_or(0, |p| u32::try_from(p.entries.len()).unwrap_or(u32::MAX));
 
-    let net_enforced = matches!(
-        capture.sandbox_status,
-        SandboxStatus::Enforced {
-            net_enforced: true,
-            ..
-        }
-    );
+    let net_enforced = capture.sandbox_status.net_enforced();
 
     // Gate records are portable, and those need an enforced network denial. Where
     // others may use the network, the trace shows whether a suite did.
@@ -2803,6 +2803,7 @@ pub(crate) fn run(
             .map(|spec| &spec.sandbox_policy)
             .chain(doctests.iter().map(|spec| &spec.sandbox_policy))
             .any(Option::is_some);
+    let mut suites_own_loopback = None;
     let mut failure: Option<(i32, &'static str)> = None;
     let mut stopped = false;
     // Suites and doctests that end without a result, and how.
@@ -3147,6 +3148,10 @@ pub(crate) fn run(
                                     stopped = true;
                                     break;
                                 }
+                                suites_own_loopback = and_own_loopback(
+                                    suites_own_loopback,
+                                    &retry_cap.sandbox_status,
+                                );
                                 if matches!(
                                     retry_cap.outcome.outcome,
                                     ProcessOutcome::Exited { exit: 0 }
@@ -3228,6 +3233,8 @@ pub(crate) fn run(
 
                     summary.suites += 1;
                     summary.suites_executed += 1;
+                    suites_own_loopback =
+                        and_own_loopback(suites_own_loopback, &cap.sandbox_status);
                     summary.passed += parsed.passed;
                     summary.failed += parsed.failed;
                     summary.ignored += parsed.ignored;
@@ -3568,6 +3575,10 @@ pub(crate) fn run(
                                     stopped = true;
                                     break;
                                 }
+                                suites_own_loopback = and_own_loopback(
+                                    suites_own_loopback,
+                                    &retry_cap.sandbox_status,
+                                );
                                 if matches!(
                                     retry_cap.outcome.outcome,
                                     ProcessOutcome::Exited { exit: 0 }
@@ -3649,6 +3660,8 @@ pub(crate) fn run(
 
                     summary.suites += 1;
                     summary.suites_executed += 1;
+                    suites_own_loopback =
+                        and_own_loopback(suites_own_loopback, &cap.sandbox_status);
                     summary.doctests_executed += 1;
                     summary.doctests_passed += parsed.passed;
                     summary.doctests_failed += parsed.failed;
@@ -3832,6 +3845,7 @@ pub(crate) fn run(
         build_bounded_cache_roots(root_records, root_blobs);
     summary.test_cache_roots = test_cache_roots;
     summary.test_witness_cap_exceeded = witness_cap_exceeded;
+    summary.own_loopback = suites_own_loopback == Some(true);
     if !sandbox_notes.is_empty() {
         let text = sandbox_notes.join("\n");
         eprintln!("{text}");
@@ -3858,6 +3872,15 @@ pub(crate) fn run(
         witness_cap_exceeded: false,
         remote_stats,
     })
+}
+
+/// Whether every sandboxed suite so far had its own loopback, after one more with
+/// `status`. `None` while none ran.
+fn and_own_loopback(seen: Option<bool>, status: &SandboxStatus) -> Option<bool> {
+    if !status.is_enforced() {
+        return seen;
+    }
+    Some(seen.unwrap_or(true) && status.own_loopback())
 }
 
 /// Add what the sandbox may have to do with the failure in `capture`, once per text.
@@ -4200,6 +4223,28 @@ mod tests {
     }
 
     #[test]
+    fn own_loopback_needs_every_sandboxed_suite() {
+        let closed = |net| SandboxStatus::Enforced {
+            backend: xqua_os::SandboxBackend::Landlock { abi: 7 },
+            net: xqua_os::NetState::Closed(net),
+        };
+        let own = closed(xqua_os::ClosedNet::OwnLoopback);
+        let none = closed(xqua_os::ClosedNet::NoLocalTcp(None));
+        let all = |suites: &[&SandboxStatus]| {
+            let mut seen = None;
+            for status in suites {
+                seen = and_own_loopback(seen, status);
+            }
+            seen
+        };
+        assert_eq!(all(&[]), None);
+        assert_eq!(all(&[&SandboxStatus::Off]), None);
+        assert_eq!(all(&[&own, &SandboxStatus::Off, &own]), Some(true));
+        assert_eq!(all(&[&own, &none]), Some(false));
+        assert_eq!(all(&[&none, &own]), Some(false));
+    }
+
+    #[test]
     fn confined_manifest_with_external_packages_is_not_replayable() {
         let dir = xqua_test_support::scratch("confined-external");
         let ws = dir.join("ws");
@@ -4522,6 +4567,7 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
             stderr_truncated: false,
             duration_ms: 1,
             sandbox: "off".to_string(),
+            own_loopback: Some(false),
         };
         let mut diags = Vec::new();
         let mut fallback = String::new();
@@ -4556,6 +4602,7 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
             stderr_truncated: false,
             duration_ms: 1,
             sandbox: "off".to_string(),
+            own_loopback: Some(false),
         };
         let mut diags2 = Vec::new();
         let mut fallback2 = String::new();
@@ -4582,6 +4629,7 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
             doctests_failed: 0,
             no_run: false,
             sandbox: String::new(),
+            own_loopback: false,
             sandbox_note: None,
             suites_executed: 2,
             suites_replayed: 1,
@@ -4707,6 +4755,7 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
             doctests_failed: 0,
             no_run: false,
             sandbox: String::new(),
+            own_loopback: false,
             sandbox_note: None,
             suites_executed: 1,
             suites_replayed: 0,

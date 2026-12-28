@@ -76,6 +76,9 @@ pub struct ResultRecord {
     /// True when the execution was allowed to bind and connect TCP.
     #[serde(default)]
     pub network: bool,
+    /// True when the execution had its own loopback while `network` was off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own_loopback: bool,
     /// Read-patch verification status: `"verified"`, `"untraced"`, `"truncated"`,
     /// `"off"`, or `""` for records written before input tracing existed.
     #[serde(default)]

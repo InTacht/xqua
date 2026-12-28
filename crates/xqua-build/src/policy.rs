@@ -10,7 +10,17 @@ use crate::result::ResultRecord;
 /// True when a stored result may satisfy `request`.
 /// `None` keeps the historical behavior for callers that do not sandbox.
 pub fn replay_ok(record: &ResultRecord, request: Option<&SandboxPolicy>) -> bool {
-    let predicted = request.and_then(|req| xqua_os::predict_status(req).ok());
+    let predicted = request.and_then(|req| {
+        // Only for such a record does it matter, and the answer can take a probe.
+        let own_loopback = req.own_loopback && failed_without_loopback(record);
+        let ask = SandboxPolicy {
+            mode: req.mode,
+            network: req.network,
+            own_loopback,
+            ..SandboxPolicy::default()
+        };
+        xqua_os::predict_status(&ask).ok()
+    });
     replay_ok_for_status(record, request, predicted.as_ref())
 }
 
@@ -20,8 +30,18 @@ pub(crate) fn replay_ok_for_status(
     predicted: Option<&SandboxStatus>,
 ) -> bool {
     request.is_none_or(|request| {
+        // The run may have failed only because its own TCP was refused.
+        if predicted.is_some_and(SandboxStatus::own_loopback) && failed_without_loopback(record) {
+            return false;
+        }
         label_ok_for_status(&record.sandbox, record.network, request, predicted)
     })
+}
+
+/// True for a failure with the network off and without an own loopback. Versions up
+/// to 0.11.2 stored every such failure without the field.
+fn failed_without_loopback(record: &ResultRecord) -> bool {
+    record.outcome.exit_code() != 0 && !record.network && !record.own_loopback
 }
 
 /// True when output made under the sandbox `label`, with or without `network`,
@@ -80,6 +100,9 @@ pub fn inflight_ok(running: Option<&SandboxPolicy>, request: Option<&SandboxPoli
     {
         return false;
     }
+    if request.wants_own_loopback() && !running.wants_own_loopback() {
+        return false;
+    }
     !(running.network && !request.network)
 }
 
@@ -97,7 +120,7 @@ pub fn inflight_read_patch_ok(running: ReadPatchMode, request: ReadPatchMode) ->
 mod tests {
     use std::{collections::BTreeMap, path::PathBuf};
 
-    use xqua_os::{SandboxBackend, WINDOWS_FALLBACK_LABEL};
+    use xqua_os::{ClosedNet, NetState, SandboxBackend, WINDOWS_FALLBACK_LABEL};
 
     use super::*;
     use crate::action::{ProcessOutcome, ToolId};
@@ -134,6 +157,7 @@ mod tests {
             host: "h".to_string(),
             sandbox: sandbox.to_string(),
             network,
+            own_loopback: false,
             read_patch_status: String::new(),
             read_patch_backend: String::new(),
             read_patch_blob: String::new(),
@@ -141,6 +165,29 @@ mod tests {
             write_patch_blob: None,
             write_patch_entries: None,
         }
+    }
+
+    fn own_loopback() -> SandboxStatus {
+        SandboxStatus::Enforced {
+            backend: SandboxBackend::Landlock { abi: 4 },
+            net: NetState::Closed(ClosedNet::OwnLoopback),
+        }
+    }
+
+    #[test]
+    fn inflight_ok_needs_the_same_loopback() {
+        let policy = |own_loopback, network| SandboxPolicy {
+            own_loopback,
+            network,
+            ..SandboxPolicy::default()
+        };
+        let (plain, own) = (policy(false, false), policy(true, false));
+        assert!(inflight_ok(Some(&own), Some(&own)));
+        assert!(!inflight_ok(Some(&plain), Some(&own)));
+        assert!(inflight_ok(Some(&own), Some(&plain)));
+        // With an open network the wish means nothing.
+        let open = policy(true, true);
+        assert!(inflight_ok(Some(&policy(false, true)), Some(&open)));
     }
 
     #[test]
@@ -157,8 +204,9 @@ mod tests {
         let predicted_statuses = [
             Some(SandboxStatus::Enforced {
                 backend: SandboxBackend::Landlock { abi: 4 },
-                net_enforced: true,
+                net: NetState::without_loopback(true),
             }),
+            Some(own_loopback()),
             Some(SandboxStatus::Fallback {
                 kind: WINDOWS_FALLBACK_LABEL,
             }),
@@ -171,9 +219,16 @@ mod tests {
         ];
         let modes = [SandboxMode::Require, SandboxMode::Auto, SandboxMode::Off];
 
-        for &rec_sandbox in &record_labels {
+        // Exit code, and whether the run had its own loopback.
+        let ends = [(0, false), (0, true), (1, false), (1, true)];
+        for (&rec_sandbox, (exit, own)) in record_labels
+            .iter()
+            .flat_map(|label| ends.map(|end| (label, end)))
+        {
             for rec_net in [false, true] {
-                let rec = record_with(rec_sandbox, rec_net);
+                let mut rec = record_with(rec_sandbox, rec_net);
+                rec.outcome = ProcessOutcome::Exited { exit };
+                rec.own_loopback = own;
                 for predicted in &predicted_statuses {
                     assert!(
                         replay_ok_for_status(&rec, None, predicted.as_ref()),
@@ -188,7 +243,11 @@ mod tests {
                             };
                             let net_ok = !(!req_net && rec_net);
                             let is_enforced = xqua_os::is_enforced_sandbox_label(rec_sandbox);
+                            // Loopback may have been what failed, and now there is one.
+                            let loopback_ok =
+                                *predicted != Some(own_loopback()) || exit == 0 || own || rec_net;
                             let expected = net_ok
+                                && loopback_ok
                                 && match mode {
                                     SandboxMode::Off => true,
                                     SandboxMode::Require => is_enforced,
@@ -215,7 +274,7 @@ mod tests {
                             assert_eq!(
                                 replay_ok_for_status(&rec, Some(&req), predicted.as_ref()),
                                 expected,
-                                "mismatch for rec=({rec_sandbox:?}, net={rec_net}) req=({mode:?}, net={req_net}) predicted={predicted:?}"
+                                "mismatch for rec=({rec_sandbox:?}, net={rec_net}) exit={exit} own={own} req=({mode:?}, net={req_net}) predicted={predicted:?}"
                             );
                         }
                     }

@@ -622,7 +622,7 @@ fn main() {
             let wrote = std::fs::write(arg(1), "written by the gate\n").is_ok();
             println!("WROTE={wrote}");
         }
-        "bind" => println!("BOUND={}", std::net::TcpListener::bind("127.0.0.1:0").is_ok()),
+        "connect" => println!("CONNECTED={}", std::net::TcpStream::connect(arg(1)).is_ok()),
         "swap" => {
             let exe = std::env::current_exe().unwrap();
             std::fs::remove_file(&exe).unwrap();
@@ -996,16 +996,19 @@ fn main() {
                 "{proof}"
             );
         }
+        // A gate with a closed network may have its own loopback, but not this one.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr").to_string();
         for (name, network) in [("net-closed", false), ("net-open", true)] {
             fx.gate_ok(
                 name,
-                &exec_argv(&["bind"]),
+                &exec_argv(&["connect", &addr]),
                 &format!("sandbox = \"require\"\nnetwork = {network}\n"),
             );
             let gate = fx.gate_body(name);
             let action = fx.show(gate["body"]["action_evidence"].as_str().unwrap());
             assert_eq!(action["body"]["network"], network);
-            assert_eq!(fx.stdout_of(&action), format!("BOUND={network}\n"));
+            assert_eq!(fx.stdout_of(&action), format!("CONNECTED={network}\n"));
         }
     }
 

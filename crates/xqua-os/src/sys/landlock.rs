@@ -9,20 +9,24 @@
 
 use std::{io, path::Path, process::Command};
 
+#[cfg(any(target_os = "linux", test))]
+use crate::sandbox::ClosedNet;
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
-use crate::sandbox::SandboxBackend;
+use crate::sandbox::{NetState, SandboxBackend};
 use crate::{
     grants::PathGrants,
-    sandbox::{SandboxMode, SandboxPolicy, SandboxStatus},
+    sandbox::{LoopbackError, SandboxMode, SandboxPolicy, SandboxStatus},
 };
 
 /// Decide the Linux Landlock status for `mode` given a probed ABI.
-/// `network` false on ABI below 4 cannot deny TCP, so `Require` fails.
+/// `network` false on ABI below 4 cannot deny TCP, so `Require` fails. `closed` is
+/// asked only where TCP can be denied and the network is off.
 #[cfg(any(target_os = "linux", test))]
 pub fn resolve_status(
     mode: SandboxMode,
     network: bool,
     abi: Option<u32>,
+    closed: impl FnOnce() -> ClosedNet,
 ) -> io::Result<SandboxStatus> {
     if mode == SandboxMode::Off {
         return Ok(SandboxStatus::Off);
@@ -41,21 +45,41 @@ pub fn resolve_status(
             Ok(SandboxStatus::Unsupported)
         };
     }
-    let net_enforced = !network && abi >= 4;
     if mode == SandboxMode::Require && !network && abi < 4 {
         return Err(unsupported());
     }
     Ok(SandboxStatus::Enforced {
         backend: SandboxBackend::Landlock { abi },
-        net_enforced,
+        net: if !network && abi >= 4 {
+            NetState::Closed(closed())
+        } else {
+            NetState::Unenforced
+        },
     })
 }
 
-/// Status a spawn with this policy would record, without building a ruleset.
+/// The one place that decides on the own loopback of a run. `failed` is why a start
+/// just before could not have one.
+#[cfg(target_os = "linux")]
+fn decide_status(
+    policy: &SandboxPolicy,
+    failed: Option<LoopbackError>,
+) -> io::Result<SandboxStatus> {
+    resolve_status(policy.mode, policy.network, probe_landlock_abi(), || {
+        if failed.is_none() && policy.wants_own_loopback() {
+            super::own_net::decide()
+        } else {
+            ClosedNet::NoLocalTcp(failed)
+        }
+    })
+}
+
+/// Status a spawn with this policy would record, without building a ruleset. A wish
+/// for an own loopback can start a short probe process.
 pub fn predict_status(policy: &SandboxPolicy) -> io::Result<SandboxStatus> {
     #[cfg(target_os = "linux")]
     {
-        resolve_status(policy.mode, policy.network, probe_landlock_abi())
+        decide_status(policy, None)
     }
     #[cfg(target_os = "macos")]
     {
@@ -64,7 +88,7 @@ pub fn predict_status(policy: &SandboxPolicy) -> io::Result<SandboxStatus> {
         } else {
             Ok(SandboxStatus::Enforced {
                 backend: SandboxBackend::Seatbelt,
-                net_enforced: !policy.network,
+                net: NetState::without_loopback(!policy.network),
             })
         }
     }
@@ -86,7 +110,8 @@ pub fn predict_status(policy: &SandboxPolicy) -> io::Result<SandboxStatus> {
 pub fn require_satisfiable(network: bool) -> bool {
     #[cfg(target_os = "linux")]
     {
-        resolve_status(SandboxMode::Require, network, probe_landlock_abi()).is_ok()
+        let closed = || ClosedNet::NoLocalTcp(None);
+        resolve_status(SandboxMode::Require, network, probe_landlock_abi(), closed).is_ok()
     }
     #[cfg(target_os = "macos")]
     {
@@ -129,11 +154,58 @@ fn setup(error: io::Error) -> io::Error {
     io::Error::new(error.kind(), format!("sandbox.setup_failed: {error}"))
 }
 
+/// The own network of a run could not be set up. The program has not started.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct OwnNetworkFailed(LoopbackError);
+
+#[cfg(target_os = "linux")]
+impl std::fmt::Display for OwnNetworkFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "sandbox.setup_failed: own network: {}", self.0)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl std::error::Error for OwnNetworkFailed {}
+
+/// Call `start`. When the own network fails in the child, before the program starts,
+/// call it once more with the reason: [`prepare_sandbox`] then decides ruleset, hook,
+/// and status again, without an own network.
+#[cfg(target_os = "linux")]
+pub(crate) fn or_without_loopback<T>(
+    mut start: impl FnMut(Option<LoopbackError>) -> io::Result<T>,
+) -> io::Result<T> {
+    let error = match start(None) {
+        Err(error) => error,
+        done => return done,
+    };
+    let failed = error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<OwnNetworkFailed>());
+    match failed {
+        Some(OwnNetworkFailed(reason)) => start(Some(*reason)),
+        None => Err(error),
+    }
+}
+
+/// Other systems have no own network that could fail.
+#[cfg(all(unix, not(target_os = "linux")))]
+pub(crate) fn or_without_loopback<T>(
+    mut start: impl FnMut(Option<LoopbackError>) -> io::Result<T>,
+) -> io::Result<T> {
+    start(None)
+}
+
 /// A prepared OS sandbox built in the parent. Drop it only after `Command::spawn` returns.
 pub struct PreparedSandbox {
     status: SandboxStatus,
+    /// With `own_net` it does not limit TCP, so it leaves this type only together
+    /// with the hook of `own_net`.
     #[cfg(target_os = "linux")]
     ruleset: Option<std::os::fd::OwnedFd>,
+    #[cfg(target_os = "linux")]
+    own_net: Option<super::own_net::OwnNet>,
     #[cfg(target_os = "macos")]
     sbpl: Option<String>,
     #[cfg(windows)]
@@ -147,6 +219,8 @@ impl PreparedSandbox {
             status: SandboxStatus::Off,
             #[cfg(target_os = "linux")]
             ruleset: None,
+            #[cfg(target_os = "linux")]
+            own_net: None,
             #[cfg(target_os = "macos")]
             sbpl: None,
             #[cfg(windows)]
@@ -172,13 +246,20 @@ impl PreparedSandbox {
         self.sbpl.as_deref()
     }
 
+    /// Let the child of `cmd` inherit the ruleset, for a supervisor that applies it
+    /// to the program. Returns its number.
     #[cfg(all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
-    pub(crate) fn ruleset_fd(&self) -> Option<std::os::fd::RawFd> {
+    pub(crate) fn pass_ruleset(&self, cmd: &mut Command) -> Option<std::os::fd::RawFd> {
         use std::os::fd::AsRawFd;
-        self.ruleset.as_ref().map(|fd| fd.as_raw_fd())
+        let fd = self.ruleset.as_ref()?.as_raw_fd();
+        if let Some(own_net) = &self.own_net {
+            own_net.install(cmd);
+        }
+        super::unix::inherit_fd_in_child(cmd, fd);
+        Some(fd)
     }
 
     /// True when Windows Job Object UI and exception restrictions should be
@@ -202,6 +283,10 @@ impl PreparedSandbox {
             let Some(fd) = self.ruleset.as_ref().map(|fd| fd.as_raw_fd()) else {
                 return;
             };
+            // First, because Landlock would refuse the id maps.
+            if let Some(own_net) = &self.own_net {
+                own_net.install(cmd);
+            }
             unsafe {
                 use std::os::unix::process::CommandExt;
                 cmd.pre_exec(move || restrict(fd));
@@ -212,16 +297,31 @@ impl PreparedSandbox {
             let _ = cmd;
         }
     }
+
+    /// The error of a failed start. A hook hands over only an errno, so the step of
+    /// the own network that failed comes another way.
+    pub fn start_error(&self, error: io::Error) -> io::Error {
+        #[cfg(target_os = "linux")]
+        if let Some(failed) = self.own_net.as_ref().and_then(|net| net.failure()) {
+            super::own_net::forget_probe();
+            return io::Error::other(OwnNetworkFailed(failed));
+        }
+        error
+    }
 }
 
 /// Build a sandbox for `policy` and the paths the user granted, plus file rules for
-/// `tool_path` and `supervisor`. Grants without a sandbox are refused.
+/// `tool_path` and `supervisor`. Grants without a sandbox are refused. With `failed`,
+/// the own network of a start just before, the run gets none.
 pub fn prepare_sandbox(
     policy: &SandboxPolicy,
     grants: Option<&PathGrants>,
     tool_path: &Path,
     supervisor: Option<&Path>,
+    failed: Option<LoopbackError>,
 ) -> io::Result<PreparedSandbox> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = failed;
     if grants.is_some() && policy.mode == SandboxMode::Off {
         return Err(grants_without_sandbox());
     }
@@ -233,25 +333,30 @@ pub fn prepare_sandbox(
     }
     #[cfg(target_os = "linux")]
     {
-        let status = resolve_status(policy.mode, policy.network, probe_landlock_abi())?;
-        if !status.is_enforced() {
+        let status = decide_status(policy, failed)?;
+        let SandboxStatus::Enforced {
+            backend: SandboxBackend::Landlock { abi },
+            net,
+        } = status
+        else {
             return Ok(PreparedSandbox {
                 status,
                 ruleset: None,
+                own_net: None,
             });
-        }
-        let abi = match status {
-            SandboxStatus::Enforced {
-                backend: SandboxBackend::Landlock { abi },
-                ..
-            } => abi,
-            _ => 0,
         };
-        let (ruleset, granted) = build_ruleset(policy, grants, tool_path, supervisor, abi)?;
+        let (handled_net, own_net) = net_rules(net);
+        let (ruleset, granted) =
+            build_ruleset(policy, grants, tool_path, supervisor, abi, handled_net)?;
         close_covered_homes(&granted)?;
+        let own_net = match own_net {
+            true => Some(super::own_net::OwnNet::new().map_err(setup)?),
+            false => None,
+        };
         Ok(PreparedSandbox {
             status,
             ruleset: Some(ruleset),
+            own_net,
         })
     }
     #[cfg(target_os = "macos")]
@@ -273,7 +378,7 @@ pub fn prepare_sandbox(
         Ok(PreparedSandbox {
             status: SandboxStatus::Enforced {
                 backend: SandboxBackend::Seatbelt,
-                net_enforced: !policy.network,
+                net: NetState::without_loopback(!policy.network),
             },
             sbpl: Some(sbpl),
         })
@@ -324,6 +429,17 @@ fn probe_once() -> Option<u32> {
     if rc > 0 { Some(rc as u32) } else { None }
 }
 
+/// The TCP rights that the ruleset denies, and whether the child enters its own
+/// network. There it has the rights: without them it could not use its loopback.
+#[cfg(target_os = "linux")]
+fn net_rules(net: NetState) -> (u64, bool) {
+    match net {
+        NetState::Closed(ClosedNet::OwnLoopback) => (0, true),
+        NetState::Closed(ClosedNet::NoLocalTcp(_)) => (BIND_TCP | CONNECT_TCP, false),
+        NetState::Unenforced => (0, false),
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn build_ruleset(
     policy: &SandboxPolicy,
@@ -331,6 +447,7 @@ fn build_ruleset(
     tool_path: &Path,
     supervisor: Option<&Path>,
     abi: u32,
+    handled_net: u64,
 ) -> io::Result<(std::os::fd::OwnedFd, Granted)> {
     use std::os::{
         fd::{FromRawFd, OwnedFd},
@@ -339,11 +456,6 @@ fn build_ruleset(
 
     const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
     let handled_fs = handled_access_fs(abi);
-    let handled_net = if abi >= 4 && !policy.network {
-        BIND_TCP | CONNECT_TCP
-    } else {
-        0
-    };
     let attr = RulesetAttr {
         handled_access_fs: handled_fs,
         handled_access_net: handled_net,
@@ -637,18 +749,22 @@ mod tests {
 
     use super::*;
 
+    fn closed() -> ClosedNet {
+        ClosedNet::NoLocalTcp(None)
+    }
+
     #[test]
     fn resolve_require_refuses_a_missing_kernel() {
-        let error = resolve_status(SandboxMode::Require, false, None).unwrap_err();
+        let error = resolve_status(SandboxMode::Require, false, None, closed).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Unsupported);
         assert!(
-            resolve_status(SandboxMode::Auto, false, None)
+            resolve_status(SandboxMode::Auto, false, None, closed)
                 .unwrap()
                 .label()
                 .eq("unsupported")
         );
         assert_eq!(
-            resolve_status(SandboxMode::Off, true, Some(7))
+            resolve_status(SandboxMode::Off, true, Some(7), closed)
                 .unwrap()
                 .label(),
             "off"
@@ -657,22 +773,22 @@ mod tests {
 
     #[test]
     fn resolve_require_refuses_tcp_below_abi_4() {
-        let error = resolve_status(SandboxMode::Require, false, Some(3)).unwrap_err();
+        let error = resolve_status(SandboxMode::Require, false, Some(3), closed).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Unsupported);
-        let status = resolve_status(SandboxMode::Require, true, Some(3)).unwrap();
+        let status = resolve_status(SandboxMode::Require, true, Some(3), closed).unwrap();
         assert_eq!(
             status,
             SandboxStatus::Enforced {
                 backend: SandboxBackend::Landlock { abi: 3 },
-                net_enforced: false
+                net: NetState::Unenforced
             }
         );
-        let status = resolve_status(SandboxMode::Auto, false, Some(4)).unwrap();
+        let status = resolve_status(SandboxMode::Auto, false, Some(4), closed).unwrap();
         assert_eq!(
             status,
             SandboxStatus::Enforced {
                 backend: SandboxBackend::Landlock { abi: 4 },
-                net_enforced: true
+                net: NetState::without_loopback(true)
             }
         );
     }
@@ -694,10 +810,11 @@ mod tests {
             ro_override_paths: Vec::new(),
             rw_files: vec![crate::sandbox::dev_null()],
             network: false,
+            own_loopback: false,
             held_dirs: Vec::new(),
         };
         let tool = std::env::current_exe().unwrap();
-        let prepared = prepare_sandbox(&policy, None, &tool, None).expect("ruleset");
+        let prepared = prepare_sandbox(&policy, None, &tool, None, None).expect("ruleset");
         assert!(prepared.status().label().starts_with("landlock-v"));
     }
 
@@ -721,6 +838,7 @@ mod tests {
             ro_override_paths: Vec::new(),
             rw_files: vec![crate::sandbox::dev_null()],
             network,
+            own_loopback: false,
             held_dirs: Vec::new(),
         };
 
@@ -791,7 +909,7 @@ mod tests {
                 "directory" => std::fs::create_dir(&dir).unwrap(),
                 _ => {}
             }
-            let error = prepare_sandbox(&policy, None, sh, None)
+            let error = prepare_sandbox(&policy, None, sh, None, None)
                 .err()
                 .unwrap_or_else(|| panic!("{swap}: prepared for another directory"));
             assert!(
@@ -864,6 +982,132 @@ mod tests {
         drop(left_open);
     }
 
+    /// Whatever is decided, TCP is refused or the run is in its own network, unless the
+    /// network is open.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ruleset_and_hook_go_together() {
+        use crate::sandbox::LoopbackStep;
+        let reasons = LoopbackStep::ALL.map(|step| Some(LoopbackError { step, errno: 1 }));
+        for reason in reasons.into_iter().chain([None]) {
+            let closed = NetState::Closed(ClosedNet::NoLocalTcp(reason));
+            assert_eq!(net_rules(closed), (BIND_TCP | CONNECT_TCP, false));
+        }
+        let own = NetState::Closed(ClosedNet::OwnLoopback);
+        assert_eq!(net_rules(own), (0, true));
+        assert_eq!(net_rules(NetState::Unenforced), (0, false));
+
+        let sh = Path::new("/bin/sh");
+        for own_loopback in [false, true] {
+            for network in [false, true] {
+                let policy = SandboxPolicy {
+                    own_loopback,
+                    network,
+                    ..SandboxPolicy::default()
+                };
+                for failed in [None, reasons[2]] {
+                    let prepared = prepare_sandbox(&policy, None, sh, None, failed).unwrap();
+                    let own = prepared.status().own_loopback();
+                    assert_eq!(prepared.own_net.is_some(), own, "{policy:?}");
+                    assert!(!own || own_loopback && !network && failed.is_none());
+                    if !network {
+                        assert!(prepared.status().net_enforced(), "{policy:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Start `python3 -c script` without a supervisor. Its status and exit code.
+    #[cfg(target_os = "linux")]
+    fn spawn_python(script: &str) -> (SandboxStatus, Option<i32>) {
+        let policy = SandboxPolicy {
+            mode: SandboxMode::Require,
+            optional_ro_paths: crate::sandbox::system_optional_ro(false),
+            rw_files: vec![crate::sandbox::dev_null()],
+            own_loopback: true,
+            ..SandboxPolicy::default()
+        };
+        let argv = ["python3", "-S", "-c", script].map(String::from);
+        let mut tree = crate::ProcessTree::spawn_direct(&crate::DirectCommand {
+            argv: &argv,
+            tool_path: Path::new("/usr/bin/python3"),
+            invoked: "python3",
+            cwd: Path::new("/usr"),
+            env: &std::collections::BTreeMap::new(),
+            inherit: &[],
+            sandbox: Some(&policy),
+            grants: None,
+            stdio: crate::SupervisedStdio::PipedNullStdin,
+        })
+        .unwrap();
+        let code = tree.wait().unwrap().code();
+        (tree.sandbox_status().clone(), code)
+    }
+
+    /// Exits with 0 when a server on loopback works, and with 5 when it is refused.
+    #[cfg(target_os = "linux")]
+    const SERVE: &str = "import socket, sys\n\
+         server = socket.socket()\n\
+         try: server.bind(('127.0.0.1', 0))\n\
+         except PermissionError: sys.exit(5)\n\
+         server.listen()\n\
+         socket.create_connection(server.getsockname(), 5)\n\
+         server.accept()";
+
+    /// Runs again in a user namespace that `live_direct_start` makes, and does nothing
+    /// in a normal test run.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn helper_failed_start() {
+        if std::env::var_os("XQUA_OS_NO_NAMESPACE").is_none() {
+            return;
+        }
+        crate::sys::own_net::assume_good_probe();
+        // The start fails, and the next one is refused by a new probe.
+        for _ in 0..2 {
+            let (status, code) = spawn_python(SERVE);
+            let error = status.loopback_error().expect("reason");
+            assert_eq!(error.step, crate::sandbox::LoopbackStep::Unshare);
+            assert_eq!(error.errno, libc::ENOSPC);
+            assert_eq!(code, Some(5), "{status:?}");
+        }
+        println!("closed twice");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn live_direct_start_has_its_own_loopback() {
+        let (status, code) = spawn_python(SERVE);
+        if let Some(error) = status.loopback_error() {
+            assert!(std::env::var_os("CI").is_none(), "CI needs one: {error}");
+            eprintln!("SKIP live_direct_start_has_its_own_loopback: {error}");
+            assert_eq!(code, Some(5), "TCP is refused then");
+            return;
+        }
+        assert!(status.own_loopback(), "{status:?}");
+        assert_eq!(code, Some(0));
+
+        // SAFETY: both always succeed.
+        let (user, group) = unsafe { (libc::geteuid(), libc::getegid()) };
+        let script = format!(
+            "echo 0 > /proc/sys/user/max_net_namespaces && \
+             exec unshare -U --map-user={user} --map-group={group} \"$0\" --exact --nocapture \
+             sys::landlock::tests::helper_failed_start"
+        );
+        let out = Command::new("unshare")
+            .args(["-Ur", "sh", "-c", &script])
+            .arg(std::env::current_exe().unwrap())
+            .env("XQUA_OS_NO_NAMESPACE", "1")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && text.contains("closed twice"),
+            "{out:?}"
+        );
+    }
+
     #[cfg(target_os = "linux")]
     fn spawn_status(tool: &Path, policy: &SandboxPolicy, args: &[&str]) -> i32 {
         let mut cmd = Command::new(tool);
@@ -871,7 +1115,7 @@ mod tests {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
-        let prepared = prepare_sandbox(policy, None, tool, None).expect("prepare");
+        let prepared = prepare_sandbox(policy, None, tool, None, None).expect("prepare");
         prepared.install(&mut cmd);
         let mut child = cmd.spawn().expect("spawn");
         drop(prepared);

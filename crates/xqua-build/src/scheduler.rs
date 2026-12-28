@@ -292,6 +292,9 @@ pub struct EphemeralOutcome {
     /// `"off"` when `sandbox` was `None`, `"cancelled"` if cancelled pre-spawn
     /// with a sandbox policy, else [`SandboxStatus::label`].
     pub sandbox: String,
+    /// Whether the child had its own loopback while the network was off. `None` when
+    /// the child is an `xqua` that did not say what its suites or binary had.
+    pub own_loopback: Option<bool>,
 }
 
 struct SpawnParams<'a> {
@@ -1029,6 +1032,7 @@ impl<'a> Scheduler<'a> {
                 String::new()
             },
             network: sandbox.as_ref().is_some_and(|policy| policy.network),
+            own_loopback: run.sandbox.own_loopback(),
             read_patch_status,
             read_patch_backend,
             read_patch_blob,
@@ -1122,6 +1126,7 @@ impl<'a> Scheduler<'a> {
                 } else {
                     "cancelled".to_string()
                 },
+                own_loopback: Some(false),
             });
         }
         Ok(self
@@ -1172,6 +1177,7 @@ impl<'a> Scheduler<'a> {
                 } else {
                     "cancelled".to_string()
                 },
+                own_loopback: Some(false),
             },
             sandbox_status: SandboxStatus::Off,
             trace: TraceOutcome::Off,
@@ -1671,6 +1677,7 @@ impl<'a> Scheduler<'a> {
                 stderr_truncated,
                 duration_ms,
                 sandbox,
+                own_loopback: Some(sandbox_status.own_loopback()),
             },
             sandbox: sandbox_status,
             trace,
@@ -2470,6 +2477,7 @@ mod tests {
             host: "h".to_string(),
             sandbox: String::new(),
             network: false,
+            own_loopback: false,
             read_patch_status: String::new(),
             read_patch_backend: String::new(),
             read_patch_blob: String::new(),

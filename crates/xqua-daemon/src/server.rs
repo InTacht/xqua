@@ -1519,6 +1519,7 @@ mod tests {
             host: "h".to_string(),
             sandbox: String::new(),
             network: false,
+            own_loopback: false,
             read_patch_status: String::new(),
             read_patch_backend: String::new(),
             read_patch_blob: String::new(),

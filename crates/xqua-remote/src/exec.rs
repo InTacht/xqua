@@ -20,9 +20,9 @@ use xqua_cas::{
 };
 use xqua_os::{
     DirectCommand, Error, FileMode, Host, ProcessTree, ReadPatchBackend, ReadPatchMode, Result,
-    SandboxMode, SandboxPolicy, SandboxStatus, SupervisedCommand, SupervisedStdio, TraceHandle,
-    TraceOutcome, TraceRequest, TraceSetupErrorKind, dev_null, env_upsert, random_16_hex,
-    system_optional_ro, termination_requested,
+    SandboxMode, SandboxPolicy, SupervisedCommand, SupervisedStdio, TraceHandle, TraceOutcome,
+    TraceRequest, TraceSetupErrorKind, dev_null, env_upsert, random_16_hex, system_optional_ro,
+    termination_requested,
 };
 
 use crate::{
@@ -1086,6 +1086,7 @@ fn build_sandbox_policy(
         ro_override_paths: Vec::new(),
         rw_files: vec![dev_null()],
         network: false,
+        own_loopback: false,
         held_dirs: Vec::new(),
     }
 }
@@ -1382,10 +1383,7 @@ pub fn execute_request(
         });
 
     let sandbox_label = sandbox_status.label();
-    let net_enforced = match &sandbox_status {
-        SandboxStatus::Enforced { net_enforced, .. } => *net_enforced,
-        _ => false,
-    };
+    let net_enforced = sandbox_status.net_enforced();
     let mut unverified = Vec::new();
     if !sandbox_status.is_enforced() {
         unverified.push("sandbox:unenforced".to_string());

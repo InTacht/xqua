@@ -351,6 +351,10 @@ fn parse_sandbox(value: &Value) -> Result<xqua_os::SandboxPolicy> {
         deny_ro_paths: path_list(value, "deny_ro_paths")?,
         ro_override_paths: path_list(value, "ro_override_paths")?,
         rw_files: path_list(value, "rw_files")?,
+        own_loopback: value
+            .get("own_loopback")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         held_dirs: Vec::new(),
     })
 }
@@ -387,6 +391,7 @@ pub(crate) fn sandbox_value(policy: &xqua_os::SandboxPolicy) -> Value {
     json!({
         "mode": policy.mode.as_str(),
         "network": policy.network,
+        "own_loopback": policy.own_loopback,
         "ro_paths": paths(&policy.ro_paths),
         "rw_paths": paths(&policy.rw_paths),
         "optional_ro_paths": paths(&policy.optional_ro_paths),
@@ -574,6 +579,24 @@ mod tests {
             },
             "workdir": "/tmp/ws"
         })
+    }
+
+    /// Clients of 0.11.2 do not send the key, and TCP is refused in their runs.
+    #[test]
+    fn test_frame_carries_own_loopback() {
+        for own_loopback in [false, true] {
+            let policy = xqua_os::SandboxPolicy {
+                own_loopback,
+                ..xqua_os::SandboxPolicy::default()
+            };
+            let mut frame = sandbox_value(&policy);
+            assert_eq!(
+                parse_sandbox(&frame).expect("frame").own_loopback,
+                own_loopback
+            );
+            frame.as_object_mut().expect("map").remove("own_loopback");
+            assert!(!parse_sandbox(&frame).expect("older frame").own_loopback);
+        }
     }
 
     #[test]

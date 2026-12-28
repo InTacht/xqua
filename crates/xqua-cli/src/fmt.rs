@@ -590,6 +590,7 @@ fn run_js_fmt(home: &Home, host: &Host<'_>, args: &FmtArgs, cwd: &Path) -> Resul
         ro_override_paths: Vec::new(),
         rw_files: vec![xqua_os::dev_null()],
         network: false,
+        own_loopback: false,
         held_dirs: Vec::new(),
     };
     policy.hold_path(&workspace_root)?;
@@ -980,6 +981,7 @@ fn fmt_sandbox(
         ro_override_paths: Vec::new(),
         rw_files: vec![xqua_os::dev_null()],
         network: false,
+        own_loopback: false,
         held_dirs: Vec::new(),
     }
 }

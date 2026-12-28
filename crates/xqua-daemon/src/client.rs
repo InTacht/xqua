@@ -1462,6 +1462,7 @@ mod tests {
                 "mode",
                 "network",
                 "optional_ro_paths",
+                "own_loopback",
                 "ro_paths",
                 "rw_files",
                 "rw_paths"

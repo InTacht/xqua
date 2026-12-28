@@ -250,27 +250,40 @@ impl FailedSuite<'_> {
             }
             notes.push(note);
         }
-        let net_enforced = matches!(
-            self.status,
-            SandboxStatus::Enforced {
-                net_enforced: true,
-                ..
-            }
-        );
+        let net_enforced = self.status.net_enforced();
         if net_enforced && let Some(socket) = events.iter().find_map(internet_socket) {
+            let (denies, set) = match self.status.own_loopback() {
+                true => (
+                    "limits to connections inside one test program",
+                    "If they need more, set",
+                ),
+                false => ("denies", "Set"),
+            };
             let mut note = match posture.network_from {
                 PostureSource::Task => {
-                    format!("note: tests used the network ({socket}), which the task denies.")
+                    format!("note: tests used the network ({socket}), which the task {denies}.")
                 }
                 PostureSource::Repo => format!(
                     "note: tests used the network ({socket}), which [test] network = false in \
-                     xqua.toml denies."
+                     xqua.toml {denies}."
                 ),
                 _ => format!(
                     "note: tests used the network ({socket}), which [test] network = false in \
-                     your config.toml denies. Set [test] network = true in {config}."
+                     your config.toml {denies}."
                 ),
             };
+            if let Some(error) = self.status.loopback_error() {
+                note.push_str(&format!(
+                    " Connections inside the run are refused too, because this system or an \
+                     outer sandbox allows no private network ({error})."
+                ));
+            }
+            if !matches!(
+                posture.network_from,
+                PostureSource::Task | PostureSource::Repo
+            ) {
+                note.push_str(&format!(" {set} [test] network = true in {config}."));
+            }
             if posture.task_denies_network {
                 if posture.network_from != PostureSource::Task {
                     note.push_str(" The task denies it too.");
@@ -704,7 +717,7 @@ mod tests {
     fn enforced(net_enforced: bool) -> SandboxStatus {
         SandboxStatus::Enforced {
             backend: SandboxBackend::Landlock { abi: 6 },
-            net_enforced,
+            net: xqua_os::NetState::without_loopback(net_enforced),
         }
     }
 
@@ -933,6 +946,33 @@ mod tests {
         let repo = TestPosture::resolve(&repo, None, true);
         let named = notes(&policy, enforced(true), socket(), &repo, false);
         assert!(named[0].contains("in xqua.toml denies"), "{named:?}");
+    }
+
+    #[test]
+    fn network_note_tells_what_works_inside_the_run() {
+        use xqua_os::{ClosedNet, LoopbackError, LoopbackStep, NetState};
+        let policy = SandboxPolicy::default();
+        let closed = TestPosture::resolve(&config(AUTO, Some(false)), None, true);
+        let note = |net| {
+            let status = SandboxStatus::Enforced {
+                backend: SandboxBackend::Landlock { abi: 6 },
+                net: NetState::Closed(net),
+            };
+            let socket = Some(vec![event(RawTraceKind::NetAttempt, "socket:af_inet")]);
+            notes(&policy, status, socket, &closed, false).remove(0)
+        };
+        let refused = "Connections inside the run are refused too";
+        let own = note(ClosedNet::OwnLoopback);
+        assert!(own.contains("limits to connections inside"), "{own}");
+        assert!(!own.contains(refused), "{own}");
+        let error = LoopbackError {
+            step: LoopbackStep::SetGroups,
+            errno: 13,
+        };
+        let none = note(ClosedNet::NoLocalTcp(Some(error)));
+        assert!(none.contains("your config.toml denies."), "{none}");
+        assert!(none.contains(refused), "{none}");
+        assert!(none.contains("no private network (setgroups: "), "{none}");
     }
 
     #[test]

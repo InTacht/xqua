@@ -65,7 +65,8 @@ pub struct ExecArgs {
     /// Input verification mode: auto, require, or off.
     #[arg(long = "read-patch", value_name = "MODE")]
     pub read_patch: Option<String>,
-    /// Allow TCP bind and connect during Phase 2 execution.
+    /// Allow the binary network access outside the run. Without it, the sandbox refuses
+    /// TCP, and also UDP and DNS on macOS and where Linux gives the run its own loopback.
     #[arg(long)]
     pub network: bool,
     /// Let the binary read and execute PATH. Repeatable. The build never sees it.
@@ -129,7 +130,8 @@ pub struct XtaskArgs {
     /// Input verification mode: auto, require, or off.
     #[arg(long = "read-patch", value_name = "MODE")]
     pub read_patch: Option<String>,
-    /// Allow TCP bind and connect during Phase 2 execution.
+    /// Allow the binary network access outside the run. Without it, the sandbox refuses
+    /// TCP, and also UDP and DNS on macOS and where Linux gives the run its own loopback.
     #[arg(long)]
     pub network: bool,
     /// Progress output mode: auto, plain, or off.
@@ -405,6 +407,7 @@ pub fn run(home: &Home, host: &Host<'_>, args: &ExecArgs) -> Result<(Value, i32)
         "bin_path": root_bin.path.to_string_lossy(),
         "sandbox": outcome.sandbox,
         "network": network,
+        "own_loopback": outcome.own_loopback,
         "duration_ms": outcome.duration_ms,
         "stdout": String::from_utf8_lossy(&outcome.stdout),
         "stderr": String::from_utf8_lossy(&outcome.stderr),
@@ -668,6 +671,7 @@ fn exec_sandbox(
         ro_override_paths: Vec::new(),
         rw_files: vec![xqua_os::dev_null()],
         network,
+        own_loopback: true,
         held_dirs: Vec::new(),
     }
 }

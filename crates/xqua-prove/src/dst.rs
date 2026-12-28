@@ -12,7 +12,7 @@ use xqua_cas::{
     hash::{DOMAIN_BLOB, hash, hash_bytes, hex_encode},
 };
 use xqua_home::Home;
-use xqua_os::{Error, Host, ReadPatchStatus, Result, SandboxStatus};
+use xqua_os::{Error, Host, ReadPatchStatus, Result};
 use xqua_workspace::{ProveSimKind, ProveSimSpec, ProveTargetKind};
 
 use crate::{
@@ -67,13 +67,7 @@ fn record_trace_metadata(
     report: &mut SimTargetReport,
 ) -> Result<()> {
     report.sandbox = traced.outcome.sandbox.clone();
-    report.net_enforced = matches!(
-        traced.sandbox_status,
-        SandboxStatus::Enforced {
-            net_enforced: true,
-            ..
-        }
-    );
+    report.net_enforced = traced.sandbox_status.net_enforced();
     let allowed_rw = [scratch_dir];
     let (captured, impurities) = materialize_prove_read_patch(
         home,
