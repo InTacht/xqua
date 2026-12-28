@@ -552,12 +552,17 @@ mod tests {
             format!("{line}\n")
         };
         let plain = |message: &str| line("warning", Value::Null, json!([]), message);
-        let lost = "could not load dep-graph from `/e/debug/incr/base-1-build/x/dep-graph.bin`";
+        let lost = format!(
+            "could not load dep-graph from `{}`",
+            dir.path().join("x").display()
+        );
+        let lost = lost.as_str();
+        let other = dir.path().with_file_name("base-1-build2").join("x");
         let kept = [
             line("error", Value::Null, json!([]), lost),
             line("warning", json!({"code": "unused"}), json!([]), lost),
             line("warning", Value::Null, json!([{"is_primary": true}]), lost),
-            plain("unused `/e/debug/incr/base-1-build2/x`"),
+            plain(&format!("unused `{}`", other.display())),
             "not JSON\n".to_string(),
         ]
         .concat();
