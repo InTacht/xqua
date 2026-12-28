@@ -1431,6 +1431,75 @@ fn test_shared_publication_drained_before_end() {
     assert_eq!(run_bin(&one, "debug"), "7 42 7");
 }
 
+/// A build whose script result is not published still reads the run root until
+/// it ends, so a second build must not empty it. The script of `outreg` reads a
+/// file of the home that is not an input, which withholds its result; the script
+/// of `app` reads the `OUT_DIR` of `outreg` only after the second build runs
+/// `outreg`.
+#[test]
+fn test_shared_unpublished_run_root_stays_for_its_readers() {
+    const OUT_RUN: &str = "outreg 0.1.0 (build-script run)";
+    let dir = xqua_test_support::scratch("shared-unpublished-root");
+    let ctl = dir.join("home/ctl");
+    std::fs::create_dir_all(&ctl).expect("ctl");
+    let wait = format!(
+        "fn ctl(name: &str) -> std::path::PathBuf {{\n    std::path::Path::new({:?}).join(name)\n}}\nfn wait(name: &str) {{\n    for _ in 0..2400 {{\n        if ctl(name).exists() {{\n            return;\n        }}\n        std::thread::sleep(std::time::Duration::from_millis(50));\n    }}\n    panic!(\"{{name}} never appeared\");\n}}\n",
+        ctl.display().to_string()
+    );
+    let script = format!(
+        "{wait}fn main() {{\n    println!(\"cargo:rerun-if-changed=build.rs\");\n    let out = std::env::var(\"OUT_DIR\").unwrap();\n    println!(\"cargo:out={{out}}\");\n    if std::fs::read_to_string(ctl(\"step\")).unwrap() == \"2\" {{\n        std::fs::write(ctl(\"second\"), \"\").unwrap();\n        wait(\"second-go\");\n    }}\n    std::fs::write(std::path::Path::new(&out).join(\"gen.txt\"), \"7\").unwrap();\n}}\n"
+    );
+    let outreg = RegCrate::new(
+        "outreg",
+        &[
+            (
+                "Cargo.toml",
+                &RegCrate::manifest("outreg", "links = \"outreg\"\n"),
+            ),
+            ("src/lib.rs", ""),
+            ("build.rs", &script),
+        ],
+    );
+    let app_build = format!(
+        "{wait}fn main() {{\n    std::fs::write(ctl(\"reading\"), \"\").unwrap();\n    wait(\"reading-go\");\n    let out = std::env::var(\"DEP_OUTREG_OUT\").unwrap();\n    let text = std::fs::read_to_string(std::path::Path::new(&out).join(\"gen.txt\"));\n    println!(\"cargo:rustc-env=GENVAL={{}}\", text.expect(\"gen.txt of outreg\"));\n}}\n"
+    );
+    let main = "fn main() {\n    println!(\"{}\", env!(\"GENVAL\"));\n}\n";
+    let fx = Fx::new(dir, ctl, vec![outreg], main, Some(&app_build));
+    // The scripts read and write `ctl`.
+    fx.config("\n[build]\nsandbox = \"off\"\n");
+    let one = fx.checkout("one", "");
+    let two = fx.checkout("two", "");
+    settle();
+
+    write(&fx.ctl.join("step"), "1");
+    let first = fx.spawn(&one, &["build"]);
+    wait_for(&fx.ctl.join("reading"));
+    write(&fx.ctl.join("step"), "2");
+    let second = fx.spawn(&two, &["build"]);
+    wait_for(&fx.ctl.join("second"));
+    write(&fx.ctl.join("reading-go"), "");
+    let first = first.wait_with_output().expect("first build");
+    write(&fx.ctl.join("second-go"), "");
+    let second = second.wait_with_output().expect("second build");
+
+    ok(&first, "the build that reads the unpublished root");
+    let run = unit(&json(&first)["data"], OUT_RUN);
+    assert_eq!(run["placement"], "shared", "{run}");
+    assert_eq!(run["shared"], "withheld:outside_root", "{run}");
+    ok(&second, "the build beside it");
+    let run = unit(&json(&second)["data"], OUT_RUN);
+    assert_eq!(run["placement"], "fallback:local", "{run}");
+    assert_eq!(run_bin(&one, "debug"), "7");
+    assert_eq!(run_bin(&two, "debug"), "7");
+
+    // With no build left, the next one uses the shared store again.
+    write(&fx.ctl.join("step"), "1");
+    let third = fx.checkout("three", "");
+    settle();
+    let run = unit(&fx.engine_ok(&third, &["build"]), OUT_RUN);
+    assert_eq!(run["placement"], "shared", "{run}");
+}
+
 /// Past `shared_claim_wait_secs` a compile bypasses the claim and a run
 /// falls back.
 #[test]
