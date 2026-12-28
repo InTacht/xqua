@@ -1,6 +1,8 @@
 //! End-to-end `bridge-v1` coverage: stdio incremental sync, clean of rank-17
 //! workspaces, and stale-cache re-bootstrap with vsock fallback.
 
+#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
+
 use std::{
     fs,
     io::{Read, Write},
