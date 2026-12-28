@@ -288,6 +288,18 @@ XQUA_BIN=./target/release/xqua \
 | `--price-table-json PATH` | built-in dated table | Optional JSON override for model USD per 1M input-token cost projections. |
 | `--dry-run` | off | Materialize and validate all 10 failure fixtures, standing-context sizing, token/cost math, and report schema without requiring `xqua` on `PATH`. |
 
+## Harness v2 Evaluation Guarantees
+
+All benchmark runners share `scripts/bench/bench_common.py` so evaluation failures never discard completed evidence:
+
+- **Fault isolation and incremental checkpoints**: `bench_portable.py` isolates each scenario (`S0..S9`), flushes `pairs.ndjson` and `checkpoints/scenario-<id>.json` after every scenario, always writes `promote-*.json`, and returns exit `1` if any scenario failed (pass `--fail-fast` to abort immediately). `bench_oss.py` isolates each project and each `(case, tool)` pair, preserving `cargo`/`sccache` baselines and earlier build cases while skipping only dependent `test_replay` for a tool whose `test_cold` failed.
+- **Actor attribution (`baseline_failed` vs `xqua_failed`)**: failed scenarios record `failure_actor`, `phase` (`warmup` or `timed_pair`), `command`, `exit_code`, `excerpt`, `log_file`, and `xqua_observed` (when `xqua` succeeded and `cargo` failed).
+- **External `--archive-dir`**: `bench_portable.py` and `promote.sh` accept `--archive-dir <PATH>` (outside both the git checkout and `$XQUA_HOME`) so `promote-*.json`, `pairs.ndjson`, checkpoints, `engine.log`, `cargo.log`, and `fail-*.log` survive scratch-home cleanup.
+- **Non-leaking `--daemon off`**: harnesses write `[daemon] enabled = false` into the ephemeral `$XQUA_HOME/config.toml` instead of exporting `XQUA_NO_DAEMON=1`, preventing child daemon integration tests in `S6`/`S7` from inheriting an env override.
+- **Unified quiet gate (`idle >= 85`, `1s` retry sleep)**: `bench_portable.py` and `bench_oss.py` share `bench_common.wait_for_quiet_gate`. `bench_oss.py` records `quiet_reps`, `total_reps`, and `conclusive` per `(case, tool)` and labels noisy medians explicitly.
+- **Degraded partial `S5` proxy**: when a subset of `S0..S4b` is missing, `S5` emits `verdict: "PARTIAL"`, `conclusive: false`, `present_sources`, `missing_sources`, and `partial_proxy` over the present inputs while leaving full-proxy top-level totals `null`.
+- **Evaluation profiles (`--profile promote|cloud-diagnostic`)**: `promote` (default) enforces strict bare-metal defaults (`runs=10`, `min_quiet=8`, `quiet_wait_s=90`). `cloud-diagnostic` caps quiet waits (`15s`) for noisy VMs and always forces `measurement_valid: false` and `publishable: false` (`profile_not_promote`).
+
 ## Three-OS Cloud VM Execution Runbooks
 
 Follow four rules on every benchmark host so artifacts stay valid and comparable:

@@ -33,6 +33,7 @@ REPO_ROOT = os.path.abspath(os.path.join(SCRIPT_DIR, "..", ".."))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
+import bench_common as bc  # noqa: E402
 import promote_report as pr  # noqa: E402
 import report as bench_report  # noqa: E402
 
@@ -86,6 +87,42 @@ class PortableBenchError(Exception):
 
 class ScenarioRunFailure(Exception):
     """Timed command or semantic failure during a scenario (maps to exit code 1)."""
+
+    def __init__(
+        self,
+        message,
+        *,
+        actor="setup_failed",
+        phase="unknown",
+        command="",
+        exit_code=None,
+        excerpt="",
+        log_file=None,
+        xqua_observed=None,
+    ):
+        super().__init__(message)
+        self.message = str(message)
+        self.actor = actor
+        self.phase = phase
+        self.command = command
+        self.exit_code = exit_code
+        self.excerpt = excerpt
+        self.log_file = log_file
+        self.xqua_observed = xqua_observed
+
+    def to_dict(self):
+        data = {
+            "actor": self.actor,
+            "phase": self.phase,
+            "command": self.command,
+            "exit_code": self.exit_code,
+            "message": self.message,
+            "excerpt": self.excerpt,
+            "log_file": self.log_file,
+        }
+        if self.xqua_observed is not None:
+            data["xqua_observed"] = self.xqua_observed
+        return data
 
 
 def log(msg):
@@ -917,86 +954,15 @@ def resolve_toolchain(explicit_channel, *, os_name=None, arch=None, runner=None)
 # --- Filesystem and git helpers ----------------------------------------------
 
 
-def _make_path_removable(path, is_dir=None):
-    """Ensure a path is writable (and executable for Unix directories) without following symlinks."""
-    if os.path.islink(path):
-        return
-    if os.name == "nt":
-        try:
-            os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
-        except OSError:
-            pass
-        return
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return
-    if is_dir is None:
-        is_dir = stat.S_ISDIR(st.st_mode)
-    try:
-        if is_dir:
-            os.chmod(path, (st.st_mode & 0o777) | 0o700)
-        elif stat.S_ISREG(st.st_mode):
-            os.chmod(path, (st.st_mode & 0o777) | 0o600)
-    except OSError:
-        pass
-
-
-def _on_rm_error(func, path, _exc_info):
-    try:
-        parent = os.path.dirname(path)
-        if parent:
-            _make_path_removable(parent, is_dir=True)
-        _make_path_removable(path)
-        func(path)
-    except OSError:
-        pass
-
-
 def rmtree_force(path):
-    if not (os.path.exists(path) or os.path.islink(path)):
-        return
-    if os.path.islink(path) or os.path.isfile(path):
-        _make_path_removable(path, is_dir=False)
-        try:
-            os.unlink(path)
-        except OSError:
-            pass
-        return
-    # Pre-walk so read-only 0555 directories keep their execute bit on Unix
-    # and read-only attributes are cleared on Windows before deletion.
-    _make_path_removable(path, is_dir=True)
-    for root, dirs, files in os.walk(path, topdown=True, followlinks=False):
-        for d in dirs:
-            _make_path_removable(os.path.join(root, d), is_dir=True)
-        for f in files:
-            _make_path_removable(os.path.join(root, f), is_dir=False)
-    shutil.rmtree(path, onerror=_on_rm_error)
+    bc.rmtree_force(path)
 
 
 def resolve_work_dir(xqua_home, explicit_work_dir=None, suite_sub="promote"):
-    """Resolve benchmark workspace root strictly outside XQUA_HOME.
-
-    xqua 0.11.0 refuses workspace `target/` directories inside XQUA_HOME
-    (`target_dir.unsafe_root`) unless they live under `<home>/sessions/`.
-    """
-    home_abs = os.path.abspath(xqua_home)
-    home_real = os.path.realpath(home_abs)
-    if explicit_work_dir:
-        work_abs = os.path.abspath(explicit_work_dir)
-    else:
-        work_abs = f"{home_abs}-{suite_sub}-ws"
-    work_real = os.path.realpath(work_abs)
     try:
-        common = os.path.commonpath([home_real, work_real])
-    except ValueError:
-        common = ""
-    if common == home_real:
-        raise PortableBenchError(
-            f"--work-dir ({work_real}) must be strictly outside XQUA_HOME ({home_real}) "
-            "to avoid target_dir.unsafe_root"
-        )
-    return work_abs
+        return bc.resolve_work_dir(xqua_home, explicit_work_dir, suite_sub=suite_sub)
+    except bc.BenchCommonError as exc:
+        raise PortableBenchError(str(exc)) from exc
 
 
 def dir_bytes(path):
@@ -1425,7 +1391,7 @@ def compute_promote_exit_code(doc, *, require_publishable=False, allow_target_lo
             if sid == "S0" and allow_target_loss and sem_failed == 0:
                 continue
             hard_fail = True
-        elif verdict == "INCONCLUSIVE":
+        elif verdict in ("INCONCLUSIVE", "PARTIAL"):
             inconclusive = True
 
     if hard_fail:
@@ -1555,7 +1521,23 @@ def build_arg_parser():
         "--daemon",
         choices=("off", "auto"),
         default="off",
-        help="Daemon policy: off sets XQUA_NO_DAEMON=1; auto stops daemon on exit (default: off)",
+        help="Daemon policy: off sets [daemon] enabled=false in XQUA_HOME/config.toml; auto enables & stops on exit (default: off)",
+    )
+    parser.add_argument(
+        "--archive-dir",
+        default=None,
+        help="External directory (outside repo and XQUA_HOME) for results, checkpoints, and logs",
+    )
+    parser.add_argument(
+        "--profile",
+        choices=bc.VALID_PROFILES,
+        default="promote",
+        help="Evaluation profile: promote (strict bare-metal defaults) or cloud-diagnostic (shorter quiet wait, non-publishable)",
+    )
+    parser.add_argument(
+        "--fail-fast",
+        action="store_true",
+        help="Abort immediately on first scenario failure instead of isolating and continuing",
     )
     parser.add_argument(
         "--ci-rate-usd-per-min",
@@ -1592,15 +1574,23 @@ def build_arg_parser():
 
 def resolve_and_validate_options(args, *, nproc=None):
     cpus = nproc if nproc is not None else (os.cpu_count() or 1)
+    profile = getattr(args, "profile", "promote") or "promote"
+    p_def = bc.PROFILE_DEFAULTS[profile]
     if args.smoke:
         runs = args.runs if args.runs is not None else 2
         min_quiet = args.min_quiet if args.min_quiet is not None else 1
         worktrees = args.worktrees if args.worktrees is not None else 2
         min_runs_floor = 1
         min_quiet_floor = 1
+    elif profile == "cloud-diagnostic":
+        runs = args.runs if args.runs is not None else p_def["runs"]
+        min_quiet = args.min_quiet if args.min_quiet is not None else p_def["min_quiet"]
+        worktrees = args.worktrees if args.worktrees is not None else 3
+        min_runs_floor = 1
+        min_quiet_floor = 1
     else:
-        runs = args.runs if args.runs is not None else 10
-        min_quiet = args.min_quiet if args.min_quiet is not None else 8
+        runs = args.runs if args.runs is not None else p_def["runs"]
+        min_quiet = args.min_quiet if args.min_quiet is not None else p_def["min_quiet"]
         worktrees = args.worktrees if args.worktrees is not None else 3
         min_runs_floor = 8 if args.suite == "promote" else 10
         min_quiet_floor = 8
@@ -1641,6 +1631,10 @@ def resolve_and_validate_options(args, *, nproc=None):
         "corpus_rev": args.corpus_rev,
         "toolchain": args.toolchain,
         "work_dir": args.work_dir,
+        "archive_dir": getattr(args, "archive_dir", None),
+        "profile": profile,
+        "quiet_wait_s": p_def["quiet_wait_s"],
+        "fail_fast": bool(getattr(args, "fail_fast", False)),
         "daemon": args.daemon,
         "ci_rate": ci_rate,
         "setup_only": bool(args.setup_only),
@@ -1742,7 +1736,9 @@ def run_dry_run(opts, *, os_name=None, arch=None, env=None):
         "worktrees": opts["worktrees"],
         "jobs": opts["jobs"],
         "smoke": opts["smoke"],
+        "profile": opts.get("profile", "promote"),
         "daemon_mode": opts["daemon"],
+        "scenario_failures": {},
         "started_at": started,
         "ended_at": started,
         "host": host,
@@ -1811,17 +1807,38 @@ class PortableRunner:
 
         suite_sub = "promote" if opts["suite"] == "promote" else "bench"
         self.base_dir = resolve_work_dir(xqua_home, opts.get("work_dir"), suite_sub=suite_sub)
-        self.run_dir = os.path.join(xqua_home, suite_sub, "runs", self.stamp)
-        self.results_dir = os.path.join(xqua_home, "results")
+        self.archive_dir = None
+        raw_archive = opts.get("archive_dir")
+        if raw_archive:
+            try:
+                self.archive_dir = bc.validate_archive_dir(raw_archive, REPO_ROOT, xqua_home=xqua_home)
+            except bc.BenchCommonError as exc:
+                raise PortableBenchError(str(exc)) from exc
+            self.results_dir = self.archive_dir
+            self.run_dir = os.path.join(self.archive_dir, f"run-{self.stamp}")
+            self.logs_dir = os.path.join(self.archive_dir, "logs")
+            self.checkpoints_dir = os.path.join(self.archive_dir, "checkpoints")
+        else:
+            self.results_dir = os.path.join(xqua_home, "results")
+            self.run_dir = os.path.join(xqua_home, suite_sub, "runs", self.stamp)
+            self.logs_dir = os.path.join(self.results_dir, f"logs-{self.stamp}")
+            self.checkpoints_dir = os.path.join(self.run_dir, "checkpoints")
         self.cargo_home_plain = os.path.join(self.base_dir, "cargo-home")
         self.vendor_dir_file = os.path.join(self.base_dir, "vendor-dir")
         self.originals_dir = os.path.join(self.base_dir, "originals")
-        self.engine_log = os.path.join(self.run_dir, "engine.log")
-        self.cargo_log = os.path.join(self.run_dir, "cargo.log")
+        self.engine_log = os.path.join(self.logs_dir, "engine.log")
+        self.cargo_log = os.path.join(self.logs_dir, "cargo.log")
+        self.last_xqua_failure = None
+        self.last_cargo_failure = None
         os.makedirs(self.base_dir, exist_ok=True)
         os.makedirs(self.run_dir, exist_ok=True)
         os.makedirs(self.results_dir, exist_ok=True)
+        os.makedirs(self.logs_dir, exist_ok=True)
+        os.makedirs(self.checkpoints_dir, exist_ok=True)
         os.makedirs(self.cargo_home_plain, exist_ok=True)
+        # Disable xquad only in this benchmark home's config.toml so child
+        # integration tests in S6/S7 never inherit XQUA_NO_DAEMON=1.
+        bc.configure_home_daemon(self.xqua_home, self.opts["daemon"])
 
     def xqua_env(self):
         env = dict(os.environ)
@@ -1830,10 +1847,7 @@ class PortableRunner:
         env["XQUA_HOME"] = self.xqua_home
         env["RUSTUP_TOOLCHAIN"] = self.toolchain_channel
         env["PYTHONDONTWRITEBYTECODE"] = "1"
-        if self.opts["daemon"] == "off":
-            env["XQUA_NO_DAEMON"] = "1"
-        else:
-            env.pop("XQUA_NO_DAEMON", None)
+        env.pop("XQUA_NO_DAEMON", None)
         return env
 
     def cargo_env(self):
@@ -1874,13 +1888,35 @@ class PortableRunner:
     def run_xqua(self, cwd, out_json_path, subcmd, extra_args=()):
         argv = [self.xqua_bin, subcmd, "--json"] + [str(a) for a in extra_args]
         t0 = time.monotonic_ns()
-        with open(out_json_path, "w", encoding="utf-8") as out_f, open(
-            self.engine_log, "a", encoding="utf-8"
-        ) as err_f:
-            proc = subprocess.run(
-                argv, cwd=cwd, env=self.xqua_env(), stdout=out_f, stderr=err_f
-            )
+        proc = subprocess.run(
+            argv, cwd=cwd, env=self.xqua_env(), capture_output=True, text=True
+        )
         elapsed_ms = (time.monotonic_ns() - t0) // 1_000_000
+        with open(out_json_path, "w", encoding="utf-8") as out_f:
+            out_f.write(proc.stdout or "")
+        if proc.stderr:
+            with open(self.engine_log, "a", encoding="utf-8") as err_f:
+                err_f.write(proc.stderr)
+        if proc.returncode != 0:
+            label = os.path.splitext(os.path.basename(out_json_path))[0]
+            log_path = bc.write_failure_log(
+                self.logs_dir,
+                f"xqua-{label}",
+                argv,
+                proc.returncode,
+                proc.stdout,
+                proc.stderr,
+            )
+            self.last_xqua_failure = {
+                "command": " ".join(argv),
+                "exit_code": proc.returncode,
+                "excerpt": bc.extract_failure_excerpt(
+                    (proc.stderr or "") + "\n" + (proc.stdout or "")
+                ),
+                "log_file": log_path,
+            }
+        else:
+            self.last_xqua_failure = None
         return proc.returncode, int(elapsed_ms)
 
     def vendor_dir(self):
@@ -1902,18 +1938,80 @@ class PortableRunner:
             target_dir,
         ] + [str(a) for a in extra_args]
         t0 = time.monotonic_ns()
-        with open(self.cargo_log, "a", encoding="utf-8") as log_f:
-            if stdout_path is not None:
-                with open(stdout_path, "w", encoding="utf-8") as out_f:
-                    proc = subprocess.run(
-                        argv, cwd=cwd, env=self.cargo_env(), stdout=out_f, stderr=log_f
-                    )
-            else:
-                proc = subprocess.run(
-                    argv, cwd=cwd, env=self.cargo_env(), stdout=log_f, stderr=log_f
-                )
+        proc = subprocess.run(
+            argv, cwd=cwd, env=self.cargo_env(), capture_output=True, text=True
+        )
         elapsed_ms = (time.monotonic_ns() - t0) // 1_000_000
+        if stdout_path is not None:
+            with open(stdout_path, "w", encoding="utf-8") as out_f:
+                out_f.write(proc.stdout or "")
+            with open(self.cargo_log, "a", encoding="utf-8") as log_f:
+                log_f.write(proc.stderr or "")
+        else:
+            with open(self.cargo_log, "a", encoding="utf-8") as log_f:
+                log_f.write((proc.stdout or "") + (proc.stderr or ""))
+        if proc.returncode != 0:
+            label = f"cargo-{subcmd}-{os.path.basename(str(cwd))}"
+            log_path = bc.write_failure_log(
+                self.logs_dir,
+                label,
+                argv,
+                proc.returncode,
+                proc.stdout,
+                proc.stderr,
+            )
+            self.last_cargo_failure = {
+                "command": " ".join(argv),
+                "exit_code": proc.returncode,
+                "excerpt": bc.extract_failure_excerpt(
+                    (proc.stderr or "") + "\n" + (proc.stdout or "")
+                ),
+                "log_file": log_path,
+            }
+        else:
+            self.last_cargo_failure = None
         return proc.returncode, int(elapsed_ms)
+
+    def _raise_scenario_failure(
+        self, message, *, actor, phase, info=None, xqua_observed=None
+    ):
+        meta = info or {}
+        raise ScenarioRunFailure(
+            message,
+            actor=actor,
+            phase=phase,
+            command=meta.get("command", ""),
+            exit_code=meta.get("exit_code"),
+            excerpt=meta.get("excerpt", ""),
+            log_file=meta.get("log_file"),
+            xqua_observed=xqua_observed,
+        )
+
+    def _checkpoint_scenario(self, sid, pairs, scenario_failures, extra_results):
+        pairs_path = os.path.join(self.run_dir, "pairs.ndjson")
+        with open(pairs_path, "w", encoding="utf-8") as pf:
+            for item in pairs:
+                pf.write(json.dumps(item, sort_keys=True) + "\n")
+        sc_pairs = [p for p in pairs if p.get("scenario") == sid]
+        ckpt = {
+            "scenario": sid,
+            "completed_at": utc_iso(),
+            "status": "failed" if sid in scenario_failures else "completed",
+            "pair_count": len(sc_pairs),
+        }
+        if sid in scenario_failures:
+            ckpt["failure"] = scenario_failures[sid]
+        if sid in extra_results:
+            ckpt["extra_result"] = extra_results[sid]
+        ckpt_path = os.path.join(self.checkpoints_dir, f"scenario-{sid}.json")
+        with open(ckpt_path, "w", encoding="utf-8") as cf:
+            json.dump(ckpt, cf, sort_keys=True)
+
+    def _quiet_sample(self):
+        return quiet_gate(
+            os_name=self.sys_os,
+            max_attempts=int(self.opts.get("quiet_wait_s", 90)),
+        )
 
     def reset_engine_cold(self, target_dir=None):
         paths = [
@@ -2086,7 +2184,7 @@ class PortableRunner:
                     break
                 self.reset_engine_cold(os.path.join(s0_xqua, "target"))
                 rmtree_force(cargo_tgt)
-                q_sample = quiet_gate(os_name=self.sys_os)
+                q_sample = self._quiet_sample()
                 before_us = disk_probe(probe_file)
                 out_json = os.path.join(self.run_dir, f"s0-pair-{i}.json")
                 if i % 2 == 1:
@@ -2164,7 +2262,7 @@ class PortableRunner:
                         rmtree_force(os.path.join(self.xqua_home, "build", "engine", "dirs", ek))
                     rmtree_force(os.path.join(s1_root, f"cargo-target-{k}"))
 
-                q_sample = quiet_gate(os_name=self.sys_os)
+                q_sample = self._quiet_sample()
                 before_us = disk_probe(probe_file)
                 x_outs = []
 
@@ -2316,12 +2414,22 @@ class PortableRunner:
                     s2_xqua, os.path.join(self.run_dir, "s2-warm.json"), "test", args
                 )
                 if rc != 0:
-                    raise PortableBenchError("S2 xqua warmup failed")
+                    self._raise_scenario_failure(
+                        "S2 xqua warmup failed",
+                        actor="xqua_failed",
+                        phase="warmup",
+                        info=self.last_xqua_failure,
+                    )
             rc_c, _ = self.run_plain_cargo(
                 s2_cargo, cargo_tgt, "test", ["--workspace", "--no-run", "-j", jobs]
             )
             if rc_c != 0:
-                raise PortableBenchError("S2 cargo warmup failed")
+                self._raise_scenario_failure(
+                    "S2 cargo warmup failed",
+                    actor="baseline_failed",
+                    phase="warmup",
+                    info=self.last_cargo_failure,
+                )
             time.sleep(1.2)
 
             for i in range(1, runs + 1):
@@ -2331,28 +2439,57 @@ class PortableRunner:
                     with open(dst, "a", encoding="utf-8") as wf:
                         wf.write(f"\n#[allow(dead_code)]\nconst PROMOTE_NONCE_S2: u64 = {i};\n")
                 time.sleep(1.2)
-                q_sample = quiet_gate(os_name=self.sys_os)
+                q_sample = self._quiet_sample()
                 out_json = os.path.join(self.run_dir, f"s2-pair-{i}.json")
+                xqua_obs = None
                 if i % 2 == 1:
                     first = "xqua"
                     rc_x, x_ms = self.run_xqua(s2_xqua, out_json, "test", ["--affected", "-j", jobs])
                     if rc_x != 0:
-                        raise ScenarioRunFailure(f"S2 xqua nonzero on pair {i}")
+                        self._raise_scenario_failure(
+                            f"S2 xqua nonzero on pair {i}",
+                            actor="xqua_failed",
+                            phase="timed_pair",
+                            info=self.last_xqua_failure,
+                        )
+                    d_x = self._load_data(out_json)
+                    xqua_obs = {
+                        "xqua_ms": x_ms,
+                        "tests_passed": int((d_x.get("tests") or {}).get("passed") or 0),
+                        "tests_failed": int((d_x.get("tests") or {}).get("failed") or 0),
+                        "selected_targets": len((d_x.get("affected") or {}).get("selected_targets") or []),
+                    }
                     rc_c, c_ms = self.run_plain_cargo(
                         s2_cargo, cargo_tgt, "test", ["--workspace", "-j", jobs]
                     )
                     if rc_c != 0:
-                        raise ScenarioRunFailure(f"S2 cargo nonzero on pair {i}")
+                        self._raise_scenario_failure(
+                            f"S2 cargo nonzero on pair {i}",
+                            actor="baseline_failed",
+                            phase="timed_pair",
+                            info=self.last_cargo_failure,
+                            xqua_observed=xqua_obs,
+                        )
                 else:
                     first = "cargo"
                     rc_c, c_ms = self.run_plain_cargo(
                         s2_cargo, cargo_tgt, "test", ["--workspace", "-j", jobs]
                     )
                     if rc_c != 0:
-                        raise ScenarioRunFailure(f"S2 cargo nonzero on pair {i}")
+                        self._raise_scenario_failure(
+                            f"S2 cargo nonzero on pair {i}",
+                            actor="baseline_failed",
+                            phase="timed_pair",
+                            info=self.last_cargo_failure,
+                        )
                     rc_x, x_ms = self.run_xqua(s2_xqua, out_json, "test", ["--affected", "-j", jobs])
                     if rc_x != 0:
-                        raise ScenarioRunFailure(f"S2 xqua nonzero on pair {i}")
+                        self._raise_scenario_failure(
+                            f"S2 xqua nonzero on pair {i}",
+                            actor="xqua_failed",
+                            phase="timed_pair",
+                            info=self.last_xqua_failure,
+                        )
 
                 d = self._load_data(out_json)
                 aff = d.get("affected") or {}
@@ -2410,16 +2547,26 @@ class PortableRunner:
                         s3_xqua, os.path.join(self.run_dir, f"s3-{phase}-{sub}.json"), sub, args
                     )
                     if rc != 0:
-                        raise PortableBenchError(f"S3 xqua {phase} {sub} failed")
+                        self._raise_scenario_failure(
+                            f"S3 xqua {phase} {sub} failed",
+                            actor="xqua_failed",
+                            phase="warmup",
+                            info=self.last_xqua_failure,
+                        )
                 if phase == "warm":
                     for sub, args in (("check", ["-j", jobs]), ("build", ["-j", jobs]), ("clippy", clippy_args)):
                         rc, _ = self.run_plain_cargo(s3_cargo, cargo_tgt, sub, args)
                         if rc != 0:
-                            raise PortableBenchError(f"S3 cargo warm {sub} failed")
+                            self._raise_scenario_failure(
+                                f"S3 cargo warm {sub} failed",
+                                actor="baseline_failed",
+                                phase="warmup",
+                                info=self.last_cargo_failure,
+                            )
                 time.sleep(1.2)
 
             for i in range(1, runs + 1):
-                q_sample = quiet_gate(os_name=self.sys_os)
+                q_sample = self._quiet_sample()
                 out_c = os.path.join(self.run_dir, f"s3-pair-{i}-check.json")
                 out_b = os.path.join(self.run_dir, f"s3-pair-{i}-build.json")
                 out_l = os.path.join(self.run_dir, f"s3-pair-{i}-clippy.json")
@@ -2540,7 +2687,7 @@ class PortableRunner:
                         with open(dst, "a", encoding="utf-8") as wf:
                             wf.write(f"\n#[allow(dead_code)]\nconst PROMOTE_NONCE_S4A: u64 = {i};\n")
                     time.sleep(1.2)
-                    q_sample = quiet_gate(os_name=self.sys_os)
+                    q_sample = self._quiet_sample()
                     out_json = os.path.join(self.run_dir, f"s4a-pair-{i}.json")
                     if i % 2 == 1:
                         first = "xqua"
@@ -2584,7 +2731,7 @@ class PortableRunner:
                         with open(dst, "a", encoding="utf-8") as bf:
                             bf.write(f"\n// promote-nonce-{i}\n")
                     time.sleep(1.2)
-                    q_sample = quiet_gate(os_name=self.sys_os)
+                    q_sample = self._quiet_sample()
                     out_json = os.path.join(self.run_dir, f"s4b-pair-{i}.json")
                     if i % 2 == 1:
                         first = "xqua"
@@ -2667,21 +2814,36 @@ class PortableRunner:
                 s6_xqua, os.path.join(self.run_dir, "s6-warm.json"), "test", ["--workspace", "-j", jobs]
             )
             if rc_x != 0:
-                raise PortableBenchError("S6 xqua test warmup failed")
+                self._raise_scenario_failure(
+                    "S6 xqua test warmup failed",
+                    actor="xqua_failed",
+                    phase="warmup",
+                    info=self.last_xqua_failure,
+                )
             rc_c, _ = self.run_plain_cargo(
                 s6_cargo, cargo_tgt, "test", ["--workspace", "-j", jobs]
             )
             if rc_c != 0:
-                raise PortableBenchError("S6 cargo test warmup failed")
+                self._raise_scenario_failure(
+                    "S6 cargo test warmup failed",
+                    actor="baseline_failed",
+                    phase="warmup",
+                    info=self.last_cargo_failure,
+                )
             time.sleep(1.2)
             rc_s, _ = self.run_xqua(
                 s6_xqua, os.path.join(self.run_dir, "s6-settle.json"), "test", ["--workspace", "-j", jobs]
             )
             if rc_s != 0:
-                raise PortableBenchError("S6 xqua settle run failed")
+                self._raise_scenario_failure(
+                    "S6 xqua settle run failed",
+                    actor="xqua_failed",
+                    phase="warmup",
+                    info=self.last_xqua_failure,
+                )
 
             for i in range(1, runs + 1):
-                q_sample = quiet_gate(os_name=self.sys_os)
+                q_sample = self._quiet_sample()
                 out_json = os.path.join(self.run_dir, f"s6-pair-{i}.json")
                 if i % 2 == 1:
                     first = "xqua"
@@ -2760,16 +2922,26 @@ class PortableRunner:
                 ["--workspace", "--no-test-cache", "-j", jobs],
             )
             if rc_x != 0:
-                raise PortableBenchError("S7 xqua warmup failed")
+                self._raise_scenario_failure(
+                    "S7 xqua warmup failed",
+                    actor="xqua_failed",
+                    phase="warmup",
+                    info=self.last_xqua_failure,
+                )
             rc_c, _ = self.run_plain_cargo(
                 s7_cargo, cargo_tgt, "test", ["--workspace", "-j", jobs]
             )
             if rc_c != 0:
-                raise PortableBenchError("S7 cargo warmup failed")
+                self._raise_scenario_failure(
+                    "S7 cargo warmup failed",
+                    actor="baseline_failed",
+                    phase="warmup",
+                    info=self.last_cargo_failure,
+                )
             time.sleep(1.2)
 
             for i in range(1, runs + 1):
-                q_sample = quiet_gate(os_name=self.sys_os)
+                q_sample = self._quiet_sample()
                 out_json = os.path.join(self.run_dir, f"s7-pair-{i}.json")
                 if i % 2 == 1:
                     first = "xqua"
@@ -2846,7 +3018,7 @@ class PortableRunner:
                     warm_list = []
                     for i in range(1, runs + 1):
                         self.reset_engine_cold(os.path.join(s9_xqua, "target"))
-                        q_sample = quiet_gate(os_name=self.sys_os)
+                        q_sample = self._quiet_sample()
                         out_json = os.path.join(self.run_dir, f"s9-cold-{sb}-{rp}-{i}.json")
                         rc, ms = self.run_xqua(s9_xqua, out_json, "check", flags)
                         if rc != 0:
@@ -2874,7 +3046,7 @@ class PortableRunner:
                     if rc_s != 0:
                         raise ScenarioRunFailure(f"S9 settle ({ckey}) nonzero")
                     for i in range(1, runs + 1):
-                        q_sample = quiet_gate(os_name=self.sys_os)
+                        q_sample = self._quiet_sample()
                         out_json = os.path.join(self.run_dir, f"s9-warm-{sb}-{rp}-{i}.json")
                         rc, ms = self.run_xqua(s9_xqua, out_json, "check", flags)
                         if rc != 0:
@@ -2896,6 +3068,35 @@ class PortableRunner:
         finally:
             self.cleanup_scenario_dir(s9_root, [s9_xqua])
 
+    def _run_scenario_isolated(self, sid, fn, pairs, scenario_failures, extra_results, *, is_extra=False):
+        try:
+            result = fn()
+            if is_extra and result is not None:
+                extra_results[sid] = result
+            return result
+        except ScenarioRunFailure as exc:
+            fdict = exc.to_dict()
+            scenario_failures[sid] = fdict
+            if is_extra:
+                extra_results[sid] = {
+                    "kind": "failed",
+                    "verdict": "FAIL",
+                    "conclusive": False,
+                    "failure_actor": fdict["actor"],
+                    "phase": fdict["phase"],
+                    "command": fdict["command"],
+                    "exit_code": fdict["exit_code"],
+                    "message": fdict["message"],
+                    "excerpt": fdict["excerpt"],
+                    "log_file": fdict["log_file"],
+                }
+            log(f"FAIL {sid} [{fdict['actor']}/{fdict['phase']}]: {fdict['message']}")
+            if self.opts.get("fail_fast"):
+                raise
+            return None
+        finally:
+            self._checkpoint_scenario(sid, pairs, scenario_failures, extra_results)
+
     def execute_promote(self):
         self.verify_host_tools()
         corpus_commit = self.setup_promote_base()
@@ -2909,27 +3110,52 @@ class PortableRunner:
         pairs = []
         s1_disk = {"xqua_total": 0, "cargo_total": 0}
         s4b_audit = None
+        scenario_failures = {}
         extra_results = {}
         requested = self.opts["scenarios"]
 
         if "S0" in requested:
-            self.run_s0(corpus_commit, pairs)
-        if "S1" in requested:
-            s1_disk = self.run_s1(corpus_commit, pairs)
-        if "S2" in requested:
-            self.run_s2(corpus_commit, pairs)
-        if "S3" in requested:
-            self.run_s3(corpus_commit, pairs)
-        if "S4a" in requested or "S4b" in requested:
-            s4b_audit = self.run_s4(
-                corpus_commit, "S4a" in requested, "S4b" in requested, pairs
+            self._run_scenario_isolated(
+                "S0", lambda: self.run_s0(corpus_commit, pairs), pairs, scenario_failures, extra_results
             )
+        if "S1" in requested:
+            res_s1 = self._run_scenario_isolated(
+                "S1", lambda: self.run_s1(corpus_commit, pairs), pairs, scenario_failures, extra_results
+            )
+            if isinstance(res_s1, dict):
+                s1_disk = res_s1
+        if "S2" in requested:
+            self._run_scenario_isolated(
+                "S2", lambda: self.run_s2(corpus_commit, pairs), pairs, scenario_failures, extra_results
+            )
+        if "S3" in requested:
+            self._run_scenario_isolated(
+                "S3", lambda: self.run_s3(corpus_commit, pairs), pairs, scenario_failures, extra_results
+            )
+        if "S4a" in requested or "S4b" in requested:
+            res_s4 = self._run_scenario_isolated(
+                "S4a" if "S4a" in requested else "S4b",
+                lambda: self.run_s4(
+                    corpus_commit, "S4a" in requested, "S4b" in requested, pairs
+                ),
+                pairs,
+                scenario_failures,
+                extra_results,
+            )
+            if res_s4 is not None:
+                s4b_audit = res_s4
         if "S6" in requested:
-            extra_results["S6"] = self.run_s6(corpus_commit)
+            self._run_scenario_isolated(
+                "S6", lambda: self.run_s6(corpus_commit), pairs, scenario_failures, extra_results, is_extra=True
+            )
         if "S7" in requested:
-            extra_results["S7"] = self.run_s7(corpus_commit)
+            self._run_scenario_isolated(
+                "S7", lambda: self.run_s7(corpus_commit), pairs, scenario_failures, extra_results, is_extra=True
+            )
         if "S9" in requested:
-            extra_results["S9"] = self.run_s9(corpus_commit)
+            self._run_scenario_isolated(
+                "S9", lambda: self.run_s9(corpus_commit), pairs, scenario_failures, extra_results, is_extra=True
+            )
 
         fsync_after = fsync_probe(probe_path, samples=50)
         ended_at = utc_iso()
@@ -2955,7 +3181,9 @@ class PortableRunner:
             "worktrees": self.opts["worktrees"],
             "jobs": self.opts["jobs"],
             "smoke": self.opts["smoke"],
+            "profile": self.opts.get("profile", "promote"),
             "daemon_mode": self.opts["daemon"],
+            "scenario_failures": scenario_failures,
             "started_at": self.started_at,
             "ended_at": ended_at,
             "host": collect_host_metadata(
@@ -2980,6 +3208,7 @@ class PortableRunner:
             "store_bytes": dir_bytes(os.path.join(self.xqua_home, "build", "shared")),
             "pack_bytes": dir_bytes(os.path.join(self.xqua_home, "cas", "packs")),
             "raw_dir": self.run_dir,
+            "logs_dir": self.logs_dir,
         }
         if s4b_audit is not None:
             meta["s4b_audit_units"] = s4b_audit
@@ -3197,7 +3426,7 @@ class PortableRunner:
                     if w == "cold-check-emptycas":
                         _reset_cas()
                     rmtree_force(cold_tgt)
-                    q_sample = quiet_gate(os_name=self.sys_os)
+                    q_sample = self._quiet_sample()
                     b_us = disk_probe(pair_probe_path)
                     if i % 2 == 1:
                         first = "engine"
@@ -3254,7 +3483,7 @@ class PortableRunner:
                 time.sleep(1.2)
                 self.run_xqua(ws_dir, out_json, sub)
                 for i in range(1, runs + 1):
-                    q_sample = quiet_gate(os_name=self.sys_os)
+                    q_sample = self._quiet_sample()
                     rc_e, e_ms = self.run_xqua(ws_dir, out_json, sub)
                     if is_tiny:
                         rc_c, c_ms = _tiny_cargo(sub)

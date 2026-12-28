@@ -25,6 +25,12 @@ import subprocess
 import sys
 import time
 
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+import bench_common as bc  # noqa: E402
+
 SUITE_VERSION = 1
 PRESET_PROJECTS = {
     "hexyl": {
@@ -446,10 +452,7 @@ def build_xqua_env(base_env, xqua_home, *, daemon_mode="off", toolchain_channel=
     if toolchain_channel:
         env["RUSTUP_TOOLCHAIN"] = str(toolchain_channel)
     env["XQUA_HOME"] = str(xqua_home)
-    if daemon_mode == "off":
-        env["XQUA_NO_DAEMON"] = "1"
-    else:
-        env.pop("XQUA_NO_DAEMON", None)
+    env.pop("XQUA_NO_DAEMON", None)
     return env
 
 
@@ -851,15 +854,14 @@ def sample_host_load():
     }
 
 
-def wait_for_quiet_gate(max_attempts=12):
-    last = sample_host_load()
-    if last["quiet"]:
-        return last
-    for _ in range(max(0, max_attempts - 1)):
-        last = sample_host_load()
-        if last["quiet"]:
-            return last
-    return last
+def wait_for_quiet_gate(max_attempts=None, *, sleep_secs=1.0, os_name=None):
+    attempts = int(max_attempts) if max_attempts is not None else bc.PROFILE_DEFAULTS["promote"]["quiet_wait_s"]
+    return bc.wait_for_quiet_gate(
+        os_name=os_name,
+        max_attempts=attempts,
+        sleep_secs=sleep_secs,
+        idle_threshold=bc.QUIET_IDLE_THRESHOLD,
+    )
 
 
 def collect_host_metadata():
@@ -1169,6 +1171,8 @@ def execute_project_live(
     xqua_info,
     toolchain_channel=None,
     fail_log_dir=None,
+    quiet_wait_s=90,
+    fail_fast=False,
 ):
     proj_name = spec["name"]
     proj_work = Path(work_root) / proj_name
@@ -1272,6 +1276,7 @@ def execute_project_live(
             )
         else:
             ctx["xqua_home"] = t_root / "xqua_home"
+            bc.configure_home_daemon(ctx["xqua_home"], daemon_mode)
             ctx["env"] = build_xqua_env(
                 os.environ,
                 ctx["xqua_home"],
@@ -1481,36 +1486,72 @@ def execute_project_live(
     causal_telemetry = {}
     disk_footprint = {}
     load_samples = []
+    project_failures = []
+    failed_tools_by_case = {}
+    all_cases_conclusive = True
 
     try:
         for case_name in cases:
             per_tool_samples = {t: [] for t in tools}
+            per_tool_quiet = {t: 0 for t in tools}
+            per_tool_errors = {}
+            per_tool_skipped = {}
+            failed_tools_by_case[case_name] = set()
+
+            for tool in tools:
+                if case_name == "test_replay" and tool in failed_tools_by_case.get("test_cold", set()):
+                    per_tool_skipped[tool] = "depends_on_failed:test_cold"
+
             for rep in range(1, reps + 1):
                 # Rotate tool order each rep to cancel thermal/cache drift.
                 shift = (rep - 1) % len(tools)
                 ordered_tools = tools[shift:] + tools[:shift]
                 for tool in ordered_tools:
+                    if tool in per_tool_errors or tool in per_tool_skipped:
+                        continue
                     ctx = contexts[tool]
-                    if case_name == "edit_top_immediate":
-                        gate_sample = wait_for_quiet_gate()
-                        load_samples.append({"case": case_name, "rep": rep, "tool": tool, **gate_sample})
-                        run_cwd = prepare_case_state(ctx, case_name, rep)
-                    else:
-                        run_cwd = prepare_case_state(ctx, case_name, rep)
-                        gate_sample = wait_for_quiet_gate()
-                        load_samples.append({"case": case_name, "rep": rep, "tool": tool, **gate_sample})
-                    argv = tool_command_for_case(tool, case_name, jobs, xqua_bin)
-                    elapsed_ms, _ = run_cmd_checked(
-                        argv,
-                        cwd=run_cwd,
-                        env=ctx["env"],
-                        label=f"{proj_name} {case_name} {tool} rep {rep}",
-                        fail_log_dir=fail_log_dir,
-                    )
-                    per_tool_samples[tool].append(elapsed_ms)
+                    if ctx.get("xqua_home") is not None:
+                        bc.configure_home_daemon(ctx["xqua_home"], daemon_mode)
+                    try:
+                        if case_name == "edit_top_immediate":
+                            gate_sample = wait_for_quiet_gate(max_attempts=quiet_wait_s)
+                            load_samples.append({"case": case_name, "rep": rep, "tool": tool, **gate_sample})
+                            run_cwd = prepare_case_state(ctx, case_name, rep)
+                        else:
+                            run_cwd = prepare_case_state(ctx, case_name, rep)
+                            gate_sample = wait_for_quiet_gate(max_attempts=quiet_wait_s)
+                            load_samples.append({"case": case_name, "rep": rep, "tool": tool, **gate_sample})
+                        argv = tool_command_for_case(tool, case_name, jobs, xqua_bin)
+                        elapsed_ms, _ = run_cmd_checked(
+                            argv,
+                            cwd=run_cwd,
+                            env=ctx["env"],
+                            label=f"{proj_name} {case_name} {tool} rep {rep}",
+                            fail_log_dir=fail_log_dir,
+                        )
+                        per_tool_samples[tool].append(elapsed_ms)
+                        if gate_sample.get("quiet") is True:
+                            per_tool_quiet[tool] += 1
+                    except BenchOssError as exc:
+                        err_msg = str(exc)
+                        per_tool_errors[tool] = err_msg
+                        failed_tools_by_case[case_name].add(tool)
+                        project_failures.append(
+                            {
+                                "project": proj_name,
+                                "case": case_name,
+                                "tool": tool,
+                                "rep": rep,
+                                "error": err_msg,
+                            }
+                        )
+                        if fail_fast:
+                            raise
 
             if case_name == "second_checkout":
                 for tool in tools:
+                    if tool in per_tool_errors or tool in per_tool_skipped:
+                        continue
                     ctx = contexts[tool]
                     disk_footprint[tool] = compute_fair_disk_bytes(
                         tool,
@@ -1519,33 +1560,91 @@ def execute_project_live(
                         sccache_dir=ctx["sccache_dir"],
                     )
 
-            cargo_med = med(per_tool_samples["cargo"]) if "cargo" in per_tool_samples else None
+            cargo_med = (
+                med(per_tool_samples["cargo"])
+                if "cargo" in per_tool_samples and per_tool_samples["cargo"]
+                else None
+            )
             summarized = {}
             for tool in tools:
-                entry = summarize_tool_samples(per_tool_samples[tool], cargo_med)
+                if tool in per_tool_skipped:
+                    all_cases_conclusive = False
+                    summarized[tool] = {
+                        "status": "skipped",
+                        "reason": per_tool_skipped[tool],
+                        "reps": reps,
+                        "samples_ms": [],
+                        "median_ms": None,
+                        "p90_ms": None,
+                        "quiet_reps": 0,
+                        "total_reps": 0,
+                        "conclusive": False,
+                        "ratio_over_cargo": None,
+                        "speedup_vs_cargo_x": None,
+                    }
+                    continue
+                if tool in per_tool_errors:
+                    all_cases_conclusive = False
+                    summarized[tool] = {
+                        "status": "failed",
+                        "error": per_tool_errors[tool],
+                        "reps": reps,
+                        "samples_ms": per_tool_samples[tool],
+                        "median_ms": med(per_tool_samples[tool]) if per_tool_samples[tool] else None,
+                        "p90_ms": p90(per_tool_samples[tool]) if per_tool_samples[tool] else None,
+                        "quiet_reps": per_tool_quiet[tool],
+                        "total_reps": len(per_tool_samples[tool]),
+                        "conclusive": False,
+                        "ratio_over_cargo": None,
+                        "speedup_vs_cargo_x": None,
+                    }
+                    continue
+                samples = per_tool_samples[tool]
+                entry = summarize_tool_samples(samples, cargo_med)
+                is_conc = len(samples) >= reps and per_tool_quiet[tool] == len(samples)
+                if not is_conc:
+                    all_cases_conclusive = False
+                entry["status"] = "ok"
+                entry["quiet_reps"] = per_tool_quiet[tool]
+                entry["total_reps"] = len(samples)
+                entry["conclusive"] = is_conc
                 if case_name == "second_checkout" and tool in disk_footprint:
                     entry["disk_bytes"] = disk_footprint[tool]
                 summarized[tool] = entry
             case_results[case_name] = summarized
 
-            # Untimed causal post-pass (--json --why-rerun) for every xqua* variant.
+            # Untimed causal post-pass (--json --why-rerun) for every healthy xqua* variant.
             for tool in tools:
                 if tool not in ("xqua", "xqua-plain"):
                     continue
+                if tool in per_tool_errors or tool in per_tool_skipped:
+                    continue
                 ctx = contexts[tool]
-                run_cwd = prepare_case_state(ctx, case_name, reps + 1)
-                causal_argv = tool_command_for_case(
-                    tool, case_name, jobs, xqua_bin, causal_json=True
-                )
-                _, proc = run_cmd_checked(
-                    causal_argv,
-                    cwd=run_cwd,
-                    env=ctx["env"],
-                    label=f"{proj_name} {case_name} {tool} causal post-pass",
-                )
-                causal_telemetry.setdefault(tool, {})[case_name] = extract_causal_telemetry(
-                    tool, case_name, proc.stdout
-                )
+                try:
+                    run_cwd = prepare_case_state(ctx, case_name, reps + 1)
+                    causal_argv = tool_command_for_case(
+                        tool, case_name, jobs, xqua_bin, causal_json=True
+                    )
+                    _, proc = run_cmd_checked(
+                        causal_argv,
+                        cwd=run_cwd,
+                        env=ctx["env"],
+                        label=f"{proj_name} {case_name} {tool} causal post-pass",
+                        fail_log_dir=fail_log_dir,
+                    )
+                    causal_telemetry.setdefault(tool, {})[case_name] = extract_causal_telemetry(
+                        tool, case_name, proc.stdout
+                    )
+                except BenchOssError as exc:
+                    project_failures.append(
+                        {
+                            "project": proj_name,
+                            "case": case_name,
+                            "tool": tool,
+                            "rep": "causal",
+                            "error": str(exc),
+                        }
+                    )
     finally:
         for tool, ctx in contexts.items():
             if tool == "sccache":
@@ -1563,6 +1662,9 @@ def execute_project_live(
         "toolchain_pinned_by_harness": toolchain_pinned_by_harness,
         "skipped": False,
         "skipped_reason": None,
+        "status": "failed" if project_failures else "ok",
+        "all_cases_conclusive": all_cases_conclusive,
+        "failures": project_failures,
         "edit_targets": edit_targets,
         "cases": case_results,
         "second_checkout_disk": disk_footprint,
@@ -1718,8 +1820,22 @@ def render_markdown_report(doc):
             c_map = proj.get("cases", {}).get(case_name, {})
             row = [f"`{case_name}`"]
             for tool in doc["tools"]:
-                val = (c_map.get(tool) or {}).get("median_ms")
-                row.append("n/a" if val is None else str(val))
+                t_info = c_map.get(tool) or {}
+                st = t_info.get("status")
+                if st == "failed":
+                    row.append("FAIL")
+                elif st == "skipped":
+                    row.append("SKIP")
+                else:
+                    val = t_info.get("median_ms")
+                    if val is None:
+                        row.append("n/a")
+                    elif t_info.get("conclusive") is False and not doc["dry_run"]:
+                        row.append(
+                            f"{val} (noisy: {t_info.get('quiet_reps', 0)}/{t_info.get('total_reps', 0)})"
+                        )
+                    else:
+                        row.append(str(val))
             for tool in doc["tools"]:
                 if tool == "cargo":
                     continue
@@ -1826,6 +1942,17 @@ def build_arg_parser():
         "--toolchain",
         default=None,
         help="Rustup toolchain channel pinned into cloned repos lacking one (default: 1.97.1-<host_triple>)",
+    )
+    parser.add_argument(
+        "--profile",
+        choices=bc.VALID_PROFILES,
+        default="promote",
+        help="Evaluation profile: promote (90s quiet wait) or cloud-diagnostic (15s quiet wait, non-publishable)",
+    )
+    parser.add_argument(
+        "--fail-fast",
+        action="store_true",
+        help="Abort immediately on first project/case/tool failure instead of recording partial JSON and continuing",
     )
     parser.add_argument(
         "--no-tests",
@@ -1945,6 +2072,7 @@ def run_bench_oss(argv=None, *, free_disk_gb_override=None, emit_stdout=True):
                 continue
 
             proj_work_dir = work_root / spec["name"]
+            quiet_wait_s = bc.PROFILE_DEFAULTS[args.profile]["quiet_wait_s"]
             try:
                 report_item = execute_project_live(
                     spec,
@@ -1957,6 +2085,8 @@ def run_bench_oss(argv=None, *, free_disk_gb_override=None, emit_stdout=True):
                     xqua_info=xqua_info,
                     toolchain_channel=args.toolchain,
                     fail_log_dir=args.out_dir,
+                    quiet_wait_s=quiet_wait_s,
+                    fail_fast=args.fail_fast,
                 )
                 report_item["required_free_gb"] = disk_gate["required_free_gb"]
                 report_item["available_free_gb"] = disk_gate["available_free_gb"]
@@ -1966,6 +2096,32 @@ def run_bench_oss(argv=None, *, free_disk_gb_override=None, emit_stdout=True):
                     )
                     write_exclusive_json(per_proj_json, report_item)
                 project_reports.append(report_item)
+            except BenchOssError as exc:
+                failed_item = {
+                    "name": spec["name"],
+                    "kind": spec["kind"],
+                    "url": spec["url"],
+                    "requested_rev": spec["rev"],
+                    "resolved_commit": None,
+                    "skipped": False,
+                    "skipped_reason": None,
+                    "status": "failed",
+                    "all_cases_conclusive": False,
+                    "failures": [{"project": spec["name"], "case": "setup", "tool": "all", "error": str(exc)}],
+                    "required_free_gb": disk_gate["required_free_gb"],
+                    "available_free_gb": disk_gate["available_free_gb"],
+                    "cases": {},
+                    "second_checkout_disk": {},
+                    "causal_telemetry": {},
+                }
+                if args.out_dir:
+                    per_proj_json = (
+                        Path(args.out_dir) / f"oss-project-{spec['name']}-{stamp}.json"
+                    )
+                    write_exclusive_json(per_proj_json, failed_item)
+                project_reports.append(failed_item)
+                if args.fail_fast:
+                    raise
             finally:
                 # Cloud-VM hygiene: delete work/<project> immediately after each project.
                 remove_tree_force(proj_work_dir)
@@ -1975,11 +2131,14 @@ def run_bench_oss(argv=None, *, free_disk_gb_override=None, emit_stdout=True):
             remove_tree_force(scratch_base)
 
     ended_at = utc_now_iso()
+    has_failures = any(p.get("status") == "failed" or bool(p.get("failures")) for p in project_reports)
     doc = {
         "v": SUITE_VERSION,
         "suite": "oss-bench",
+        "profile": args.profile,
         "dry_run": bool(args.dry_run),
         "smoke": bool(args.smoke),
+        "has_failures": has_failures,
         "reps": reps,
         "jobs": args.jobs,
         "min_free_gb": float(args.min_free_gb),
@@ -2015,8 +2174,8 @@ def run_bench_oss(argv=None, *, free_disk_gb_override=None, emit_stdout=True):
 
 def main(argv=None):
     try:
-        run_bench_oss(argv if argv is not None else sys.argv[1:])
-        return 0
+        doc, _, _ = run_bench_oss(argv if argv is not None else sys.argv[1:])
+        return 1 if doc.get("has_failures") else 0
     except SystemExit as exc:
         if isinstance(exc.code, int):
             return 0 if exc.code == 0 else 2

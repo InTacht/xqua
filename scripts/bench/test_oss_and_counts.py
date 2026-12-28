@@ -145,7 +145,9 @@ class TestBenchOss(unittest.TestCase):
 
         xq_off = bo.build_xqua_env(noisy_base, "/iso/xqua", daemon_mode="off")
         self.assertEqual(xq_off["XQUA_HOME"], "/iso/xqua")
-        self.assertEqual(xq_off["XQUA_NO_DAEMON"], "1")
+        # Harness v2 disables xquad via [daemon] enabled = false in config.toml
+        # so XQUA_NO_DAEMON=1 never leaks into child integration tests.
+        self.assertNotIn("XQUA_NO_DAEMON", xq_off)
         for banned in ("RUSTC_WRAPPER", "RUSTC", "SCCACHE_DIR", "CARGO_HOME"):
             self.assertNotIn(banned, xq_off)
 
@@ -697,6 +699,53 @@ class TestWave0HarnessBugFixes(unittest.TestCase):
             pin = ws / "rust-toolchain.toml"
             self.assertTrue(pin.is_file())
             self.assertIn('channel = "1.97.1-x86_64-pc-windows-msvc"', pin.read_text(encoding="utf-8"))
+
+
+    def test_oss_v2_no_daemon_leak_and_noisy_markdown(self):
+        env = bo.build_xqua_env({"XQUA_NO_DAEMON": "1"}, Path("/tmp/xh"), daemon_mode="off")
+        self.assertNotIn("XQUA_NO_DAEMON", env)
+
+        doc = {
+            "v": 1,
+            "suite": "oss-bench",
+            "profile": "cloud-diagnostic",
+            "dry_run": False,
+            "smoke": False,
+            "has_failures": True,
+            "reps": 5,
+            "jobs": 4,
+            "daemon_mode": "off",
+            "tools": ["cargo", "xqua"],
+            "cases": ["test_cold", "test_replay"],
+            "started_at": "2026-12-28T00:00:00Z",
+            "ended_at": "2026-12-28T00:01:00Z",
+            "host": {"os": "Windows", "arch": "AMD64", "nproc": 4},
+            "projects": [
+                {
+                    "name": "ripgrep",
+                    "kind": "preset",
+                    "url": "https://example.invalid/rg",
+                    "requested_rev": "14.1.1",
+                    "resolved_commit": "abc",
+                    "skipped": False,
+                    "cases": {
+                        "test_cold": {
+                            "cargo": {"status": "ok", "median_ms": 900, "quiet_reps": 2, "total_reps": 5, "conclusive": False},
+                            "xqua": {"status": "failed", "median_ms": None, "ratio_over_cargo": None},
+                        },
+                        "test_replay": {
+                            "cargo": {"status": "ok", "median_ms": 300, "quiet_reps": 5, "total_reps": 5, "conclusive": True},
+                            "xqua": {"status": "skipped", "reason": "depends_on_failed:test_cold", "median_ms": None, "ratio_over_cargo": None},
+                        },
+                    },
+                }
+            ],
+        }
+        md = bo.render_markdown_report(doc)
+        self.assertIn("900 (noisy: 2/5)", md)
+        self.assertIn("| FAIL |", md)
+        self.assertIn("| SKIP |", md)
+        self.assertNotIn(EM_DASH, md)
 
 
 class TestZeroEmDashes(unittest.TestCase):

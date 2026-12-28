@@ -255,6 +255,18 @@ def validate_meta(meta):
             f"meta.daemon_mode must be one of {VALID_DAEMON_MODES}: {daemon_mode}"
         )
 
+    profile = meta.get("profile", "promote")
+    if profile not in ("promote", "cloud-diagnostic"):
+        raise ReportError(
+            f"meta.profile must be 'promote' or 'cloud-diagnostic': {profile}"
+        )
+
+    scenario_failures = meta.get("scenario_failures")
+    if scenario_failures is None:
+        scenario_failures = {}
+    elif not isinstance(scenario_failures, dict):
+        raise ReportError("meta.scenario_failures must be a JSON object")
+
     toolchain = meta["toolchain"]
     if not isinstance(toolchain, dict):
         raise ReportError("meta.toolchain must be a JSON object")
@@ -275,6 +287,8 @@ def validate_meta(meta):
     normalized = dict(meta)
     normalized["host"] = host
     normalized["daemon_mode"] = daemon_mode
+    normalized["profile"] = profile
+    normalized["scenario_failures"] = scenario_failures
     return normalized
 
 
@@ -457,6 +471,7 @@ def summarize_measured(pairs, sid, min_quiet, meta):
 
 
 def compute_s5(scenarios, worktrees, ci_rate):
+    present = []
     missing = []
     for src in S5_SOURCE_SCENARIOS:
         sc = scenarios.get(src)
@@ -469,6 +484,8 @@ def compute_s5(scenarios, worktrees, ci_rate):
             or sc.get("cargo_median_ms") is None
         ):
             missing.append(src)
+        else:
+            present.append(src)
 
     assumptions = {
         "worktrees": worktrees,
@@ -477,12 +494,53 @@ def compute_s5(scenarios, worktrees, ci_rate):
         "events_per_100_prs": dict(S5_EVENTS_PER_100_PRS),
     }
 
+    wt_denom = Decimal(worktrees - 1)
+    ms_per_min = Decimal(60000)
+
+    def _sum_ms(sources, tool_key):
+        total = Decimal(0)
+        for src in sources:
+            count = S5_EVENTS_PER_100_PRS[src]
+            val = Decimal(scenarios[src][tool_key])
+            if src == "S1":
+                val = val / wt_denom
+            total += Decimal(count) * val
+        return total
+
     if missing:
+        partial_proxy = None
+        if present:
+            px_ms = _sum_ms(present, "xqua_median_ms")
+            pc_ms = _sum_ms(present, "cargo_median_ms")
+            px_min = px_ms / ms_per_min
+            pc_min = pc_ms / ms_per_min
+            psaved_min = pc_min - px_min
+            px_usd = px_min * ci_rate
+            pc_usd = pc_min * ci_rate
+            psaved_usd = pc_usd - px_usd
+            pspeedup = (
+                f"{(pc_ms / px_ms).quantize(Q_RATIO, rounding=ROUND_HALF_UP):.3f}"
+                if px_ms > 0
+                else None
+            )
+            partial_proxy = {
+                "included_events_per_100_prs": {
+                    src: S5_EVENTS_PER_100_PRS[src] for src in present
+                },
+                "xqua_ci_minutes_per_100_prs": f"{px_min.quantize(Q_MINUTES, rounding=ROUND_HALF_UP):.3f}",
+                "cargo_ci_minutes_per_100_prs": f"{pc_min.quantize(Q_MINUTES, rounding=ROUND_HALF_UP):.3f}",
+                "saved_ci_minutes_per_100_prs": f"{psaved_min.quantize(Q_MINUTES, rounding=ROUND_HALF_UP):.3f}",
+                "xqua_usd_per_100_prs": f"{px_usd.quantize(Q_USD, rounding=ROUND_HALF_UP):.4f}",
+                "cargo_usd_per_100_prs": f"{pc_usd.quantize(Q_USD, rounding=ROUND_HALF_UP):.4f}",
+                "saved_usd_per_100_prs": f"{psaved_usd.quantize(Q_USD, rounding=ROUND_HALF_UP):.4f}",
+                "speedup_x": pspeedup,
+            }
         return {
             "kind": "derived_proxy",
-            "verdict": "INCONCLUSIVE",
+            "verdict": "PARTIAL" if present else "INCONCLUSIVE",
             "conclusive": False,
             "source_scenarios": list(S5_SOURCE_SCENARIOS),
+            "present_sources": present,
             "missing_sources": missing,
             "assumptions": assumptions,
             "xqua_ci_minutes_per_100_prs": None,
@@ -492,22 +550,11 @@ def compute_s5(scenarios, worktrees, ci_rate):
             "cargo_usd_per_100_prs": None,
             "saved_usd_per_100_prs": None,
             "speedup_x": None,
+            "partial_proxy": partial_proxy,
         }
 
-    wt_denom = Decimal(worktrees - 1)
-    ms_per_min = Decimal(60000)
-
-    def total_ms(tool_key):
-        total = Decimal(0)
-        for src, count in S5_EVENTS_PER_100_PRS.items():
-            val = Decimal(scenarios[src][tool_key])
-            if src == "S1":
-                val = val / wt_denom
-            total += Decimal(count) * val
-        return total
-
-    xqua_ms = total_ms("xqua_median_ms")
-    cargo_ms = total_ms("cargo_median_ms")
+    xqua_ms = _sum_ms(S5_SOURCE_SCENARIOS, "xqua_median_ms")
+    cargo_ms = _sum_ms(S5_SOURCE_SCENARIOS, "cargo_median_ms")
     xqua_min = xqua_ms / ms_per_min
     cargo_min = cargo_ms / ms_per_min
     saved_min = cargo_min - xqua_min
@@ -525,6 +572,8 @@ def compute_s5(scenarios, worktrees, ci_rate):
         "verdict": "DERIVED",
         "conclusive": True,
         "source_scenarios": list(S5_SOURCE_SCENARIOS),
+        "present_sources": list(S5_SOURCE_SCENARIOS),
+        "missing_sources": [],
         "assumptions": assumptions,
         "xqua_ci_minutes_per_100_prs": f"{xqua_min.quantize(Q_MINUTES, rounding=ROUND_HALF_UP):.3f}",
         "cargo_ci_minutes_per_100_prs": f"{cargo_min.quantize(Q_MINUTES, rounding=ROUND_HALF_UP):.3f}",
@@ -557,6 +606,8 @@ def evaluate_publishability(meta, scenarios, min_quiet):
         reasons.append("repo_dirty")
     if meta.get("smoke") is True:
         reasons.append("smoke_run")
+    if meta.get("profile", "promote") != "promote":
+        reasons.append("profile_not_promote")
     if min_quiet < MIN_PUBLISHABLE_QUIET:
         reasons.append("min_quiet_below_8")
 
@@ -578,7 +629,15 @@ def evaluate_publishability(meta, scenarios, min_quiet):
             reasons.append("disk_gate_inconclusive:S0")
 
     for sid, sc in scenarios.items():
-        if sc.get("kind") != "measured":
+        kind = sc.get("kind")
+        if kind not in ("measured", "failed"):
+            continue
+        if kind == "failed":
+            reasons.append(f"scenario_failed:{sid}")
+            reasons.append(f"scenario_inconclusive:{sid}")
+            reasons.append(f"semantic_check_failed:{sid}")
+            if sid in DISK_GATED_SCENARIOS:
+                reasons.append(f"disk_gate_inconclusive:{sid}")
             continue
         if sc.get("conclusive") is not True:
             reasons.append(f"scenario_inconclusive:{sid}")
@@ -593,6 +652,8 @@ def evaluate_publishability(meta, scenarios, min_quiet):
         s5 = scenarios["S5"]
         if s5.get("verdict") != "DERIVED" or s5.get("conclusive") is not True:
             reasons.append("s5_missing_inputs")
+            for src in s5.get("missing_sources") or ():
+                reasons.append(f"s5_missing_source:{src}")
         else:
             for src in S5_SOURCE_SCENARIOS:
                 if src not in scenarios or scenarios[src].get("conclusive") is not True:
@@ -630,10 +691,50 @@ def evaluate_measurement_validity(meta, scenarios, min_quiet):
     any_measured_fail = any(
         sc.get("verdict") == "FAIL"
         for sc in scenarios.values()
-        if sc.get("kind") == "measured"
+        if sc.get("kind") in ("measured", "failed")
     )
     targets_met = bool(s0_pass and not any_measured_fail)
     return (measurement_valid, invalid_reasons, targets_met)
+
+
+def build_failed_scenario_record(sid, failure_info, pairs):
+    """Build a structured non-discarded record for a failed measured scenario."""
+    sc_pairs = [p for p in pairs if p.get("scenario") == sid]
+    quiet_count = sum(1 for p in sc_pairs if p.get("quiet") is True)
+    sem_passed = sum(1 for p in sc_pairs if p.get("semantic_ok") is True)
+    sem_failed = sum(1 for p in sc_pairs if p.get("semantic_ok") is False)
+    if sem_failed == 0:
+        sem_failed = 1
+    record = {
+        "kind": "failed",
+        "verdict": "FAIL",
+        "conclusive": False,
+        "total_pairs": len(sc_pairs),
+        "quiet_pairs": quiet_count,
+        "xqua_median_ms": None,
+        "cargo_median_ms": None,
+        "xqua_p90_ms": None,
+        "cargo_p90_ms": None,
+        "ratio_xqua_over_cargo": None,
+        "speedup_x": None,
+        "failure_actor": failure_info.get("actor", "setup_failed"),
+        "phase": failure_info.get("phase", "unknown"),
+        "command": failure_info.get("command", ""),
+        "exit_code": failure_info.get("exit_code"),
+        "message": failure_info.get("message", ""),
+        "excerpt": failure_info.get("excerpt", ""),
+        "log_file": failure_info.get("log_file"),
+        "semantic_checks": {
+            "passed": sem_passed,
+            "failed": sem_failed,
+        },
+        "pairs": sc_pairs,
+    }
+    if failure_info.get("xqua_observed") is not None:
+        record["xqua_observed"] = failure_info["xqua_observed"]
+    if sid in DISK_GATED_SCENARIOS:
+        record["disk_gated"] = {"conclusive": False, "passed_pairs": 0}
+    return record
 
 
 def build_report(pairs, meta, scenario_ids, min_quiet, ci_rate):
@@ -641,10 +742,16 @@ def build_report(pairs, meta, scenario_ids, min_quiet, ci_rate):
     if not _is_int(min_quiet) or min_quiet < 1:
         raise ReportError(f"--min-quiet must be a positive integer: {min_quiet}")
 
+    scenario_failures = meta.get("scenario_failures") or {}
     scenarios = {}
     for sid in scenario_ids:
         if sid in MEASURED_SCENARIOS:
-            scenarios[sid] = summarize_measured(pairs, sid, min_quiet, meta)
+            if sid in scenario_failures:
+                scenarios[sid] = build_failed_scenario_record(
+                    sid, scenario_failures[sid], pairs
+                )
+            else:
+                scenarios[sid] = summarize_measured(pairs, sid, min_quiet, meta)
     if "S5" in scenario_ids:
         scenarios["S5"] = compute_s5(scenarios, meta["worktrees"], ci_rate)
 
@@ -656,6 +763,7 @@ def build_report(pairs, meta, scenario_ids, min_quiet, ci_rate):
     return {
         "v": 2,
         "suite": "promote-bench",
+        "profile": meta.get("profile", "promote"),
         "commit": meta["commit"],
         "dirty": meta["dirty"],
         "diff_sha256": meta["diff_sha256"],
@@ -718,6 +826,11 @@ def print_summary_and_exit_code(
                     f"ungated={u['pairs']} ratio={u['ratio_xqua_over_cargo']} "
                     f"disk_after_slow={sc['disk_after_slow']}"
                 )
+        elif sc["kind"] == "failed":
+            print(
+                f"promote: {sid} [{sc.get('failure_actor', 'setup_failed')}/{sc.get('phase', 'unknown')}] "
+                f"exit={sc.get('exit_code')} FAIL"
+            )
         else:
             print(
                 f"promote: {sid} [derived_proxy] "
@@ -740,7 +853,7 @@ def print_summary_and_exit_code(
                 )
             else:
                 failed.append((sid, reason))
-        elif sc["verdict"] == "INCONCLUSIVE":
+        elif sc["verdict"] in ("INCONCLUSIVE", "PARTIAL"):
             inconclusive.append(sid)
 
     reasons_s = ",".join(doc["publishable_reasons"]) if doc["publishable_reasons"] else "none"

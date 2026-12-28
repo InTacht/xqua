@@ -974,5 +974,97 @@ class TestWave0HarnessBugFixes(unittest.TestCase):
             self.assertFalse(os.path.exists(root))
 
 
+    def test_harness_v2_daemon_config_and_archive_dir_and_compare_os(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = os.path.join(tmp, "xqua-home")
+            arch = os.path.join(tmp, "external-archive")
+            os.makedirs(home)
+            parser = bp.build_arg_parser()
+            args = parser.parse_args(
+                ["--profile", "cloud-diagnostic", "--archive-dir", arch, "--daemon", "off"]
+            )
+            opts = bp.resolve_and_validate_options(args, nproc=4)
+            self.assertEqual(opts["profile"], "cloud-diagnostic")
+            self.assertEqual(opts["quiet_wait_s"], 15)
+            runner = bp.PortableRunner(
+                opts, "Linux", "x86_64", home, "/fake/target/release/xqua", "1.97.1-x86_64-unknown-linux-gnu"
+            )
+            # XQUA_NO_DAEMON must NOT leak into child test envs; config.toml disables xquad.
+            self.assertNotIn("XQUA_NO_DAEMON", runner.xqua_env())
+            with open(os.path.join(home, "config.toml"), "r", encoding="utf-8") as cf:
+                cfg_text = cf.read()
+            self.assertIn("[daemon]", cfg_text)
+            self.assertIn("enabled = false", cfg_text)
+            self.assertEqual(runner.results_dir, os.path.abspath(arch))
+            self.assertTrue(os.path.isdir(runner.logs_dir))
+            self.assertTrue(os.path.isdir(runner.checkpoints_dir))
+
+        # Fault-isolation check: S2 failure must be recorded without aborting S3+.
+        doc = {
+            "v": 2,
+            "suite": "promote-bench",
+            "profile": "cloud-diagnostic",
+            "commit": "abc",
+            "dirty": False,
+            "corpus_commit": "abc",
+            "runs": 10,
+            "min_quiet": 8,
+            "worktrees": 3,
+            "jobs": 4,
+            "smoke": False,
+            "daemon_mode": "off",
+            "started_at": "2026-12-28T00:00:00Z",
+            "ended_at": "2026-12-28T00:01:00Z",
+            "host": {
+                "os": "Darwin",
+                "arch": "arm64",
+                "nproc": 6,
+                "mem_bytes": 10737418240,
+                "fs_type": "apfs",
+                "virt_kind": "apple_hv",
+                "wsl": False,
+                "container": False,
+                "bare_metal_linux": False,
+            },
+            "toolchain": {"channel": "1.97.1-aarch64-apple-darwin"},
+            "xqua": {"bin": "/x", "version": "xqua 0.12.0", "sha256": "0" * 64, "is_release_path": True, "has_test_hooks": False},
+            "fsync_probe": {"before": {}, "after": {}},
+            "publishable": False,
+            "publishable_reasons": ["host_not_linux"],
+            "measurement_valid": False,
+            "measurement_invalid_reasons": ["host_not_linux"],
+            "targets_met": False,
+            "scenarios": {
+                "S2": {
+                    "kind": "failed",
+                    "verdict": "FAIL",
+                    "conclusive": False,
+                    "failure_actor": "baseline_failed",
+                    "quiet_pairs": 0,
+                    "total_pairs": 0,
+                    "semantic_checks": {"passed": 0, "failed": 1},
+                },
+                "S5": {
+                    "kind": "derived_proxy",
+                    "verdict": "PARTIAL",
+                    "conclusive": False,
+                    "missing_sources": ["S2", "S3"],
+                    "partial_proxy": {
+                        "xqua_ci_minutes_per_100_prs": "10.000",
+                        "cargo_ci_minutes_per_100_prs": "15.000",
+                        "saved_ci_minutes_per_100_prs": "5.000",
+                        "saved_usd_per_100_prs": "0.0400",
+                        "speedup_x": "1.500",
+                    },
+                },
+            },
+        }
+        summary = co.build_comparison_summary([("macos", "promote-macos.json", doc)])
+        md = co.render_markdown(summary)
+        self.assertIn("FAIL [baseline_failed]", md)
+        self.assertIn("PARTIAL (missing: S2,S3)", md)
+        self.assertNotIn(EM_DASH, md)
+
+
 if __name__ == "__main__":
     unittest.main()

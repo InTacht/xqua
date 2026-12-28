@@ -36,6 +36,7 @@ CORPUS_REV="HEAD"
 CI_RATE="0.008"
 TOOLCHAIN=""
 DAEMON_MODE="off"
+ARCHIVE_DIR=""
 SETUP_ONLY=0
 SMOKE=0
 REQUIRE_PUBLISHABLE=0
@@ -59,6 +60,7 @@ while [ "$#" -gt 0 ]; do
     --jobs) need_val "$@"; JOBS="$2"; shift 2 ;;
     --ci-rate-usd-per-min) need_val "$@"; CI_RATE="$2"; shift 2 ;;
     --toolchain) need_val "$@"; [ -n "$2" ] || die "--toolchain must not be empty"; TOOLCHAIN="$2"; shift 2 ;;
+    --archive-dir) need_val "$@"; [ -n "$2" ] || die "--archive-dir must not be empty"; ARCHIVE_DIR="$2"; shift 2 ;;
     --daemon) need_val "$@"; DAEMON_MODE="$2"; shift 2 ;;
     --setup-only) SETUP_ONLY=1; shift ;;
     --smoke) SMOKE=1; shift ;;
@@ -185,10 +187,19 @@ else
 fi
 export RUSTUP_TOOLCHAIN
 
+unset XQUA_NO_DAEMON
+mkdir -p "$XQUA_HOME"
 if [ "$DAEMON_MODE" = "off" ]; then
-  export XQUA_NO_DAEMON=1
-else
-  unset XQUA_NO_DAEMON
+  if [ ! -f "$XQUA_HOME/config.toml" ]; then
+    printf '[daemon]\nenabled = false\n' >"$XQUA_HOME/config.toml"
+  else
+    PYTHONDONTWRITEBYTECODE=1 python3 -B -I -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+import bench_common as bc
+bc.configure_home_daemon(sys.argv[2], "off")
+' "$(dirname "$0")" "$XQUA_HOME"
+  fi
 fi
 
 rustc -vV >/dev/null 2>&1 || die "missing rustc for toolchain $RUSTUP_TOOLCHAIN"
@@ -237,6 +248,13 @@ restore_fixtures() {
 }
 cleanup_promote() {
   restore_fixtures
+  if [ -n "$ARCHIVE_DIR" ] && [ -d "$RUN_DIR" ]; then
+    mkdir -p "$ARCHIVE_DIR/logs"
+    for lf in engine.log cargo.log pairs.ndjson meta.json; do
+      [ -f "$RUN_DIR/$lf" ] && cp "$RUN_DIR/$lf" "$ARCHIVE_DIR/logs/$lf" 2>/dev/null || true
+    done
+    cp "$H"/results/promote-*.json "$ARCHIVE_DIR/" 2>/dev/null || true
+  fi
   if [ "$DAEMON_MODE" = "auto" ]; then
     "$XQUA_BIN" daemon stop >/dev/null 2>&1 || true
   fi

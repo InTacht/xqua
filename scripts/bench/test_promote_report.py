@@ -319,14 +319,17 @@ class TestPromoteReport(unittest.TestCase):
         self.assertEqual(s5["saved_usd_per_100_prs"], "0.4320")
         self.assertEqual(s5["speedup_x"], "5.320")
 
-        # Missing source scenario -> INCONCLUSIVE (exit 3) and s5_missing_inputs.
+        # Missing some source scenarios -> PARTIAL (exit 3) and s5_missing_inputs.
         proc_miss, doc_miss, _ = run_cli(
             make_full_pairs(10, timings=timings),
             make_meta(worktrees=3),
             scenarios="S0,S1,S5",
         )
         self.assertEqual(proc_miss.returncode, 3)
-        self.assertEqual(doc_miss["scenarios"]["S5"]["verdict"], "INCONCLUSIVE")
+        self.assertEqual(doc_miss["scenarios"]["S5"]["verdict"], "PARTIAL")
+        self.assertFalse(doc_miss["scenarios"]["S5"]["conclusive"])
+        self.assertEqual(doc_miss["scenarios"]["S5"]["missing_sources"], ["S2", "S3", "S4a", "S4b"])
+        self.assertIsNotNone(doc_miss["scenarios"]["S5"]["partial_proxy"])
         self.assertFalse(doc_miss["publishable"])
         self.assertIn("s5_missing_inputs", doc_miss["publishable_reasons"])
 
@@ -602,6 +605,57 @@ class TestPromoteReport(unittest.TestCase):
                 ),
                 expected,
             )
+
+
+class TestHarnessV2Features(unittest.TestCase):
+    def test_scenario_failure_record_and_partial_s5_and_profile(self):
+        meta = make_meta()
+        meta["profile"] = "cloud-diagnostic"
+        meta["scenario_failures"] = {
+            "S2": {
+                "actor": "baseline_failed",
+                "phase": "timed_pair",
+                "command": "cargo test --workspace",
+                "exit_code": 101,
+                "message": "S2 cargo nonzero on pair 1",
+                "excerpt": "FAILED: lock test",
+                "log_file": "/tmp/fail-cargo.log",
+                "xqua_observed": {"xqua_ms": 9500, "tests_passed": 11, "tests_failed": 0},
+            }
+        }
+        pairs = [
+            p
+            for p in make_full_pairs(10)
+            if p["scenario"] in ("S0", "S1", "S4a", "S4b")
+        ]
+        doc = pr.build_report(
+            pairs,
+            meta,
+            ["S0", "S1", "S2", "S3", "S4a", "S4b", "S5"],
+            min_quiet=8,
+            ci_rate=Decimal("0.008"),
+        )
+        self.assertEqual(doc["profile"], "cloud-diagnostic")
+        self.assertFalse(doc["measurement_valid"])
+        self.assertFalse(doc["publishable"])
+        self.assertIn("profile_not_promote", doc["measurement_invalid_reasons"])
+        self.assertIn("scenario_failed:S2", doc["measurement_invalid_reasons"])
+
+        s2 = doc["scenarios"]["S2"]
+        self.assertEqual(s2["kind"], "failed")
+        self.assertEqual(s2["verdict"], "FAIL")
+        self.assertEqual(s2["failure_actor"], "baseline_failed")
+        self.assertEqual(s2["xqua_observed"]["tests_passed"], 11)
+
+        s5 = doc["scenarios"]["S5"]
+        self.assertEqual(s5["verdict"], "PARTIAL")
+        self.assertFalse(s5["conclusive"])
+        self.assertEqual(s5["missing_sources"], ["S2", "S3"])
+        self.assertEqual(s5["present_sources"], ["S0", "S1", "S4a", "S4b"])
+        self.assertIsNone(s5["saved_usd_per_100_prs"])
+        self.assertIsNotNone(s5["partial_proxy"]["saved_ci_minutes_per_100_prs"])
+        self.assertIn("s5_missing_source:S2", doc["publishable_reasons"])
+        self.assertIn("s5_missing_source:S3", doc["publishable_reasons"])
 
 
 if __name__ == "__main__":

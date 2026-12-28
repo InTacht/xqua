@@ -35,6 +35,12 @@ import stat
 import subprocess
 import sys
 import tempfile
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import bench_common as bc  # noqa: E402
 import time
 
 SUITE_VERSION = 1
@@ -1415,11 +1421,11 @@ def run_failures_part(
             cargo_home.mkdir(parents=True, exist_ok=True)
             # Warm baseline build and symbol index before planting failures.
             x_env = dict(os.environ)
-            for k in ("RUSTC_WRAPPER", "RUSTC", "CARGO_HOME", "CARGO_TARGET_DIR"):
+            for k in ("RUSTC_WRAPPER", "RUSTC", "CARGO_HOME", "CARGO_TARGET_DIR", "XQUA_NO_DAEMON"):
                 x_env.pop(k, None)
             x_env["XQUA_HOME"] = str(xqua_home)
-            x_env["XQUA_NO_DAEMON"] = "1"
             x_env["RUSTUP_TOOLCHAIN"] = effective_toolchain
+            bc.configure_home_daemon(xqua_home, "off")
             c_env = dict(os.environ)
             for k in ("XQUA_HOME", "RUSTC_WRAPPER", "RUSTC", "CARGO_TARGET_DIR"):
                 c_env.pop(k, None)

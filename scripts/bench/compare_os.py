@@ -232,17 +232,33 @@ def build_comparison_summary(artifacts):
                 per_label[label] = None
                 continue
             if sc.get("kind") == "derived_proxy":
+                partial_p = sc.get("partial_proxy") or {}
                 per_label[label] = {
                     "kind": "derived_proxy",
                     "verdict": sc.get("verdict"),
                     "conclusive": sc.get("conclusive"),
-                    "xqua_ci_minutes_per_100_prs": sc.get("xqua_ci_minutes_per_100_prs"),
-                    "cargo_ci_minutes_per_100_prs": sc.get("cargo_ci_minutes_per_100_prs"),
-                    "saved_ci_minutes_per_100_prs": sc.get("saved_ci_minutes_per_100_prs"),
-                    "xqua_usd_per_100_prs": sc.get("xqua_usd_per_100_prs"),
-                    "cargo_usd_per_100_prs": sc.get("cargo_usd_per_100_prs"),
-                    "saved_usd_per_100_prs": sc.get("saved_usd_per_100_prs"),
-                    "speedup_x": sc.get("speedup_x"),
+                    "missing_sources": sc.get("missing_sources") or [],
+                    "xqua_ci_minutes_per_100_prs": sc.get("xqua_ci_minutes_per_100_prs")
+                    if sc.get("xqua_ci_minutes_per_100_prs") is not None
+                    else partial_p.get("xqua_ci_minutes_per_100_prs"),
+                    "cargo_ci_minutes_per_100_prs": sc.get("cargo_ci_minutes_per_100_prs")
+                    if sc.get("cargo_ci_minutes_per_100_prs") is not None
+                    else partial_p.get("cargo_ci_minutes_per_100_prs"),
+                    "saved_ci_minutes_per_100_prs": sc.get("saved_ci_minutes_per_100_prs")
+                    if sc.get("saved_ci_minutes_per_100_prs") is not None
+                    else partial_p.get("saved_ci_minutes_per_100_prs"),
+                    "xqua_usd_per_100_prs": sc.get("xqua_usd_per_100_prs")
+                    if sc.get("xqua_usd_per_100_prs") is not None
+                    else partial_p.get("xqua_usd_per_100_prs"),
+                    "cargo_usd_per_100_prs": sc.get("cargo_usd_per_100_prs")
+                    if sc.get("cargo_usd_per_100_prs") is not None
+                    else partial_p.get("cargo_usd_per_100_prs"),
+                    "saved_usd_per_100_prs": sc.get("saved_usd_per_100_prs")
+                    if sc.get("saved_usd_per_100_prs") is not None
+                    else partial_p.get("saved_usd_per_100_prs"),
+                    "speedup_x": sc.get("speedup_x")
+                    if sc.get("speedup_x") is not None
+                    else partial_p.get("speedup_x"),
                 }
             else:
                 xm = sc.get("xqua_median_ms")
@@ -250,9 +266,10 @@ def build_comparison_summary(artifacts):
                 delta = (xm - cm) if (isinstance(xm, int) and isinstance(cm, int)) else None
                 sem = sc.get("semantic_checks") or {}
                 entry = {
-                    "kind": "measured",
+                    "kind": sc.get("kind", "measured"),
                     "verdict": sc.get("verdict"),
                     "conclusive": sc.get("conclusive"),
+                    "failure_actor": sc.get("failure_actor"),
                     "quiet_pairs": sc.get("quiet_pairs"),
                     "total_pairs": sc.get("total_pairs"),
                     "xqua_median_ms": xm,
@@ -420,7 +437,7 @@ def render_markdown(summary):
     measured_sids = [
         sid
         for sid, per_lbl in summary["scenarios"].items()
-        if any((v or {}).get("kind") == "measured" for v in per_lbl.values())
+        if any((v or {}).get("kind") in ("measured", "failed") for v in per_lbl.values())
     ]
     if measured_sids:
         lines.append("## Core Promotion Scenarios (Measured)")
@@ -438,7 +455,9 @@ def render_markdown(summary):
                         f"| {_md_cell(sid)} | {_md_cell(lbl)} | n/a | n/a | n/a | n/a | n/a | n/a | n/a |"
                     )
                     continue
-                verdict_q = f"{sc['verdict']} ({sc['quiet_pairs']}/{sc['total_pairs']})"
+                actor = sc.get("failure_actor")
+                verdict_tag = f"{sc['verdict']} [{actor}]" if actor else str(sc["verdict"])
+                verdict_q = f"{verdict_tag} ({sc['quiet_pairs']}/{sc['total_pairs']})"
                 x_str = f"{_fmt_val(sc['xqua_median_ms'])} ({_fmt_val(sc['xqua_p90_ms'])})"
                 c_str = f"{_fmt_val(sc['cargo_median_ms'])} ({_fmt_val(sc['cargo_p90_ms'])})"
                 d_str = _fmt_delta_ms(sc["delta_ms"])
@@ -487,9 +506,13 @@ def render_markdown(summary):
                     if s5.get("saved_usd_per_100_prs") is not None
                     else "n/a"
                 )
+                s5_verdict = s5.get("verdict", "n/a")
+                missing = s5.get("missing_sources") or []
+                if s5_verdict == "PARTIAL" and missing:
+                    s5_verdict = f"PARTIAL (missing: {','.join(missing)})"
                 row = [
                     lbl,
-                    s5.get("verdict", "n/a"),
+                    s5_verdict,
                     _fmt_val(s5.get("xqua_ci_minutes_per_100_prs")),
                     _fmt_val(s5.get("cargo_ci_minutes_per_100_prs")),
                     _fmt_val(s5.get("saved_ci_minutes_per_100_prs")),
