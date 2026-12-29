@@ -935,7 +935,7 @@ mod tests {
                     ..SandboxPolicy::default()
                 };
                 let profile = prepare_sbpl(&policy, None, Path::new(tool), None).unwrap();
-                let out = Command::new("/usr/bin/sandbox-exec")
+                let out = std::process::Command::new("/usr/bin/sandbox-exec")
                     .args(["-p", &profile, tool])
                     .args(args)
                     .stdin(std::process::Stdio::null())
@@ -977,7 +977,7 @@ mod tests {
             ..SandboxPolicy::default()
         };
         let profile = prepare_sbpl(&policy, None, Path::new("/usr/bin/python3"), None).unwrap();
-        let out = Command::new("/usr/bin/sandbox-exec")
+        let out = std::process::Command::new("/usr/bin/sandbox-exec")
             .args([
                 "-p",
                 &profile,
