@@ -641,7 +641,11 @@ fn native_wait_for_the_own_parent_fails_at_once() {
         task("check", &["xqua", "check"], ""),
         task(
             "test",
-            &["sh", "-c", &sh_xqua(&fx, "test -- --nocapture")],
+            &[
+                "sh",
+                "-c",
+                &sh_xqua(&fx, "test --sandbox trace -- --nocapture"),
+            ],
             off,
         ),
         task(

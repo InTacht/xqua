@@ -381,6 +381,10 @@ pub fn alpha() -> i32 {
         assert!(data.get("receipt").is_none(), "{data}");
         assert!(data.get("target_dir").is_none(), "{data}");
         data.as_object_mut().expect("data").remove("receipt_path");
+        data["tests"]
+            .as_object_mut()
+            .expect("tests")
+            .remove("sandbox_note");
         for suite in data["tests"]["suite_reports"]
             .as_array_mut()
             .expect("suites")
