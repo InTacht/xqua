@@ -2450,3 +2450,187 @@ fn opens_ptmx_and_lists_private_pts() {
         );
     }
 }
+
+#[test]
+fn test_examples_and_example_selector() {
+    let dir = xqua_test_support::scratch("examples-selector");
+    let home = dir.join("home");
+    let ws = dir.join("ws");
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::create_dir_all(ws.join("examples")).unwrap();
+    std::fs::create_dir_all(ws.join("helper/src")).unwrap();
+    std::fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\".\", \"helper\"]\n\n\
+         [package]\nname = \"exapp\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+         [dev-dependencies]\nhelper = { path = \"helper\" }\n\n\
+         [[example]]\nname = \"tested\"\npath = \"examples/tested.rs\"\ntest = true\n\n\
+         [[example]]\nname = \"plain\"\npath = \"examples/plain.rs\"\ntest = false\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("helper/Cargo.toml"),
+        "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    std::fs::write(ws.join("helper/src/lib.rs"), "pub fn val() -> u32 { 42 }\n").unwrap();
+    std::fs::write(
+        ws.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"exapp\"\nversion = \"0.1.0\"\n\
+         dependencies = [\n \"helper\",\n]\n\n\
+         [[package]]\nname = \"helper\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("rust-toolchain.toml"),
+        format!("[toolchain]\nchannel = \"{TOOLCHAIN}\"\n"),
+    )
+    .unwrap();
+    std::fs::write(ws.join("src/lib.rs"), "pub fn base() -> u32 { 7 }\n").unwrap();
+    std::fs::write(
+        ws.join("examples/demo.rs"),
+        "fn main() { println!(\"demo:{}:{}\", exapp::base(), helper::val()); }\n\
+         #[test]\nfn demo_test() { assert_eq!(exapp::base() + helper::val(), 49); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("examples/tested.rs"),
+        "fn main() {}\n#[test]\nfn tested_example() { assert_eq!(helper::val(), 42); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("examples/plain.rs"),
+        "fn main() { let _ = exapp::base(); }\n",
+    )
+    .unwrap();
+
+    // `xqua build --example demo` uplifts to `target/debug/examples/demo[.exe]`.
+    let built = xqua(&home, &ws, &["build", "--example", "demo", "--json"]);
+    ok(&built, "xqua build --example demo");
+    let build_data = json(&built)["data"].clone();
+    let artifacts = build_data["artifacts"].as_array().unwrap();
+    assert_eq!(artifacts.len(), 1, "{build_data}");
+    assert_eq!(artifacts[0]["kind"], "example");
+    assert_eq!(artifacts[0]["name"], "demo");
+    let exe_name = if cfg!(windows) { "demo.exe" } else { "demo" };
+    assert!(
+        ws.join("target/debug/examples").join(exe_name).is_file(),
+        "expected uplifted example binary"
+    );
+
+    // `xqua check --examples` checks all examples cleanly.
+    let checked = xqua(&home, &ws, &["check", "--examples", "--json"]);
+    ok(&checked, "xqua check --examples");
+
+    // `xqua test` (default) runs `tested` (`test = true`) and skips `demo`/`plain`.
+    let tested_default = xqua(&home, &ws, &["test", "--json"]);
+    ok(&tested_default, "xqua test default");
+    let td = json(&tested_default)["data"].clone();
+    let default_suites: Vec<&str> = td["tests"]["suite_reports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["suite"].as_str())
+        .collect();
+    assert!(default_suites.contains(&"exapp::example:tested"), "{td}");
+    assert!(
+        !default_suites
+            .iter()
+            .any(|s| s.contains("demo") || s.contains("plain")),
+        "{td}"
+    );
+    assert_eq!(td["tests"]["passed"], 1, "{td}");
+
+    // `xqua test --example demo` runs `demo`.
+    let tested_demo = xqua(&home, &ws, &["test", "--example", "demo", "--json"]);
+    ok(&tested_demo, "xqua test --example demo");
+    let tdemo = json(&tested_demo)["data"].clone();
+    assert_eq!(tdemo["tests"]["suites"], 1, "{tdemo}");
+    assert_eq!(tdemo["tests"]["passed"], 1, "{tdemo}");
+
+    // Unknown `--example` fails with `build.target_not_found`.
+    let missing = xqua(&home, &ws, &["build", "--example", "nope", "--json"]);
+    assert_eq!(missing.status.code(), Some(2));
+    assert_eq!(json(&missing)["error"]["code"], "build.target_not_found");
+}
+
+#[test]
+fn test_shared_out_dir_protected_during_test_run() {
+    let dir = xqua_test_support::scratch("test-outdir-hold");
+    let home = dir.join("home");
+    let ws = dir.join("ws");
+    let gate_ready = dir.join("ready");
+    let gate_go = dir.join("go");
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::create_dir_all(ws.join("tests")).unwrap();
+    std::fs::write(
+        ws.join("Cargo.toml"),
+        "[package]\nname = \"outapp\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"outapp\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("rust-toolchain.toml"),
+        format!("[toolchain]\nchannel = \"{TOOLCHAIN}\"\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("build.rs"),
+        "fn main() {\n\
+         let out = std::env::var_os(\"OUT_DIR\").unwrap();\n\
+         std::fs::write(std::path::Path::new(&out).join(\"data.txt\"), \"ok\").unwrap();\n\
+         }\n",
+    )
+    .unwrap();
+    std::fs::write(ws.join("src/lib.rs"), "pub fn ok() -> bool { true }\n").unwrap();
+    std::fs::write(
+        ws.join("tests/out.rs"),
+        format!(
+            "#[test]\nfn reads_shared_out_dir() {{\n\
+             let ready = std::path::Path::new({:?});\n\
+             let go = std::path::Path::new({:?});\n\
+             std::fs::write(ready, \"1\").unwrap();\n\
+             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);\n\
+             while !go.exists() && std::time::Instant::now() < deadline {{\n\
+                 std::thread::sleep(std::time::Duration::from_millis(25));\n\
+             }}\n\
+             assert!(go.exists(), \"timed out waiting for go marker\");\n\
+             let text = std::fs::read_to_string(concat!(env!(\"OUT_DIR\"), \"/data.txt\")).unwrap();\n\
+             assert_eq!(text, \"ok\");\n\
+             }}\n",
+            gate_ready, gate_go
+        ),
+    )
+    .unwrap();
+
+    let home_bg = home.clone();
+    let ws_bg = ws.clone();
+    let handle =
+        std::thread::spawn(move || xqua(&home_bg, &ws_bg, &["test", "--sandbox", "off", "--json"]));
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !gate_ready.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(gate_ready.exists(), "test did not reach barrier");
+
+    let cleaned = xqua(&home, &dir, &["clean", "--all", "--json"]);
+    ok(&cleaned, "concurrent clean --all");
+    let clean_data = json(&cleaned)["data"].clone();
+    assert!(
+        clean_data["areas"]["shared"]["skipped_busy"]
+            .as_u64()
+            .unwrap()
+            >= 1,
+        "{clean_data}"
+    );
+
+    std::fs::write(&gate_go, "1").unwrap();
+    let test_out = handle.join().unwrap();
+    ok(&test_out, "test finishes after clean --all");
+    assert_eq!(json(&test_out)["data"]["tests"]["passed"], 1);
+}

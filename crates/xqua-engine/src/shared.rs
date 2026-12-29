@@ -360,6 +360,25 @@ pub(crate) struct StoreHold {
     _held: RankedFile,
 }
 
+/// Shared hold on `<home>/build/shared/store.lock` (rank 23) to protect
+/// shared `OUT_DIR` artifacts from concurrent GC/clean while a built binary runs.
+pub struct SharedStoreHold {
+    _hold: StoreHold,
+}
+
+/// Acquire a shared hold on `<home>/build/shared/store.lock` (rank 19 shared
+/// turnstile -> rank 23 shared store lock, then drops rank 19).
+pub fn hold_shared_store(
+    home: &Home,
+    host: &Host<'_>,
+    deadline: Option<u64>,
+) -> Result<SharedStoreHold> {
+    let store = Store::open(home)?;
+    let turnstile = store.turnstile(deadline, host.clock)?;
+    let hold = store.enter(turnstile, deadline, host.clock)?;
+    Ok(SharedStoreHold { _hold: hold })
+}
+
 /// An advisory try-only claim on one pre. Its descriptor is duplicated into
 /// the supervisor group, which holds it until every member is dead.
 #[derive(Debug)]

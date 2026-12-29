@@ -224,6 +224,33 @@ pub(crate) fn uplift_roots(
                     });
                 }
             }
+            Target::Example(index) if u.root => {
+                let Some(built) = rustc_args::artifacts(graph, layout, unit).link else {
+                    continue;
+                };
+                let manifest = &graph.pkg(unit).manifest;
+                let name = &manifest.examples[index].name;
+                let filename =
+                    rustc_args::target_artifact_name(naming, rustc_args::ArtifactKind::Bin, name);
+                let dst = dest.join("examples").join(filename);
+                let blob = uplift_one(
+                    host,
+                    plan.containment_root(),
+                    plan.target_dir(),
+                    stat,
+                    &built,
+                    &dst,
+                )?;
+                artifacts.push(UpliftedArtifact {
+                    kind: "example",
+                    name: name.clone(),
+                    package: manifest.name.clone(),
+                    path: dst,
+                    target: plan.target.clone(),
+                    profile: profile.clone(),
+                    blob,
+                });
+            }
             Target::Lib if u.root => {
                 let art = rustc_args::artifacts(graph, layout, unit);
                 let package = graph.pkg(unit).manifest.name.clone();

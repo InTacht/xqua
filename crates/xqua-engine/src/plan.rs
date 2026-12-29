@@ -351,19 +351,38 @@ impl EnginePlan {
             if !u.root || u.key.mode != graph::UnitMode::Build {
                 continue;
             }
-            let graph::Target::Bin(index) = u.key.target else {
-                continue;
-            };
             let manifest = &self.graph.packages[u.key.pkg].manifest;
-            let bin = &manifest.bins[index];
-            let filename =
-                rustc_args::target_artifact_name(&naming, rustc_args::ArtifactKind::Bin, &bin.name);
-            out.push(RootBin {
-                package: manifest.name.clone(),
-                name: bin.name.clone(),
-                path: dest.join(filename),
-                manifest_dir: manifest.dir.clone(),
-            });
+            match u.key.target {
+                graph::Target::Bin(index) => {
+                    let bin = &manifest.bins[index];
+                    let filename = rustc_args::target_artifact_name(
+                        &naming,
+                        rustc_args::ArtifactKind::Bin,
+                        &bin.name,
+                    );
+                    out.push(RootBin {
+                        package: manifest.name.clone(),
+                        name: bin.name.clone(),
+                        path: dest.join(filename),
+                        manifest_dir: manifest.dir.clone(),
+                    });
+                }
+                graph::Target::Example(index) => {
+                    let ex = &manifest.examples[index];
+                    let filename = rustc_args::target_artifact_name(
+                        &naming,
+                        rustc_args::ArtifactKind::Bin,
+                        &ex.name,
+                    );
+                    out.push(RootBin {
+                        package: manifest.name.clone(),
+                        name: ex.name.clone(),
+                        path: dest.join("examples").join(filename),
+                        manifest_dir: manifest.dir.clone(),
+                    });
+                }
+                _ => {}
+            }
         }
         out
     }
@@ -831,8 +850,12 @@ pub fn plan_with_cwd(
 /// build the unit graph. Called with ranks 21 and 26 held, before any compile.
 pub(crate) fn resolve(host: &Host<'_>, home: &Home, plan: &mut EnginePlan) -> Result<()> {
     let (inputs, args, ctx, root) = (&plan.inputs, &plan.args, &plan.ctx, &plan.root);
-    let include_dev =
-        args.mode == crate::Mode::Test || args.tests || !args.test.is_empty() || args.all_targets;
+    let include_dev = args.mode == crate::Mode::Test
+        || args.tests
+        || !args.test.is_empty()
+        || args.examples
+        || !args.example.is_empty()
+        || args.all_targets;
     let canon_ctx_root = canon_simplified(host, &ctx.root);
     let containment_ceiling = (PathPolicy::for_native(ctx) == PathPolicy::ContainmentRoot)
         .then_some(canon_ctx_root.as_path());

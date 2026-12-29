@@ -103,7 +103,9 @@ pub use quarantine::{
     SuiteQuarantineState, quarantine_clear, quarantine_list,
 };
 pub use remote::*;
-pub use shared::{SharedPushItem, SharedReject, list_entries_for_push};
+pub use shared::{
+    SharedPushItem, SharedReject, SharedStoreHold, hold_shared_store, list_entries_for_push,
+};
 pub use test_cache::{
     MAX_EVIDENCE_TEST_KEYS, TEST_RESULT_DOMAIN, TEST_RESULT_SCHEMA, TestResultRecord, TestSuiteKey,
 };

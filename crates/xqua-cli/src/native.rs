@@ -241,6 +241,8 @@ const ENGINE_FLAGS: &[Flag] = &[
     switch("--lib"),
     switch("--bins"),
     value("--bin"),
+    switch("--examples"),
+    value("--example"),
     switch("--tests"),
     value("--test"),
     switch("--all-targets"),
@@ -285,6 +287,7 @@ const TEST_FLAGS: &[Flag] = &[
 const EXEC_FLAGS: &[Flag] = &[
     short(value("--package"), "-p"),
     value("--bin"),
+    value("--example"),
     short(switch("--release"), "-r"),
     short(value("--features"), "-F"),
     switch("--all-features"),

@@ -164,11 +164,13 @@ impl CompileKind {
 pub(crate) enum Target {
     Lib,
     Bin(usize),
+    Example(usize),
     BuildScript,
     Run,
     LibTest,
     BinTest(usize),
     Test(usize),
+    ExampleTest(usize),
 }
 
 /// The rustc mode of a unit; `Run` for a build-script run.
@@ -394,7 +396,8 @@ impl UnitGraph {
                         });
                     }
                 }
-                Target::BuildScript | Target::Run => {}
+                Target::BuildScript | Target::Run | Target::Example(_) | Target::ExampleTest(_) => {
+                }
             }
         }
         out.into_iter().collect()
@@ -411,13 +414,13 @@ impl UnitGraph {
         let target = match key.target {
             Target::Lib => "lib".to_string(),
             Target::Bin(index) => format!("bin {}", pkg.bins[index].name),
+            Target::Example(index) => format!("example {}", pkg.examples[index].name),
             Target::BuildScript => "build-script".to_string(),
             Target::Run => "build-script run".to_string(),
             Target::LibTest => "lib test".to_string(),
             Target::BinTest(index) => format!("bin {} test", pkg.bins[index].name),
-            Target::Test(index) => {
-                format!("{} {}", pkg.tests[index].kind(), pkg.tests[index].name)
-            }
+            Target::Test(index) => format!("test {}", pkg.tests[index].name),
+            Target::ExampleTest(index) => format!("example {} test", pkg.examples[index].name),
         };
         format!("{} {} ({target})", pkg.name, pkg.version)
     }
@@ -433,6 +436,9 @@ impl UnitGraph {
                 .map(|lib| lib.name.clone())
                 .unwrap_or_default(),
             Target::Bin(index) | Target::BinTest(index) => pkg.bins[index].name.replace('-', "_"),
+            Target::Example(index) | Target::ExampleTest(index) => {
+                pkg.examples[index].name.replace('-', "_")
+            }
             Target::Test(index) => pkg.tests[index].name.replace('-', "_"),
             Target::BuildScript | Target::Run => "build_script_build".to_string(),
         }
@@ -440,16 +446,19 @@ impl UnitGraph {
 
     /// True for an integration test, not for an example that runs as a test.
     pub(crate) fn is_integration_test(&self, unit: usize) -> bool {
-        let key = &self.units[unit].key;
-        matches!(key.target, Target::Test(index)
-            if !self.packages[key.pkg].manifest.tests[index].example)
+        matches!(self.units[unit].key.target, Target::Test(_))
     }
 
     /// True for a proc-macro lib or a build-script compile or run.
     pub(crate) fn target_for_host(&self, unit: usize) -> bool {
         match self.units[unit].key.target {
             Target::Lib => self.pkg(unit).is_proc_macro(),
-            Target::Bin(_) | Target::LibTest | Target::BinTest(_) | Target::Test(_) => false,
+            Target::Bin(_)
+            | Target::Example(_)
+            | Target::LibTest
+            | Target::BinTest(_)
+            | Target::Test(_)
+            | Target::ExampleTest(_) => false,
             Target::BuildScript | Target::Run => true,
         }
     }
@@ -482,10 +491,12 @@ impl UnitGraph {
                 vec![ty.to_string()]
             }
             Target::Bin(_)
+            | Target::Example(_)
             | Target::BuildScript
             | Target::LibTest
             | Target::BinTest(_)
-            | Target::Test(_) => {
+            | Target::Test(_)
+            | Target::ExampleTest(_) => {
                 vec!["bin".to_string()]
             }
             Target::Run => Vec::new(),
@@ -657,18 +668,31 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
         }
     }
     for name in &inputs.args.test {
+        let found =
+            inputs.selected.iter().any(|&pkg| {
+                let active = &active_map[&pkg];
+                packages[pkg].manifest.tests.iter().any(|t| {
+                    t.name == *name && t.required_features.iter().all(|f| active.contains(f))
+                })
+            });
+        if !found {
+            return Err(Error::operational(
+                "build.target_not_found",
+                format!("no test target named `{name}` in selected packages"),
+            ));
+        }
+    }
+    for name in &inputs.args.example {
         let found = inputs.selected.iter().any(|&pkg| {
             let active = &active_map[&pkg];
-            packages[pkg].manifest.tests.iter().any(|t| {
-                !t.example
-                    && t.name == *name
-                    && t.required_features.iter().all(|f| active.contains(f))
+            packages[pkg].manifest.examples.iter().any(|ex| {
+                ex.name == *name && ex.required_features.iter().all(|f| active.contains(f))
             })
         });
         if !found {
             return Err(Error::operational(
                 "build.target_not_found",
-                format!("no test target named `{name}` in selected packages"),
+                format!("no example target named `{name}` in selected packages"),
             ));
         }
     }
@@ -709,6 +733,8 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
     let any_selector = args.lib
         || args.bins
         || !args.bin.is_empty()
+        || args.examples
+        || !args.example.is_empty()
         || args.tests
         || !args.test.is_empty()
         || args.doc
@@ -720,7 +746,7 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
         && !args.no_run
         && !args.no_test_prune
         && !args.pruned_targets.is_empty();
-    let names_test = |test: &TestTarget| !test.example && args.test.contains(&test.name);
+    let names_test = |test: &TestTarget| args.test.contains(&test.name);
     let is_pruned = |pkg_name: &str, kind: AffectedTargetKind, name: &str| -> bool {
         filter_prune_targets
             && args.pruned_targets.contains(&AffectedTarget {
@@ -729,9 +755,8 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
                 name: name.to_string(),
             })
     };
-    // Examples are not pruned: a test of the same name may be.
     let test_pruned = |pkg: &BuildManifest, test: &TestTarget| {
-        !test.example && is_pruned(&pkg.name, AffectedTargetKind::Test, &test.name)
+        is_pruned(&pkg.name, AffectedTargetKind::Test, &test.name)
     };
     if inputs.mode == Mode::Rustc {
         let mut candidates = Vec::new();
@@ -750,6 +775,13 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
                 .iter()
                 .enumerate()
                 .filter(|(_, test)| test.required_features.iter().all(|f| active.contains(f)))
+                .map(|(i, _)| i)
+                .collect();
+            let active_examples: Vec<usize> = manifest
+                .examples
+                .iter()
+                .enumerate()
+                .filter(|(_, ex)| ex.required_features.iter().all(|f| active.contains(f)))
                 .map(|(i, _)| i)
                 .collect();
             let host = packages[pkg].is_proc_macro();
@@ -784,6 +816,14 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
                         || names_test(&manifest.tests[index])
                     {
                         candidates.push(RustcCandidate::Test { pkg, index });
+                    }
+                }
+                for index in active_examples {
+                    if args.examples
+                        || args.all_targets
+                        || args.example.contains(&manifest.examples[index].name)
+                    {
+                        candidates.push(RustcCandidate::Example { pkg, index });
                     }
                 }
             }
@@ -853,6 +893,9 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
                             .collect();
                         builder.test_unit_with(pkg, index, mode, &active_bins, extra_args)?
                     }
+                    RustcCandidate::Example { pkg, index } => {
+                        builder.example_unit_with(pkg, index, mode, extra_args)?
+                    }
                 };
                 pre_roots.push(root);
             }
@@ -884,6 +927,13 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
                 .iter()
                 .enumerate()
                 .filter(|(_, test)| test.required_features.iter().all(|f| active.contains(f)))
+                .map(|(i, _)| i)
+                .collect();
+            let active_examples: Vec<usize> = manifest
+                .examples
+                .iter()
+                .enumerate()
+                .filter(|(_, ex)| ex.required_features.iter().all(|f| active.contains(f)))
                 .map(|(i, _)| i)
                 .collect();
             let host = packages[pkg].is_proc_macro();
@@ -964,6 +1014,11 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
                                 }
                             }
                         }
+                        for &index in &active_examples {
+                            if manifest.examples[index].test {
+                                pre_roots.push(builder.example_test_unit(pkg, index, mode)?);
+                            }
+                        }
                     } else if args.doc {
                         if let Some(lib) = &manifest.lib
                             && lib.doctest
@@ -1041,6 +1096,15 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
                                 }
                             }
                         }
+                        for &index in &active_examples {
+                            let ex = &manifest.examples[index];
+                            let ex_named = args.examples || args.example.contains(&ex.name);
+                            if ex_named || ((args.tests || args.all_targets) && ex.test) {
+                                pre_roots.push(builder.example_test_unit(pkg, index, mode)?);
+                            } else if args.all_targets {
+                                pre_roots.push(builder.example_unit(pkg, index, mode)?);
+                            }
+                        }
                     }
                 } else if !any_selector {
                     if let Some(lib) = &manifest.lib {
@@ -1084,6 +1148,11 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
                             ));
                         } else {
                             pre_roots.push(builder.test_unit(pkg, index, mode, &active_bins)?);
+                        }
+                    }
+                    for &index in &active_examples {
+                        if manifest.examples[index].test {
+                            pre_roots.push(builder.example_test_unit(pkg, index, mode)?);
                         }
                     }
                 } else if args.doc {
@@ -1146,6 +1215,15 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
                                     &active_bins,
                                 )?);
                             }
+                        }
+                    }
+                    for &index in &active_examples {
+                        let ex = &manifest.examples[index];
+                        let ex_named = args.examples || args.example.contains(&ex.name);
+                        if ex_named || ((args.tests || args.all_targets) && ex.test) {
+                            pre_roots.push(builder.example_test_unit(pkg, index, mode)?);
+                        } else if args.all_targets {
+                            pre_roots.push(builder.example_unit(pkg, index, mode)?);
                         }
                     }
                 }
@@ -1217,6 +1295,14 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
                             pre_roots.push(builder.test_unit(pkg, index, mode, &active_bins)?);
                         }
                     }
+                    for &index in &active_examples {
+                        if args.examples
+                            || args.all_targets
+                            || args.example.contains(&manifest.examples[index].name)
+                        {
+                            pre_roots.push(builder.example_unit(pkg, index, mode)?);
+                        }
+                    }
                 }
             } else if !any_selector {
                 if manifest.lib.is_some() {
@@ -1257,6 +1343,14 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
                         pre_roots.push(builder.test_unit(pkg, index, mode, &active_bins)?);
                     }
                 }
+                for &index in &active_examples {
+                    if args.examples
+                        || args.all_targets
+                        || args.example.contains(&manifest.examples[index].name)
+                    {
+                        pre_roots.push(builder.example_unit(pkg, index, mode)?);
+                    }
+                }
             }
         }
     }
@@ -1280,6 +1374,7 @@ enum RustcCandidate {
     Bin { pkg: usize, index: usize },
     BinTest { pkg: usize, index: usize },
     Test { pkg: usize, index: usize },
+    Example { pkg: usize, index: usize },
 }
 
 impl RustcCandidate {
@@ -1299,12 +1394,11 @@ impl RustcCandidate {
             }
             RustcCandidate::Test { pkg, index } => {
                 let m = &packages[pkg].manifest;
-                format!(
-                    "{} ({} {})",
-                    m.name,
-                    m.tests[index].kind(),
-                    m.tests[index].name
-                )
+                format!("{} (test {})", m.name, m.tests[index].name)
+            }
+            RustcCandidate::Example { pkg, index } => {
+                let m = &packages[pkg].manifest;
+                format!("{} (example {})", m.name, m.examples[index].name)
             }
         }
     }
@@ -1683,7 +1777,7 @@ impl Builder<'_> {
                 self.record_clippy_script(pkg, false, &key.features)?;
             }
         }
-        if mode == UnitMode::Build && !self.pkgs[pkg].manifest.tests[test].example {
+        if mode == UnitMode::Build {
             for &bin in active_bins {
                 let bin_unit = self.bin_unit(pkg, bin, UnitMode::Build)?;
                 self.test_bin_deps.insert(bin_unit);
@@ -1691,6 +1785,92 @@ impl Builder<'_> {
                     unit: bin_unit,
                     extern_name: None,
                 });
+            }
+        }
+        self.pre[id].deps = deps;
+        self.unwind = outer;
+        Ok(id)
+    }
+
+    fn example_unit(&mut self, pkg: usize, example: usize, mode: UnitMode) -> Result<usize> {
+        self.example_unit_with(pkg, example, mode, Vec::new())
+    }
+
+    fn example_unit_with(
+        &mut self,
+        pkg: usize,
+        example: usize,
+        mode: UnitMode,
+        extra_rustc_args: Vec<String>,
+    ) -> Result<usize> {
+        self.example_target_unit(pkg, example, mode, false, extra_rustc_args)
+    }
+
+    fn example_test_unit(&mut self, pkg: usize, example: usize, mode: UnitMode) -> Result<usize> {
+        self.example_target_unit(pkg, example, mode, true, Vec::new())
+    }
+
+    fn example_target_unit(
+        &mut self,
+        pkg: usize,
+        example: usize,
+        mode: UnitMode,
+        as_test: bool,
+        extra_rustc_args: Vec<String>,
+    ) -> Result<usize> {
+        let ex = &self.pkgs[pkg].manifest.examples[example];
+        if !as_test && !ex.crate_types.iter().all(|ty| ty == "bin") {
+            return Err(Error::operational(
+                "conformance.target_kind",
+                format!(
+                    "`{}` example `{}` builds crate-type {:?}; use --via cargo",
+                    self.pkgs[pkg].manifest.name, ex.name, ex.crate_types
+                ),
+            ));
+        }
+        let outer = std::mem::replace(&mut self.unwind, as_test);
+        let profile = self.profile(pkg, false);
+        let target = if as_test {
+            Target::ExampleTest(example)
+        } else {
+            Target::Example(example)
+        };
+        let key = UnitKey {
+            pkg,
+            target,
+            kind: self.compile_kind(false),
+            mode,
+            profile: profile.clone(),
+            features: self.inputs.features.features(pkg, false),
+            crate_type_override: None,
+            extra_rustc_args,
+        };
+        let (id, new) = self.intern(key.clone(), false);
+        if !new {
+            self.unwind = outer;
+            return Ok(id);
+        }
+        let mut deps = Vec::new();
+        if self.pkgs[pkg].has_rust_linkable_lib()
+            && let Some(lib) = &self.pkgs[pkg].manifest.lib
+        {
+            let name = lib.name.clone();
+            let unit = self.own_lib_unit(pkg, mode)?;
+            deps.push(UnitDep {
+                unit,
+                extern_name: Some(name),
+            });
+        }
+        deps.extend(self.normal_deps(pkg, false, mode)?);
+        deps.extend(self.dev_deps(pkg, false, mode)?);
+        if self.pkgs[pkg].has_script() {
+            let run = self.run_unit(pkg, false, &key.features, &profile)?;
+            deps.push(UnitDep {
+                unit: run,
+                extern_name: None,
+            });
+            if mode == UnitMode::Clippy {
+                self.record_clippy_script(pkg, false, &key.features)?;
             }
         }
         self.pre[id].deps = deps;
@@ -2074,6 +2254,9 @@ fn check_target_names(graph: &UnitGraph) -> Result<()> {
         let (what, name) = match unit.key.target {
             Target::Bin(index) | Target::BinTest(index) => ("bin", &manifest.bins[index].name),
             Target::Test(index) => ("test", &manifest.tests[index].name),
+            Target::Example(index) | Target::ExampleTest(index) => {
+                ("example", &manifest.examples[index].name)
+            }
             _ => continue,
         };
         check_name(&manifest.dir.join("Cargo.toml"), what, name)?;
@@ -2262,7 +2445,7 @@ fn emit(graph: &UnitGraph, id: usize) -> &'static str {
 fn is_test_unit(target: Target) -> bool {
     matches!(
         target,
-        Target::LibTest | Target::BinTest(_) | Target::Test(_)
+        Target::LibTest | Target::BinTest(_) | Target::Test(_) | Target::ExampleTest(_)
     )
 }
 
@@ -2310,7 +2493,7 @@ fn needs_object(graph: &UnitGraph, id: usize) -> bool {
 /// Bins, build scripts, and pure root cdylib/staticlib units take part in LTO themselves.
 fn lto_eligible(graph: &UnitGraph, id: usize) -> bool {
     match graph.units[id].key.target {
-        Target::Bin(_) | Target::BuildScript => true,
+        Target::Bin(_) | Target::Example(_) | Target::BuildScript => true,
         Target::Lib => {
             graph.units[id].root
                 && !graph.has_rlib(id)
@@ -2390,9 +2573,10 @@ fn metadata(graph: &mut UnitGraph, toolchain_id: &str, target_triple: &str) -> R
             Target::Run => "run".to_string(),
             Target::LibTest => "lib-test".to_string(),
             Target::BinTest(index) => format!("bin-test:{}", pkg.manifest.bins[index].name),
-            Target::Test(index) => {
-                let test = &pkg.manifest.tests[index];
-                format!("{}:{}", test.kind(), test.name)
+            Target::Test(index) => format!("test:{}", pkg.manifest.tests[index].name),
+            Target::Example(index) => format!("example:{}", pkg.manifest.examples[index].name),
+            Target::ExampleTest(index) => {
+                format!("example-test:{}", pkg.manifest.examples[index].name)
             }
         };
         let effective_triple = match key.kind {
@@ -2910,7 +3094,12 @@ mod tests {
                 &args,
             )?;
             let mut out: Vec<(String, bool)> = (0..g.units.len())
-                .filter(|&id| matches!(g.units[id].key.target, Target::Test(_)))
+                .filter(|&id| {
+                    matches!(
+                        g.units[id].key.target,
+                        Target::Test(_) | Target::ExampleTest(_)
+                    )
+                })
                 .map(|id| (g.label(id), !g.units[id].deps.is_empty()))
                 .collect();
             out.sort();
@@ -2918,8 +3107,8 @@ mod tests {
         };
         let row = |name: &str, bins: bool| (format!("app 0.1.0 ({name})"), bins);
         let all = [
-            row("example it", false),
-            row("example lib-like", false),
+            row("example it test", false),
+            row("example lib-like test", false),
             row("test it", true),
         ];
         assert_eq!(tests("xqua test").unwrap(), all);

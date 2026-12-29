@@ -114,13 +114,13 @@ fn slot_key(plan: &EnginePlan, layout: &Layout, unit: usize) -> String {
         Target::Lib if graph.pkg(unit).is_proc_macro() => "proc-macro".to_string(),
         Target::Lib => "lib".to_string(),
         Target::Bin(index) => format!("bin:{}", pkg.bins[index].name),
+        Target::Example(index) => format!("example:{}", pkg.examples[index].name),
         Target::BuildScript => "build-script".to_string(),
         Target::Run => "run".to_string(),
         Target::LibTest => "lib-test".to_string(),
         Target::BinTest(index) => format!("bin-test:{}", pkg.bins[index].name),
-        Target::Test(index) => {
-            format!("{}:{}", pkg.tests[index].kind(), pkg.tests[index].name)
-        }
+        Target::Test(index) => format!("test:{}", pkg.tests[index].name),
+        Target::ExampleTest(index) => format!("example-test:{}", pkg.examples[index].name),
     };
     format!(
         "{profile_rel}|{}|{}|{}|{}|{}",

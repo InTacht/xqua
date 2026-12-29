@@ -2901,7 +2901,7 @@ fn compute_filter_prune(
                 });
             }
         }
-        for test in manifest.tests.iter().filter(|test| !test.example) {
+        for test in &manifest.tests {
             candidates.push(xqua_intel::PruneCandidateTarget {
                 pkg: manifest.name.clone(),
                 kind: xqua_intel::PruneTargetKind::Test,
@@ -4176,8 +4176,19 @@ pub(crate) fn relevant_engine_check_targets(
     let has_test = before_sep
         .iter()
         .any(|t| t == "--test" || t.starts_with("--test="));
+    let has_examples = before_sep.iter().any(|t| t == "--examples");
+    let has_example = before_sep
+        .iter()
+        .any(|t| t == "--example" || t.starts_with("--example="));
     let has_all_targets = before_sep.iter().any(|t| t == "--all-targets");
-    let any_selector = has_lib || has_bins || has_bin || has_tests || has_test || has_all_targets;
+    let any_selector = has_lib
+        || has_bins
+        || has_bin
+        || has_tests
+        || has_test
+        || has_examples
+        || has_example
+        || has_all_targets;
 
     targets
         .iter()
@@ -4203,8 +4214,9 @@ fn include_named_targets(impact: &mut xqua_intel::ImpactReport, argv: &[String])
     let names_targets = argv.iter().take_while(|t| *t != "--").any(|t| {
         matches!(
             t.as_str(),
-            "--lib" | "--bin" | "--bins" | "--test" | "--all-targets"
+            "--lib" | "--bin" | "--bins" | "--example" | "--examples" | "--test" | "--all-targets"
         ) || t.starts_with("--bin=")
+            || t.starts_with("--example=")
             || t.starts_with("--test=")
     });
     if !names_targets {

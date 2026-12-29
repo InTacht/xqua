@@ -666,8 +666,12 @@ impl Drop for JobGrant<'_> {
 /// Longest-processing-time class: integration binaries before lib and bin unit tests.
 fn lpt_class(target: Target) -> u8 {
     match target {
-        Target::Test(_) => 0,
-        Target::Lib | Target::Bin(_) | Target::LibTest | Target::BinTest(_) => 1,
+        Target::Test(_) | Target::ExampleTest(_) => 0,
+        Target::Lib
+        | Target::Bin(_)
+        | Target::Example(_)
+        | Target::LibTest
+        | Target::BinTest(_) => 1,
         Target::BuildScript | Target::Run => 2,
     }
 }
@@ -824,6 +828,7 @@ fn test_unit_tie_name(graph: &UnitGraph, unit: usize) -> String {
     let target_name = match key.target {
         Target::Lib | Target::LibTest => "lib".to_string(),
         Target::Bin(i) | Target::BinTest(i) => manifest.bins[i].name.clone(),
+        Target::Example(i) | Target::ExampleTest(i) => manifest.examples[i].name.clone(),
         Target::Test(i) => manifest.tests[i].name.clone(),
         Target::BuildScript => "build-script".to_string(),
         Target::Run => "run".to_string(),
@@ -872,6 +877,15 @@ fn ordered_test_units(
                 out.push(unit);
             }
         }
+        for i in 0..graph.packages[pkg].manifest.examples.len() {
+            if let Some(unit) = (0..graph.units.len()).find(|&u| {
+                graph.units[u].root
+                    && graph.units[u].key.pkg == pkg
+                    && graph.units[u].key.target == Target::ExampleTest(i)
+            }) {
+                out.push(unit);
+            }
+        }
     }
     let rows = out
         .into_iter()
@@ -894,7 +908,8 @@ fn suite_id_for_unit(graph: &UnitGraph, unit: usize) -> String {
     match key.target {
         Target::LibTest => format!("{}::lib", m.name),
         Target::BinTest(i) => format!("{}::bin:{}", m.name, m.bins[i].name),
-        Target::Test(i) => format!("{}::{}:{}", m.name, m.tests[i].kind(), m.tests[i].name),
+        Target::Test(i) => format!("{}::test:{}", m.name, m.tests[i].name),
+        Target::ExampleTest(i) => format!("{}::example:{}", m.name, m.examples[i].name),
         _ => format!("{}::other", m.name),
     }
 }
@@ -905,7 +920,8 @@ fn target_label_for_unit(graph: &UnitGraph, unit: usize) -> String {
     match key.target {
         Target::LibTest => "lib".to_string(),
         Target::BinTest(i) => format!("bin:{}", m.bins[i].name),
-        Target::Test(i) => format!("{}:{}", m.tests[i].kind(), m.tests[i].name),
+        Target::Test(i) => format!("test:{}", m.tests[i].name),
+        Target::ExampleTest(i) => format!("example:{}", m.examples[i].name),
         _ => "other".to_string(),
     }
 }
@@ -945,6 +961,10 @@ fn format_suite_header(plan: &EnginePlan, unit: usize, exe: &Path) -> String {
         }
         Target::Test(i) => {
             let shown = display_source(plan, pkg, &m.tests[i].path);
+            format!("     Running {} ({})", shown.display(), exe.display())
+        }
+        Target::ExampleTest(i) => {
+            let shown = display_source(plan, pkg, &m.examples[i].path);
             format!("     Running {} ({})", shown.display(), exe.display())
         }
         _ => String::new(),
