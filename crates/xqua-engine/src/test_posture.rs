@@ -492,11 +492,11 @@ mod tests {
     }
 
     #[test]
-    fn unset_is_trace_with_the_default_network() {
+    fn unset_is_auto_with_the_default_network() {
         for open in [true, false] {
             let posture = TestPosture::resolve(&config(None, None), None, open);
-            assert_eq!(posture.mode, TestSandboxMode::Trace);
-            assert!(!posture.confines());
+            assert_eq!(posture.mode, TestSandboxMode::Auto);
+            assert!(posture.confines());
             assert_eq!(posture.network, open);
             assert_eq!(posture.mode_from, PostureSource::Default);
             assert_eq!(posture.network_from, PostureSource::Default);
@@ -560,7 +560,8 @@ mod tests {
             ..config(sandbox, None)
         };
         let posture = TestPosture::resolve(&generated(None), None, true);
-        assert_eq!(posture.mode, TestSandboxMode::Trace);
+        assert_eq!(posture.mode, TestSandboxMode::Auto);
+        assert!(posture.confines() && posture.network);
         // From the flag, or from the repository.
         for (sandbox, flag) in [(None, AUTO), (None, REQUIRE), (AUTO, None)] {
             let posture = TestPosture::resolve(&generated(sandbox), flag, true);

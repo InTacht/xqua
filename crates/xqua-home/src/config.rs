@@ -398,12 +398,11 @@ impl TestConfinementMode {
 /// Test execution sandbox posture (`[test].sandbox`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TestSandboxMode {
-    /// Run with live impurity tracing (`seccomp-trace-v1` on Linux) and no sandbox
-    /// (default). Files hold no mode that nobody chose, so another default here
-    /// reaches every home.
-    #[default]
+    /// Run with live impurity tracing (`seccomp-trace-v1` on Linux) and no sandbox.
     Trace,
-    /// Enforce the sandbox where the OS supports it.
+    /// Enforce the sandbox where the OS supports it (default). Files hold no
+    /// mode that nobody chose, so another default here reaches every home.
+    #[default]
     Auto,
     /// Fail closed if enforced sandboxing is unsupported.
     Require,
@@ -2820,7 +2819,7 @@ mod tests {
         assert_eq!(TestCacheMode::parse("off"), Some(TestCacheMode::Off));
         assert_eq!(TestCacheMode::parse("strict"), None);
 
-        assert_eq!(TestSandboxMode::default(), TestSandboxMode::Trace);
+        assert_eq!(TestSandboxMode::default(), TestSandboxMode::Auto);
         assert_eq!(TestSandboxMode::Trace.as_str(), "trace");
         assert_eq!(TestSandboxMode::Auto.as_str(), "auto");
         assert_eq!(TestSandboxMode::Require.as_str(), "require");

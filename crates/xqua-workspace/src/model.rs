@@ -1050,6 +1050,7 @@ mod tests {
     fn repo_cannot_loosen() {
         for (home, repo, want) in [
             (None, OFF, None),
+            (None, TRACE, None),
             (AUTO, TRACE, AUTO),
             (REQUIRE, AUTO, REQUIRE),
             (TRACE, OFF, TRACE),
@@ -1060,7 +1061,6 @@ mod tests {
             assert!(!changed.sandbox);
         }
         for (home, repo) in [
-            (None, TRACE),
             (None, AUTO),
             (None, REQUIRE),
             (AUTO, AUTO),
