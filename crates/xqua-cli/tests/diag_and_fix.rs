@@ -313,8 +313,8 @@ pub fn alpha() -> i32 {
 }
 ";
     let plain = "pub fn alpha() -> i32 {\n    42\n}\n";
-    // The limits are for `data` without `receipt`, and for `receipt`.
-    for (lib, test, args, name, place, message, right, limits) in [
+    // The limit is for `data` without `receipt_path`.
+    for (lib, test, args, name, place, message, right, limit) in [
         (
             unit,
             "",
@@ -323,7 +323,7 @@ pub fn alpha() -> i32 {
             "a/src/lib.rs:9:9",
             "assertion `left == right` failed: wrong price",
             "99",
-            [1_550, 800],
+            1_200,
         ),
         (
             plain,
@@ -333,7 +333,7 @@ pub fn alpha() -> i32 {
             "a/tests/it.rs:3:5",
             "assertion `left == right` failed",
             "98",
-            [1_700, 1_000],
+            1_200,
         ),
         (
             doc,
@@ -343,7 +343,7 @@ pub fn alpha() -> i32 {
             "a/src/lib.rs:",
             "assertion `left == right` failed",
             "97",
-            [1_550, 600],
+            1_200,
         ),
     ] {
         write(&ws.join("a/src/lib.rs"), lib);
@@ -378,14 +378,9 @@ pub fn alpha() -> i32 {
         );
         assert!(stored["units"][0]["key"].is_string(), "{stored}");
 
-        // Without the paths, whose length depends on the machine.
-        let mut receipt = data["receipt"].take();
-        for unit in receipt["units"].as_array_mut().expect("units") {
-            unit.as_object_mut().expect("unit").remove("shared_reject");
-        }
-        for name in ["receipt", "receipt_path", "target_dir"] {
-            data.as_object_mut().expect("data").remove(name);
-        }
+        assert!(data.get("receipt").is_none(), "{data}");
+        assert!(data.get("target_dir").is_none(), "{data}");
+        data.as_object_mut().expect("data").remove("receipt_path");
         for suite in data["tests"]["suite_reports"]
             .as_array_mut()
             .expect("suites")
@@ -393,10 +388,8 @@ pub fn alpha() -> i32 {
             let suite = suite.as_object_mut().expect("suite");
             suite.remove("withheld_reason");
         }
-        for (part, limit) in [&data, &receipt].into_iter().zip(limits) {
-            let len = part.to_string().len();
-            assert!(len <= limit, "{args}: {len} > {limit}: {part}");
-        }
+        let len = data.to_string().len();
+        assert!(len <= limit, "{args}: {len} > {limit}: {data}");
     }
 }
 
