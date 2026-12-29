@@ -924,6 +924,7 @@ impl CliMcpHandler {
             },
             "abandon" => SessionCmd::Abandon {
                 id: req_str(args, "id", "abandon")?,
+                keep_branch: opt_bool(args, "keep_branch").unwrap_or(false),
                 json: true,
             },
             "recover" => SessionCmd::Recover {

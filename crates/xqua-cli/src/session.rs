@@ -193,6 +193,9 @@ pub enum SessionCmd {
     Abandon {
         /// Session id.
         id: String,
+        /// Keep session branches that have unlanded commits in the mirror repo.
+        #[arg(long)]
+        keep_branch: bool,
         /// Print the JSON envelope.
         #[arg(long)]
         json: bool,
@@ -501,9 +504,32 @@ pub fn run(home: &Home, host: &Host<'_>, args: &SessionArgs) -> Result<Output> {
             let (record, reconciled) = sessions.reconcile(id.as_str(), *fetch)?;
             reconcile_output(record, reconciled)
         }
-        SessionCmd::Abandon { id, .. } => {
+        SessionCmd::Abandon {
+            id, keep_branch, ..
+        } => {
             let id = SessionId::parse(id.clone())?;
-            record_output(sessions.abandon(id.as_str())?)
+            let record = sessions.abandon_with(id.as_str(), *keep_branch)?;
+            let unlanded: Vec<&str> = record
+                .repos
+                .iter()
+                .filter(|r| r.commit != r.base_commit)
+                .map(|r| r.branch.as_str())
+                .collect();
+            if !unlanded.is_empty() && !*keep_branch {
+                eprintln!(
+                    "warning: session.abandon dropped unlanded commits on {}; re-run with --keep-branch to preserve session branches",
+                    unlanded.join(", ")
+                );
+            }
+            let mut out = record_output(record.clone())?;
+            if *keep_branch && !unlanded.is_empty() {
+                if let Some(obj) = out.data.as_object_mut() {
+                    obj.insert("kept_branches".to_string(), json!(unlanded));
+                }
+                out.human
+                    .push_str(&format!(" kept_branches={}", unlanded.join(",")));
+            }
+            Ok(out)
         }
         SessionCmd::Recover { id, .. } => recover(&sessions, id),
         SessionCmd::Lease { cmd } => lease(home, host, &sessions, cmd),

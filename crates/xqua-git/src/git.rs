@@ -398,6 +398,29 @@ impl<'a> Git<'a> {
         self.fetch_source(&id, source_id, &fetch_target)
     }
 
+    /// Refresh a local non-URL primary source into `refs/xqua/sources/<id>/heads/*`
+    /// without touching landing branches. No-op for origin/URL sources or missing paths.
+    pub fn refresh_local_primary(&self, meta: &RepoMeta) -> Result<()> {
+        if meta.kind == RepoKind::Origin {
+            return Ok(());
+        }
+        let Some(source_id) = meta.primary_source.as_deref() else {
+            return Ok(());
+        };
+        let Some(source) = meta
+            .sources
+            .iter()
+            .find(|entry| entry.source_id == source_id)
+        else {
+            return Ok(());
+        };
+        if self.host.fs.metadata(Path::new(&source.value)).is_err() {
+            return Ok(());
+        }
+        let id = Self::id_of(meta)?;
+        self.fetch_source(&id, source_id, &source.value)
+    }
+
     /// Scan at most [`MAX_RECONCILE_SCAN`] first-parent commits from
     /// `target_commit` back toward `base_commit` and return the commit closest
     /// to `base_commit` whose git root tree OID equals `expected_tree`.
@@ -1956,11 +1979,35 @@ impl<'a> Git<'a> {
                         None,
                     )?;
                 }
-                Some(existing) if existing != oid => diverged.push(name),
+                Some(existing) if existing != oid => {
+                    if !self.is_ancestor_bare(&bare, &existing, &oid)? {
+                        diverged.push(name);
+                    }
+                }
                 Some(_) => {}
             }
         }
         Ok(diverged)
+    }
+
+    fn is_ancestor_bare(&self, bare: &Path, ancestor: &str, descendant: &str) -> Result<bool> {
+        validate_oid(ancestor)?;
+        validate_oid(descendant)?;
+        let output = self.run(
+            &[
+                format!("--git-dir={}", bare.display()),
+                "merge-base".to_string(),
+                "--is-ancestor".to_string(),
+                ancestor.to_string(),
+                descendant.to_string(),
+            ],
+            None,
+        )?;
+        match output.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => Err(self.command_error(&["merge-base".to_string()], &output)),
+        }
     }
 
     fn list_refs(&self, repo_id: &RepoId, prefix: &str) -> Result<Vec<(String, String)>> {
@@ -2600,25 +2647,9 @@ impl GitStore for Git<'_> {
     }
 
     fn is_ancestor(&self, repo: &RepoMeta, ancestor: &str, descendant: &str) -> Result<bool> {
-        validate_oid(ancestor)?;
-        validate_oid(descendant)?;
         let id = Self::id_of(repo)?;
         let bare = self.bare_path(&id);
-        let output = self.run(
-            &[
-                format!("--git-dir={}", bare.display()),
-                "merge-base".to_string(),
-                "--is-ancestor".to_string(),
-                ancestor.to_string(),
-                descendant.to_string(),
-            ],
-            None,
-        )?;
-        match output.status.code() {
-            Some(0) => Ok(true),
-            Some(1) => Ok(false),
-            _ => Err(self.command_error(&["merge-base".to_string()], &output)),
-        }
+        self.is_ancestor_bare(&bare, ancestor, descendant)
     }
 
     fn update_ref(&self, repo: &RepoMeta, name: &str, new: &str, old: &str) -> Result<()> {
