@@ -262,6 +262,23 @@ impl Layout {
     }
 }
 
+fn sets_split_debuginfo(args: &[String]) -> bool {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg.starts_with("-Csplit-debuginfo=") {
+            return true;
+        }
+        if arg == "-C"
+            && iter
+                .next()
+                .is_some_and(|next| next.starts_with("split-debuginfo="))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// One process to run.
 #[derive(Clone, Debug)]
 pub(crate) struct Invocation {
@@ -807,6 +824,12 @@ pub(crate) fn compile(
     }
     if profile.debuginfo_on() {
         push(&["-C", &format!("debuginfo={}", profile.debuginfo)]);
+        if layout.naming_for(u.key.kind).os == "macos"
+            && !sets_split_debuginfo(&u.key.extra_rustc_args)
+            && !sets_split_debuginfo(plan.rustflags_for(u.key.kind))
+        {
+            push(&["-C", "split-debuginfo=unpacked"]);
+        }
     }
     let lints = lint_flags(m);
     a.extend(lints);
@@ -3119,5 +3142,67 @@ mod tests {
         assert!(!ienv.env_isolated);
         assert_eq!(xqua_os::env_get(&ienv.exec, "CUSTOM_RAW"), Some("raw"));
         assert_eq!(xqua_os::env_get(&ienv.exec, IN_ACTION_ENV), None);
+    }
+
+    #[test]
+    fn macos_emits_split_debuginfo_unpacked_when_debuginfo_on_and_not_overridden() {
+        let mut kit = Kit::new("rustc-args-split-dbg");
+        kit.pkg(
+            "app",
+            true,
+            "",
+            &[("src/lib.rs", "pub fn f() -> u32 { 1 }\n")],
+        );
+        let args_parsed =
+            parse_engine_argv(&["xqua".into(), "check".into(), "-p".into(), "app".into()])
+                .unwrap()
+                .unwrap();
+        let (graph, _) = testkit::graph_args(
+            kit.load(),
+            &["app"],
+            &Profiles::default(),
+            ProfileName::Dev,
+            &args_parsed,
+        )
+        .unwrap();
+        let mut plan = test_plan(&kit, "xqua check -p app", graph, Purpose::Dev);
+        let macos = vec![Cfg::KeyPair("target_os".into(), "macos".into())];
+        plan.host_cfgs = macos.clone();
+        plan.target_cfgs = macos;
+
+        let layout = Layout::with_jobserver(&plan, String::new());
+        let map = build_map(&plan.graph);
+        let inv = compile(&plan, &layout, &map, 0, &[], &[]);
+        assert!(
+            inv.argv
+                .windows(2)
+                .any(|w| w == ["-C", "split-debuginfo=unpacked"])
+        );
+
+        // Overridden by rustflags -> not duplicated.
+        plan.flags.host_rustflags = vec!["-C".into(), "split-debuginfo=packed".into()];
+        plan.flags.target_rustflags = vec!["-C".into(), "split-debuginfo=packed".into()];
+        let inv_over = compile(&plan, &layout, &map, 0, &[], &[]);
+        assert!(
+            !inv_over
+                .argv
+                .windows(2)
+                .any(|w| w == ["-C", "split-debuginfo=unpacked"])
+        );
+
+        // Linux -> not emitted.
+        let linux = vec![Cfg::KeyPair("target_os".into(), "linux".into())];
+        plan.host_cfgs = linux.clone();
+        plan.target_cfgs = linux;
+        plan.flags.host_rustflags.clear();
+        plan.flags.target_rustflags.clear();
+        let linux_layout = Layout::with_jobserver(&plan, String::new());
+        let inv_linux = compile(&plan, &linux_layout, &map, 0, &[], &[]);
+        assert!(
+            !inv_linux
+                .argv
+                .windows(2)
+                .any(|w| w == ["-C", "split-debuginfo=unpacked"])
+        );
     }
 }
