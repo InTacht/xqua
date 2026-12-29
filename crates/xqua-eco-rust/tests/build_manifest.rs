@@ -396,10 +396,7 @@ fn test_build_manifest_parse() {
         Some("xqua_daemon")
     );
     assert!(parsed["xqua-daemon"].bins.iter().any(|b| b.name == "xquad"));
-    assert!(matches!(
-        parsed["xqua-eco-rust"].build,
-        BuildScript::Path(_)
-    ));
+    assert!(matches!(parsed["xqua-eco-rust"].build, BuildScript::None));
     // No member opts into `[workspace.lints]`, so no lint flags reach rustc.
     assert!(parsed.values().all(|built| built.lints.is_empty()));
 

@@ -30,5 +30,114 @@ pub use toolchain::{
 };
 pub use xqua_lock::{LeanToolchainPin, ToolchainPin, XquaLock};
 
-/// The host triple this binary was built for, fixed at build time.
-pub const HOST_TRIPLE: &str = env!("XQUA_HOST_TRIPLE");
+/// The host triple this binary was built for, determined at compile time from
+/// target `cfg` attributes without a build script.
+pub const HOST_TRIPLE: &str = {
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
+    {
+        "x86_64-unknown-linux-gnu"
+    }
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "musl"))]
+    {
+        "x86_64-unknown-linux-musl"
+    }
+    #[cfg(all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"))]
+    {
+        "aarch64-unknown-linux-gnu"
+    }
+    #[cfg(all(target_arch = "aarch64", target_os = "linux", target_env = "musl"))]
+    {
+        "aarch64-unknown-linux-musl"
+    }
+    #[cfg(all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"))]
+    {
+        "riscv64gc-unknown-linux-gnu"
+    }
+    #[cfg(all(target_arch = "riscv64", target_os = "linux", target_env = "musl"))]
+    {
+        "riscv64gc-unknown-linux-musl"
+    }
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    {
+        "aarch64-apple-darwin"
+    }
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    {
+        "x86_64-apple-darwin"
+    }
+    #[cfg(all(target_arch = "x86_64", target_os = "windows", target_env = "msvc"))]
+    {
+        "x86_64-pc-windows-msvc"
+    }
+    #[cfg(all(target_arch = "x86_64", target_os = "windows", target_env = "gnu"))]
+    {
+        "x86_64-pc-windows-gnu"
+    }
+    #[cfg(all(target_arch = "aarch64", target_os = "windows", target_env = "msvc"))]
+    {
+        "aarch64-pc-windows-msvc"
+    }
+    #[cfg(all(target_arch = "aarch64", target_os = "windows", target_env = "gnu"))]
+    {
+        "aarch64-pc-windows-gnullvm"
+    }
+    #[cfg(all(target_arch = "x86", target_os = "windows", target_env = "msvc"))]
+    {
+        "i686-pc-windows-msvc"
+    }
+    #[cfg(all(target_arch = "x86", target_os = "windows", target_env = "gnu"))]
+    {
+        "i686-pc-windows-gnu"
+    }
+    #[cfg(all(target_arch = "x86_64", target_os = "freebsd"))]
+    {
+        "x86_64-unknown-freebsd"
+    }
+    #[cfg(all(target_arch = "aarch64", target_os = "freebsd"))]
+    {
+        "aarch64-unknown-freebsd"
+    }
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"),
+        all(target_arch = "x86_64", target_os = "linux", target_env = "musl"),
+        all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"),
+        all(target_arch = "aarch64", target_os = "linux", target_env = "musl"),
+        all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"),
+        all(target_arch = "riscv64", target_os = "linux", target_env = "musl"),
+        all(target_arch = "aarch64", target_os = "macos"),
+        all(target_arch = "x86_64", target_os = "macos"),
+        all(target_arch = "x86_64", target_os = "windows", target_env = "msvc"),
+        all(target_arch = "x86_64", target_os = "windows", target_env = "gnu"),
+        all(target_arch = "aarch64", target_os = "windows", target_env = "msvc"),
+        all(target_arch = "aarch64", target_os = "windows", target_env = "gnu"),
+        all(target_arch = "x86", target_os = "windows", target_env = "msvc"),
+        all(target_arch = "x86", target_os = "windows", target_env = "gnu"),
+        all(target_arch = "x86_64", target_os = "freebsd"),
+        all(target_arch = "aarch64", target_os = "freebsd"),
+    )))]
+    {
+        compile_error!("unsupported host target for xqua_eco_rust::HOST_TRIPLE");
+    }
+};
+
+#[cfg(test)]
+mod host_triple_tests {
+    use super::HOST_TRIPLE;
+
+    #[test]
+    fn host_triple_is_non_empty_and_matches_env_consts() {
+        assert!(!HOST_TRIPLE.is_empty());
+        assert!(HOST_TRIPLE.split('-').count() >= 3);
+        let arch = match std::env::consts::ARCH {
+            "x86" => "i686",
+            "riscv64" => "riscv64gc",
+            other => other,
+        };
+        let os = match std::env::consts::OS {
+            "macos" => "apple-darwin",
+            other => other,
+        };
+        assert!(HOST_TRIPLE.starts_with(arch), "{HOST_TRIPLE} vs {arch}");
+        assert!(HOST_TRIPLE.contains(os), "{HOST_TRIPLE} vs {os}");
+    }
+}

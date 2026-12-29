@@ -25,11 +25,37 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 // stays below the 107-byte Linux and 103-byte macOS Unix socket path limits.
 const MAX_BASE_BYTES: usize = 48;
 
+fn has_workspace_manifest(dir: &Path) -> bool {
+    let manifest = dir.join("Cargo.toml");
+    fs::read_to_string(&manifest).is_ok_and(|text| text.contains("[workspace]"))
+}
+
+fn find_workspace_from(start: PathBuf) -> Option<PathBuf> {
+    let mut cur = fs::canonicalize(&start).unwrap_or(start);
+    loop {
+        if has_workspace_manifest(&cur) {
+            return Some(cur);
+        }
+        if !cur.pop() {
+            return None;
+        }
+    }
+}
+
 fn workspace_root() -> PathBuf {
-    let raw = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..");
-    fs::canonicalize(&raw).unwrap_or(raw)
+    let candidates = [
+        std::env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from),
+        std::env::current_dir().ok(),
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf)),
+    ];
+    for start in candidates.into_iter().flatten() {
+        if let Some(root) = find_workspace_from(start) {
+            return root;
+        }
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
 fn is_usable_base(dir: &Path, ws: &Path, tmp: &Path) -> bool {
