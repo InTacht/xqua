@@ -40,7 +40,7 @@ mod imp {
         collections::{HashMap, HashSet},
         ffi::{CString, OsStr, OsString},
         fs::File,
-        io::{self, Read, Write},
+        io::{self, BufWriter, Read, Write},
         os::unix::{
             ffi::{OsStrExt, OsStringExt},
             fs::{FileExt, MetadataExt},
@@ -59,6 +59,29 @@ mod imp {
         TAG_PATH, TAG_VANISHED, TAG_WRITE_CREATE, TAG_WRITE_MUTATION, TRACE_MAGIC,
         TraceSetupErrorKind,
     };
+
+    const PTRACE_GET_SYSCALL_INFO: libc::c_uint = 0x420e;
+    const PTRACE_SYSCALL_INFO_SECCOMP: u8 = 3;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct PtraceSyscallInfoSeccomp {
+        nr: u64,
+        args: [u64; 6],
+        ret_data: u32,
+        _pad: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct PtraceSyscallInfo {
+        op: u8,
+        reserved: [u8; 3],
+        arch: u32,
+        instruction_pointer: u64,
+        stack_pointer: u64,
+        seccomp: PtraceSyscallInfoSeccomp,
+    }
 
     const TRACE_DATA_FOREIGN_ARCH: u32 = 0xFFFF;
     const BPF_LD_W_ABS: u16 = 0x20;
@@ -693,7 +716,7 @@ mod imp {
     }
 
     struct TraceStream {
-        file: File,
+        file: BufWriter<File>,
         bytes_written: usize,
         /// Emitted frames.
         seen: HashSet<(u8, Vec<u8>)>,
@@ -715,14 +738,57 @@ mod imp {
         stops: u64,
         /// Per-tid cached `AT_FDCWD` path, cleared on `chdir`/`fchdir`/namespace changes.
         cwd_cache: HashMap<libc::pid_t, Vec<u8>>,
+        /// Canonical incremental directory inside `engine_dir` skipped when symlink-free.
+        skip_dir: Option<Vec<u8>>,
+        /// Disables `skip_dir` fast-skip as soon as any `symlink`/`symlinkat` occurs.
+        symlink_seen: bool,
         truncated_reason: Option<String>,
         untraced_reason: Option<(i32, String)>,
     }
 
+    /// Lexically checks whether `path` lies strictly inside `prefix` without escaping via `..`.
+    pub(crate) fn normalized_inside(path: &[u8], prefix: &[u8]) -> bool {
+        if !path.starts_with(b"/") || path.starts_with(b"/proc/") || prefix.is_empty() {
+            return false;
+        }
+        let prefix = prefix.strip_suffix(b"/").unwrap_or(prefix);
+        if prefix.is_empty() {
+            return false;
+        }
+        // Fast path: no `.` or `..` segments or double slashes.
+        if !path.windows(2).any(|w| w == b"/." || w == b"//") && !path.ends_with(b"/.") {
+            return path.starts_with(prefix)
+                && (path.len() == prefix.len() || path[prefix.len()] == b'/');
+        }
+        let mut stack: Vec<&[u8]> = Vec::new();
+        for comp in path.split(|b| *b == b'/') {
+            match comp {
+                b"" | b"." => {}
+                b".." => {
+                    stack.pop();
+                }
+                _ => stack.push(comp),
+            }
+        }
+        let prefix_comps = prefix.split(|b| *b == b'/').filter(|c| !c.is_empty());
+        for (idx, p) in prefix_comps.enumerate() {
+            if stack.get(idx).copied() != Some(p) {
+                return false;
+            }
+        }
+        true
+    }
+
     impl TraceStream {
-        fn new(file: File) -> Self {
+        fn new(file: File, skip_dir: Option<Vec<u8>>) -> Self {
+            let skip_dir = skip_dir.and_then(|mut bytes| {
+                while bytes.last() == Some(&b'/') && bytes.len() > 1 {
+                    bytes.pop();
+                }
+                (!bytes.is_empty()).then_some(bytes)
+            });
             Self {
-                file,
+                file: BufWriter::with_capacity(64 * 1024, file),
                 bytes_written: 0,
                 seen: HashSet::new(),
                 observed: HashMap::new(),
@@ -736,13 +802,24 @@ mod imp {
                 started: inode_clock_now(),
                 stops: 0,
                 cwd_cache: HashMap::new(),
+                skip_dir,
+                symlink_seen: false,
                 truncated_reason: None,
                 untraced_reason: None,
             }
         }
 
+        fn is_skipped(&self, abs_path: &[u8]) -> bool {
+            !self.symlink_seen
+                && self
+                    .skip_dir
+                    .as_deref()
+                    .is_some_and(|prefix| normalized_inside(abs_path, prefix))
+        }
+
         fn write_magic(&mut self) -> io::Result<()> {
             self.file.write_all(TRACE_MAGIC)?;
+            self.file.flush()?;
             self.bytes_written += TRACE_MAGIC.len();
             Ok(())
         }
@@ -806,6 +883,16 @@ mod imp {
         /// Record that the stopped thread `tid` is about to use `abs_path`. The
         /// call itself has not changed anything yet.
         fn observe(&mut self, tid: libc::pid_t, kind: RawTraceKind, abs_path: Vec<u8>) {
+            if matches!(
+                kind,
+                RawTraceKind::Path
+                    | RawTraceKind::Content
+                    | RawTraceKind::WriteCreate
+                    | RawTraceKind::Dir
+            ) && self.is_skipped(&abs_path)
+            {
+                return;
+            }
             let key = (kind_tag(kind), abs_path);
             if !self.active() || self.observed.get(&key) == Some(&self.epoch) {
                 return;
@@ -935,11 +1022,108 @@ mod imp {
                     .map(<[u8]>::to_vec)
                     .collect()
             };
-            let mut rest = split(raw);
             let mut cur: Vec<u8> = Vec::with_capacity(raw.len());
             let mut meta = None;
             let mut ephemeral = false;
             let mut links = 0;
+            let mut rest: Vec<Vec<u8>> = Vec::new();
+
+            // Zero-alloc fast path over `raw` until we hit `/proc/` or a symlink
+            // that must be expanded onto `rest`.
+            let mut pos = 0usize;
+            while pos < raw.len() {
+                while pos < raw.len() && raw[pos] == b'/' {
+                    pos += 1;
+                }
+                if pos >= raw.len() {
+                    break;
+                }
+                let start = pos;
+                while pos < raw.len() && raw[pos] != b'/' {
+                    pos += 1;
+                }
+                let part = &raw[start..pos];
+                if part == b"." {
+                    continue;
+                }
+                let is_last = raw[pos..].iter().all(|b| *b == b'/');
+                if part == b".." {
+                    cur.truncate(cur.iter().rposition(|b| *b == b'/').unwrap_or(0));
+                    continue;
+                }
+                let parent = cur.len();
+                cur.push(b'/');
+                cur.extend_from_slice(part);
+                if is_kernel_path(&cur) {
+                    ephemeral = true;
+                }
+                if cur.starts_with(b"/proc/") {
+                    let Some(link) = proc_magic_link(tid, &cur) else {
+                        continue;
+                    };
+                    let target = match std::fs::read_link(OsStr::from_bytes(&link)) {
+                        Ok(target) => target.into_os_string().into_vec(),
+                        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                            return Resolution::Denied;
+                        }
+                        Err(_) => return Resolution::NoFile,
+                    };
+                    if !target.starts_with(b"/") || target.starts_with(b"/memfd:") {
+                        return Resolution::NoFile;
+                    }
+                    rest = split(&raw[pos..]);
+                    rest.extend(split(strip_deleted_suffix(&target)));
+                    cur.clear();
+                    break;
+                }
+                let step = match self.known.get(&cur) {
+                    Some(KnownStep::Dir) if !is_last => continue,
+                    Some(step @ KnownStep::Link { .. }) if follow || !is_last => Some(step.clone()),
+                    _ => match std::fs::symlink_metadata(OsStr::from_bytes(&cur)) {
+                        Ok(found) if found.is_symlink() => {
+                            std::fs::read_link(OsStr::from_bytes(&cur))
+                                .ok()
+                                .map(|target| {
+                                    let own = self.made_by_run(&found);
+                                    if is_last {
+                                        meta = Some(found);
+                                    }
+                                    KnownStep::Link {
+                                        target: target.into_os_string().into_vec(),
+                                        own,
+                                    }
+                                })
+                        }
+                        Ok(found) if is_last => {
+                            meta = Some(found);
+                            None
+                        }
+                        Ok(found) if found.is_dir() => Some(KnownStep::Dir),
+                        _ => None,
+                    },
+                };
+                let Some(step) = step else { continue };
+                self.known.insert(cur.clone(), step.clone());
+                if let KnownStep::Link { target, own } = step
+                    && (follow || !is_last)
+                {
+                    links += 1;
+                    if links > MAX_LINKS {
+                        break;
+                    }
+                    if own {
+                        ephemeral = true;
+                    } else {
+                        self.input_links.insert(cur.clone());
+                    }
+                    meta = None;
+                    rest = split(&raw[pos..]);
+                    rest.extend(split(&target));
+                    cur.truncate(if target.starts_with(b"/") { 0 } else { parent });
+                    break;
+                }
+            }
+
             while let Some(part) = rest.pop() {
                 if part == b".." {
                     cur.truncate(cur.iter().rposition(|b| *b == b'/').unwrap_or(0));
@@ -1088,6 +1272,7 @@ mod imp {
         fn write_footer_ok(&mut self) {
             let _ = self.file.write_all(&[FOOTER_OK]);
             let _ = self.file.write_all(&self.stops.to_le_bytes());
+            let _ = self.file.flush();
         }
 
         fn write_footer_truncated(&mut self, reason: &str) {
@@ -1098,6 +1283,7 @@ mod imp {
             hdr[1..3].copy_from_slice(&(len as u16).to_le_bytes());
             let _ = self.file.write_all(&hdr);
             let _ = self.file.write_all(&bytes[..len]);
+            let _ = self.file.flush();
         }
 
         fn write_footer_untraced(&mut self, errno: i32, reason: &str) {
@@ -1109,6 +1295,7 @@ mod imp {
             hdr[5..7].copy_from_slice(&(len as u16).to_le_bytes());
             let _ = self.file.write_all(&hdr);
             let _ = self.file.write_all(&bytes[..len]);
+            let _ = self.file.flush();
         }
 
         fn write_footer_setup_error(
@@ -1126,6 +1313,7 @@ mod imp {
             hdr[6..8].copy_from_slice(&(len as u16).to_le_bytes());
             let _ = self.file.write_all(&hdr);
             let _ = self.file.write_all(&bytes[..len]);
+            let _ = self.file.flush();
         }
 
         fn finish(mut self, root_status: Option<libc::c_int>) {
@@ -1221,7 +1409,7 @@ mod imp {
     }
 
     pub fn supervise_trace(mut args: Vec<OsString>, env: Vec<CString>) -> ! {
-        if args.len() < 8 {
+        if args.len() < 9 {
             eprintln!("xqua supervisor: malformed trace invocation");
             std::process::exit(2);
         }
@@ -1269,6 +1457,8 @@ mod imp {
                 std::process::exit(2);
             }
         };
+        let skip_dir_arg = args.remove(6);
+        let skip_dir = (!skip_dir_arg.is_empty()).then(|| skip_dir_arg.into_vec());
         let invoked = args.remove(6);
         let tool = PathBuf::from(args.remove(6));
         let rest = args.split_off(6);
@@ -1281,7 +1471,7 @@ mod imp {
 
         let watch = unsafe { File::from_raw_fd(death_fd) };
         let trace_file = unsafe { File::from_raw_fd(trace_fd) };
-        let mut stream = TraceStream::new(trace_file);
+        let mut stream = TraceStream::new(trace_file, skip_dir);
         if let Err(err) = stream.write_magic() {
             eprintln!("xqua supervisor: failed to write trace header: {err}");
             std::process::exit(125);
@@ -1737,6 +1927,7 @@ mod imp {
         let mut tracked_tids: HashMap<libc::pid_t, TidState> = HashMap::new();
         tracked_tids.insert(root_pid, TidState::Running);
         let mut root_status: Option<libc::c_int> = None;
+        let mut syscall_info_supported = true;
 
         loop {
             let mut status: libc::c_int = 0;
@@ -1829,19 +2020,62 @@ mod imp {
 
             if event == libc::PTRACE_EVENT_SECCOMP {
                 tracked_tids.insert(pid, TidState::Running);
-                let mut msg: libc::c_ulong = 0;
-                let msg_ok = unsafe {
-                    libc::ptrace(
-                        libc::PTRACE_GETEVENTMSG,
-                        pid,
-                        0,
-                        &mut msg as *mut libc::c_ulong,
-                    )
-                } == 0;
-                if msg_ok && (msg as u32) == TRACE_DATA_FOREIGN_ARCH {
-                    stream.mark_untraced(0, "foreign_syscall_abi");
-                } else if stream.active() {
-                    observe_seccomp_stop(pid, stream, sense_impurities);
+                let mut handled = false;
+                if syscall_info_supported {
+                    let mut info: PtraceSyscallInfo = unsafe { std::mem::zeroed() };
+                    let rc = unsafe {
+                        libc::ptrace(
+                            PTRACE_GET_SYSCALL_INFO as _,
+                            pid,
+                            std::mem::size_of::<PtraceSyscallInfo>(),
+                            &mut info as *mut PtraceSyscallInfo,
+                        )
+                    };
+                    if rc >= 0 {
+                        if info.op == PTRACE_SYSCALL_INFO_SECCOMP {
+                            handled = true;
+                            #[cfg(target_arch = "x86_64")]
+                            let is_x32 = (info.seccomp.nr & u64::from(X32_SYSCALL_BIT)) != 0;
+                            #[cfg(not(target_arch = "x86_64"))]
+                            let is_x32 = false;
+                            if info.arch != EXPECTED_AUDIT_ARCH
+                                || info.seccomp.ret_data == TRACE_DATA_FOREIGN_ARCH
+                                || is_x32
+                            {
+                                stream.mark_untraced(0, "foreign_syscall_abi");
+                            } else if stream.active() {
+                                let args = SyscallArgs {
+                                    nr: info.seccomp.nr,
+                                    a: info.seccomp.args,
+                                    pc: info.instruction_pointer,
+                                };
+                                observe_seccomp_stop_with_args(
+                                    pid,
+                                    &args,
+                                    stream,
+                                    sense_impurities,
+                                );
+                            }
+                        }
+                    } else if matches!(last_errno(), libc::EIO | libc::EINVAL) {
+                        syscall_info_supported = false;
+                    }
+                }
+                if !handled {
+                    let mut msg: libc::c_ulong = 0;
+                    let msg_ok = unsafe {
+                        libc::ptrace(
+                            libc::PTRACE_GETEVENTMSG,
+                            pid,
+                            0,
+                            &mut msg as *mut libc::c_ulong,
+                        )
+                    } == 0;
+                    if msg_ok && (msg as u32) == TRACE_DATA_FOREIGN_ARCH {
+                        stream.mark_untraced(0, "foreign_syscall_abi");
+                    } else if stream.active() {
+                        observe_seccomp_stop(pid, stream, sense_impurities);
+                    }
                 }
                 unsafe {
                     libc::ptrace(libc::PTRACE_CONT, pid, 0, 0);
@@ -2098,6 +2332,21 @@ mod imp {
             // Without the descriptor or the thread there is no call.
             return match last_errno() {
                 libc::ENOENT | libc::ESRCH => Ok(None),
+                libc::EACCES => {
+                    if let Some(tid_str) = proc_path
+                        .strip_prefix("/proc/")
+                        .and_then(|rest| rest.split('/').next())
+                        && let Ok(tid) = tid_str.parse::<libc::pid_t>()
+                    {
+                        let dead =
+                            unsafe { libc::kill(tid, 0) != 0 && last_errno() == libc::ESRCH }
+                                || std::fs::symlink_metadata(format!("/proc/{tid}")).is_err();
+                        if dead {
+                            return Ok(None);
+                        }
+                    }
+                    Err(ProcReadError::Refused(libc::EACCES))
+                }
                 err => Err(ProcReadError::Refused(err)),
             };
         }
@@ -2213,6 +2462,9 @@ mod imp {
     ) {
         match resolve_at(tid, dirfd, path_addr, false, stream) {
             Ok(Some(abs)) => {
+                if !sense_impurities && stream.is_skipped(&abs) {
+                    return;
+                }
                 if flags.is_some_and(|flags| flags & libc::O_TRUNC as u64 != 0) {
                     stream.note_emptied(tid, &abs);
                 }
@@ -2484,35 +2736,70 @@ mod imp {
             Some(_) => RawTraceKind::Path,
             None => RawTraceKind::Content,
         };
-        let mut source = |dir: u64, path: u64, flags: u64, moved: bool| {
+        let source = |stream: &mut TraceStream, dir: u64, path: u64, flags: u64, moved: bool| {
             let empty = flags & libc::AT_EMPTY_PATH as u64 != 0;
             let follow = empty || flags & libc::AT_SYMLINK_FOLLOW as u64 != 0;
             match resolve_at(tid, dir as libc::c_int, path, empty, stream) {
-                Ok(Some(abs)) => stream.observe_source(tid, kind, abs, follow, moved),
+                Ok(Some(abs)) => {
+                    if stream.is_skipped(&abs) {
+                        return;
+                    }
+                    stream.observe_source(tid, kind, abs, follow, moved);
+                }
                 Ok(None) => {}
                 Err(err) => stream.mark_unreadable(err),
             }
         };
         if let Some((_, dir, path)) = existence {
             let follow = libc::AT_SYMLINK_FOLLOW as u64;
-            return source(dir.map_or(cwd, |dir| a[dir]), a[*path], follow, false);
+            return source(stream, dir.map_or(cwd, |dir| a[dir]), a[*path], follow, false);
         }
+        let rename_pair = |stream: &mut TraceStream,
+                           sdir: u64,
+                           spath: u64,
+                           ddir: u64,
+                           dpath: u64,
+                           exchange: bool| {
+            let src = match resolve_at(tid, sdir as libc::c_int, spath, false, stream) {
+                Ok(src) => src,
+                Err(err) => return stream.mark_unreadable(err),
+            };
+            let dst = match resolve_at(tid, ddir as libc::c_int, dpath, false, stream) {
+                Ok(dst) => dst,
+                Err(err) => return stream.mark_unreadable(err),
+            };
+            let both_skipped = src.as_deref().is_some_and(|s| stream.is_skipped(s))
+                && dst.as_deref().is_some_and(|d| stream.is_skipped(d));
+            if both_skipped {
+                return;
+            }
+            if let Some(abs) = src {
+                stream.observe_source(tid, kind, abs, false, true);
+            }
+            if exchange && let Some(abs) = dst {
+                stream.observe_source(tid, kind, abs, false, true);
+            }
+        };
         match args.nr as libc::c_long {
             #[cfg(target_arch = "x86_64")]
-            libc::SYS_rename => source(cwd, a[0], 0, true),
-            libc::SYS_renameat => source(a[0], a[1], 0, true),
+            libc::SYS_rename => rename_pair(stream, cwd, a[0], cwd, a[1], false),
+            libc::SYS_renameat => rename_pair(stream, a[0], a[1], a[2], a[3], false),
             libc::SYS_renameat2 => {
-                source(a[0], a[1], 0, true);
-                if a[4] & u64::from(libc::RENAME_EXCHANGE) != 0 {
-                    source(a[2], a[3], 0, true);
-                }
+                let exchange = a[4] & u64::from(libc::RENAME_EXCHANGE) != 0;
+                rename_pair(stream, a[0], a[1], a[2], a[3], exchange);
             }
             #[cfg(target_arch = "x86_64")]
-            libc::SYS_link => source(cwd, a[0], 0, false),
-            libc::SYS_linkat => source(a[0], a[1], a[4], false),
+            libc::SYS_link => source(stream, cwd, a[0], 0, false),
+            libc::SYS_linkat => source(stream, a[0], a[1], a[4], false),
             #[cfg(target_arch = "x86_64")]
-            libc::SYS_symlink => stream.names_changed(),
-            libc::SYS_symlinkat => stream.names_changed(),
+            libc::SYS_symlink => {
+                stream.symlink_seen = true;
+                stream.names_changed();
+            }
+            libc::SYS_symlinkat => {
+                stream.symlink_seen = true;
+                stream.names_changed();
+            }
             _ => {}
         }
     }
@@ -2593,6 +2880,15 @@ mod imp {
         let Some(args) = read_syscall_args(tid) else {
             return;
         };
+        observe_seccomp_stop_with_args(tid, &args, stream, sense_impurities);
+    }
+
+    fn observe_seccomp_stop_with_args(
+        tid: libc::pid_t,
+        args: &SyscallArgs,
+        stream: &mut TraceStream,
+        sense_impurities: bool,
+    ) {
         #[cfg(target_arch = "x86_64")]
         if (args.nr & u64::from(X32_SYSCALL_BIT)) != 0 {
             stream.mark_untraced(0, "foreign_syscall_abi");
@@ -2607,12 +2903,12 @@ mod imp {
             stream.emit(RawTraceKind::Opaque, name.as_bytes().to_vec());
             return;
         }
-        if installs_listener(&args) {
+        if installs_listener(args) {
             stream.mark_untraced(0, "seccomp_listener");
             return;
         }
-        observe_naming(tid, &args, stream);
-        observe_io_uring(tid, &args, stream);
+        observe_naming(tid, args, stream);
+        observe_io_uring(tid, args, stream);
 
         #[cfg(target_arch = "x86_64")]
         match args.nr as i64 {
@@ -2713,7 +3009,7 @@ mod imp {
                 record_mutation(tid, libc::AT_FDCWD, args.a[1], false, stream);
             }
             _ if sense_impurities => {
-                observe_common_impurity_syscall(tid, &args, stream);
+                observe_common_impurity_syscall(tid, args, stream);
             }
             _ => {}
         }
@@ -2775,7 +3071,7 @@ mod imp {
                 record_fd(tid, args.a[0] as libc::c_int, RawTraceKind::Dir, stream);
             }
             _ if sense_impurities => {
-                observe_common_impurity_syscall(tid, &args, stream);
+                observe_common_impurity_syscall(tid, args, stream);
             }
             _ => {}
         }
@@ -2924,6 +3220,14 @@ mod imp {
 
         /// The trace of `sh -c <script>` with impurity sensing.
         fn trace_sh(script: String) -> crate::readpatch::TraceOutcome {
+            trace_sh_with_skip(script, None, true)
+        }
+
+        fn trace_sh_with_skip(
+            script: String,
+            skip_dir: Option<&Path>,
+            sense_impurities: bool,
+        ) -> crate::readpatch::TraceOutcome {
             use std::os::unix::{io::AsRawFd, process::CommandExt};
 
             let (death_r_fd, death_w_fd) = raw_pipe_cloexec().expect("death pipe");
@@ -2939,7 +3243,8 @@ mod imp {
                 "-1".to_string(),
                 "require".to_string(),
                 "0".to_string(),
-                "1".to_string(),
+                if sense_impurities { "1" } else { "0" }.to_string(),
+                skip_dir.map_or_else(String::new, |p| p.to_string_lossy().into_owned()),
                 "sh".to_string(),
                 "/bin/sh".to_string(),
                 "-c".to_string(),
@@ -3196,6 +3501,78 @@ mod imp {
                     .iter()
                     .any(|p| p.ends_with("/long_target.txt") && p.len() > 280),
                 "missing >256B long_target.txt in {paths:?}"
+            );
+        }
+
+        #[test]
+        fn normalized_inside_checks_prefix_and_parent_escapes() {
+            let prefix = b"/tmp/work/incr";
+            assert!(normalized_inside(b"/tmp/work/incr/a.o", prefix));
+            assert!(normalized_inside(b"/tmp/work/incr/./sub/a.o", prefix));
+            assert!(normalized_inside(b"/tmp/work/incr/sub/../a.o", prefix));
+            assert!(!normalized_inside(b"/tmp/work/incr2/a.o", prefix));
+            assert!(!normalized_inside(b"/tmp/work/incr/../out.o", prefix));
+            assert!(!normalized_inside(b"/proc/self/fd/3", prefix));
+        }
+
+        #[test]
+        fn ptrace_syscall_info_layout_matches_linux_uapi() {
+            assert_eq!(std::mem::size_of::<PtraceSyscallInfo>(), 88);
+        }
+
+        #[test]
+        fn trace_skip_dir_skips_incr_reads_until_symlink_appears() {
+            if probe_read_patch().backend != ReadPatchBackend::SeccompTraceV1 {
+                return;
+            }
+            if !std::path::Path::new("/usr/bin/python3").exists() {
+                return;
+            }
+            let dir = xqua_test_support::scratch("trace-skip-dir");
+            let incr = dir.join("incr");
+            let outside = dir.join("outside");
+            std::fs::create_dir_all(&incr).unwrap();
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::write(incr.join("local.o"), b"obj").unwrap();
+            std::fs::write(outside.join("secret.txt"), b"sec").unwrap();
+
+            let canon_incr = std::fs::canonicalize(&incr).unwrap();
+            // 1. Without symlinks, reads inside `incr` are skipped.
+            let script_no_sym = format!(
+                "python3 -I -c 'open({:?}).read(); open({:?}).read()'",
+                incr.join("local.o"),
+                outside.join("secret.txt")
+            );
+            let out1 = trace_sh_with_skip(script_no_sym, Some(&canon_incr), false);
+            let crate::readpatch::TraceOutcome::Captured { events: ev1, .. } = out1 else {
+                panic!("expected Captured, got {out1:?}");
+            };
+            let paths1: Vec<String> = ev1
+                .iter()
+                .map(|ev| String::from_utf8_lossy(&ev.abs_path).into_owned())
+                .collect();
+            assert!(!paths1.iter().any(|p| p.ends_with("/incr/local.o")));
+            assert!(paths1.iter().any(|p| p.ends_with("/outside/secret.txt")));
+
+            // 2. Once `symlinkat` occurs, `skip_dir` disables and symlink target is recorded.
+            let link = incr.join("link.txt");
+            let script_sym = format!(
+                "python3 -I -c 'import os; os.symlink({:?}, {:?}); open({:?}).read()'",
+                outside.join("secret.txt"),
+                link,
+                link
+            );
+            let out2 = trace_sh_with_skip(script_sym, Some(&canon_incr), false);
+            let crate::readpatch::TraceOutcome::Captured { events: ev2, .. } = out2 else {
+                panic!("expected Captured, got {out2:?}");
+            };
+            let paths2: Vec<String> = ev2
+                .iter()
+                .map(|ev| String::from_utf8_lossy(&ev.abs_path).into_owned())
+                .collect();
+            assert!(
+                paths2.iter().any(|p| p.ends_with("/outside/secret.txt")),
+                "symlink target outside skip_dir must be captured: {paths2:?}"
             );
         }
     }

@@ -799,6 +799,7 @@ fn grant_swap_before_spawn_is_changed() {
         grants: Some(&grants),
         stdio: crate::SupervisedStdio::PipedNullStdin,
         trace: None,
+        trace_skip_dir: None,
     });
     let error = spawned.err().expect("the swap is noticed").to_string();
     assert!(error.starts_with("grant.changed: "), "{error}");

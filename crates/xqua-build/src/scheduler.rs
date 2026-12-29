@@ -309,6 +309,7 @@ struct SpawnParams<'a> {
     use_supervisor: bool,
     stdio: EphemeralStdio,
     trace: Option<TraceRequest>,
+    trace_skip_dir: Option<&'a Path>,
 }
 
 struct Collected {
@@ -551,14 +552,24 @@ impl<'a> Scheduler<'a> {
 
     /// Run or attach to one action.
     pub fn execute(&self, request: RunRequest) -> Result<Outcome> {
-        self.execute_inner(request, false, true)
+        self.execute_inner(request, false, true, None)
             .map(|(outcome, _)| outcome)
     }
 
     /// As [`Self::execute`], for a result that must not leave this checkout: a success
     /// gets no record, so nothing can push it to a remote, an older `xqua` included.
     pub fn execute_local(&self, request: RunRequest) -> Result<Outcome> {
-        self.execute_inner(request, false, false)
+        self.execute_local_with_trace_skip_dir(request, None)
+    }
+
+    /// As [`Self::execute_local`], optionally skipping ReadPatch tracing inside
+    /// `trace_skip_dir` (e.g. a symlink-free incremental compilation directory).
+    pub fn execute_local_with_trace_skip_dir(
+        &self,
+        request: RunRequest,
+        trace_skip_dir: Option<PathBuf>,
+    ) -> Result<Outcome> {
+        self.execute_inner(request, false, false, trace_skip_dir)
             .map(|(outcome, _)| outcome)
     }
 
@@ -570,7 +581,7 @@ impl<'a> Scheduler<'a> {
         &self,
         request: RunRequest,
     ) -> Result<(Outcome, Option<RankedFile>)> {
-        self.execute_inner(request, true, true)
+        self.execute_inner(request, true, true, None)
     }
 
     /// Push a finished result record to the configured remote cache (if any).
@@ -623,6 +634,7 @@ impl<'a> Scheduler<'a> {
         request: RunRequest,
         hold_lock: bool,
         record_success: bool,
+        trace_skip_dir: Option<PathBuf>,
     ) -> Result<(Outcome, Option<RankedFile>)> {
         let entered_ns = self.host.clock.mono_ns();
         self.host.barrier()?;
@@ -856,6 +868,7 @@ impl<'a> Scheduler<'a> {
                     mode: read_patch,
                     sense_impurities: false,
                 }),
+                trace_skip_dir: trace_skip_dir.as_deref(),
             },
             cancel,
             sink,
@@ -1143,6 +1156,7 @@ impl<'a> Scheduler<'a> {
                     use_supervisor: false,
                     stdio: request.stdio,
                     trace: None,
+                    trace_skip_dir: None,
                 },
                 request.cancel,
                 request.sink,
@@ -1225,6 +1239,7 @@ impl<'a> Scheduler<'a> {
                 use_supervisor: trace_active,
                 stdio: request.stdio,
                 trace: request.trace,
+                trace_skip_dir: None,
             },
             request.cancel,
             request.sink,
@@ -1551,6 +1566,7 @@ impl<'a> Scheduler<'a> {
                     grants: params.grants,
                     stdio,
                     trace: active_trace,
+                    trace_skip_dir: params.trace_skip_dir,
                 };
                 let (tree, _status, handle) =
                     ProcessTree::spawn_supervised_traced(&supervised).map_err(map_spawn)?;
