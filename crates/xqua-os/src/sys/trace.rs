@@ -2752,7 +2752,13 @@ mod imp {
         };
         if let Some((_, dir, path)) = existence {
             let follow = libc::AT_SYMLINK_FOLLOW as u64;
-            return source(stream, dir.map_or(cwd, |dir| a[dir]), a[*path], follow, false);
+            return source(
+                stream,
+                dir.map_or(cwd, |dir| a[dir]),
+                a[*path],
+                follow,
+                false,
+            );
         }
         let rename_pair = |stream: &mut TraceStream,
                            sdir: u64,
