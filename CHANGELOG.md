@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+## [0.12.1] - 2026-12-29
+
+### Fixed
+
+- `xqua-engine` and `xqua-cli`: stage built sibling `Target::Bin` outputs under `<engine_profile>/<filename>` and grant read access to sibling binaries in `test_run`, fixing integration tests that spawn sibling binaries from the same workspace (#224, #232).
+- `xqua-daemon` and `xqua-os`: honor `XQUA_NO_DAEMON=1` in daemon test helpers (#230), replace the Linux `/proc` fd check in `test_sibling_child_never_holds_action_lock` with `lsof` on macOS (#228), use channel `"9.9.9"` in `fetch_lock` tests (#227), and resolve Rust 1.97.1 clippy lints across Linux, macOS, and Windows (#225, #226, #232). CI now runs `xqua clippy` on Windows as well.
+- `xqua-session` and `xqua-workspace`: prevent lost commits on partial `session land` and protect ignored files on `session restore` (#222); preserve parent repo order in `session fork`, add `xqua session snapshot-rm` and `snapshot-prune`, allow `session gate` / `session restore` transitions from `gated`, clean up failed `session new` directories (`session.workspace_empty`), compare `[scope].protected` against the merge-base with the target branch tip, default omitted `[workspace].members` to `[]` with `xqua workspace init` guidance, support `xqua run --gate <name>` without a session and worktree `xqua.toml` in `xqua task run`, and document forwarded `xqua test` flags in `--help` (#233).
+- `xqua-cli`: use an incremental journal cursor on `xqua events --follow`, keep output pure JSON, and exit cleanly on broken pipe (#223).
+
+### Changed
+
+- Website dependencies: bump `wrangler` in `website/` (#220).
+
 ## [0.12.0] - 2026-12-28
 
 ### Breaking Changes
