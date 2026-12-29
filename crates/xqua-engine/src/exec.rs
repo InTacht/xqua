@@ -1033,13 +1033,13 @@ fn unit_target_kind(graph: &UnitGraph, unit: usize) -> String {
         Target::Lib if graph.pkg(unit).is_proc_macro() => "proc-macro".to_string(),
         Target::Lib => "lib".to_string(),
         Target::Bin(index) => format!("bin {}", pkg.bins[index].name),
+        Target::Example(index) => format!("example {}", pkg.examples[index].name),
         Target::BuildScript => "build-script".to_string(),
         Target::Run => "build-script run".to_string(),
         Target::LibTest => "lib-test".to_string(),
         Target::BinTest(index) => format!("bin-test {}", pkg.bins[index].name),
-        Target::Test(index) => {
-            format!("{} {}", pkg.tests[index].kind(), pkg.tests[index].name)
-        }
+        Target::Test(index) => format!("test {}", pkg.tests[index].name),
+        Target::ExampleTest(index) => format!("example-test {}", pkg.examples[index].name),
     }
 }
 
@@ -1055,11 +1055,13 @@ fn unit_kind(graph: &UnitGraph, unit: usize) -> &'static str {
         Target::Lib if graph.pkg(unit).is_proc_macro() => "proc-macro",
         Target::Lib => "lib",
         Target::Bin(_) => "bin",
+        Target::Example(_) => "example",
         Target::BuildScript => "build-script",
         Target::Run => "run",
         Target::LibTest => "lib-test",
         Target::BinTest(_) => "bin-test",
-        Target::Test(index) => graph.pkg(unit).manifest.tests[index].kind(),
+        Target::Test(_) => "test",
+        Target::ExampleTest(_) => "example-test",
     }
 }
 
@@ -1538,7 +1540,10 @@ impl PreparedEngine {
             && let Some(withheld) = plan.withheld_target_dir()
             && (0..n).any(|unit| {
                 reports[unit].state == state_name(State::Failed)
-                    && matches!(plan.graph.units[unit].key.target, Target::Test(_))
+                    && matches!(
+                        plan.graph.units[unit].key.target,
+                        Target::Test(_) | Target::ExampleTest(_)
+                    )
             })
         {
             eprintln!("note: {withheld}");

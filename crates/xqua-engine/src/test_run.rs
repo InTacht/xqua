@@ -666,8 +666,12 @@ impl Drop for JobGrant<'_> {
 /// Longest-processing-time class: integration binaries before lib and bin unit tests.
 fn lpt_class(target: Target) -> u8 {
     match target {
-        Target::Test(_) => 0,
-        Target::Lib | Target::Bin(_) | Target::LibTest | Target::BinTest(_) => 1,
+        Target::Test(_) | Target::ExampleTest(_) => 0,
+        Target::Lib
+        | Target::Bin(_)
+        | Target::Example(_)
+        | Target::LibTest
+        | Target::BinTest(_) => 1,
         Target::BuildScript | Target::Run => 2,
     }
 }
@@ -824,6 +828,7 @@ fn test_unit_tie_name(graph: &UnitGraph, unit: usize) -> String {
     let target_name = match key.target {
         Target::Lib | Target::LibTest => "lib".to_string(),
         Target::Bin(i) | Target::BinTest(i) => manifest.bins[i].name.clone(),
+        Target::Example(i) | Target::ExampleTest(i) => manifest.examples[i].name.clone(),
         Target::Test(i) => manifest.tests[i].name.clone(),
         Target::BuildScript => "build-script".to_string(),
         Target::Run => "run".to_string(),
@@ -872,6 +877,15 @@ fn ordered_test_units(
                 out.push(unit);
             }
         }
+        for i in 0..graph.packages[pkg].manifest.examples.len() {
+            if let Some(unit) = (0..graph.units.len()).find(|&u| {
+                graph.units[u].root
+                    && graph.units[u].key.pkg == pkg
+                    && graph.units[u].key.target == Target::ExampleTest(i)
+            }) {
+                out.push(unit);
+            }
+        }
     }
     let rows = out
         .into_iter()
@@ -894,7 +908,8 @@ fn suite_id_for_unit(graph: &UnitGraph, unit: usize) -> String {
     match key.target {
         Target::LibTest => format!("{}::lib", m.name),
         Target::BinTest(i) => format!("{}::bin:{}", m.name, m.bins[i].name),
-        Target::Test(i) => format!("{}::{}:{}", m.name, m.tests[i].kind(), m.tests[i].name),
+        Target::Test(i) => format!("{}::test:{}", m.name, m.tests[i].name),
+        Target::ExampleTest(i) => format!("{}::example:{}", m.name, m.examples[i].name),
         _ => format!("{}::other", m.name),
     }
 }
@@ -905,7 +920,8 @@ fn target_label_for_unit(graph: &UnitGraph, unit: usize) -> String {
     match key.target {
         Target::LibTest => "lib".to_string(),
         Target::BinTest(i) => format!("bin:{}", m.bins[i].name),
-        Target::Test(i) => format!("{}:{}", m.tests[i].kind(), m.tests[i].name),
+        Target::Test(i) => format!("test:{}", m.tests[i].name),
+        Target::ExampleTest(i) => format!("example:{}", m.examples[i].name),
         _ => "other".to_string(),
     }
 }
@@ -945,6 +961,10 @@ fn format_suite_header(plan: &EnginePlan, unit: usize, exe: &Path) -> String {
         }
         Target::Test(i) => {
             let shown = display_source(plan, pkg, &m.tests[i].path);
+            format!("     Running {} ({})", shown.display(), exe.display())
+        }
+        Target::ExampleTest(i) => {
+            let shown = display_source(plan, pkg, &m.examples[i].path);
             format!("     Running {} ({})", shown.display(), exe.display())
         }
         _ => String::new(),
@@ -1021,7 +1041,10 @@ fn ensure_tmp_and_barrier(
 /// directories above them, so it cannot make the path name something else, and
 /// `remove_tree` follows no links. A suite without a sandbox could, but it has all
 /// rights of the user anyway.
-struct RunTempDir(PathBuf);
+struct RunTempDir {
+    tmp: PathBuf,
+    _in_use: Option<xqua_os::RankedFile>,
+}
 
 impl RunTempDir {
     /// Also returns the open directory, for the sandbox rule.
@@ -1029,9 +1052,11 @@ impl RunTempDir {
         let io = |e: std::io::Error| Error::invariant("engine.test_io", e.to_string());
         let scratch = home.path("build/scratch");
         let run = scratch.join(xqua_os::random_16_hex().map_err(io)?);
-        let temp = Self(run.join("tmp"));
-        let dir = HeldDir::create_below(&scratch, &temp.0).map_err(io)?;
-        Ok((temp, dir))
+        let tmp = run.join("tmp");
+        let dir = HeldDir::create_below(&scratch, &tmp).map_err(io)?;
+        let lock_path = run.join(".xqua-in-use.lock");
+        let _in_use = xqua_os::try_lock_file(&lock_path, xqua_os::LockMode::Exclusive)?;
+        Ok((Self { tmp, _in_use }, dir))
     }
 
     /// Make the home directory, open for the sandbox rule.
@@ -1045,7 +1070,7 @@ impl RunTempDir {
     }
 
     fn run(&self) -> &Path {
-        self.0.parent().unwrap_or(&self.0)
+        self.tmp.parent().unwrap_or(&self.tmp)
     }
 }
 
@@ -1053,7 +1078,8 @@ const HOME_DIR: &str = "home";
 
 impl Drop for RunTempDir {
     fn drop(&mut self) {
-        if let Some(run) = self.0.parent() {
+        drop(self._in_use.take());
+        if let Some(run) = self.tmp.parent() {
             xqua_bridge::remove_tree(run);
         }
     }
@@ -1707,7 +1733,7 @@ fn evaluate_executed_capture(
         }
     } else {
         let empty_parent_stats = BTreeMap::new();
-        let scratch_dir = capture.temp.0.as_path();
+        let scratch_dir = capture.temp.tmp.as_path();
         // Only a suite in a sandbox has one.
         let own_home = posture.confines().then(|| capture.temp.home());
         let mut exclude = vec![tmp.to_path_buf()];
@@ -2036,10 +2062,10 @@ fn execute_suite_traced(
     let (temp, temp_dir) = RunTempDir::new(home)?;
     let mut child_env = env.exec.clone();
     if env.isolation_mode != xqua_home::TestEnvIsolation::Inherit {
-        rustc_args::set_temp_dir(&mut child_env, &temp.0);
+        rustc_args::set_temp_dir(&mut child_env, &temp.tmp);
     }
     if let Some(policy) = sandbox_policy.as_mut() {
-        policy.rw_paths.push(temp.0.clone());
+        policy.rw_paths.push(temp.tmp.clone());
         policy.hold(temp_dir);
     }
     if let Some(own) = &env.own_home {
@@ -2062,7 +2088,7 @@ fn execute_suite_traced(
             HeldDir::create(tmp).map_err(|e| Error::invariant("engine.test_io", e.to_string()))?;
         policy.hold(dir);
     }
-    let t0 = capture_clock(&temp.0, host.clock);
+    let t0 = capture_clock(&temp.tmp, host.clock);
     let trace = if confined_mode || effective_rp_mode == ReadPatchMode::Off {
         None
     } else {

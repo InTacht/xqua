@@ -689,7 +689,7 @@ fn collect_targets(
     )?);
 
     let explicit_tests = array_of_tables(doc, "test", path)?;
-    for (idx, test) in bm.tests.iter().filter(|t| !t.example).enumerate() {
+    for (idx, test) in bm.tests.iter().enumerate() {
         let explicit = explicit_tests.get(idx).copied();
         let doc_flag = bool_or_false(explicit, "doc", path, "test.doc")?;
         targets.push(MetadataTarget {

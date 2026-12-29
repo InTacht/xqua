@@ -169,8 +169,12 @@ pub(crate) fn graph_args(
     args: &EngineArgs,
 ) -> xqua_os::Result<(UnitGraph, FeatureMap)> {
     let requests = roots(&packages, selected);
-    let include_dev =
-        args.mode == Mode::Test || args.tests || !args.test.is_empty() || args.all_targets;
+    let include_dev = args.mode == Mode::Test
+        || args.tests
+        || !args.test.is_empty()
+        || args.examples
+        || !args.example.is_empty()
+        || args.all_targets;
     let map = features::resolve(&packages, &requests, include_dev)?;
     let selected: Vec<usize> = requests.iter().map(|(pkg, _)| *pkg).collect();
     let target = args.target.as_deref().unwrap_or(xqua_eco_rust::HOST_TRIPLE);

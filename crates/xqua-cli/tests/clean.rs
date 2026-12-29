@@ -709,3 +709,67 @@ fn test_clean_workspace_preserves_shared_path_entries() {
     );
     assert_eq!(xqua_bridge::tree_bytes(&home.join("build/shared/u")), 0);
 }
+
+#[test]
+fn clean_all_skips_locked_in_use_scratch_and_busy_staged() {
+    let dir = xqua_test_support::scratch("clean-busy-scratch");
+    let home = dir.join("home");
+    let outside = dir.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+
+    // 1. Active RunTempDir-style scratch with `.xqua-in-use.lock` held exclusively.
+    let active_scratch = home.join("build/scratch/active-run-1234");
+    write(&active_scratch.join("tmp/data.txt"), "busy");
+    let in_use_guard = xqua_os::try_lock_file(
+        &active_scratch.join(".xqua-in-use.lock"),
+        xqua_os::LockMode::Exclusive,
+    )
+    .expect("try_lock")
+    .expect("lock free");
+
+    // 2. Staged scratch dir with its rank-28 action lock held exclusively.
+    let action_key = "0123456789abcdef0123456789abcdef";
+    let staged_dir = home.join(format!("build/scratch/staged/{action_key}-deadbeef"));
+    write(&staged_dir.join("out.txt"), "staged");
+    let action_lock = home.join(format!("build/actions/{action_key}/lock"));
+    write(
+        &home.join(format!("build/actions/{action_key}/running")),
+        "1",
+    );
+    let action_guard = xqua_os::try_lock_file(&action_lock, xqua_os::LockMode::Exclusive)
+        .expect("action try_lock")
+        .expect("action lock free");
+
+    // Both dry-run and live `xqua clean --all` must skip both active directories.
+    let dry = ok_data(
+        &xqua(&home, &outside, &["clean", "--all", "--dry-run", "--json"]),
+        "clean all dry-run",
+    );
+    assert!(
+        dry["areas"]["scratch"]["skipped_busy"].as_u64().unwrap() >= 1,
+        "{dry}"
+    );
+    assert!(active_scratch.exists());
+    assert!(staged_dir.exists());
+
+    let live = ok_data(
+        &xqua(&home, &outside, &["clean", "--all", "--json"]),
+        "clean all live",
+    );
+    assert!(
+        live["areas"]["scratch"]["skipped_busy"].as_u64().unwrap() >= 1,
+        "{live}"
+    );
+    assert!(active_scratch.exists());
+    assert!(staged_dir.exists());
+
+    drop(in_use_guard);
+    drop(action_guard);
+
+    // Once unlocked, `active_scratch` is reclaimed.
+    ok_data(
+        &xqua(&home, &outside, &["clean", "--all", "--json"]),
+        "clean all after unlock",
+    );
+    assert!(!active_scratch.exists());
+}

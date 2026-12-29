@@ -473,7 +473,7 @@ pub(crate) fn link_arg_applies(
             ),
             LinkArgTarget::Tests => graph.is_integration_test(unit),
             LinkArgTarget::Examples => {
-                matches!(u.key.target, Target::Test(_)) && !graph.is_integration_test(unit)
+                matches!(u.key.target, Target::Example(_) | Target::ExampleTest(_))
             }
             LinkArgTarget::Cdylib => {
                 u.root && u.key.target == Target::Lib && graph.has_cdylib(unit)
@@ -491,8 +491,10 @@ fn invokes_msvc_link_exe(graph: &UnitGraph, unit: usize) -> bool {
     }
     match u.key.target {
         Target::Bin(_)
+        | Target::Example(_)
         | Target::BinTest(_)
         | Target::Test(_)
+        | Target::ExampleTest(_)
         | Target::LibTest
         | Target::BuildScript => true,
         Target::Lib => {
@@ -621,6 +623,7 @@ fn source_and_cwd(plan: &EnginePlan, unit: usize) -> (String, PathBuf) {
             .map(|lib| lib.path.clone())
             .unwrap_or_default(),
         Target::Bin(index) | Target::BinTest(index) => m.bins[index].path.clone(),
+        Target::Example(index) | Target::ExampleTest(index) => m.examples[index].path.clone(),
         Target::Test(index) => m.tests[index].path.clone(),
         Target::BuildScript => match &m.build {
             xqua_eco_rust::build_manifest::BuildScript::Path(path) => path.clone(),
@@ -647,6 +650,7 @@ fn edition(graph: &UnitGraph, unit: usize) -> String {
             .map(|lib| lib.edition.clone())
             .unwrap_or_else(|| m.edition.clone()),
         Target::Bin(index) | Target::BinTest(index) => m.bins[index].edition.clone(),
+        Target::Example(index) | Target::ExampleTest(index) => m.examples[index].edition.clone(),
         Target::Test(index) => m.tests[index].edition.clone(),
         _ => m.edition.clone(),
     }
@@ -785,12 +789,13 @@ pub(crate) fn compile(
     ]);
     let is_test = matches!(
         u.key.target,
-        Target::LibTest | Target::BinTest(_) | Target::Test(_)
+        Target::LibTest | Target::BinTest(_) | Target::Test(_) | Target::ExampleTest(_)
     );
     let harness = match u.key.target {
         Target::LibTest => m.lib.as_ref().is_none_or(|lib| lib.harness),
         Target::BinTest(index) => m.bins[index].harness,
         Target::Test(index) => m.tests[index].harness,
+        Target::ExampleTest(index) => m.examples[index].harness,
         _ => false,
     };
     if !is_test {

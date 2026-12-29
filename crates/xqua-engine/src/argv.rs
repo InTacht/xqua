@@ -185,6 +185,8 @@ pub struct EngineArgs {
     pub(crate) lib: bool,
     pub(crate) bins: bool,
     pub(crate) bin: Vec<String>,
+    pub(crate) examples: bool,
+    pub(crate) example: Vec<String>,
     pub(crate) tests: bool,
     pub(crate) test: Vec<String>,
     pub(crate) doc: bool,
@@ -246,10 +248,12 @@ pub struct EngineArgs {
 
 impl EngineArgs {
     /// Build engine arguments for `xqua exec` / `xqua xtask`, compiling a
-    /// single binary target in `Mode::Build`.
+    /// single binary or example target in `Mode::Build`.
+    #[allow(clippy::too_many_arguments)]
     pub fn for_exec(
         package: Option<String>,
         bin: Option<String>,
+        example: Option<String>,
         release: bool,
         features: impl IntoIterator<Item = impl AsRef<str>>,
         no_default_features: bool,
@@ -258,6 +262,12 @@ impl EngineArgs {
     ) -> Result<Self> {
         if jobs == Some(0) {
             return Err(Error::usage("exec.bad_jobs", "--jobs must be at least 1"));
+        }
+        if bin.is_some() && example.is_some() {
+            return Err(Error::usage(
+                "exec.conflicting_flags",
+                "--bin cannot be combined with --example",
+            ));
         }
         let mut normalized_features = Vec::new();
         for item in features {
@@ -273,6 +283,9 @@ impl EngineArgs {
         }
         if let Some(name) = &bin {
             argv.push("--bin".to_string());
+            argv.push(name.clone());
+        } else if let Some(name) = &example {
+            argv.push("--example".to_string());
             argv.push(name.clone());
         } else {
             argv.push("--bins".to_string());
@@ -304,8 +317,10 @@ impl EngineArgs {
             all_features,
             jobs,
             lib: false,
-            bins: bin.is_none(),
+            bins: bin.is_none() && example.is_none(),
             bin: bin.into_iter().collect(),
+            examples: false,
+            example: example.into_iter().collect(),
             tests: false,
             test: Vec::new(),
             doc: false,
@@ -442,6 +457,8 @@ impl EngineArgs {
             lib,
             bins,
             bin: Vec::new(),
+            examples: false,
+            example: Vec::new(),
             tests,
             test: Vec::new(),
             doc: false,
@@ -931,6 +948,8 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
         lib: false,
         bins: false,
         bin: Vec::new(),
+        examples: false,
+        example: Vec::new(),
         tests: false,
         test: Vec::new(),
         doc: false,
@@ -1017,6 +1036,7 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
             }
             "--lib" => args.lib = true,
             "--bins" => args.bins = true,
+            "--examples" => args.examples = true,
             "--tests" => args.tests = true,
             "--all-targets" => args.all_targets = true,
             "--no-deps" => {
@@ -1082,6 +1102,10 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
                 let name = value(&mut index, token)?;
                 args.bin.push(name);
             }
+            "--example" => {
+                let name = value(&mut index, token)?;
+                args.example.push(name);
+            }
             "--test" => {
                 let name = value(&mut index, token)?;
                 args.test.push(name);
@@ -1125,6 +1149,8 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
                     args.jobs = Some(parse_jobs(text)?);
                 } else if let Some(name) = token.strip_prefix("--bin=") {
                     args.bin.push(name.to_string());
+                } else if let Some(name) = token.strip_prefix("--example=") {
+                    args.example.push(name.to_string());
                 } else if let Some(name) = token.strip_prefix("--test=") {
                     args.test.push(name.to_string());
                 } else if let Some(name) = token.strip_prefix("--profile=") {
@@ -1460,7 +1486,6 @@ mod tests {
                 .is_none()
         );
         for bad in [
-            "--examples",
             "--benches",
             "--message-format",
             "--config",
@@ -1786,6 +1811,7 @@ mod tests {
         let err = EngineArgs::for_exec(
             None,
             None,
+            None,
             false,
             Vec::<String>::new(),
             false,
@@ -1797,6 +1823,7 @@ mod tests {
 
         let default_bins = EngineArgs::for_exec(
             Some("app".to_string()),
+            None,
             None,
             true,
             ["a,b", "c d"],
@@ -1810,6 +1837,8 @@ mod tests {
         assert_eq!(default_bins.packages, ["app"]);
         assert!(default_bins.bins);
         assert!(default_bins.bin.is_empty());
+        assert!(!default_bins.examples);
+        assert!(default_bins.example.is_empty());
         assert!(default_bins.single_bin);
         assert_eq!(default_bins.features, ["a", "b", "c", "d"]);
         assert!(default_bins.no_default_features);
@@ -1822,6 +1851,7 @@ mod tests {
         let explicit_bin = EngineArgs::for_exec(
             None,
             Some("tool".to_string()),
+            None,
             false,
             Vec::<String>::new(),
             false,
@@ -1834,6 +1864,22 @@ mod tests {
         assert!(explicit_bin.single_bin);
         assert!(explicit_bin.all_features);
         assert!(!explicit_bin.argv.is_empty());
+
+        let explicit_example = EngineArgs::for_exec(
+            None,
+            None,
+            Some("demo".to_string()),
+            false,
+            Vec::<String>::new(),
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(!explicit_example.bins);
+        assert!(explicit_example.bin.is_empty());
+        assert_eq!(explicit_example.example, ["demo"]);
+        assert!(explicit_example.single_bin);
     }
 
     #[test]
@@ -2202,9 +2248,17 @@ mod tests {
         let err_clippy_tail = parse_engine_argv(&argv("xqua clippy -- --why-rerun")).unwrap_err();
         assert_eq!(err_clippy_tail.code, "conformance.argv_unsupported");
 
-        let exec_args =
-            EngineArgs::for_exec(None, None, false, Vec::<String>::new(), false, false, None)
-                .unwrap();
+        let exec_args = EngineArgs::for_exec(
+            None,
+            None,
+            None,
+            false,
+            Vec::<String>::new(),
+            false,
+            false,
+            None,
+        )
+        .unwrap();
         assert!(!exec_args.why_rerun());
 
         let fix_args = EngineArgs::for_fix(

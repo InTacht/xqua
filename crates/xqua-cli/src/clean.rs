@@ -100,24 +100,46 @@ fn clean_actions(home: &Home, host: &Host<'_>, dry_run: bool) -> Result<CleanAre
     Ok(area)
 }
 
-fn clean_orphan_scratch(home: &Home, host: &Host<'_>, dry_run: bool) -> Result<CleanAreaReport> {
+fn clean_orphan_scratch(
+    home: &Home,
+    host: &Host<'_>,
+    any_engine_busy: bool,
+    dry_run: bool,
+) -> Result<CleanAreaReport> {
     let mut area = CleanAreaReport::default();
     let root = home.path("build/scratch");
     let Ok(entries) = host.fs.read_dir(&root) else {
         return Ok(area);
     };
     for entry in entries {
-        if !entry.is_dir || entry.name == "ephemeral" {
+        if !entry.is_dir || entry.name == "ephemeral" || entry.name == "staged" {
             continue;
         }
         let path = root.join(&entry.name);
         if home.path("build/actions").join(&entry.name).exists() {
             continue;
         }
+        if any_engine_busy {
+            area.skipped_busy += 1;
+            continue;
+        }
+        let lock_path = path.join(".xqua-in-use.lock");
+        let guard = if lock_path.exists() {
+            let Some(guard) = try_lock_with(host.fs, &lock_path, LockMode::Exclusive)? else {
+                area.skipped_busy += 1;
+                continue;
+            };
+            Some(guard)
+        } else {
+            None
+        };
         let size = tree_bytes(&path);
         if !dry_run {
             host.barrier()?;
+            drop(guard);
             remove_tree(&path);
+        } else {
+            drop(guard);
         }
         area.removed += 1;
         area.bytes = area.bytes.saturating_add(size);
@@ -217,7 +239,8 @@ pub fn run(home: &Home, host: &Host<'_>, args: &CleanArgs) -> Result<Output> {
             if args.keep_latest.is_none_or(|n| n == 0) {
                 actions_area = clean_actions(home, host, args.dry_run)?;
             }
-            scratch_area = clean_orphan_scratch(home, host, args.dry_run)?;
+            let any_engine_busy = report.engine.skipped_busy > 0 || report.shared.skipped_busy > 0;
+            scratch_area = clean_orphan_scratch(home, host, any_engine_busy, args.dry_run)?;
             let (trash_removed, trash_bytes) = purge_trash(host, home, 0, args.dry_run)?;
             trash_area.removed = trash_removed;
             trash_area.bytes = trash_bytes;
@@ -263,6 +286,7 @@ pub fn run(home: &Home, host: &Host<'_>, args: &CleanArgs) -> Result<Output> {
         + report.go_store.removed
         + report.go_trash.removed
         + report.bridge_workspaces.removed
+        + report.staged_scratch.removed
         + actions_area.removed
         + scratch_area.removed
         + trash_area.removed
@@ -286,6 +310,7 @@ pub fn run(home: &Home, host: &Host<'_>, args: &CleanArgs) -> Result<Output> {
         .saturating_add(report.go_store.bytes)
         .saturating_add(report.go_trash.bytes)
         .saturating_add(report.bridge_workspaces.bytes)
+        .saturating_add(report.staged_scratch.bytes)
         .saturating_add(actions_area.bytes)
         .saturating_add(scratch_area.bytes)
         .saturating_add(trash_area.bytes)
@@ -307,6 +332,7 @@ pub fn run(home: &Home, host: &Host<'_>, args: &CleanArgs) -> Result<Output> {
         + report.go_store.skipped_busy
         + report.go_trash.skipped_busy
         + report.bridge_workspaces.skipped_busy
+        + report.staged_scratch.skipped_busy
         + actions_area.skipped_busy
         + scratch_area.skipped_busy
         + trash_area.skipped_busy
@@ -360,6 +386,7 @@ pub fn run(home: &Home, host: &Host<'_>, args: &CleanArgs) -> Result<Output> {
             "go_store": report.go_store,
             "go_trash": report.go_trash,
             "bridge_workspaces": report.bridge_workspaces,
+            "staged_scratch": report.staged_scratch,
             "actions": actions_area,
             "scratch": scratch_area,
             "trash": trash_area,

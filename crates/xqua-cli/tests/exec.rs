@@ -1993,4 +1993,99 @@ mod path_grants {
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(stderr.contains("does not limit paths"), "{stderr}");
     }
+
+    #[test]
+    fn exec_example_and_shared_out_dir_hold() {
+        let fx = Fx::new("exec-example");
+        write_file(
+            &fx.ws.join("build.rs"),
+            "fn main() {\n\
+             let out = std::env::var_os(\"OUT_DIR\").unwrap();\n\
+             std::fs::write(std::path::Path::new(&out).join(\"msg.txt\"), \"hello\").unwrap();\n\
+             }\n",
+        );
+        write_file(
+            &fx.ws.join("examples/demo.rs"),
+            "fn main() {\n\
+             let args: Vec<String> = std::env::args().collect();\n\
+             if args.len() == 3 {\n\
+                 std::fs::write(&args[1], \"1\").unwrap();\n\
+                 let go = std::path::Path::new(&args[2]);\n\
+                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);\n\
+                 while !go.exists() && std::time::Instant::now() < deadline {\n\
+                     std::thread::sleep(std::time::Duration::from_millis(25));\n\
+                 }\n\
+             }\n\
+             let text = std::fs::read_to_string(concat!(env!(\"OUT_DIR\"), \"/msg.txt\")).unwrap();\n\
+             println!(\"example:{text}\");\n\
+             }\n",
+        );
+
+        // Conflicting `--bin` + `--example` is refused.
+        fx.refused(
+            &["--bin", "app", "--example", "demo"],
+            1,
+            "exec.conflicting_flags",
+        );
+
+        let ready_s = fx.path("ready");
+        let go_s = fx.path("go");
+        let ready = PathBuf::from(&ready_s);
+        let go = PathBuf::from(&go_s);
+        let home_bg = fx.home.clone();
+        let ws_bg = fx.ws.clone();
+        let handle = std::thread::spawn(move || {
+            Command::new(env!("CARGO_BIN_EXE_xqua"))
+                .current_dir(&ws_bg)
+                .env("XQUA_HOME", &home_bg)
+                .env("XQUA_NO_DAEMON", "1")
+                .env_remove("RUSTC_WRAPPER")
+                .env_remove("RUSTC")
+                .args([
+                    "exec",
+                    "--sandbox",
+                    "off",
+                    "--example",
+                    "demo",
+                    "--json",
+                    "--",
+                    &ready_s,
+                    &go_s,
+                ])
+                .output()
+                .unwrap()
+        });
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !ready.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(ready.exists(), "example did not reach barrier");
+
+        let clean = Command::new(env!("CARGO_BIN_EXE_xqua"))
+            .current_dir(&fx.dir)
+            .env("XQUA_HOME", &fx.home)
+            .env("XQUA_NO_DAEMON", "1")
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("RUSTC")
+            .args(["clean", "--all", "--json"])
+            .output()
+            .unwrap();
+        assert!(clean.status.success(), "{clean:?}");
+        let clean_data = json_stdout(&clean)["data"].clone();
+        assert!(
+            clean_data["areas"]["shared"]["skipped_busy"]
+                .as_u64()
+                .unwrap()
+                >= 1,
+            "{clean_data}"
+        );
+
+        write_file(&go, "1");
+        let out = handle.join().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let data = json_stdout(&out)["data"].clone();
+        assert_eq!(data["bin"], "demo");
+        assert_eq!(data["stdout"], "example:hello\n");
+    }
 }

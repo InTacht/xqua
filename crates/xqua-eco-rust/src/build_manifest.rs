@@ -118,6 +118,9 @@ pub struct BuildManifest {
     pub bins: Vec<BinTarget>,
     /// Integration test targets: explicit ones in file order, then discovered ones by name.
     pub tests: Vec<TestTarget>,
+    /// Example targets: explicit ones in file order, then discovered ones by name.
+    #[serde(default)]
+    pub examples: Vec<ExampleTarget>,
     /// `[features]` plus cargo's implicit optional-dependency features.
     pub features: BTreeMap<String, Vec<FeatureValue>>,
     /// Every dependency edge from every table.
@@ -178,7 +181,7 @@ pub struct BinTarget {
     pub harness: bool,
 }
 
-/// One integration test target, or an example with `test = true`.
+/// One integration test target.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TestTarget {
     /// Test target name as declared (may contain `-`).
@@ -195,17 +198,31 @@ pub struct TestTarget {
     /// `true`).
     #[serde(default = "yes", skip_serializing_if = "is_true")]
     pub test: bool,
-    /// An `[[example]]` with `test = true`. It gets no bins of the package and
-    /// `--test` does not name it.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub example: bool,
 }
 
-impl TestTarget {
-    /// `"example"` or `"test"`.
-    pub fn kind(&self) -> &'static str {
-        if self.example { "example" } else { "test" }
-    }
+/// One `[[example]]` target (explicit or auto-discovered under `examples/`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExampleTarget {
+    /// Example target name as declared (may contain `-`).
+    pub name: String,
+    /// Source path relative to the package directory.
+    pub path: PathBuf,
+    /// `required-features`.
+    pub required_features: Vec<String>,
+    /// Target edition.
+    pub edition: String,
+    /// Whether the standard test harness is used (`[[example]].harness`, default `true`).
+    pub harness: bool,
+    /// Whether it runs under `xqua test` without `--examples` (`[[example]].test`, default `false`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub test: bool,
+    /// Declared `crate-type` (defaults to `["bin"]`).
+    #[serde(default = "default_bin_crate_types")]
+    pub crate_types: Vec<String>,
+}
+
+fn default_bin_crate_types() -> Vec<String> {
+    vec!["bin".to_string()]
 }
 
 fn yes() -> bool {
@@ -699,14 +716,8 @@ pub(crate) fn parse_build_manifest_from_docs(
     let build = parse_build_script(host, package, &dir, &manifest_path)?;
     let lib = parse_lib(host, doc, package, &name, &edition, &dir, &manifest_path)?;
     let bins = parse_bins(host, doc, package, &name, &edition, &dir, &manifest_path)?;
-    let mut tests = parse_tests(host, doc, package, &edition, &dir, &manifest_path)?;
-    tests.extend(parse_tested_examples(
-        host,
-        doc,
-        &edition,
-        &dir,
-        &manifest_path,
-    )?);
+    let tests = parse_tests(host, doc, package, &edition, &dir, &manifest_path)?;
+    let examples = parse_examples(host, doc, package, &edition, &dir, &manifest_path)?;
 
     Ok(BuildManifest {
         name,
@@ -720,6 +731,7 @@ pub(crate) fn parse_build_manifest_from_docs(
         lib,
         bins,
         tests,
+        examples,
         features,
         deps,
         lints,
@@ -781,6 +793,20 @@ pub(crate) fn bool_or_true(
 ) -> Result<bool> {
     match table.and_then(|t| t.get(key)) {
         None => Ok(true),
+        Some(item) => item
+            .as_bool()
+            .ok_or_else(|| parse_error(path, format!("{what} must be a bool"))),
+    }
+}
+
+fn bool_or_false(
+    table: Option<&dyn TableLike>,
+    key: &str,
+    path: &Path,
+    what: &str,
+) -> Result<bool> {
+    match table.and_then(|t| t.get(key)) {
+        None => Ok(false),
         Some(item) => item
             .as_bool()
             .ok_or_else(|| parse_error(path, format!("{what} must be a bool"))),
@@ -1045,7 +1071,6 @@ fn parse_tests(
             edition: test_edition,
             harness,
             test,
-            example: false,
         });
     }
     // Edition 2015 turns discovery off as soon as any test is declared.
@@ -1088,29 +1113,23 @@ fn parse_tests(
             edition: edition.to_string(),
             harness: true,
             test: true,
-            example: false,
         });
     }
     Ok(explicit)
 }
 
-/// The `[[example]]` entries with `test = true`.
-///
-/// ceiling: `--all-targets` leaves out other examples, where cargo builds and
-/// checks all of them and `cargo test` runs them too, revisit: when the engine
-/// supports `--examples`.
-fn parse_tested_examples(
+/// Explicit `[[example]]` entries and auto-discovered `examples/*.rs` /
+/// `examples/*/main.rs` targets.
+fn parse_examples(
     host: &Host<'_>,
     doc: &DocumentMut,
+    package: &dyn TableLike,
     edition: &str,
     dir: &Path,
     path: &Path,
-) -> Result<Vec<TestTarget>> {
-    let mut out = Vec::new();
+) -> Result<Vec<ExampleTarget>> {
+    let mut explicit = Vec::new();
     for table in array_of_tables(doc, "example", path)? {
-        if table.get("test").and_then(Item::as_bool) != Some(true) {
-            continue;
-        }
         let name = table
             .get("name")
             .and_then(Item::as_str)
@@ -1125,7 +1144,16 @@ fn parse_tested_examples(
                 .filter(|main| exists_file(host, &dir.join(main)))
                 .unwrap_or_else(|| PathBuf::from(format!("examples/{name}.rs"))),
         };
-        out.push(TestTarget {
+        let declared = match table.get("crate-type").or_else(|| table.get("crate_type")) {
+            Some(item) => string_list(item, path, "example.crate-type")?,
+            None => Vec::new(),
+        };
+        let crate_types = if declared.is_empty() {
+            default_bin_crate_types()
+        } else {
+            declared
+        };
+        explicit.push(ExampleTarget {
             name,
             path: source,
             required_features: match table.get("required-features") {
@@ -1138,11 +1166,53 @@ fn parse_tested_examples(
                 .unwrap_or(edition)
                 .to_string(),
             harness: bool_or_true(Some(table), "harness", path, "example.harness")?,
-            test: true,
-            example: true,
+            test: bool_or_false(Some(table), "test", path, "example.test")?,
+            crate_types,
         });
     }
-    Ok(out)
+    let autoexamples = package
+        .get("autoexamples")
+        .and_then(Item::as_bool)
+        .unwrap_or(!(edition == "2015" && !explicit.is_empty()));
+    if !autoexamples {
+        return Ok(explicit);
+    }
+    let mut discovered: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let examples_dir = dir.join("examples");
+    if exists_dir(host, &examples_dir)
+        && let Ok(entries) = host.fs.read_dir(&examples_dir)
+    {
+        for entry in entries.into_iter().filter(discoverable) {
+            if entry.is_dir {
+                let main = PathBuf::from(format!("examples/{}/main.rs", entry.name));
+                if exists_file(host, &dir.join(&main)) {
+                    discovered.insert(entry.name, main);
+                }
+            } else if let Some(stem) = entry.name.strip_suffix(".rs") {
+                let rel = PathBuf::from(format!("examples/{}", entry.name));
+                if exists_file(host, &dir.join(&rel)) {
+                    discovered.insert(stem.to_string(), rel);
+                }
+            }
+        }
+    }
+    let names: BTreeSet<String> = explicit.iter().map(|t| t.name.clone()).collect();
+    let paths: BTreeSet<PathBuf> = explicit.iter().map(|t| t.path.clone()).collect();
+    for (example_name, example_path) in discovered {
+        if names.contains(&example_name) || paths.contains(&example_path) {
+            continue;
+        }
+        explicit.push(ExampleTarget {
+            name: example_name,
+            path: example_path,
+            required_features: Vec::new(),
+            edition: edition.to_string(),
+            harness: true,
+            test: false,
+            crate_types: default_bin_crate_types(),
+        });
+    }
+    Ok(explicit)
 }
 
 fn parse_features(doc: &DocumentMut, path: &Path) -> Result<BTreeMap<String, Vec<FeatureValue>>> {

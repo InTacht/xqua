@@ -44,6 +44,9 @@ pub struct ExecArgs {
     /// Binary target name to build and execute.
     #[arg(long = "bin")]
     pub bin: Option<String>,
+    /// Example target name to build and execute.
+    #[arg(long = "example")]
+    pub example: Option<String>,
     /// Build in release mode.
     #[arg(short = 'r', long = "release")]
     pub release: bool,
@@ -161,6 +164,7 @@ impl XtaskArgs {
             target_dir: self.target_dir,
             package: Some("xtask".to_string()),
             bin: Some("xtask".to_string()),
+            example: None,
             release: self.release,
             features: self.features,
             no_default_features: self.no_default_features,
@@ -223,6 +227,7 @@ impl ExecArgs {
         let mut engine_args = xqua_engine::EngineArgs::for_exec(
             self.package.clone(),
             self.bin.clone(),
+            self.example.clone(),
             self.release,
             &self.features,
             self.no_default_features,
@@ -372,6 +377,7 @@ pub fn run(home: &Home, host: &Host<'_>, args: &ExecArgs) -> Result<(Value, i32)
     } else {
         EphemeralStdio::InheritForeground
     };
+    let store_hold = xqua_engine::hold_shared_store(home, host, Some(&built.done.enginekey), None)?;
     let outcome = run_bin(
         home,
         host,
@@ -389,6 +395,7 @@ pub fn run(home: &Home, host: &Host<'_>, args: &ExecArgs) -> Result<(Value, i32)
             grants: path_grants.as_ref(),
         },
     )?;
+    drop(store_hold);
     let exit = outcome.outcome.exit_code();
     let note = built
         .done
@@ -488,7 +495,7 @@ pub(crate) fn sole_bin(run: &xqua_engine::EngineRun) -> Result<&xqua_engine::Roo
             Err(Error::operational(
                 "exec.ambiguous_bin",
                 format!(
-                    "build selected multiple binaries ({}); pass -p/--package or --bin",
+                    "build selected multiple binaries ({}); pass -p/--package, --bin, or --example",
                     names.join(", ")
                 ),
             ))
