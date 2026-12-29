@@ -1123,7 +1123,6 @@ impl PreparedEngine {
         })
         .map_err(sandbox_error)?;
         let capacity = Capacity::pending(&plan.engine_dir, &plan.enginekey, plan.jobs);
-        let publishers = publishers();
         let mut layout = Layout::with_jobserver(&plan, capacity.auth_flags());
         let clock_dir = plan.target_dir().join(".xqua-engine").join("clock");
         let run_clock = format!("run-{}", plan.enginekey);
@@ -1250,101 +1249,6 @@ impl PreparedEngine {
             result: loop_result,
             driven_ns,
         } = attempt;
-        let mut driven_ns = 0;
-        let loop_result = std::thread::scope(|scope| {
-            let open = publications.as_ref().map(|queue| queue.close_on_drop());
-            let mut ev_tx = Some(ev_tx);
-            let mut ensure = || -> Result<()> {
-                if spawned.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                    return Ok(());
-                }
-                let ev_tx = ev_tx.take().expect("event sender");
-                capacity
-                    .ensure_jobserver()
-                    .map_err(io("engine.jobserver"))?;
-                for worker in 0..plan.jobs + publishers {
-                    let jobs = match &publications {
-                        Some(queue) if worker >= plan.jobs => {
-                            JobSource::Publications(Arc::clone(queue))
-                        }
-                        _ => units.clone(),
-                    };
-                    let ev_tx = ev_tx.clone();
-                    let cancel = cancel.clone();
-                    let session = session.clone();
-                    let checkout = checkout.clone();
-                    let clocks = WorkerClocks {
-                        worktree: clock_dir,
-                        ws_worktree: ws_clock_dir,
-                        name: format!("{}-w{worker}", plan.enginekey),
-                        store: store.sentinel(&format!("{}-w{worker}", plan.enginekey)),
-                    };
-                    let store = &store;
-                    let remote = remote.as_deref();
-                    let home_root = home.root();
-                    let vendor_dir = plan.inputs.crates.root();
-                    let workspace_root = plan.inputs.workspace_root.as_path();
-                    scope.spawn(move || {
-                        worker_loop(
-                            host,
-                            sched,
-                            store,
-                            remote,
-                            home_root,
-                            vendor_dir,
-                            workspace_root,
-                            &jobs,
-                            ev_tx,
-                            cancel,
-                            &session,
-                            &checkout,
-                            &clocks,
-                        )
-                    });
-                }
-                drop(ev_tx);
-                Ok(())
-            };
-            let result = co.drive(&job_tx, &ev_rx, &cancel, &mut ensure);
-            driven_ns = host.clock.mono_ns().saturating_sub(noop_start);
-            // Drop `ensure` and its unmoved `ev_tx` before draining `ev_rx`;
-            // otherwise an error returned before workers spawn self-deadlocks.
-            drop(ensure);
-            drop(ev_tx);
-            drop(job_tx);
-            drop(open);
-            drop(open);
-            // Drain events of units that were running when the loop returned
-            // with an error; the scope joins every worker.
-            if result.is_err() {
-                cancel.cancel();
-                while ev_rx.recv().is_ok() {}
-            }
-            result
-        });
-        // Every worker is joined. A run that ended in order holds no grant
-        // (I1.3); one that failed returns what its units still held.
-        let leaked = co.capacity.live();
-        co.grants.clear();
-        let loop_result = loop_result.and_then(|()| {
-            if leaked == 0 {
-                Ok(())
-            } else {
-                Err(Error::invariant(
-                    "engine.grant_leak",
-                    format!("{leaked} capacity grants were live when the run ended"),
-                ))
-            }
-        });
-        // A signal ends the reading of a large folder early, with this error.
-        let loop_result = match loop_result {
-            Err(error) if error.code == "engine.hash" && xqua_os::termination_requested() => {
-                co.failure.get_or_insert((130, "cancelled", None));
-                Ok(())
-            }
-            other => other,
-        };
->>>>>>> 24d69680 (perf: Publish finished units on threads of their own on macOS)
         let uplifted = if loop_result.is_ok()
             && co.failure.is_none()
             && matches!(plan.args.mode, Mode::Build | Mode::Test | Mode::Rustc)

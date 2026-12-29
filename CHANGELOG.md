@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+### Changed
+
+- `xqua-os`, `xqua-cas`, and `xqua-engine`: on APFS on macOS, use `F_BARRIERFSYNC` before a rename and a single `F_FULLFSYNC` on the parent directory afterward (reducing full drive flushes per durable write to one), and run shared-store publications on two dedicated publisher threads so drive flushes do not occupy compile job slots.
+
 ## [0.12.1] - 2026-12-29
 
 ### Fixed
