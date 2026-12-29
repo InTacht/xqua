@@ -295,8 +295,8 @@ fn test_sandbox(config: &TestConfig) -> String {
              [test] sandbox = \"auto\" in config.toml"
         ),
         TestSandboxMode::Auto | TestSandboxMode::Require => format!(
-            "{mode}, network {} ({}); tests cannot open terminals, list directories above \
-             their temp directory, or let cargo download",
+            "{mode}, network {} ({}); tests get a private terminal, cannot list directories \
+             above their temp directory, or let cargo download",
             if posture.network { "open" } else { "denied" },
             source(posture.network_from)
         ),

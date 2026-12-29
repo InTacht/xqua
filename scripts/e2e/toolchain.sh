@@ -1463,15 +1463,15 @@ engine "$CORPUS_TEST" check --workspace --all-targets
 expect_ok "dogfood check --workspace --all-targets"
 engine "$CORPUS_TEST" build --workspace
 expect_ok "dogfood build --workspace"
-engine "$CORPUS_TEST" test --workspace
+engine "$CORPUS_TEST" test --workspace --sandbox trace
 expect_ok "dogfood test --workspace"
 [ "$(jq_out data.tests.failed)" = "0" ] || fail "dogfood test --workspace failed"
 [ "$(jq_out data.tests.passed)" -gt 0 ] || fail "dogfood test --workspace passed=0"
-engine "$CORPUS_TEST" test -p xqua-cli --features test-hooks --test journal_wal
+engine "$CORPUS_TEST" test -p xqua-cli --features test-hooks --test journal_wal --sandbox trace
 expect_ok "dogfood test journal_wal (test-hooks)"
 [ "$(jq_out data.tests.failed)" = "0" ] || fail "dogfood journal_wal failed"
 settle
-engine "$CORPUS_TEST" test --workspace --no-run
+engine "$CORPUS_TEST" test --workspace --no-run --sandbox trace
 expect_ok "dogfood warm test --no-run"
 [ "$(jq_out data.executed)" = "0" ] || fail "dogfood warm --no-run executed $(jq_out data.executed) units"
 [ "$(jq_out data.tests.no_run)" = "true" ] || fail "dogfood warm --no-run tests.no_run"

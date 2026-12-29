@@ -2249,10 +2249,11 @@ fn auto_allows_loopback_and_tempdir() {
     assert_ne!(tests["sandbox"], "off", "{tests}");
 }
 
-/// Nobody turned the sandbox on, so tests run as in 0.10.3. Each setting turns it on.
+/// By default, tests run in the OS sandbox (`auto`). `trace` and `off` open it, while
+/// repositories can only tighten it.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn default_is_trace_and_each_setting_turns_the_sandbox_on() {
+fn default_is_auto_and_each_setting_controls_the_sandbox() {
     let suites = Suites::new("tc-default", "", &[("outside", WRITES_OUTSIDE)]);
     let written = suites.outside.join("x");
     let open = |args: &[&str]| {
@@ -2265,21 +2266,22 @@ fn default_is_trace_and_each_setting_turns_the_sandbox_on() {
         assert!(!written.exists(), "{args:?}");
     };
     write_home_config(&suites.home, "");
-    open(&[]);
-    closed(&["--sandbox", "auto"]);
-    closed(&["--sandbox", "require"]);
+    closed(&[]);
+    open(&["--sandbox", "trace"]);
+    open(&["--sandbox", "off"]);
     for mode in ["auto", "require"] {
         suites.repo_table(&format!("sandbox = \"{mode}\""));
         closed(&[]);
         open(&["--sandbox", "trace"]);
     }
-    // A repository cannot take the record of the reads away either.
+    // A repository cannot turn the default sandbox off.
     suites.repo_table("sandbox = \"off\"");
-    let (code, tests, stderr) = suites.test(&[]);
-    assert_eq!(code, Some(0), "{tests}\n{stderr}");
-    assert!(stderr.contains("Using trace."), "{stderr}");
+    let note = suites.failing_note(&[]);
+    assert!(note.contains("Using auto."), "{note}");
+    assert!(!written.exists());
     fs::remove_file(suites.ws.join("xqua.toml")).expect("xqua.toml");
-    fs::remove_file(&written).expect("written");
+    write_home_config(&suites.home, "[test]\nsandbox = \"trace\"\n");
+    open(&[]);
     for mode in ["auto", "require"] {
         write_home_config(&suites.home, &format!("[test]\nsandbox = \"{mode}\"\n"));
         closed(&[]);
@@ -2345,11 +2347,12 @@ fn generated_config_keeps_its_behavior() {
     for table in [TEST_TABLE_0_5_2, &since_0_10] {
         write_home_config(&suites.home, table);
         let before = fs::read(&config).expect("config");
-        let tests = suites.passes(&[]);
-        assert_eq!(tests["sandbox"], "off", "{tests}");
+        suites.failing_note(&[]);
+        assert!(!suites.outside.join("x").exists());
         assert_eq!(fs::read(&config).expect("config"), before);
+        let tests = suites.passes(&["--sandbox", "trace"]);
+        assert_eq!(tests["sandbox"], "off", "{tests}");
         fs::remove_file(suites.outside.join("x")).expect("written");
-        suites.failing_note(&["--sandbox", "auto"]);
     }
 }
 
@@ -2393,11 +2396,8 @@ fn strict_ro_workspace_applies_in_the_sandbox() {
     let body = r#"std::fs::write(concat!(env!("CARGO_MANIFEST_DIR"), "/made"), "x").unwrap();"#;
     let suites = Suites::new("tc-strict-ro", "", &[("writes", body)]);
     suites.passes(&[]);
-    // Without a sandbox it has no effect, as in 0.10.
+    // Under the default `auto` sandbox, strict_ro_workspace keeps the workspace read-only.
     write_home_config(&suites.home, "[test]\nstrict_ro_workspace = true\n");
-    suites.passes(&["--no-test-cache"]);
-    let table = format!("{SANDBOXED}strict_ro_workspace = true\n");
-    write_home_config(&suites.home, &table);
     suites.failing_note(&["--no-test-cache"]);
     suites.passes(&["--no-test-cache", "--sandbox", "trace"]);
 

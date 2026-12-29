@@ -317,20 +317,25 @@ fn test_cli_doctor_reports_the_test_sandbox() {
          filter_prune = true\nflake_detect = \"off\"\nquarantine_threshold = 3\n\
          quarantine_ttl_secs = 1\nquarantine_mode = \"strict\"\n";
     let off = "tests run without a sandbox; turn it on with xqua test --sandbox auto";
+    let on = "tests get a private terminal";
     for (table, want, more) in [
-        ("", "trace (default), ", off),
-        (generated, "trace (default), ", off),
-        ("network = false\n", "trace (default), ", off),
+        ("", "auto (default), network open (default)", on),
+        (generated, "auto (default), network open (default)", on),
+        (
+            "network = false\n",
+            "auto (default), network denied (config.toml)",
+            on,
+        ),
         ("sandbox = \"trace\"\n", "trace (config.toml), ", off),
         (
             "sandbox = \"auto\"\n",
             "auto (config.toml), network open (default)",
-            "tests cannot open terminals",
+            on,
         ),
         (
             "sandbox = \"auto\"\nnetwork = false\n",
             "auto (config.toml), network denied (config.toml)",
-            "tests cannot open terminals",
+            on,
         ),
     ] {
         std::fs::write(home.join("config.toml"), format!("[test]\n{table}")).expect("config");
