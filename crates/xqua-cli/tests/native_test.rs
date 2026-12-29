@@ -2389,3 +2389,64 @@ fn spawns_parent_bin() {
     assert_eq!(data["tests"]["failed"], 0, "{data}");
     assert_eq!(data["tests"]["passed"], 1, "{data}");
 }
+
+#[test]
+fn traced_sandboxed_test_can_allocate_private_pty() {
+    let dir = xqua_test_support::scratch("native-test-private-pty");
+    let home = dir.join("home");
+    let ws = dir.join("ws");
+    std::fs::create_dir_all(ws.join("src")).expect("src");
+    std::fs::create_dir_all(ws.join("tests")).expect("tests");
+    std::fs::write(
+        ws.join("Cargo.toml"),
+        "[package]\nname = \"ptytest\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .expect("Cargo.toml");
+    std::fs::write(
+        ws.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"ptytest\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("Cargo.lock");
+    std::fs::write(
+        ws.join("rust-toolchain.toml"),
+        format!("[toolchain]\nchannel = \"{TOOLCHAIN}\"\n"),
+    )
+    .expect("rust-toolchain.toml");
+    std::fs::write(ws.join("src/lib.rs"), "pub fn ping() -> u8 { 1 }\n").expect("lib.rs");
+    std::fs::write(
+        ws.join("tests/pty.rs"),
+        r#"
+#[test]
+fn opens_ptmx_and_lists_private_pts() {
+    // Open /dev/ptmx directly; if userns/devpts is restricted on the host, skip outside CI.
+    let f = std::fs::OpenOptions::new().read(true).write(true).open("/dev/ptmx");
+    if let Err(err) = f {
+        if err.kind() == std::io::ErrorKind::PermissionDenied && std::env::var_os("CI").is_none() {
+            eprintln!("SKIP opens_ptmx_and_lists_private_pts: {err}");
+            return;
+        }
+        panic!("failed to open /dev/ptmx: {err}");
+    }
+    let entries: Vec<_> = std::fs::read_dir("/dev/pts")
+        .expect("read /dev/pts")
+        .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+        .collect();
+    assert!(entries.iter().any(|n| n == "ptmx"), "{entries:?}");
+}
+"#,
+    )
+    .expect("pty test");
+
+    let tested = xqua(&home, &ws, &["test", "--sandbox", "auto", "--json"]);
+    ok(&tested, "traced sandboxed test with private pty");
+    let data = json(&tested)["data"].clone();
+    assert_eq!(data["tests"]["failed"], 0, "{data}");
+    assert_eq!(data["tests"]["passed"], 1, "{data}");
+    let suite = &data["tests"]["suite_reports"][0];
+    if let Some(reason) = suite["withheld_reason"].as_str() {
+        assert!(
+            !reason.contains("/dev/pt"),
+            "unexpected PTY impurity: {data}"
+        );
+    }
+}

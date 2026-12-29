@@ -1234,6 +1234,7 @@ pub(crate) fn build_test_sandbox_policy(
         rw_files: vec![xqua_os::dev_null()],
         network: test_network,
         own_loopback: true,
+        own_pty: true,
         held_dirs: Vec::new(),
     })
 }
@@ -1633,6 +1634,7 @@ fn build_confined_sandbox_policy(
         rw_files: vec![xqua_os::dev_null()],
         network: false,
         own_loopback: false,
+        own_pty: false,
         held_dirs: Vec::new(),
     };
     if estimate_sbpl_bytes(&policy) > MAX_SBPL_BYTES {

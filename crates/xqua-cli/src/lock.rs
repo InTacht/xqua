@@ -1598,6 +1598,7 @@ fn lock_sandbox(
         rw_files: vec![xqua_os::dev_null()],
         network,
         own_loopback: false,
+        own_pty: false,
         held_dirs: Vec::new(),
     }
 }

@@ -1485,6 +1485,7 @@ mod tests {
                 "network",
                 "optional_ro_paths",
                 "own_loopback",
+                "own_pty",
                 "ro_paths",
                 "rw_files",
                 "rw_paths"

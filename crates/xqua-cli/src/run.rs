@@ -2915,6 +2915,7 @@ pub(crate) fn action_sandbox(
         rw_files: vec![xqua_os::dev_null()],
         network,
         own_loopback: true,
+        own_pty: true,
         held_dirs: Vec::new(),
     })
 }
