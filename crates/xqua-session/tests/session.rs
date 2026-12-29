@@ -3138,3 +3138,82 @@ fn session_ergonomics_empty_ws_failed_new_cleanup_and_gated_restore_and_snapshot
     assert_eq!(pruned.len(), 1);
     assert!(sessions.snapshots(&s.id).expect("empty snaps").is_empty());
 }
+
+#[test]
+fn session_new_picks_up_fresh_local_primary_commit() {
+    let fixture = Fixture::new("fresh-local-primary");
+    let repo = setup_workspace(&fixture, "w", false);
+
+    commit_in(&repo, "fresh.txt", "after workspace add\n");
+    let expected = git_ok(&repo, &["rev-parse", "HEAD"]);
+
+    let record = create_work(&fixture, "w", "fresh");
+    assert_eq!(record.repos[0].base_commit, expected);
+}
+
+#[test]
+fn multi_repo_session_skips_gates_on_unchanged_repo() {
+    let fixture = Fixture::new("multi-unchanged");
+    setup_two_repo_workspace(&fixture, "multi");
+    let host = fixture.host();
+    let workspaces = Workspaces::new(&fixture.home, &host);
+    let sessions = Sessions::new(&fixture.home, &host);
+    let workspace = workspaces.load("multi").expect("load multi");
+    set_gates(
+        &workspace,
+        "[[gates.checks]]\nname = \"check\"\nargv = [\"true\"]\n",
+    );
+    let workspace = workspaces.load("multi").expect("reload multi");
+
+    let s = create_work(&fixture, "multi", "only-a");
+    let s = sessions.open(&s.id).expect("open");
+    assert_eq!(s.repos.len(), 2);
+
+    // Commit only in repos[0]; leave repos[1] untouched.
+    commit_in(
+        Path::new(&s.repos[0].worktree),
+        "change.txt",
+        "only a changed\n",
+    );
+    // Grant gate ONLY on repos[0].
+    grant(&fixture, &s, &workspace, "reviewer");
+
+    let gated = sessions.gate(&s.id).expect("gate multi");
+    assert_eq!(gated.state, SessionState::Gated);
+    let landed = sessions.land(&s.id).expect("land multi");
+    assert_eq!(landed.state, SessionState::Landed);
+}
+
+#[test]
+fn session_abandon_keep_branch_preserves_unlanded_branch() {
+    let fixture = Fixture::new("abandon-keep");
+    setup_workspace(&fixture, "w", false);
+    let host = fixture.host();
+    let sessions = Sessions::new(&fixture.home, &host);
+    let git = Git::new(&fixture.home, &host);
+
+    let s = create_work(&fixture, "w", "keep-me");
+    let s = sessions.open(&s.id).expect("open");
+    commit_in(Path::new(&s.repos[0].worktree), "wip.txt", "wip\n");
+    let abandoned = sessions.abandon_with(&s.id, true).expect("abandon keep");
+    assert_eq!(abandoned.state, SessionState::Abandoned);
+
+    let repo_id = xqua_git::RepoId::parse(s.repos[0].repo_id.clone()).unwrap();
+    let meta = git.open_meta(&repo_id).unwrap();
+    assert!(
+        git.branch_tip(&meta, &s.repos[0].branch).unwrap().is_some(),
+        "branch should be preserved with keep_branch=true"
+    );
+
+    let s2 = create_work(&fixture, "w", "drop-me");
+    let s2 = sessions.open(&s2.id).expect("open 2");
+    commit_in(Path::new(&s2.repos[0].worktree), "wip2.txt", "wip2\n");
+    let abandoned2 = sessions.abandon_with(&s2.id, false).expect("abandon drop");
+    assert_eq!(abandoned2.state, SessionState::Abandoned);
+    assert!(
+        git.branch_tip(&meta, &s2.repos[0].branch)
+            .unwrap()
+            .is_none(),
+        "branch should be deleted with keep_branch=false"
+    );
+}

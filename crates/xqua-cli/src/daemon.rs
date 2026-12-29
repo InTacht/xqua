@@ -95,12 +95,20 @@ pub fn run(home: &Home, host: &Host<'_>, args: &DaemonArgs) -> Result<Output> {
             ))
         }
         DaemonCmd::Stop { .. } => {
-            if home.run_dir().join("xquad.lock").exists() {
+            let was_running = if home.run_dir().join("xquad.lock").exists() {
+                let running = xqua_daemon::status(home)?.running;
                 xqua_daemon::stop(home)?;
-            }
+                running
+            } else {
+                false
+            };
             Ok(Output::new(
-                json!({"running": false}),
-                "stopped".to_string(),
+                json!({"running": false, "stopped": was_running}),
+                if was_running {
+                    "stopped".to_string()
+                } else {
+                    "not running".to_string()
+                },
             ))
         }
         DaemonCmd::Status { .. } => {

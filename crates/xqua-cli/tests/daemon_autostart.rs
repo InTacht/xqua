@@ -838,3 +838,22 @@ fn doctor_store_and_mcp_never_autostart_daemon() {
         "xqua mcp must NEVER auto-start daemon"
     );
 }
+
+#[test]
+fn daemon_stop_reports_honestly_when_not_running() {
+    let dir = xqua_test_support::scratch("daemon-stop-honest");
+    let home = dir.join("home");
+    let ws = dir.join("ws");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let out = xqua(&home, &ws, &["daemon", "stop", "--json"]);
+    let val = ok_json(&out, "daemon stop");
+    assert_eq!(val["data"]["running"], false, "{val}");
+    assert_eq!(val["data"]["stopped"], false, "{val}");
+
+    let txt = xqua(&home, &ws, &["daemon", "stop"]);
+    assert!(txt.status.success());
+    let stdout = String::from_utf8_lossy(&txt.stdout);
+    assert!(stdout.contains("not running"), "got: {stdout}");
+}

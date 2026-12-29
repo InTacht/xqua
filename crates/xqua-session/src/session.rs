@@ -501,6 +501,11 @@ impl<'a> Sessions<'a> {
 
     /// Abandon a session, cleaning up without moving refs.
     pub fn abandon(&self, id: &str) -> Result<SessionRecord> {
+        self.abandon_with(id, false)
+    }
+
+    /// Abandon a session, optionally preserving session branches with unlanded commits.
+    pub fn abandon_with(&self, id: &str, keep_branch: bool) -> Result<SessionRecord> {
         let id = SessionId::parse(id.to_string())?;
         let record = self.load_sid(&id)?;
         if !matches!(
@@ -513,10 +518,14 @@ impl<'a> Sessions<'a> {
             return Err(invalid_transition(&record, "abandon"));
         }
         self.begin("session.abandon", &record)?;
+        let mut current = record.clone();
+        if matches!(record.state, SessionState::Active | SessionState::Gated) {
+            let _ = self.refresh_heads(&mut current);
+        }
         let result: Result<()> = (|| {
             self.prologue(&id, SessionState::Abandoned)?;
             self.step("session.abandon.1")?;
-            let drive = if self.enqueued_anywhere(&record) {
+            let drive = if self.enqueued_anywhere(&current) {
                 match self.queue_drive(id.as_str())? {
                     Some(drive) => Some(drive),
                     None => {
@@ -531,8 +540,8 @@ impl<'a> Sessions<'a> {
             } else {
                 None
             };
-            self.seal("abandon", &record, 0, json!({}))?;
-            self.cleanup(&record)?;
+            self.seal("abandon", &current, 0, json!({"keep_branch": keep_branch}))?;
+            self.cleanup_inner(&current, keep_branch)?;
             drop(drive);
             self.step("session.abandon.2")?;
             self.epilogue(&id, SessionState::Abandoned, "session.abandon")?;
@@ -557,7 +566,9 @@ impl<'a> Sessions<'a> {
                 return Err(error.clone());
             }
         }
-        self.load_sid(&id)
+        let mut out = self.load_sid(&id)?;
+        out.repos = current.repos;
+        Ok(out)
     }
 
     /// Capture an immutable O(dirty) CAS snapshot of a work session.
@@ -1627,6 +1638,7 @@ impl<'a> Sessions<'a> {
         };
         let mut entries = Vec::new();
         for (member, meta, label) in selected {
+            git.refresh_local_primary(&meta)?;
             let branch = format!("session/{id}/{slug}");
             let worktree = self.files.dir(id).join(&label);
             let path = worktree.to_string_lossy().into_owned();
@@ -1967,9 +1979,34 @@ impl<'a> Sessions<'a> {
             ));
         }
         let git = self.git();
+        let any_repo_changed = if record.repos.len() > 1 {
+            let mut changed = false;
+            for repo in &record.repos {
+                if repo.commit != repo.base_commit {
+                    changed = true;
+                    break;
+                }
+                let repo_id = RepoId::parse(repo.repo_id.clone())?;
+                let meta = git.open_meta(&repo_id)?;
+                if repo.tree != git.commit_tree(&meta, &repo.base_commit)? {
+                    changed = true;
+                    break;
+                }
+            }
+            changed
+        } else {
+            true
+        };
         let mut expectations: Vec<GateExpectation<'_>> = Vec::new();
         for (gate, argv_digest, digest) in &digests {
             for (index, repo) in record.repos.iter().enumerate() {
+                if record.repos.len() > 1 && any_repo_changed && repo.commit == repo.base_commit {
+                    let repo_id = RepoId::parse(repo.repo_id.clone())?;
+                    let meta = git.open_meta(&repo_id)?;
+                    if repo.tree == git.commit_tree(&meta, &repo.base_commit)? {
+                        continue;
+                    }
+                }
                 let legacy =
                     |commit: &str| legacy_gate(&git, workspace, gate, &repo.repo_id, commit);
                 let carried = match &carried[index] {
@@ -2425,6 +2462,13 @@ impl<'a> Sessions<'a> {
             if commit != gated.commit || tree != gated.tree {
                 return Err(stale_gate(&repo.worktree));
             }
+            if record.repos.len() > 1
+                && commit == repo.base_commit
+                && tree == git.commit_tree(&meta, &repo.base_commit)?
+                && record.repos.iter().any(|r| r.commit != r.base_commit)
+            {
+                continue;
+            }
             if record.landed_repos.contains(&repo.repo_id)
                 && git.is_ancestor(&meta, &commit, &tip)?
             {
@@ -2490,6 +2534,10 @@ impl<'a> Sessions<'a> {
     /// collected into a `cleanup_pending` marker instead of being swallowed, so
     /// a later `recover` retries and a terminal state is never reported clean.
     pub(crate) fn cleanup(&self, record: &SessionRecord) -> Result<()> {
+        self.cleanup_inner(record, false)
+    }
+
+    fn cleanup_inner(&self, record: &SessionRecord, keep_branch: bool) -> Result<()> {
         let id = SessionId::parse(record.id.clone())?;
         let mut failed: Option<Error> = None;
         match self.cas().lock_roots() {
@@ -2566,7 +2614,9 @@ impl<'a> Sessions<'a> {
                         if let Err(error) = git.prune(&meta) {
                             failed.get_or_insert(error);
                         }
-                        if let Err(error) = git.delete_branch(&meta, &repo.branch) {
+                        if (!keep_branch || repo.commit == repo.base_commit)
+                            && let Err(error) = git.delete_branch(&meta, &repo.branch)
+                        {
                             failed.get_or_insert(error);
                         }
                     }

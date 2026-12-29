@@ -212,7 +212,11 @@ fn test_git_no_ref_clobber() {
     let report = git
         .add_source_report(&mut fresh, repo.to_str().unwrap(), false)
         .expect("re-add");
-    assert_eq!(report.diverged, vec!["main".to_string()]);
+    assert!(
+        report.diverged.is_empty(),
+        "fast-forward must not report diverged: {:?}",
+        report.diverged
+    );
     let tip = run_git(
         &[
             "--git-dir",
@@ -223,6 +227,43 @@ fn test_git_no_ref_clobber() {
         None,
     );
     assert_eq!(tip, root, "an existing local branch is never clobbered");
+
+    // Genuine divergence (bare has a sibling commit off root that source main does not descend from).
+    run_git(&["checkout", "-b", "sibling", &root], Some(&repo));
+    fs::write(repo.join("sibling.txt"), b"sibling").expect("sibling");
+    run_git(&["add", "."], Some(&repo));
+    run_git(&["commit", "-m", "sibling"], Some(&repo));
+    let sibling = run_git(&["rev-parse", "HEAD"], Some(&repo));
+    run_git(&["checkout", "main"], Some(&repo));
+    git.add_source_report(&mut fresh, repo.to_str().unwrap(), false)
+        .expect("fetch sibling");
+    run_git(
+        &[
+            "--git-dir",
+            bare.to_str().unwrap(),
+            "update-ref",
+            "refs/heads/main",
+            &sibling,
+        ],
+        None,
+    );
+    let report_div = git
+        .add_source_report(&mut fresh, repo.to_str().unwrap(), false)
+        .expect("re-add diverged");
+    assert_eq!(report_div.diverged, vec!["main".to_string()]);
+    let tip_after = run_git(
+        &[
+            "--git-dir",
+            bare.to_str().unwrap(),
+            "rev-parse",
+            "refs/heads/main",
+        ],
+        None,
+    );
+    assert_eq!(
+        tip_after, sibling,
+        "clobber check still holds on divergence"
+    );
 }
 
 #[test]
