@@ -25,7 +25,7 @@ use xqua_cas::{
     validate_tree_entry_path,
 };
 use xqua_home::{Config, Home};
-use xqua_os::{Clock, Error, Host, LockMode, RankedFile, Result};
+use xqua_os::{Clock, Error, FileMode, Fs, Host, LockMode, RankedFile, Result};
 
 use crate::{
     keys,
@@ -435,6 +435,15 @@ fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
     let mut perms = std::fs::metadata(path)?.permissions();
     perms.set_readonly(mode & 0o200 == 0);
     std::fs::set_permissions(path, perms)
+}
+
+/// As [`set_mode`], through the seam.
+fn set_mode_in(fs: &dyn Fs, path: &Path, mode: u32) -> io::Result<()> {
+    if cfg!(unix) {
+        fs.set_file_mode(path, mode)
+    } else {
+        fs.set_readonly(path, mode & 0o200 == 0)
+    }
 }
 
 #[cfg(unix)]
@@ -941,6 +950,7 @@ impl Store {
     /// for it or after it.
     pub(crate) fn fetch(
         &self,
+        fs: &dyn Fs,
         entry: &CompileEntry,
         dest: &BTreeMap<String, PathBuf>,
     ) -> Result<Option<Corrupt>> {
@@ -987,16 +997,22 @@ impl Store {
                 }));
             }
             let exec = is_exec(&tmp);
-            let finalize = set_mode(&tmp, if exec { 0o755 } else { 0o644 })
-                .and_then(|()| xqua_os::sync_file_path(&tmp))
-                .and_then(|()| xqua_os::replace_file(&tmp, target));
-            if let Err(error) = finalize {
+            let mode = if exec { 0o755 } else { 0o644 };
+            if let Err(error) = Self::place_file(fs, &tmp, target, mode) {
                 let _ = set_mode(&tmp, 0o644);
                 let _ = std::fs::remove_file(&tmp);
                 return Err(Error::from_io("build.shared_fetch", error));
             }
         }
         Ok(None)
+    }
+
+    /// Rename the written file `tmp` onto `target`: after a crash it is the old file or
+    /// the new one, never a part. The new one is not durable yet.
+    fn place_file(fs: &dyn Fs, tmp: &Path, target: &Path, mode: u32) -> io::Result<()> {
+        set_mode_in(fs, tmp, mode)?;
+        fs.sync_file_ordered(tmp)?;
+        fs.rename(tmp, target)
     }
 
     fn stage_dir(&self) -> Result<PathBuf> {
@@ -1028,33 +1044,39 @@ impl Store {
         })
     }
 
-    fn finish_stage(stage: &Path, entry_json: &[u8]) -> Result<()> {
-        std::fs::write(stage.join("entry.json"), entry_json).map_err(io("build.store_write"))?;
-        for item in xqua_os::read_dir_counted(stage).map_err(io("build.store_write"))? {
-            let path = item.map_err(io("build.store_write"))?.path();
-            let exec = is_exec(&path);
-            xqua_os::sync_file_path(&path).map_err(io("build.store_write"))?;
-            set_mode(&path, if exec { 0o555 } else { 0o444 }).map_err(io("build.store_write"))?;
-        }
-        xqua_os::sync_dir_path(stage).map_err(io("build.store_write"))
+    /// Add `entry.json`, and order the stage before the rename that publishes it. The
+    /// sync after that rename makes all of it durable.
+    fn finish_stage(fs: &dyn Fs, stage: &Path, entry_json: &[u8]) -> Result<()> {
+        let sync = || -> io::Result<()> {
+            fs.write_new(&stage.join("entry.json"), entry_json, FileMode::Private)?;
+            for item in fs.read_dir(stage)? {
+                let path = stage.join(item.name);
+                let exec = fs.file_mode(&path)?.is_some_and(|mode| mode & 0o111 != 0);
+                fs.sync_file_written(&path)?;
+                set_mode_in(fs, &path, if exec { 0o555 } else { 0o444 })?;
+            }
+            fs.sync_dir_ordered(stage)
+        };
+        sync().map_err(io("build.store_write"))
     }
 
     /// Rename a finished stage onto an absent `target` (directory renames
     /// onto absent names only, so a published entry is never replaced).
     /// `Ok(false)` when the target already exists.
-    fn rename_stage(stage: &Path, target: &Path) -> Result<bool> {
+    fn rename_stage(fs: &dyn Fs, stage: &Path, target: &Path) -> Result<bool> {
         let parent = target.parent().unwrap_or(Path::new("."));
-        std::fs::create_dir_all(parent).map_err(io("build.store_write"))?;
-        if target.exists() {
+        fs.create_dir_all(parent).map_err(io("build.store_write"))?;
+        let exists = || fs.metadata(target).is_ok();
+        if exists() {
             return Ok(false);
         }
-        match std::fs::rename(stage, target) {
+        match fs.rename(stage, target) {
             Ok(()) => {}
-            Err(_) if target.exists() => return Ok(false),
+            Err(_) if exists() => return Ok(false),
             Err(error) => return Err(Error::from_io("build.store_write", error)),
         }
-        set_mode(target, 0o555).map_err(io("build.store_write"))?;
-        xqua_os::sync_dir_path(parent).map_err(io("build.store_write"))?;
+        set_mode_in(fs, target, 0o555).map_err(io("build.store_write"))?;
+        fs.sync_dir(parent).map_err(io("build.store_write"))?;
         Ok(true)
     }
 
@@ -1062,12 +1084,15 @@ impl Store {
     /// synced one. Readers see the old record or the new one, never a mix.
     /// The caller holds `try_trace_lock`: a second replace would restore the
     /// read-only mode between this one's `set_mode` and its rename.
-    fn replace_entry(stage: &Path, target: &Path) -> Result<()> {
-        set_mode(target, 0o755).map_err(io("build.store_write"))?;
-        let replaced = xqua_os::replace_file(&stage.join("entry.json"), &target.join("entry.json"));
-        set_mode(target, 0o555).map_err(io("build.store_write"))?;
-        replaced.map_err(io("build.store_write"))?;
-        xqua_os::sync_dir_path(target).map_err(io("build.store_write"))
+    fn replace_entry(fs: &dyn Fs, stage: &Path, target: &Path) -> Result<()> {
+        let replace = || -> io::Result<()> {
+            set_mode_in(fs, target, 0o755)?;
+            let replaced = fs.rename(&stage.join("entry.json"), &target.join("entry.json"));
+            set_mode_in(fs, target, 0o555)?;
+            replaced?;
+            fs.sync_dir(target)
+        };
+        replace().map_err(io("build.store_write"))
     }
 
     fn discard(&self, host: &Host<'_>, stage: &Path) {
@@ -1108,7 +1133,7 @@ impl Store {
                 }
             }
             entry.bytes = bytes;
-            Self::finish_stage(&stage, &keys::canon(&entry))
+            Self::finish_stage(host.fs, &stage, &keys::canon(&entry))
         })();
         if let Err(error) = staged {
             self.discard(host, &stage);
@@ -1120,7 +1145,7 @@ impl Store {
             return Ok(Published::Discarded);
         }
         let target = dir.join(&entry.key);
-        if Self::rename_stage(&stage, &target)? {
+        if Self::rename_stage(host.fs, &stage, &target)? {
             self.touch_used(Kind::Compile, &entry.pre, &entry.key);
             self.ledger_add(&target);
             return Ok(Published::New);
@@ -1153,7 +1178,7 @@ impl Store {
         } else {
             None
         };
-        let added = lock.is_some() && Self::replace_entry(&stage, &target).is_ok();
+        let added = lock.is_some() && Self::replace_entry(host.fs, &stage, &target).is_ok();
         drop(lock);
         self.discard(host, &stage);
         if added {
@@ -1216,14 +1241,14 @@ impl Store {
             let want = entry.directives.blob.clone();
             entry.directives = Self::stage_file(&stage, "directives", directives, &want)?;
             entry.bytes = tree_bytes(&root) + entry.directives.bytes;
-            Self::finish_stage(&stage, &keys::canon(&entry))
+            Self::finish_stage(host.fs, &stage, &keys::canon(&entry))
         })();
         if let Err(error) = staged {
             self.discard(host, &stage);
             return Err(error);
         }
         let target = self.pre_dir(Kind::Run, &entry.bs_pre).join("meta");
-        if Self::rename_stage(&stage, &target)? {
+        if Self::rename_stage(host.fs, &stage, &target)? {
             self.touch_used(Kind::Run, &entry.bs_pre, &entry.key);
             self.ledger_add(&self.pre_dir(Kind::Run, &entry.bs_pre));
             return Ok(Published::New);
@@ -1311,15 +1336,10 @@ impl Store {
             for (name, bytes, exec) in &fetched {
                 let path = stage.join(name);
                 std::fs::write(&path, bytes).map_err(io("build.store_write"))?;
-                xqua_os::sync_file_path(&path).map_err(io("build.store_write"))?;
-                set_mode(&path, if *exec { 0o555 } else { 0o444 })
+                set_mode(&path, if *exec { 0o755 } else { 0o644 })
                     .map_err(io("build.store_write"))?;
             }
-            let entry_path = stage.join("entry.json");
-            std::fs::write(&entry_path, keys::canon(&entry)).map_err(io("build.store_write"))?;
-            xqua_os::sync_file_path(&entry_path).map_err(io("build.store_write"))?;
-            set_mode(&entry_path, 0o444).map_err(io("build.store_write"))?;
-            xqua_os::sync_dir_path(&stage).map_err(io("build.store_write"))
+            Self::finish_stage(host.fs, &stage, &keys::canon(&entry))
         })();
         if let Err(error) = staged {
             self.discard(host, &stage);
@@ -1331,7 +1351,7 @@ impl Store {
             return Ok((Published::Discarded, bytes_down));
         }
         let target = dir.join(&entry.key);
-        if Self::rename_stage(&stage, &target)? {
+        if Self::rename_stage(host.fs, &stage, &target)? {
             self.touch_used(Kind::Compile, &entry.pre, &entry.key);
             self.ledger_add(&target);
             return Ok((Published::New, bytes_down));
@@ -1524,7 +1544,9 @@ impl Store {
                 std::fs::write(&dst, bytes).map_err(io("build.store_write"))?;
                 set_mode(&dst, if *exec { 0o755 } else { 0o644 })
                     .map_err(io("build.store_write"))?;
-                xqua_os::sync_file_path(&dst).map_err(io("build.store_write"))?;
+                host.fs
+                    .sync_file_ordered(&dst)
+                    .map_err(io("build.store_write"))?;
             }
             let got_out_digest = tree_digest(&staged_out).map_err(io("build.store_write"))?;
             if got_out_digest != entry.out_dir {
@@ -1570,7 +1592,7 @@ impl Store {
             self.trash(host, &run_root, "build.store_write")?;
         }
         std::fs::create_dir_all(&pre_dir).map_err(io("build.store_write"))?;
-        if !Self::rename_stage(&stage_root, &run_root)? {
+        if !Self::rename_stage(host.fs, &stage_root, &run_root)? {
             self.discard(host, &stage_root);
             return Err(Error::operational(
                 "build.store_write",
@@ -1582,20 +1604,14 @@ impl Store {
         let meta_res = (|| -> Result<()> {
             let dir_dst = stage_meta.join("directives");
             std::fs::write(&dir_dst, &directives_bytes).map_err(io("build.store_write"))?;
-            xqua_os::sync_file_path(&dir_dst).map_err(io("build.store_write"))?;
-            set_mode(&dir_dst, 0o444).map_err(io("build.store_write"))?;
             entry.bytes = tree_bytes(&run_root) + directives_bytes.len() as u64;
-            let entry_dst = stage_meta.join("entry.json");
-            std::fs::write(&entry_dst, keys::canon(&entry)).map_err(io("build.store_write"))?;
-            xqua_os::sync_file_path(&entry_dst).map_err(io("build.store_write"))?;
-            set_mode(&entry_dst, 0o444).map_err(io("build.store_write"))?;
-            xqua_os::sync_dir_path(&stage_meta).map_err(io("build.store_write"))
+            Self::finish_stage(host.fs, &stage_meta, &keys::canon(&entry))
         })();
         if let Err(error) = meta_res {
             self.discard(host, &stage_meta);
             return Err(error);
         }
-        if Self::rename_stage(&stage_meta, &meta_target)? {
+        if Self::rename_stage(host.fs, &stage_meta, &meta_target)? {
             self.touch_used(Kind::Run, &entry.bs_pre, &entry.key);
             self.ledger_add(&pre_dir);
             return Ok((Published::New, bytes_down));
@@ -2593,6 +2609,74 @@ mod tests {
         assert_eq!(store.run_meta_key(&bs).as_deref(), Some("rk"));
     }
 
+    /// After a crash at any point an entry is absent or complete, its record is the old
+    /// one or the new one, and what was reported as published is still there.
+    #[test]
+    fn test_shared_crash_keeps_order_and_durability() {
+        use xqua_os_sim::{SimFs, crash_everywhere};
+        let (stage, target) = (Path::new("/s/tmp/1"), Path::new("/s/u/aa/entry"));
+        let read = |fs: &SimFs, name: &str| fs.read(&target.join(name)).ok();
+        let publish = |fs: &SimFs| -> Result<()> {
+            fs.write_new(&stage.join("link"), b"the output", FileMode::Private)
+                .map_err(io("test"))?;
+            Store::finish_stage(fs, stage, b"{first}")?;
+            assert!(Store::rename_stage(fs, stage, target)?);
+            Ok(())
+        };
+        crash_everywhere(
+            |_| (),
+            publish,
+            |fs, crash| {
+                if fs.exists(target) {
+                    assert_eq!(
+                        read(fs, "link").as_deref(),
+                        Some(&b"the output"[..]),
+                        "{crash:?}"
+                    );
+                    assert_eq!(
+                        read(fs, "entry.json").as_deref(),
+                        Some(&b"{first}"[..]),
+                        "{crash:?}"
+                    );
+                } else {
+                    assert!(!crash.finished, "lost: {crash:?}");
+                }
+            },
+        );
+        crash_everywhere(
+            |fs| publish(fs).expect("publish"),
+            |fs| {
+                Store::finish_stage(fs, stage, b"{second}")?;
+                Store::replace_entry(fs, stage, target)
+            },
+            |fs, crash| {
+                assert_eq!(
+                    read(fs, "link").as_deref(),
+                    Some(&b"the output"[..]),
+                    "{crash:?}"
+                );
+                match read(fs, "entry.json").as_deref() {
+                    Some(b"{second}") => {}
+                    Some(b"{first}") if !crash.finished => {}
+                    other => panic!("{other:?}: {crash:?}"),
+                }
+            },
+        );
+        // An output in a checkout may be lost, as after a normal compile.
+        let (tmp, output) = (Path::new("/ws/out/.tmp"), Path::new("/ws/out/lib"));
+        crash_everywhere(
+            |_| (),
+            |fs| {
+                fs.write_new(tmp, b"the output", FileMode::Private)?;
+                Store::place_file(fs, tmp, output, 0o644)
+            },
+            |fs, crash| {
+                let got = fs.read(output).ok();
+                assert!(got.is_none_or(|got| got == b"the output"), "{crash:?}");
+            },
+        );
+    }
+
     #[test]
     fn test_shared_fetch_verifies() {
         let (dir, store) = store("fetch");
@@ -2611,7 +2695,12 @@ mod tests {
             .iter()
             .map(|n| (n.to_string(), dir.join("dest").join(n)))
             .collect();
-        assert_eq!(store.fetch(&published, &dest).expect("fetch"), None);
+        assert_eq!(
+            store
+                .fetch(&xqua_os::RealFs, &published, &dest)
+                .expect("fetch"),
+            None
+        );
         for (name, path) in &dest {
             assert_eq!(
                 std::fs::read(path).unwrap(),
@@ -2638,7 +2727,7 @@ mod tests {
             .map(|n| (n.to_string(), dir.join("dest2").join(n)))
             .collect();
         let corrupt = store
-            .fetch(&published, &fresh_dest)
+            .fetch(&xqua_os::RealFs, &published, &fresh_dest)
             .expect("fetch")
             .expect("corrupt");
         assert_eq!(corrupt.want, published.outputs["link"].blob);

@@ -184,7 +184,7 @@ impl HeldDir {
             #[cfg(unix)]
             let _ = file.try_lock();
             file.write_all(bytes)?;
-            crate::sync_handle(&file)?;
+            crate::sync_handle_ordered(&file)?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;

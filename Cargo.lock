@@ -1114,6 +1114,7 @@ dependencies = [
  "xqua-fetch",
  "xqua-home",
  "xqua-os",
+ "xqua-os-sim",
  "xqua-test-support",
 ]
 

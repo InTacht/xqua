@@ -54,7 +54,10 @@ pub use grants::{
 };
 pub use held_dir::HeldDir;
 pub use holder::{LockHolder, lock_holder};
-pub use iostat::{IoStats, io_stats, read_dir_counted, sync_dir_path, sync_handle};
+pub use iostat::{
+    IoStats, io_stats, read_dir_counted, sync_dir_path, sync_handle, sync_handle_ordered,
+    sync_handle_written,
+};
 pub use ipc::{IpcEndpoint, LocalIpcListener, LocalIpcStream, MAX_UNIX_SOCKET_PATH};
 pub use jobserver::Jobserver;
 pub use link::dir_link;

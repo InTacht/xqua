@@ -187,6 +187,18 @@ impl Fs for RealFs {
         sync_file_path(p)
     }
 
+    fn sync_file_ordered(&self, p: &Path) -> io::Result<()> {
+        crate::sync_handle_ordered(&open_to_sync(p)?)
+    }
+
+    fn sync_file_written(&self, p: &Path) -> io::Result<()> {
+        crate::sync_handle_written(&open_to_sync(p)?)
+    }
+
+    fn sync_dir_ordered(&self, p: &Path) -> io::Result<()> {
+        crate::iostat::sync_dir_with(p, crate::sync_handle_ordered)
+    }
+
     #[cfg(unix)]
     fn confirm_dir(&self, dir: &Path) -> io::Result<Box<dyn FnOnce() -> io::Result<()> + Send>> {
         let handle = File::open(dir)?;
@@ -564,11 +576,14 @@ impl Failpoints for NoFailpoints {
 /// On Windows `FlushFileBuffers` requires write access, so the file is opened
 /// writable there; callers must sync before marking a file read-only.
 pub fn sync_file_path(path: &Path) -> io::Result<()> {
+    crate::sync_handle(&open_to_sync(path)?)
+}
+
+fn open_to_sync(path: &Path) -> io::Result<File> {
     #[cfg(windows)]
-    let file = OpenOptions::new().write(true).open(path)?;
+    return OpenOptions::new().write(true).open(path);
     #[cfg(not(windows))]
-    let file = File::open(path)?;
-    crate::sync_handle(&file)
+    File::open(path)
 }
 
 /// Rewrite `path` with a non-empty timestamp payload so the filesystem updates

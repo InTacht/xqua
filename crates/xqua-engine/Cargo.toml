@@ -30,4 +30,5 @@ semver = { workspace = true }
 hex = { workspace = true }
 
 [dev-dependencies]
+xqua-os-sim = { workspace = true }
 xqua-test-support = { workspace = true }

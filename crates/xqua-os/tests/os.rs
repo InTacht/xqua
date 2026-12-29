@@ -864,6 +864,24 @@ fn test_wal_fs_barriers_sync_only() {
             self.events.lock().expect("events").push("sync_dir");
             self.inner.sync_dir(p)
         }
+        fn sync_file_ordered(&self, p: &Path) -> io::Result<()> {
+            self.events
+                .lock()
+                .expect("events")
+                .push("sync_file_ordered");
+            self.inner.sync_file_ordered(p)
+        }
+        fn sync_file_written(&self, p: &Path) -> io::Result<()> {
+            self.events
+                .lock()
+                .expect("events")
+                .push("sync_file_written");
+            self.inner.sync_file_written(p)
+        }
+        fn sync_dir_ordered(&self, p: &Path) -> io::Result<()> {
+            self.events.lock().expect("events").push("sync_dir_ordered");
+            self.inner.sync_dir_ordered(p)
+        }
         fn confirm_dir(
             &self,
             dir: &Path,
@@ -963,6 +981,31 @@ fn test_wal_fs_barriers_sync_only() {
         vec!["barrier_commit", "barrier_commit_2"]
     );
     assert_eq!(raw.take(), vec!["sync_dir"]);
+
+    // The syncs that only order do the same: what they bring to the drive can reach
+    // the medium before the journal does.
+    type Sync = fn(&WalFs<'_>, &Path) -> io::Result<()>;
+    let ordered: [(&str, Sync, &Path); 3] = [
+        ("sync_file_ordered", |fs, p| fs.sync_file_ordered(p), &a),
+        ("sync_file_written", |fs, p| fs.sync_file_written(p), &a),
+        ("sync_dir_ordered", |fs, p| fs.sync_dir_ordered(p), &dir),
+    ];
+    for (name, sync, path) in ordered {
+        let fires = Arc::clone(&barrier_fires);
+        wal.defer(|| {
+            Ok((
+                (),
+                Box::new(move |_| {
+                    fires.lock().expect("bf").push(name);
+                    Ok(())
+                }),
+            ))
+        })
+        .expect("defer");
+        sync(&wfs, path).expect(name);
+        assert_eq!(barrier_fires.lock().expect("bf").last(), Some(&name));
+        assert_eq!(raw.take(), vec![name]);
+    }
 
     // Failing commit through WalFs preserves journal.barrier_failed and skips inner sync_file.
     wal.defer(|| {

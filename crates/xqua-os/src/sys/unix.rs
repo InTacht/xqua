@@ -1180,6 +1180,47 @@ pub fn fs_kind_real(_path: &Path) -> io::Result<FsKind> {
     Ok(FsKind::Local)
 }
 
+/// Whether `file` is on APFS. Other file systems can accept [`barrier_fsync`] and do
+/// less.
+#[cfg(target_os = "macos")]
+pub(crate) fn on_apfs(file: &File) -> bool {
+    // SAFETY: `statfs` is plain data, and the descriptor is open.
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatfs(file.as_raw_fd(), &mut stat) } != 0 {
+        return false;
+    }
+    // SAFETY: the kernel ends the name with a nul byte.
+    let name = unsafe { std::ffi::CStr::from_ptr(stat.f_fstypename.as_ptr()) };
+    name.to_bytes() == b"apfs"
+}
+
+#[cfg(target_os = "macos")]
+fn retry_sync(mut sync: impl FnMut() -> libc::c_int) -> io::Result<()> {
+    while sync() == -1 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+/// Write `file` to the drive, which may keep it in its cache. `std` flushes the drive
+/// in both of its syncs.
+#[cfg(target_os = "macos")]
+pub(crate) fn plain_fsync(file: &File) -> io::Result<()> {
+    // SAFETY: the descriptor is open.
+    retry_sync(|| unsafe { libc::fsync(file.as_raw_fd()) })
+}
+
+/// As [`plain_fsync`], then a barrier: the drive keeps nothing that follows without
+/// everything that it got before.
+#[cfg(target_os = "macos")]
+pub(crate) fn barrier_fsync(file: &File) -> io::Result<()> {
+    // SAFETY: the descriptor is open, and this command takes no argument.
+    retry_sync(|| unsafe { libc::fcntl(file.as_raw_fd(), libc::F_BARRIERFSYNC) })
+}
+
 /// Copy-on-write file clone (`FICLONE` on Linux, `clonefile(2)` on macOS).
 /// Other unix targets report unsupported so the caller falls back to a copy.
 #[cfg(target_os = "linux")]
@@ -1972,6 +2013,16 @@ pub(crate) static DESCRIPTOR_FLAGS: std::sync::Mutex<()> = std::sync::Mutex::new
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_only_apfs_is_apfs() {
+        let home = File::open(std::env::temp_dir()).expect("temporary folder");
+        assert!(super::on_apfs(&home));
+        assert!(!super::on_apfs(&File::open("/dev/null").expect("devfs")));
+        super::plain_fsync(&home).expect("fsync");
+        super::barrier_fsync(&home).expect("barrier");
+    }
 
     /// The macOS supervisor uses this; the call itself works on any Unix.
     #[test]

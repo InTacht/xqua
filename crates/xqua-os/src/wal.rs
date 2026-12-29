@@ -266,6 +266,18 @@ impl Fs for WalFs<'_> {
         self.before_sync()?;
         self.raw.sync_dir(p)
     }
+    fn sync_file_ordered(&self, p: &Path) -> io::Result<()> {
+        self.before_sync()?;
+        self.raw.sync_file_ordered(p)
+    }
+    fn sync_file_written(&self, p: &Path) -> io::Result<()> {
+        self.before_sync()?;
+        self.raw.sync_file_written(p)
+    }
+    fn sync_dir_ordered(&self, p: &Path) -> io::Result<()> {
+        self.before_sync()?;
+        self.raw.sync_dir_ordered(p)
+    }
     // The confirm makes durable a root entry whose bytes existed before
     // the run, so it is not an effect and does not fire the barrier.
     fn confirm_dir(&self, dir: &Path) -> io::Result<Box<dyn FnOnce() -> io::Result<()> + Send>> {

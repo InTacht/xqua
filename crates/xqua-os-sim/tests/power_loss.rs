@@ -2,8 +2,8 @@
 
 use std::path::Path;
 
-use xqua_os::{FileMode, Fs};
-use xqua_os_sim::{SimFs, Suffix};
+use xqua_os::{FileMode, Fs, atomic_write, atomic_write_mode};
+use xqua_os_sim::{Crash, SimFs, Suffix, crash_everywhere};
 
 #[test]
 fn test_simfs_power_loss_suffix_plans() {
@@ -105,4 +105,88 @@ fn test_simfs_truncate_shortens_and_caps_synced_len() {
     fs.power_loss(|_, _| Suffix::Drop);
     assert_eq!(fs.read(path).expect("read"), b"012345");
     assert_eq!(fs.synced_len(path), 6);
+}
+
+const TMP: &str = "/home/tmp";
+const DST: &str = "/home/state/record";
+
+/// `DST` with the bytes `old`, durable.
+fn setup_old(fs: &SimFs) {
+    let dst = Path::new(DST);
+    fs.write_new(dst, b"old", FileMode::Private).expect("old");
+    fs.sync_file(dst).expect("sync old");
+    fs.sync_dir(Path::new("/home/state")).expect("sync dir");
+}
+
+/// The states of `DST` after a crash at any point of `work`: 'o'ld, 'n'ew, 't'orn.
+/// After success it is new.
+fn states_after(work: impl Fn(&SimFs) -> std::io::Result<()>) -> String {
+    let states = std::sync::Mutex::new(std::collections::BTreeSet::new());
+    crash_everywhere(setup_old, work, |fs: &SimFs, crash: &Crash| {
+        let state = match fs.read(Path::new(DST)).expect("dst").as_slice() {
+            b"old" => 'o',
+            b"new bytes" => 'n',
+            _ => 't',
+        };
+        assert!(!crash.finished || state != 'o', "lost: {crash:?}");
+        states.lock().expect("states").insert(state);
+    });
+    states.into_inner().expect("states").into_iter().collect()
+}
+
+/// Every write that promises the old file or the new one keeps that promise, also on
+/// a drive that takes what it has cached in any order between two barriers.
+#[test]
+fn test_crash_keeps_order_and_durability() {
+    let (tmp, dst) = (Path::new(TMP), Path::new(DST));
+    let new = b"new bytes";
+    let private = states_after(|fs| atomic_write(fs, tmp, dst, new, FileMode::ReadOnly));
+    let with_mode = states_after(|fs| atomic_write_mode(fs, tmp, dst, new, 0o644));
+    let below = states_after(|fs| fs.write_below(None, dst, new, 0o644));
+    assert_eq!([private, with_mode, below], ["no", "no", "no"]);
+}
+
+/// The simulated drive finds a missing barrier, a barrier in the wrong place, and a
+/// missing flush.
+#[test]
+fn test_crash_finds_missing_order() {
+    let (part, dst) = (Path::new("/home/state/part"), Path::new(DST));
+    let dir = Path::new("/home/state");
+    type Sync = fn(&SimFs, &Path) -> std::io::Result<()>;
+    let replace = |before: Sync, after: Sync| {
+        move |fs: &SimFs| {
+            fs.write_new(part, b"new bytes", FileMode::Private)?;
+            before(fs, part)?;
+            fs.rename(part, dst)?;
+            after(fs, dst)?;
+            fs.sync_dir(dir)
+        }
+    };
+    let nothing: Sync = |_, _| Ok(());
+    assert_eq!(states_after(replace(nothing, nothing)), "not");
+    let written: Sync = |fs, path| fs.sync_file_written(path);
+    assert_eq!(states_after(replace(written, nothing)), "not");
+    let ordered: Sync = |fs, path| fs.sync_file_ordered(path);
+    assert_eq!(states_after(replace(nothing, ordered)), "not");
+    assert_eq!(states_after(replace(ordered, nothing)), "no");
+    let written_then_dir: Sync = |fs, path| {
+        fs.sync_file_written(path)?;
+        fs.sync_dir_ordered(path.parent().expect("parent"))
+    };
+    assert_eq!(states_after(replace(written_then_dir, nothing)), "no");
+
+    // Ordered is not durable: the last flush is what success stands for.
+    let fs = SimFs::new();
+    fs.write_new(dst, b"new bytes", FileMode::Private)
+        .expect("new");
+    fs.sync_file_ordered(dst).expect("file");
+    fs.sync_dir_ordered(dir).expect("dir");
+    assert!(!fs.entry_durable(dst));
+    assert_eq!(fs.synced_len(dst), 0);
+    // A flush of anything on the drive makes all of it durable.
+    let other = Path::new("/other/file");
+    fs.write_new(other, b"x", FileMode::Private).expect("other");
+    fs.sync_file(other).expect("flush");
+    assert!(fs.entry_durable(dst));
+    assert_eq!(fs.synced_len(dst), 9);
 }

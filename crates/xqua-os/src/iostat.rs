@@ -21,7 +21,8 @@ static DIRS_READ: AtomicU64 = AtomicU64::new(0);
 pub struct IoStats {
     /// File and directory fsyncs.
     pub fsyncs: u64,
-    /// The fsyncs that waited until the drive had everything on its medium.
+    /// The fsyncs that waited until the drive had everything on its medium. Only on
+    /// APFS there are others ([`sync_handle_ordered`]).
     pub flushes: u64,
     /// The time of `flushes`, summed over all threads.
     pub flush_ms: u64,
@@ -50,16 +51,57 @@ pub fn sync_handle(file: &File) -> io::Result<()> {
     synced
 }
 
+/// Order an open file, or directory, before everything that is written after it, on
+/// the medium of the drive, too. It is durable after the next [`sync_handle`] on the
+/// same device. Only APFS can do this for less than a full sync.
+pub fn sync_handle_ordered(file: &File) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    if crate::sys::on_apfs(file) {
+        match crate::sys::barrier_fsync(file) {
+            Ok(()) => {
+                FSYNCS.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            }
+            // The file system may drop what it could not write, and a second
+            // sync would then report success.
+            Err(error) if error.raw_os_error() == Some(libc::EIO) => return Err(error),
+            // The flush below also covers what [`sync_handle_written`] wrote.
+            Err(_) => {}
+        }
+    }
+    sync_handle(file)
+}
+
+/// Bring an open file to the drive. [`sync_handle_ordered`] of its directory then
+/// orders it together with the others there. Only APFS can do this for less than a
+/// full sync.
+pub fn sync_handle_written(file: &File) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    if crate::sys::on_apfs(file) {
+        FSYNCS.fetch_add(1, Ordering::Relaxed);
+        return crate::sys::plain_fsync(file);
+    }
+    sync_handle(file)
+}
+
 /// Fsync a directory so entry changes in it are durable. A no-op where the
 /// platform has no directory fsync (the rename itself is durable there).
 pub fn sync_dir_path(dir: &Path) -> io::Result<()> {
+    sync_dir_with(dir, sync_handle)
+}
+
+/// As [`sync_dir_path`], with `sync` for the directory.
+pub(crate) fn sync_dir_with(
+    dir: &Path,
+    sync: impl FnOnce(&File) -> io::Result<()>,
+) -> io::Result<()> {
     #[cfg(unix)]
     {
-        sync_handle(&File::open(dir)?)
+        sync(&File::open(dir)?)
     }
     #[cfg(not(unix))]
     {
-        let _ = dir;
+        let _ = (dir, sync);
         Ok(())
     }
 }

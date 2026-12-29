@@ -620,6 +620,35 @@ fn test_fetch_writes_crates() {
     assert!(text.contains("value"), "{text}");
 }
 
+/// On APFS a compiled crate costs at most three flushes of the drive, with its
+/// publication: every durable step has one.
+#[cfg(target_os = "macos")]
+#[test]
+fn test_flushes_per_unit() {
+    let flushes = |names: &[&str]| {
+        let dir = unique("flushes-per-unit");
+        let home = dir.join("home");
+        write_home_config(&home, "auto");
+        let ws = dir.join("ws");
+        let server = setup_registry_workspace(&ws, names);
+        adopt_toolchain(&home, &ws);
+        let url = server.url();
+        ok(
+            &xqua(&home, &ws, &["fetch", "--registry", &url]),
+            "xqua fetch",
+        );
+        settle();
+        let output = xqua(&home, &ws, &["build", "--json"]);
+        ok(&output, "xqua build");
+        let receipt = &json_stdout(&output)["data"]["receipt"];
+        receipt["io"]["flushes"].as_u64().expect("io.flushes")
+    };
+    // The difference leaves out what a build costs with any number of crates.
+    let one = flushes(&["one"]);
+    let five = flushes(&["one", "three", "two", "four", "five"]);
+    assert!(five <= one + 4 * 3, "1 crate: {one}, 5 crates: {five}");
+}
+
 #[cfg(not(target_os = "linux"))]
 #[test]
 fn test_portable_sandbox_auto_and_require_degradation() {

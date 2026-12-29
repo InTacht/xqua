@@ -5,11 +5,13 @@
 //! or on `xqua-rs`; `test_dag_no_sim_in_production` enforces that edge.
 
 mod clock;
+mod crash;
 mod fault;
 mod fs;
 pub mod watch;
 
 pub use clock::SimClock;
+pub use crash::{Crash, crash_everywhere};
 pub use fault::SimFaults;
 pub use fs::{SimFs, Suffix};
 pub use watch::{SimWatcher, SimWatcherControl};

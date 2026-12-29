@@ -14,7 +14,7 @@ use xqua_cas::{
 };
 use xqua_home::{Home, MapEnv};
 use xqua_os::{FileMode, Fs, Host};
-use xqua_os_sim::{SIM_HOME, SimClock, SimFaults, SimFs};
+use xqua_os_sim::{SIM_HOME, SimClock, SimFaults, SimFs, crash_everywhere};
 
 struct SimFixture {
     fs: SimFs,
@@ -368,6 +368,64 @@ fn test_cas_pack_visible_unsealed() {
         )
         .is_ok(),
         "lookup must repair the index"
+    );
+}
+
+/// Lose the power at every point of storing an object, a record, and a root. What was
+/// reported as stored is there, and nothing is there with wrong bytes.
+#[test]
+fn test_cas_crash_keeps_order_and_durability() {
+    let home_dir = if cfg!(windows) { r"C:\xqua" } else { "/xqua" };
+    let env = MapEnv::new().with_var("XQUA_HOME", home_dir);
+    let (clock, faults) = (SimClock::new(), SimFaults::new());
+    let home = |fs: &SimFs| {
+        let host = Host::new(fs, &clock, &faults);
+        let home = Home::resolve(&env, &host).expect("resolve");
+        home.ensure(&host).expect("ensure");
+        home
+    };
+    let blob = blob_key(b"an object");
+    let root = RootId::retained(&blob);
+    let store = |fs: &SimFs| -> xqua_os::Result<()> {
+        let host = Host::new(fs, &clock, &faults);
+        let home = Home::resolve(&env, &host)?;
+        let cas = Cas::new(&home, &host);
+        cas.put_blob(b"an object")?;
+        cas.retain(&root, std::slice::from_ref(&blob))
+    };
+    crash_everywhere(
+        |fs| drop(home(fs)),
+        store,
+        |fs, crash| {
+            let host = Host::new(fs, &clock, &faults);
+            let home = Home::resolve(&env, &host).expect("resolve");
+            let object = fs.read(&blob_path(&home, &blob)).ok();
+            let retained = fs.read(&home.path("state/roots").join(root.as_str())).ok();
+            if crash.finished || retained.is_some() {
+                assert!(object.is_some(), "lost: {crash:?}");
+            }
+            assert!(object.is_none_or(|o| o == b"an object"), "{crash:?}");
+            assert!(!crash.finished || retained.is_some(), "lost: {crash:?}");
+            let whole = |body: Vec<u8>| serde_json::from_slice::<serde_json::Value>(&body).is_ok();
+            assert!(retained.is_none_or(whole), "{crash:?}");
+        },
+    );
+    // `retain` also flushes the object, so look at `put_blob` alone, too.
+    crash_everywhere(
+        |fs| drop(home(fs)),
+        |fs| {
+            let host = Host::new(fs, &clock, &faults);
+            let home = Home::resolve(&env, &host)?;
+            Cas::new(&home, &host).put_blob(b"an object").map(drop)
+        },
+        |fs, crash| {
+            let host = Host::new(fs, &clock, &faults);
+            let home = Home::resolve(&env, &host).expect("resolve");
+            match fs.read(&blob_path(&home, &blob)) {
+                Ok(object) => assert_eq!(object, b"an object", "{crash:?}"),
+                Err(_) => assert!(!crash.finished, "lost: {crash:?}"),
+            }
+        },
     );
 }
 

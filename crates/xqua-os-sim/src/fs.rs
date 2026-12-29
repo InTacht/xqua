@@ -42,7 +42,16 @@ pub struct SimFs {
     /// Directory entries created (written or renamed into place) whose
     /// parent directory has not been fsynced since: a power loss could drop
     /// them, whoever created them.
-    pending: Mutex<BTreeSet<PathBuf>>,
+    pending: Mutex<BTreeMap<PathBuf, Pending>>,
+    /// Per file, the length that reached the cache of the drive but not its medium,
+    /// and the interval in which it did.
+    written: Mutex<BTreeMap<PathBuf, (u64, u64)>>,
+    /// The current interval. A barrier or a flush of the drive starts the next one.
+    interval: AtomicU64,
+    /// The first interval after the last flush.
+    flushed: AtomicU64,
+    /// Changes made so far, and the number after which the machine stops.
+    steps: Mutex<(u64, Option<u64>)>,
     /// Directories whose next `sync_dir` fails once, as a crash between a
     /// rename and its directory fsync would leave it.
     fail_sync_dir: Mutex<BTreeSet<PathBuf>>,
@@ -51,6 +60,19 @@ pub struct SimFs {
     synced: Mutex<BTreeMap<PathBuf, u64>>,
     /// Simulated ReadPatch syscall tracing probe result.
     read_patch_probe: Mutex<ReadPatchProbe>,
+}
+
+/// A directory entry that a power loss can drop.
+#[derive(Clone, Debug)]
+struct Pending {
+    /// The number of the change among all changes.
+    step: u64,
+    /// The interval of the change: the drive cannot have it from an earlier one.
+    since: u64,
+    /// The interval in which it reached the cache of the drive.
+    written: Option<u64>,
+    /// The file that it replaced, which comes back with the loss.
+    replaced: Option<Vec<u8>>,
 }
 
 /// What a power loss leaves of one file's unsynced suffix
@@ -85,7 +107,11 @@ impl SimFs {
             kind: Mutex::new(FsKind::Local),
             locks: Arc::new(Mutex::new(BTreeMap::new())),
             next_lock_id: Arc::new(AtomicU64::new(0)),
-            pending: Mutex::new(BTreeSet::new()),
+            pending: Mutex::new(BTreeMap::new()),
+            written: Mutex::new(BTreeMap::new()),
+            interval: AtomicU64::new(0),
+            flushed: AtomicU64::new(0),
+            steps: Mutex::new((0, None)),
             fail_sync_dir: Mutex::new(BTreeSet::new()),
             synced: Mutex::new(BTreeMap::new()),
             read_patch_probe: Mutex::new(ReadPatchProbe {
@@ -105,29 +131,74 @@ impl SimFs {
             .unwrap_or(0)
     }
 
-    /// Simulate a power loss. Every file whose directory entry is still
-    /// pending (created or renamed into place with no `sync_dir` of its
-    /// parent since) is dropped. For every other file with bytes past its
-    /// synced length, `plan` receives the path and that unsynced suffix and
-    /// decides what survives. Afterwards every surviving byte is durable.
-    pub fn power_loss(&self, mut plan: impl FnMut(&Path, &[u8]) -> Suffix) {
-        let pending: Vec<PathBuf> = self
-            .pending
-            .lock()
-            .expect("pending")
+    /// Simulate a power loss that leaves only what is durable. Every entry that is
+    /// still pending (created or renamed into place with no `sync_dir` of its
+    /// parent since) is dropped, and a file that it replaced comes back. For every
+    /// other file with bytes past its synced length, `plan` receives the path and
+    /// that unsynced suffix and decides what survives. Afterwards every surviving
+    /// byte is durable.
+    pub fn power_loss(&self, plan: impl FnMut(&Path, &[u8]) -> Suffix) {
+        self.power_loss_in(self.intervals().start, |_| false, plan);
+    }
+
+    /// The intervals between barriers in which a power loss can end the work of the
+    /// drive: from the one after the last flush to the current one.
+    pub fn intervals(&self) -> std::ops::Range<u64> {
+        self.flushed.load(Ordering::Acquire)..self.interval.load(Ordering::Acquire) + 1
+    }
+
+    /// Entries that a power loss in `interval` may keep or drop, oldest change first.
+    pub fn undecided(&self, interval: u64) -> Vec<PathBuf> {
+        let pending = self.pending.lock().expect("pending");
+        let mut undecided: Vec<_> = pending
             .iter()
-            .cloned()
+            .filter(|(_, entry)| entry.since <= interval)
+            .filter(|(_, entry)| entry.written.is_none_or(|written| written >= interval))
             .collect();
-        for path in pending {
-            if self.files.lock().expect("files").contains(&path)
-                || self.symlinks.lock().expect("links").contains_key(&path)
-            {
-                let _ = self.remove_file(&path);
-            } else if self.dirs.lock().expect("dirs").contains(&path) {
+        undecided.sort_by_key(|(_, entry)| entry.step);
+        undecided
+            .into_iter()
+            .map(|(path, _)| path.clone())
+            .collect()
+    }
+
+    /// As [`SimFs::power_loss`], while the drive works on what it got in `interval`.
+    /// Of everything before, it has what was synced in any way; of everything after,
+    /// nothing. `keep` decides for each entry in between ([`SimFs::undecided`]).
+    pub fn power_loss_in(
+        &self,
+        interval: u64,
+        mut keep: impl FnMut(&Path) -> bool,
+        mut plan: impl FnMut(&Path, &[u8]) -> Suffix,
+    ) {
+        let undecided = self.undecided(interval);
+        let pending = std::mem::take(&mut *self.pending.lock().expect("pending"));
+        for (path, entry) in pending {
+            let kept = if undecided.contains(&path) {
+                keep(&path)
+            } else {
+                entry.since <= interval
+            };
+            if kept {
+                continue;
+            }
+            if self.dirs.lock().expect("dirs").contains(&path) {
                 let _ = self.remove_dir_all(&path);
+            } else if self.exists(&path) {
+                let _ = self.remove_file(&path);
+            }
+            if let Some(old) = entry.replaced {
+                let len = old.len() as u64;
+                let _ = self.write_new(&path, &old, FileMode::Private);
+                self.synced.lock().expect("synced").insert(path, len);
             }
         }
         self.pending.lock().expect("pending").clear();
+        for (path, (len, written)) in std::mem::take(&mut *self.written.lock().expect("written")) {
+            if written < interval {
+                self.synced.lock().expect("synced").insert(path, len);
+            }
+        }
         let files: Vec<PathBuf> = self.files.lock().expect("files").iter().cloned().collect();
         for path in files {
             let Ok(bytes) = self.read(&path) else {
@@ -150,10 +221,82 @@ impl SimFs {
             let len = self.read(&path).map(|b| b.len() as u64).unwrap_or(0);
             self.synced.lock().expect("synced").insert(path, len);
         }
+        self.flush();
+    }
+
+    /// Stop the machine after `steps` more changes: every later one fails, until
+    /// [`SimFs::restart`]. A sync counts as a change.
+    pub fn stop_after(&self, steps: u64) {
+        let mut state = self.steps.lock().expect("steps");
+        state.1 = Some(state.0 + steps);
+    }
+
+    /// Let changes work again.
+    pub fn restart(&self) {
+        self.steps.lock().expect("steps").1 = None;
+    }
+
+    /// How many changes were made or tried so far.
+    pub fn steps(&self) -> u64 {
+        self.steps.lock().expect("steps").0
+    }
+
+    fn step(&self) -> io::Result<()> {
+        let mut state = self.steps.lock().expect("steps");
+        if state.1.is_some_and(|end| state.0 >= end) {
+            return Err(io::Error::other("the simulated machine has stopped"));
+        }
+        state.0 += 1;
+        Ok(())
+    }
+
+    /// Everything that reached the drive becomes durable.
+    fn flush(&self) {
+        let written = std::mem::take(&mut *self.written.lock().expect("written"));
+        let mut synced = self.synced.lock().expect("synced");
+        for (path, (len, _)) in written {
+            synced.insert(path, len);
+        }
+        let mut pending = self.pending.lock().expect("pending");
+        pending.retain(|_, entry| entry.written.is_none());
+        self.flushed.store(self.barrier() + 1, Ordering::Release);
+    }
+
+    /// Start the next interval and return the one that ends.
+    fn barrier(&self) -> u64 {
+        self.interval.fetch_add(1, Ordering::AcqRel)
+    }
+
+    fn write_out(&self, p: &Path) -> io::Result<()> {
+        let file = self.inner.open_read(&self.node, &key(p)?)?;
+        file.sync_all()?;
+        let state = (file.metadata()?.len, self.interval.load(Ordering::Acquire));
+        self.written
+            .lock()
+            .expect("written")
+            .insert(vpath(p), state);
+        Ok(())
+    }
+
+    /// Bring the entries of `dir` to the drive.
+    fn write_out_dir(&self, dir: &Path) -> io::Result<()> {
+        let dir = vpath(dir);
+        let mut failing = self.fail_sync_dir.lock().expect("fail sync dir");
+        if failing.remove(&dir) {
+            return Err(io::Error::other("injected directory fsync failure"));
+        }
+        let interval = self.interval.load(Ordering::Acquire);
+        for (path, entry) in self.pending.lock().expect("pending").iter_mut() {
+            if path.parent() == Some(dir.as_path()) {
+                entry.written.get_or_insert(interval);
+            }
+        }
+        Ok(())
     }
 
     fn unsynced(&self, vp: &Path) {
         self.synced.lock().expect("synced").remove(vp);
+        self.written.lock().expect("written").remove(vp);
     }
 
     /// Make the next `sync_dir` of `dir` fail once without syncing.
@@ -167,14 +310,27 @@ impl SimFs {
     /// True when `p` exists and its directory entry survives a power loss:
     /// its parent was fsynced after the entry was created.
     pub fn entry_durable(&self, p: &Path) -> bool {
-        self.exists(p) && !self.pending.lock().expect("pending").contains(&vpath(p))
+        self.exists(p)
+            && !self
+                .pending
+                .lock()
+                .expect("pending")
+                .contains_key(&vpath(p))
     }
 
     fn created(&self, vp: &Path) {
-        self.pending
-            .lock()
-            .expect("pending")
-            .insert(vp.to_path_buf());
+        self.entry_changed(vp, None);
+    }
+
+    fn entry_changed(&self, vp: &Path, replaced: Option<Vec<u8>>) {
+        let entry = Pending {
+            step: self.steps(),
+            since: self.interval.load(Ordering::Acquire),
+            written: None,
+            replaced,
+        };
+        let mut pending = self.pending.lock().expect("pending");
+        pending.insert(vp.to_path_buf(), entry);
     }
 
     /// A new simulated filesystem reporting the given mount kind.
@@ -395,6 +551,7 @@ impl Fs for SimFs {
     }
 
     fn create_symlink(&self, target: &Path, link: &Path) -> io::Result<()> {
+        self.step()?;
         let vp = vpath(link);
         if vp.as_os_str().is_empty() {
             return Err(io::Error::new(
@@ -428,6 +585,7 @@ impl Fs for SimFs {
     }
 
     fn create_dir_all(&self, p: &Path) -> io::Result<()> {
+        self.step()?;
         let vp = vpath(p);
         let mut dirs = self.dirs.lock().expect("dirs");
         let mut mtimes = self.mtimes.lock().expect("mtimes");
@@ -443,6 +601,7 @@ impl Fs for SimFs {
     }
 
     fn write_new(&self, p: &Path, bytes: &[u8], mode: FileMode) -> io::Result<()> {
+        self.step()?;
         let vp = vpath(p);
         if self.files.lock().expect("files").contains(&vp) {
             return Err(io::Error::new(io::ErrorKind::AlreadyExists, "file exists"));
@@ -461,6 +620,7 @@ impl Fs for SimFs {
     }
 
     fn create_writer(&self, p: &Path, mode: FileMode) -> io::Result<Box<dyn Write>> {
+        self.step()?;
         let vp = vpath(p);
         self.ensure_parent(&vp)?;
         let file = self.inner.create(&self.node, &key(p)?)?;
@@ -475,6 +635,7 @@ impl Fs for SimFs {
     }
 
     fn append(&self, p: &Path, bytes: &[u8]) -> io::Result<()> {
+        self.step()?;
         let vp = vpath(p);
         self.ensure_parent(&vp)?;
         let existing = if self.files.lock().expect("files").contains(&vp) {
@@ -490,6 +651,7 @@ impl Fs for SimFs {
     }
 
     fn truncate(&self, p: &Path, len: u64) -> io::Result<()> {
+        self.step()?;
         let vp = vpath(p);
         let bytes = self.inner.read(&self.node, &key(p)?)?;
         if (len as usize) > bytes.len() {
@@ -506,36 +668,48 @@ impl Fs for SimFs {
         if let Some(covered) = synced.get_mut(&vp) {
             *covered = (*covered).min(len);
         }
+        if let Some((covered, _)) = self.written.lock().expect("written").get_mut(&vp) {
+            *covered = (*covered).min(len);
+        }
         self.touch(&vp);
         Ok(())
     }
 
     fn sync_file(&self, p: &Path) -> io::Result<()> {
-        let file = self.inner.open_read(&self.node, &key(p)?)?;
-        file.sync_all()?;
-        let len = file.metadata()?.len;
-        self.synced.lock().expect("synced").insert(vpath(p), len);
+        self.step()?;
+        self.write_out(p)?;
+        self.flush();
         Ok(())
     }
 
     fn sync_dir(&self, p: &Path) -> io::Result<()> {
-        let dir = vpath(p);
-        if self
-            .fail_sync_dir
-            .lock()
-            .expect("fail sync dir")
-            .remove(&dir)
-        {
-            return Err(io::Error::other("injected directory fsync failure"));
-        }
-        self.pending
-            .lock()
-            .expect("pending")
-            .retain(|entry| entry.parent() != Some(dir.as_path()));
+        self.step()?;
+        self.write_out_dir(p)?;
+        self.flush();
+        Ok(())
+    }
+
+    fn sync_file_ordered(&self, p: &Path) -> io::Result<()> {
+        self.step()?;
+        self.write_out(p)?;
+        self.barrier();
+        Ok(())
+    }
+
+    fn sync_file_written(&self, p: &Path) -> io::Result<()> {
+        self.step()?;
+        self.write_out(p)
+    }
+
+    fn sync_dir_ordered(&self, p: &Path) -> io::Result<()> {
+        self.step()?;
+        self.write_out_dir(p)?;
+        self.barrier();
         Ok(())
     }
 
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.step()?;
         let from_v = vpath(from);
         let to_v = vpath(to);
         self.ensure_parent(&to_v)?;
@@ -605,14 +779,16 @@ impl Fs for SimFs {
             rekey_set(&mut self.readonly.lock().expect("ro"), &from_v, &to_v);
             rekey_map(&mut self.mtimes.lock().expect("mtimes"), &from_v, &to_v);
             rekey_map(&mut self.synced.lock().expect("synced"), &from_v, &to_v);
-            {
-                let mut pending = self.pending.lock().expect("pending");
-                rekey_set(&mut pending, &from_v, &to_v);
-                pending.insert(to_v.clone());
-            }
+            rekey_map(&mut self.written.lock().expect("written"), &from_v, &to_v);
+            rekey_map(&mut self.pending.lock().expect("pending"), &from_v, &to_v);
+            self.created(&to_v);
             self.touch(&to_v);
             return Ok(());
         }
+        let replaced = match self.pending.lock().expect("pending").get(&to_v) {
+            Some(entry) => entry.replaced.clone(),
+            None => self.read(to).ok(),
+        };
         self.inner.rename(&self.node, &key(from)?, &key(to)?)?;
         if self.files.lock().expect("files").remove(&from_v) {
             self.files.lock().expect("files").insert(to_v.clone());
@@ -627,20 +803,16 @@ impl Fs for SimFs {
             self.readonly.lock().expect("ro").insert(to_v.clone());
         }
         self.touch(&to_v);
-        {
-            let mut synced = self.synced.lock().expect("synced");
-            match synced.remove(&from_v) {
-                Some(len) => synced.insert(to_v.clone(), len),
-                None => synced.remove(&to_v),
-            };
-        }
-        let mut pending = self.pending.lock().expect("pending");
-        pending.remove(&from_v);
-        pending.insert(to_v);
+        self.unsynced(&to_v);
+        rekey_map(&mut self.synced.lock().expect("synced"), &from_v, &to_v);
+        rekey_map(&mut self.written.lock().expect("written"), &from_v, &to_v);
+        self.pending.lock().expect("pending").remove(&from_v);
+        self.entry_changed(&to_v, replaced);
         Ok(())
     }
 
     fn remove_file(&self, p: &Path) -> io::Result<()> {
+        self.step()?;
         let vp = vpath(p);
         if self.symlinks.lock().expect("links").remove(&vp).is_some() {
             self.mtimes.lock().expect("mtimes").remove(&vp);
@@ -657,6 +829,7 @@ impl Fs for SimFs {
     }
 
     fn remove_dir_all(&self, p: &Path) -> io::Result<()> {
+        self.step()?;
         let vp = vpath(p);
         if !self.dirs.lock().expect("dirs").contains(&vp) {
             return Err(io::Error::new(
@@ -698,7 +871,11 @@ impl Fs for SimFs {
         self.pending
             .lock()
             .expect("pending")
-            .retain(|e| e != &vp && !e.starts_with(&vp));
+            .retain(|e, _| e != &vp && !e.starts_with(&vp));
+        self.written
+            .lock()
+            .expect("written")
+            .retain(|w, _| w != &vp && !w.starts_with(&vp));
         self.synced
             .lock()
             .expect("synced")
@@ -712,6 +889,7 @@ impl Fs for SimFs {
     }
 
     fn set_readonly(&self, p: &Path, on: bool) -> io::Result<()> {
+        self.step()?;
         let vp = vpath(p);
         if on {
             self.readonly.lock().expect("ro").insert(vp);

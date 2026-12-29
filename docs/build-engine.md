@@ -210,7 +210,7 @@ A result that failed without an own loopback, also one stored by 0.11.2 or earli
 
 ### Times in the Receipt
 
-The `receipt` of `--json` splits the time of a build. All values are milliseconds:
+The `receipt` of `--json` splits the time of a build. All values except `io.flushes` are milliseconds:
 
 | Field | Meaning |
 |---|---|
@@ -220,6 +220,7 @@ The `receipt` of `--json` splits the time of a build. All values are millisecond
 | `crates_check_ms` | The rest: stat records, listings, and the comparison with the content store. |
 | `noop_ms` | From the first freshness check to the last unit. |
 | `coordinator_ms` | The part of `noop_ms` in which the one thread that starts all units was busy. |
+| `io.flushes` | The number of syncs that waited for the medium of the drive. On APFS that is one for each durable step; elsewhere it is the same as `io.fsyncs`. |
 | `io.flush_ms` | The time of all `io.flushes`, summed over the threads, so it can be more than the time that passed. |
 | `units[].duration_ms` | The process, with its start. |
 | `units[].setup_ms` | From the request until the process was started, without the wait for a job slot. This contains the wait for the lock of the action, which another run may hold, and a remote pull that did not find a usable result. |
@@ -334,6 +335,7 @@ A unit leaves out its last three fields where they are 0.
 `crates/xqua-engine/src/shared.rs` shares compiled registry and path-package libraries, proc-macros, binaries, and build-script binaries (plus registry build-script `OUT_DIR` runs) across all checkouts, worktrees, and sessions sharing one home:
 
 - **Layout**: `turnstile.lock` (19), `store.lock` (23), `flock.probe` (requires kernel `flock` exclusion, else `build.store_unsupported`), `u/<pre2>/<pre>/<key>/` (compiled artifacts `0444`/`0555`, `entry.json`, `<key>.used`, per-key `<key>.poisoned`, and legacy pre-wide `poisoned`), `r/<bs_pre2>/<bs_pre>/` (`meta/entry.json`, read-only `root/`, `used`, `poisoned`, `local`), `claims/<pre>.lock` for registry units and `claims/<pre>-<source_fp16>.lock` for portable path units (try-only, inherited by action supervisor group; `source_fp16` computed lazily on `Lookup::Miss`), `claims/trace-<key>.lock` (try-only, held while a trace is added to a published entry), `scratch/<pre>/` (the `TMPDIR` of one shared unit, which `claims/<pre>.lock` for a build script run and `claims/tmp-<pre>.lock` for a compile keep exclusive; a compile that finds it in use gets `scratch/<random>/`), `clock/`, `ledger`, `gc.pending`, `gc.last_full`, `tmp/`, `trash/`.
+- **Publication threads on macOS**: a finished unit is published after its compile. On Linux and Windows a worker does this and keeps its job slot. On macOS two more threads do it, because a publication there waits for the drive, so it does not hold back the next compile. Publications of build script runs go first, since the units that read them wait. When twice as many publications as jobs are in flight, no further unit starts. The build ends after the last one and fails if one failed. After Ctrl-C the waiting ones are dropped and their claims released. The next build runs such a build script again; a compile stays valid in its checkout.
 - **Static portability, path normalization, & per-run placement**:
   - Registry units (`Lib`, `BuildScript`, `Run`, excluding `Clippy`) and path compile units (`Lib`, `Bin`, `BuildScript` across `Check`, `Build`, `Clippy`) without `<WS>` tokens in normalized argv/env and reading only portable script runs are `Portable` and key with `scope = "portable/v1"` and empty `base_env` (fixed `NUM_JOBS` and per-unit `TMPDIR`). Reads in `TMPDIR` are not recorded, so it is always empty when a unit, task, or `xqua run` command starts. What cannot be deleted is moved aside; if that fails too, the run fails with `run.scratch`. A macro or build script can write the path of `TMPDIR` into its output, so the path of a stored result is always the one a new run would get: it follows from the key. A unit that runs project code (a macro, extra compiler flags, or a configured linker) and got a random directory is used but not stored, neither in `build/shared` nor in the checkout (`withheld:temp_dir`), and runs again next time. In another home the path is another one, so a unit whose files contain it is not pushed to a remote cache.
   - In-workspace path compile units pass `--remap-path-prefix <WS>=/xq/ws` (`<REMAP_WS>=/xq/ws` in `argv_norm`), exempt synthesized `CARGO_MANIFEST_DIR`/`CARGO_MANIFEST_PATH` only when matching the package's own paths, normalize dep-info paths inside `canonical(pkg.manifest.dir)` to `<PKG>`/`<PKG>/<rel>` (rejecting `..` escapes and symlinks whose canonical path differs from their lexical path), and withhold publication on post-exec checkout leaks (`withheld:outside_pkg`, `withheld:checkout_env`) while still writing local slots.
