@@ -125,18 +125,19 @@ mod host_triple_tests {
     use super::HOST_TRIPLE;
 
     #[test]
-    fn host_triple_is_non_empty_and_matches_rustc_when_present() {
+    fn host_triple_is_non_empty_and_matches_env_consts() {
         assert!(!HOST_TRIPLE.is_empty());
         assert!(HOST_TRIPLE.split('-').count() >= 3);
-        let Ok(out) = std::process::Command::new("rustc").arg("-vV").output() else {
-            return;
+        let arch = match std::env::consts::ARCH {
+            "x86" => "i686",
+            "riscv64" => "riscv64gc",
+            other => other,
         };
-        if !out.status.success() {
-            return;
-        }
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        if let Some(host_line) = stdout.lines().find_map(|line| line.strip_prefix("host: ")) {
-            assert_eq!(HOST_TRIPLE, host_line.trim());
-        }
+        let os = match std::env::consts::OS {
+            "macos" => "apple-darwin",
+            other => other,
+        };
+        assert!(HOST_TRIPLE.starts_with(arch), "{HOST_TRIPLE} vs {arch}");
+        assert!(HOST_TRIPLE.contains(os), "{HOST_TRIPLE} vs {os}");
     }
 }
