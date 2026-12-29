@@ -377,7 +377,7 @@ pub fn run(home: &Home, host: &Host<'_>, args: &ExecArgs) -> Result<(Value, i32)
     } else {
         EphemeralStdio::InheritForeground
     };
-    let store_hold = xqua_engine::hold_shared_store(home, host, Some(&built.done.enginekey), None)?;
+    let store_hold = xqua_engine::hold_shared_store(home, host, None)?;
     let outcome = run_bin(
         home,
         host,

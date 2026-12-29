@@ -360,39 +360,23 @@ pub(crate) struct StoreHold {
     _held: RankedFile,
 }
 
-/// Shared hold on `<home>/build/shared/store.lock` (rank 23) and optionally
-/// `<home>/build/engine/locks/<enginekey>.lock` (rank 26) to protect
-/// shared and engine `OUT_DIR` artifacts from concurrent GC/clean while a built binary runs.
+/// Shared hold on `<home>/build/shared/store.lock` (rank 23) to protect
+/// shared `OUT_DIR` artifacts from concurrent GC/clean while a built binary runs.
 pub struct SharedStoreHold {
-    _engine: Option<RankedFile>,
     _hold: StoreHold,
 }
 
 /// Acquire a shared hold on `<home>/build/shared/store.lock` (rank 19 shared
-/// turnstile -> rank 23 shared store lock, then drops rank 19) and optionally
-/// rank 26 shared on `<home>/build/engine/locks/<enginekey>.lock`.
+/// turnstile -> rank 23 shared store lock, then drops rank 19).
 pub fn hold_shared_store(
     home: &Home,
     host: &Host<'_>,
-    enginekey: Option<&str>,
     deadline: Option<u64>,
 ) -> Result<SharedStoreHold> {
     let store = Store::open(home)?;
     let turnstile = store.turnstile(deadline, host.clock)?;
     let hold = store.enter(turnstile, deadline, host.clock)?;
-    let engine = match enginekey {
-        Some(key) => Some(xqua_os::lock_file(
-            &home.path("build/engine/locks").join(format!("{key}.lock")),
-            LockMode::Shared,
-            deadline,
-            host.clock,
-        )?),
-        None => None,
-    };
-    Ok(SharedStoreHold {
-        _engine: engine,
-        _hold: hold,
-    })
+    Ok(SharedStoreHold { _hold: hold })
 }
 
 /// An advisory try-only claim on one pre. Its descriptor is duplicated into

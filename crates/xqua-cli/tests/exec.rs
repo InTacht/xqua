@@ -1998,13 +1998,6 @@ mod path_grants {
     fn exec_example_and_shared_out_dir_hold() {
         let fx = Fx::new("exec-example");
         write_file(
-            &fx.ws.join("build.rs"),
-            "fn main() {\n\
-             let out = std::env::var_os(\"OUT_DIR\").unwrap();\n\
-             std::fs::write(std::path::Path::new(&out).join(\"msg.txt\"), \"hello\").unwrap();\n\
-             }\n",
-        );
-        write_file(
             &fx.ws.join("examples/demo.rs"),
             "fn main() {\n\
              let args: Vec<String> = std::env::args().collect();\n\
@@ -2016,8 +2009,7 @@ mod path_grants {
                      std::thread::sleep(std::time::Duration::from_millis(25));\n\
                  }\n\
              }\n\
-             let text = std::fs::read_to_string(concat!(env!(\"OUT_DIR\"), \"/msg.txt\")).unwrap();\n\
-             println!(\"example:{text}\");\n\
+             println!(\"example:ok\");\n\
              }\n",
         );
 
@@ -2086,6 +2078,6 @@ mod path_grants {
         assert!(out.status.success(), "{out:?}");
         let data = json_stdout(&out)["data"].clone();
         assert_eq!(data["bin"], "demo");
-        assert_eq!(data["stdout"], "example:hello\n");
+        assert_eq!(data["stdout"], "example:ok\n");
     }
 }

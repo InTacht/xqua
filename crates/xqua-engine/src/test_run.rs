@@ -1041,10 +1041,7 @@ fn ensure_tmp_and_barrier(
 /// directories above them, so it cannot make the path name something else, and
 /// `remove_tree` follows no links. A suite without a sandbox could, but it has all
 /// rights of the user anyway.
-struct RunTempDir {
-    tmp: PathBuf,
-    _in_use: Option<xqua_os::RankedFile>,
-}
+struct RunTempDir(PathBuf);
 
 impl RunTempDir {
     /// Also returns the open directory, for the sandbox rule.
@@ -1052,11 +1049,9 @@ impl RunTempDir {
         let io = |e: std::io::Error| Error::invariant("engine.test_io", e.to_string());
         let scratch = home.path("build/scratch");
         let run = scratch.join(xqua_os::random_16_hex().map_err(io)?);
-        let tmp = run.join("tmp");
-        let dir = HeldDir::create_below(&scratch, &tmp).map_err(io)?;
-        let lock_path = run.join(".xqua-in-use.lock");
-        let _in_use = xqua_os::try_lock_file(&lock_path, xqua_os::LockMode::Exclusive)?;
-        Ok((Self { tmp, _in_use }, dir))
+        let temp = Self(run.join("tmp"));
+        let dir = HeldDir::create_below(&scratch, &temp.0).map_err(io)?;
+        Ok((temp, dir))
     }
 
     /// Make the home directory, open for the sandbox rule.
@@ -1070,7 +1065,7 @@ impl RunTempDir {
     }
 
     fn run(&self) -> &Path {
-        self.tmp.parent().unwrap_or(&self.tmp)
+        self.0.parent().unwrap_or(&self.0)
     }
 }
 
@@ -1078,8 +1073,7 @@ const HOME_DIR: &str = "home";
 
 impl Drop for RunTempDir {
     fn drop(&mut self) {
-        drop(self._in_use.take());
-        if let Some(run) = self.tmp.parent() {
+        if let Some(run) = self.0.parent() {
             xqua_bridge::remove_tree(run);
         }
     }
@@ -1733,7 +1727,7 @@ fn evaluate_executed_capture(
         }
     } else {
         let empty_parent_stats = BTreeMap::new();
-        let scratch_dir = capture.temp.tmp.as_path();
+        let scratch_dir = capture.temp.0.as_path();
         // Only a suite in a sandbox has one.
         let own_home = posture.confines().then(|| capture.temp.home());
         let mut exclude = vec![tmp.to_path_buf()];
@@ -2062,10 +2056,10 @@ fn execute_suite_traced(
     let (temp, temp_dir) = RunTempDir::new(home)?;
     let mut child_env = env.exec.clone();
     if env.isolation_mode != xqua_home::TestEnvIsolation::Inherit {
-        rustc_args::set_temp_dir(&mut child_env, &temp.tmp);
+        rustc_args::set_temp_dir(&mut child_env, &temp.0);
     }
     if let Some(policy) = sandbox_policy.as_mut() {
-        policy.rw_paths.push(temp.tmp.clone());
+        policy.rw_paths.push(temp.0.clone());
         policy.hold(temp_dir);
     }
     if let Some(own) = &env.own_home {
@@ -2088,7 +2082,7 @@ fn execute_suite_traced(
             HeldDir::create(tmp).map_err(|e| Error::invariant("engine.test_io", e.to_string()))?;
         policy.hold(dir);
     }
-    let t0 = capture_clock(&temp.tmp, host.clock);
+    let t0 = capture_clock(&temp.0, host.clock);
     let trace = if confined_mode || effective_rp_mode == ReadPatchMode::Off {
         None
     } else {
