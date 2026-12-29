@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-29
+
+### Added
+
+- `xqua-eco-rust`, `xqua-engine`, and `xqua-cli`: add native `--example <name>` and `--examples` support across `build`, `check`, `lint`/`clippy`, `test`, `rustc`, and `xqua exec --example <name>`, including `autoexamples` discovery, `dev-dependencies` activation, `target/<profile>/examples/<name>[.exe]` artifact uplift, and `test = true` example test selection (#245).
+- `xqua-engine` and `xqua-cli`: hold `SharedStoreHold` (rank-23 shared `build/shared/store.lock`) across `xqua exec` Phase 2 so concurrent `xqua clean --all` cannot reclaim shared `OUT_DIR` artifacts while a built binary runs (#245).
+
+### Changed
+
+- `xqua-os`: speed up Linux `ReadPatch` (`seccomp-trace-v1`) by caching per-thread `AT_FDCWD` paths across syscalls (invalidated on `chdir`, `fchdir`, `chroot`, `setns`, `unshare`, `execve`, `execveat`, `PTRACE_EVENT_EXEC`, and thread exit) and stack-buffering `read_tracee_cstr` (#244).
+- `xqua-cli`: skip `build/scratch/staged` in `clean_orphan_scratch` (leaving it to `clean_staged_scratch`), skip active scratch directories when engine/shared locks or `.xqua-in-use.lock` are busy, and include `staged_scratch` in `xqua clean --all` totals (#245).
+
 ## [0.14.0] - 2026-12-29
 
 ### Added
