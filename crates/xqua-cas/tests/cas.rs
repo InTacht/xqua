@@ -375,7 +375,8 @@ fn test_cas_pack_visible_unsealed() {
 /// reported as stored is there, and nothing is there with wrong bytes.
 #[test]
 fn test_cas_crash_keeps_order_and_durability() {
-    let env = MapEnv::new().with_var("XQUA_HOME", "/xqua");
+    let home_dir = if cfg!(windows) { r"C:\xqua" } else { "/xqua" };
+    let env = MapEnv::new().with_var("XQUA_HOME", home_dir);
     let (clock, faults) = (SimClock::new(), SimFaults::new());
     let home = |fs: &SimFs| {
         let host = Host::new(fs, &clock, &faults);
