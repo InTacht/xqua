@@ -3170,10 +3170,10 @@ mod imp {
             std::fs::write(&long_file, b"long").unwrap();
 
             let script = format!(
-                "/usr/bin/python3 -I -c \"import os; \
-                 os.chdir({sub_a:?}); open('a.txt').read(); \
+                "python3 -I -c 'import os; \
+                 os.chdir({sub_a:?}); open(\"a.txt\").read(); \
                  fd = os.open({sub_b:?}, os.O_RDONLY); os.fchdir(fd); \
-                 open('b.txt').read(); os.close(fd); open({long_file:?}).read()\""
+                 open(\"b.txt\").read(); os.close(fd); open({long_file:?}).read()'"
             );
             let outcome = trace_sh(script);
             let crate::readpatch::TraceOutcome::Captured { events, .. } = outcome else {
