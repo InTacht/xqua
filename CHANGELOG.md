@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-29
+
+### Added
+
+- `xqua-session` and `xqua-cli`: add `--keep-branch` to `xqua session abandon` (also exposed via MCP `xqua_session` `abandon`) to preserve session branches that have unlanded commits, and warn on stderr when dropping unlanded commits without `--keep-branch` (#242).
+
+### Changed
+
+- `xqua-git` and `xqua-session`: refresh local non-URL primary sources before resolving `session new --base <branch>` so new sessions start from the current checkout commit without a manual `xqua repo add` (#242).
+- `xqua-git`: check commit ancestry in `create_landing_branches` so plain fast-forwards on local sources no longer emit false `repo.diverged` warnings while preserving no-clobber on real divergence (#242).
+- `xqua-session`: skip required gate checks and landing ref updates for unchanged repositories (`commit == base_commit && tree == base_tree`) in multi-repo sessions when at least one other repository has changes (#242).
+- `xqua-cli`: make `xqua daemon stop` report `"not running"` (`stopped: false`) when no daemon is active (#242).
+
 ## [0.13.0] - 2026-12-29
 
 ### Breaking Changes
