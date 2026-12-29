@@ -319,7 +319,15 @@ struct Build {
 
 impl Build {
     fn units(&self) -> Vec<(String, bool, String)> {
-        let units = self.data["receipt"]["units"].as_array().expect("units");
+        let from_disk;
+        let units = if let Some(units) = self.data["receipt"]["units"].as_array() {
+            units
+        } else {
+            let path = self.data["receipt_path"].as_str().expect("receipt_path");
+            from_disk = serde_json::from_slice::<Value>(&fs::read(path).expect("receipt"))
+                .expect("receipt JSON");
+            from_disk["units"].as_array().expect("units")
+        };
         units
             .iter()
             .map(|unit| {
