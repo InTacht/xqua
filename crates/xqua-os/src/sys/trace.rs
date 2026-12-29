@@ -177,6 +177,7 @@ mod imp {
         libc::SYS_getdents as u32,
         libc::SYS_getdents64 as u32,
         libc::SYS_chdir as u32,
+        libc::SYS_fchdir as u32,
     ];
 
     #[cfg(target_arch = "x86_64")]
@@ -209,6 +210,7 @@ mod imp {
         libc::SYS_execveat as u32,
         libc::SYS_getdents64 as u32,
         libc::SYS_chdir as u32,
+        libc::SYS_fchdir as u32,
     ];
 
     #[cfg(target_arch = "aarch64")]
@@ -711,6 +713,8 @@ mod imp {
         started: SystemTime,
         /// How often the kernel stopped a traced process.
         stops: u64,
+        /// Per-tid cached `AT_FDCWD` path, cleared on `chdir`/`fchdir`/namespace changes.
+        cwd_cache: HashMap<libc::pid_t, Vec<u8>>,
         truncated_reason: Option<String>,
         untraced_reason: Option<(i32, String)>,
     }
@@ -731,6 +735,7 @@ mod imp {
                 executables: HashSet::new(),
                 started: inode_clock_now(),
                 stops: 0,
+                cwd_cache: HashMap::new(),
                 truncated_reason: None,
                 untraced_reason: None,
             }
@@ -1741,6 +1746,7 @@ mod imp {
             }
             if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
                 tracked_tids.remove(&pid);
+                stream.cwd_cache.remove(&pid);
                 if pid == root_pid {
                     root_status = Some(status);
                     break;
@@ -1806,6 +1812,7 @@ mod imp {
                     }
                 }
                 tracked_tids.insert(pid, TidState::Running);
+                stream.cwd_cache.remove(&pid);
                 // Also names an interpreter chosen by `binfmt_misc`.
                 match readlink_proc_path(&format!("/proc/{pid}/exe")) {
                     Ok(Some(exe)) if !exe.starts_with(b"/memfd:") => {
@@ -2029,24 +2036,38 @@ mod imp {
         if addr == 0 {
             return Ok(None);
         }
-        let mut out = Vec::with_capacity(256);
         let mut cur = addr;
+        let mut first = [0u8; 256];
+        let first_len =
+            ((MAX_TRACE_PATH_BYTES + 1).min(4096usize - ((cur as usize) & 4095))).min(first.len());
+        let got = read_tracee(tid, cur, &mut first[..first_len])?;
+        if got == 0 {
+            return Ok(None);
+        }
+        if let Some(nul) = first[..got].iter().position(|&b| b == 0) {
+            return Ok(Some(first[..nul].to_vec()));
+        }
+        let mut out = Vec::with_capacity(512);
+        out.extend_from_slice(&first[..got]);
+        cur = cur.saturating_add(got as u64);
+
+        let mut rest = [0u8; 1024];
         while out.len() <= MAX_TRACE_PATH_BYTES {
             let remaining = (MAX_TRACE_PATH_BYTES + 1) - out.len();
             let page_rem = 4096usize - ((cur as usize) & 4095);
-            let mut buf = vec![0u8; remaining.min(page_rem)];
-            let got = read_tracee(tid, cur, &mut buf)?;
+            let chunk_len = remaining.min(page_rem).min(rest.len());
+            let got = read_tracee(tid, cur, &mut rest[..chunk_len])?;
             if got == 0 {
                 return Ok(None);
             }
-            if let Some(nul) = buf[..got].iter().position(|&b| b == 0) {
-                out.extend_from_slice(&buf[..nul]);
+            if let Some(nul) = rest[..got].iter().position(|&b| b == 0) {
+                out.extend_from_slice(&rest[..nul]);
                 if out.len() > MAX_TRACE_PATH_BYTES {
                     return Err(ProcReadError::PathTooLong);
                 }
                 return Ok(Some(out));
             }
-            out.extend_from_slice(&buf[..got]);
+            out.extend_from_slice(&rest[..got]);
             cur = cur.saturating_add(got as u64);
         }
         Err(ProcReadError::PathTooLong)
@@ -2107,25 +2128,44 @@ mod imp {
         }
     }
 
+    fn resolve_cwd_cached(
+        tid: libc::pid_t,
+        dirfd: libc::c_int,
+        stream: &mut TraceStream,
+    ) -> Result<Option<Vec<u8>>, ProcReadError> {
+        if dirfd == libc::AT_FDCWD {
+            if let Some(cached) = stream.cwd_cache.get(&tid) {
+                return Ok(Some(cached.clone()));
+            }
+            let dir = resolve_proc_fd(tid, libc::AT_FDCWD)?;
+            if let Some(ref bytes) = dir {
+                stream.cwd_cache.insert(tid, bytes.clone());
+            }
+            return Ok(dir);
+        }
+        resolve_proc_fd(tid, dirfd)
+    }
+
     fn resolve_at(
         tid: libc::pid_t,
         dirfd: libc::c_int,
         path_addr: u64,
         allow_empty_path: bool,
+        stream: &mut TraceStream,
     ) -> Result<Option<Vec<u8>>, ProcReadError> {
         let Some(path) = read_tracee_cstr(tid, path_addr)? else {
             return Ok(None);
         };
         if path.is_empty() {
             if allow_empty_path {
-                return resolve_proc_fd(tid, dirfd);
+                return resolve_cwd_cached(tid, dirfd, stream);
             }
             return Ok(None);
         }
         if path.starts_with(b"/") {
             return Ok(Some(path));
         }
-        let Some(mut base) = resolve_proc_fd(tid, dirfd)? else {
+        let Some(mut base) = resolve_cwd_cached(tid, dirfd, stream)? else {
             return Ok(None);
         };
         if base.last() != Some(&b'/') {
@@ -2171,7 +2211,7 @@ mod imp {
         sense_impurities: bool,
         stream: &mut TraceStream,
     ) {
-        match resolve_at(tid, dirfd, path_addr, false) {
+        match resolve_at(tid, dirfd, path_addr, false, stream) {
             Ok(Some(abs)) => {
                 if flags.is_some_and(|flags| flags & libc::O_TRUNC as u64 != 0) {
                     stream.note_emptied(tid, &abs);
@@ -2205,7 +2245,7 @@ mod imp {
         allow_empty: bool,
         stream: &mut TraceStream,
     ) {
-        match resolve_at(tid, dirfd, path_addr, allow_empty) {
+        match resolve_at(tid, dirfd, path_addr, allow_empty, stream) {
             Ok(Some(abs)) => stream.observe(tid, RawTraceKind::WriteMutation, abs),
             Ok(None) => {}
             Err(err) => stream.mark_unreadable(err),
@@ -2406,7 +2446,7 @@ mod imp {
         allow_empty: bool,
         stream: &mut TraceStream,
     ) {
-        match resolve_at(tid, dirfd, path_addr, allow_empty) {
+        match resolve_at(tid, dirfd, path_addr, allow_empty, stream) {
             Ok(Some(abs)) => stream.observe(tid, RawTraceKind::Path, abs),
             Ok(None) => {}
             Err(err) => stream.mark_unreadable(err),
@@ -2420,7 +2460,7 @@ mod imp {
         allow_empty: bool,
         stream: &mut TraceStream,
     ) {
-        match resolve_at(tid, dirfd, path_addr, allow_empty) {
+        match resolve_at(tid, dirfd, path_addr, allow_empty, stream) {
             Ok(Some(abs)) => {
                 stream.observe(tid, RawTraceKind::Content, abs.clone());
                 stream.observe_interpreters(tid, abs);
@@ -2447,7 +2487,7 @@ mod imp {
         let mut source = |dir: u64, path: u64, flags: u64, moved: bool| {
             let empty = flags & libc::AT_EMPTY_PATH as u64 != 0;
             let follow = empty || flags & libc::AT_SYMLINK_FOLLOW as u64 != 0;
-            match resolve_at(tid, dir as libc::c_int, path, empty) {
+            match resolve_at(tid, dir as libc::c_int, path, empty, stream) {
                 Ok(Some(abs)) => stream.observe_source(tid, kind, abs, follow, moved),
                 Ok(None) => {}
                 Err(err) => stream.mark_unreadable(err),
@@ -2563,6 +2603,7 @@ mod imp {
             .iter()
             .find(|(nr, _)| *nr == args.nr as libc::c_long)
         {
+            stream.cwd_cache.clear();
             stream.emit(RawTraceKind::Opaque, name.as_bytes().to_vec());
             return;
         }
@@ -2617,14 +2658,18 @@ mod imp {
                     stream,
                 );
             }
-            libc::SYS_stat
-            | libc::SYS_lstat
-            | libc::SYS_access
-            | libc::SYS_readlink
-            | libc::SYS_chdir => {
+            libc::SYS_stat | libc::SYS_lstat | libc::SYS_access | libc::SYS_readlink => {
                 record_path(tid, libc::AT_FDCWD, args.a[0], false, stream);
             }
+            libc::SYS_chdir => {
+                record_path(tid, libc::AT_FDCWD, args.a[0], false, stream);
+                stream.cwd_cache.clear();
+            }
+            libc::SYS_fchdir => {
+                stream.cwd_cache.clear();
+            }
             libc::SYS_execve => {
+                stream.cwd_cache.remove(&tid);
                 record_exec(tid, libc::AT_FDCWD, args.a[0], false, stream);
             }
             libc::SYS_newfstatat => {
@@ -2642,6 +2687,7 @@ mod imp {
                 record_path(tid, args.a[0] as libc::c_int, args.a[1], false, stream);
             }
             libc::SYS_execveat => {
+                stream.cwd_cache.remove(&tid);
                 let empty = (args.a[4] as libc::c_int & libc::AT_EMPTY_PATH) != 0;
                 record_exec(tid, args.a[0] as libc::c_int, args.a[1], empty, stream);
             }
@@ -2697,8 +2743,13 @@ mod imp {
             }
             libc::SYS_chdir => {
                 record_path(tid, libc::AT_FDCWD, args.a[0], false, stream);
+                stream.cwd_cache.clear();
+            }
+            libc::SYS_fchdir => {
+                stream.cwd_cache.clear();
             }
             libc::SYS_execve => {
+                stream.cwd_cache.remove(&tid);
                 record_exec(tid, libc::AT_FDCWD, args.a[0], false, stream);
             }
             libc::SYS_newfstatat => {
@@ -2716,6 +2767,7 @@ mod imp {
                 record_path(tid, args.a[0] as libc::c_int, args.a[1], false, stream);
             }
             libc::SYS_execveat => {
+                stream.cwd_cache.remove(&tid);
                 let empty = (args.a[4] as libc::c_int & libc::AT_EMPTY_PATH) != 0;
                 record_exec(tid, args.a[0] as libc::c_int, args.a[1], empty, stream);
             }
@@ -3095,6 +3147,56 @@ mod imp {
                     "missing filesystem AF_UNIX attempt: {events:?}"
                 );
             }
+        }
+
+        #[test]
+        fn trace_cwd_cache_invalidates_on_chdir_and_fchdir_and_reads_long_paths() {
+            if probe_read_patch().backend != ReadPatchBackend::SeccompTraceV1 {
+                return;
+            }
+            if !std::path::Path::new("/usr/bin/python3").exists() {
+                return;
+            }
+            let dir = xqua_test_support::scratch("trace-cwd-cache");
+            let sub_a = dir.join("sub_a");
+            let sub_b = dir.join("sub_b");
+            let deep = dir.join("d".repeat(140)).join("e".repeat(140));
+            std::fs::create_dir_all(&sub_a).unwrap();
+            std::fs::create_dir_all(&sub_b).unwrap();
+            std::fs::create_dir_all(&deep).unwrap();
+            std::fs::write(sub_a.join("a.txt"), b"a").unwrap();
+            std::fs::write(sub_b.join("b.txt"), b"b").unwrap();
+            let long_file = deep.join("long_target.txt");
+            std::fs::write(&long_file, b"long").unwrap();
+
+            let script = format!(
+                "python3 -I -c 'import os; \
+                 os.chdir({sub_a:?}); open(\"a.txt\").read(); \
+                 fd = os.open({sub_b:?}, os.O_RDONLY); os.fchdir(fd); \
+                 open(\"b.txt\").read(); os.close(fd); open({long_file:?}).read()'"
+            );
+            let outcome = trace_sh(script);
+            let crate::readpatch::TraceOutcome::Captured { events, .. } = outcome else {
+                panic!("expected Captured, got {outcome:?}");
+            };
+            let paths: Vec<String> = events
+                .iter()
+                .map(|ev| String::from_utf8_lossy(&ev.abs_path).into_owned())
+                .collect();
+            assert!(
+                paths.iter().any(|p| p.ends_with("/sub_a/a.txt")),
+                "missing sub_a/a.txt in {paths:?}"
+            );
+            assert!(
+                paths.iter().any(|p| p.ends_with("/sub_b/b.txt")),
+                "missing sub_b/b.txt after fchdir in {paths:?}"
+            );
+            assert!(
+                paths
+                    .iter()
+                    .any(|p| p.ends_with("/long_target.txt") && p.len() > 280),
+                "missing >256B long_target.txt in {paths:?}"
+            );
         }
     }
 }
