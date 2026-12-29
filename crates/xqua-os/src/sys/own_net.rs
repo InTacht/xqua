@@ -54,9 +54,21 @@ fn decide_for(
     }
 }
 
+/// Whether a private `devpts` mount can be set up for a sandboxed child now.
+pub(super) fn pty_available() -> bool {
+    // SAFETY: always succeeds and has no arguments.
+    if unsafe { libc::geteuid() } == 0 {
+        return false;
+    }
+    PROBED_PTY
+        .get(crate::RealClock.mono_ns(), probe_pty)
+        .is_ok()
+}
+
 /// Forget a good probe, because a start has failed since.
 pub(super) fn forget_probe() {
     PROBED.forget();
+    PROBED_PTY.forget();
 }
 
 /// Let the next start believe that the last probe was good.
@@ -67,6 +79,7 @@ pub(super) fn assume_good_probe() {
 }
 
 static PROBED: Probed = Probed(Mutex::new(None));
+static PROBED_PTY: Probed = Probed(Mutex::new(None));
 
 /// The last probe. A success holds until [`Probed::forget`].
 struct Probed(Mutex<Option<(u64, Result<(), LoopbackError>)>>);
@@ -119,12 +132,14 @@ fn is_ip_socket(fd: RawFd) -> bool {
 /// The way into the namespace for one start. Keep it until the start has returned.
 pub(super) struct OwnNet {
     maps: IdMaps,
+    need_net: bool,
+    pty_ruleset: Option<(RawFd, u32)>,
     report_read: OwnedFd,
     report_write: OwnedFd,
 }
 
 impl OwnNet {
-    pub(super) fn new() -> io::Result<Self> {
+    pub(super) fn new(need_net: bool, pty_ruleset: Option<(RawFd, u32)>) -> io::Result<Self> {
         let mut fds = [0 as libc::c_int; 2];
         // SAFETY: fills `fds` with two new descriptors, which get one owner each.
         let (report_read, report_write) = unsafe {
@@ -135,6 +150,8 @@ impl OwnNet {
         };
         Ok(Self {
             maps: IdMaps::current(),
+            need_net,
+            pty_ruleset,
             report_read,
             report_write,
         })
@@ -142,12 +159,17 @@ impl OwnNet {
 
     /// Let the child of `cmd` enter the namespace, or fail before its exec.
     pub(super) fn install(&self, cmd: &mut Command) {
-        let (maps, report) = (self.maps, self.report_write.as_raw_fd());
+        let (maps, need_net, pty_ruleset, report) = (
+            self.maps,
+            self.need_net,
+            self.pty_ruleset,
+            self.report_write.as_raw_fd(),
+        );
         // SAFETY: the closure makes only system calls on buffers made here, and the
         // caller keeps `report` open until the start has returned.
         unsafe {
             cmd.pre_exec(move || {
-                enter(&maps).map_err(|error| {
+                enter(&maps, need_net, pty_ruleset.is_some(), pty_ruleset).map_err(|error| {
                     send(report, Err(error));
                     io::Error::from_raw_os_error(error.errno)
                 })
@@ -164,11 +186,19 @@ impl OwnNet {
 
 /// Go through all steps in a child of this process.
 fn probe() -> Result<(), LoopbackError> {
+    probe_with(true, false)
+}
+
+fn probe_pty() -> Result<(), LoopbackError> {
+    probe_with(false, true)
+}
+
+fn probe_with(need_net: bool, need_pty: bool) -> Result<(), LoopbackError> {
     let failed = |error: io::Error| LoopbackError {
         step: LoopbackStep::Unshare,
         errno: error.raw_os_error().unwrap_or(libc::EIO),
     };
-    let net = OwnNet::new().map_err(failed)?;
+    let net = OwnNet::new(need_net, None).map_err(failed)?;
     let report = net.report_write.as_raw_fd();
     // SAFETY: the child makes only system calls on buffers made before the fork.
     let pid = unsafe { libc::fork() };
@@ -181,7 +211,23 @@ fn probe() -> Result<(), LoopbackError> {
         unsafe {
             if libc::dup2(report, 0) == 0 {
                 libc::syscall(libc::SYS_close_range, 1u32, libc::c_uint::MAX, 0u32);
-                send(0, enter(&net.maps));
+                let res = enter(&net.maps, need_net, need_pty, None).and_then(|()| {
+                    if need_pty {
+                        let fd = libc::open(
+                            c"/dev/ptmx".as_ptr(),
+                            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+                        );
+                        if fd < 0 {
+                            return Err(LoopbackError {
+                                step: LoopbackStep::Unshare,
+                                errno: errno(),
+                            });
+                        }
+                        libc::close(fd);
+                    }
+                    Ok(())
+                });
+                send(0, res);
             }
             libc::_exit(0);
         }
@@ -221,11 +267,12 @@ fn receive(fd: RawFd) -> Option<Result<(), LoopbackError>> {
     }
 }
 
-/// `<id> <id> 1` for the user and the group, ready before the fork.
+/// `<id> <id> 1` for the user and the group, plus `devpts` mount options, ready before the fork.
 #[derive(Clone, Copy)]
 struct IdMaps {
     uid: ([u8; 32], usize),
     gid: ([u8; 32], usize),
+    pts_opts: [u8; 96],
 }
 
 impl IdMaps {
@@ -239,37 +286,105 @@ impl IdMaps {
             (text, 32 - left)
         };
         // SAFETY: both always succeed and have no arguments.
-        unsafe {
-            Self {
-                uid: line(libc::geteuid()),
-                gid: line(libc::getegid()),
-            }
+        let (uid_val, gid_val) = unsafe { (libc::geteuid(), libc::getegid()) };
+        let mut pts_opts = [0u8; 96];
+        {
+            let mut rest = &mut pts_opts[..];
+            write!(
+                rest,
+                "newinstance,ptmxmode=0666,mode=0620,uid={uid_val},gid={gid_val}\0"
+            )
+            .expect("pts_opts fits");
+        }
+        Self {
+            uid: line(uid_val),
+            gid: line(gid_val),
+            pts_opts,
         }
     }
 }
 
-/// Move this process, which must have one thread, into new user and network
-/// namespaces, keep its ids, and set the loopback up. Only system calls.
-fn enter(maps: &IdMaps) -> Result<(), LoopbackError> {
+/// Move this process, which must have one thread, into new user/net/mount
+/// namespaces, keep its ids, bring loopback up if asked, and mount private devpts if asked.
+fn enter(
+    maps: &IdMaps,
+    need_net: bool,
+    need_pty: bool,
+    pty_ruleset: Option<(RawFd, u32)>,
+) -> Result<(), LoopbackError> {
     let at = |step| move |errno| LoopbackError { step, errno };
-    unshare().map_err(at(LoopbackStep::Unshare))?;
+    let mut flags = libc::CLONE_NEWUSER;
+    if need_net {
+        flags |= libc::CLONE_NEWNET;
+    }
+    if need_pty {
+        flags |= libc::CLONE_NEWNS;
+    }
+    unshare(flags).map_err(at(LoopbackStep::Unshare))?;
     write_file(c"/proc/self/setgroups", b"deny").map_err(at(LoopbackStep::SetGroups))?;
     write_file(c"/proc/self/uid_map", &maps.uid.0[..maps.uid.1])
         .map_err(at(LoopbackStep::UidMap))?;
     write_file(c"/proc/self/gid_map", &maps.gid.0[..maps.gid.1])
         .map_err(at(LoopbackStep::GidMap))?;
-    loopback_up().map_err(at(LoopbackStep::LoopbackUp))
+    if need_net {
+        loopback_up().map_err(at(LoopbackStep::LoopbackUp))?;
+    }
+    if need_pty {
+        mount_private_devpts(maps).map_err(at(LoopbackStep::Unshare))?;
+        if let Some((ruleset_fd, abi)) = pty_ruleset {
+            super::landlock::add_pty_rules_in_child(ruleset_fd, abi)
+                .map_err(at(LoopbackStep::Unshare))?;
+        }
+    }
+    Ok(())
+}
+
+fn mount_private_devpts(maps: &IdMaps) -> Result<(), i32> {
+    // SAFETY: runs inside a fresh mount namespace with pre-formatted C strings.
+    unsafe {
+        if libc::mount(
+            std::ptr::null(),
+            c"/".as_ptr(),
+            std::ptr::null(),
+            libc::MS_REC | libc::MS_PRIVATE,
+            std::ptr::null(),
+        ) != 0
+        {
+            return Err(errno());
+        }
+        if libc::mount(
+            c"devpts".as_ptr(),
+            c"/dev/pts".as_ptr(),
+            c"devpts".as_ptr(),
+            libc::MS_NOSUID | libc::MS_NOEXEC,
+            maps.pts_opts.as_ptr().cast(),
+        ) != 0
+        {
+            return Err(errno());
+        }
+        if libc::mount(
+            c"/dev/pts/ptmx".as_ptr(),
+            c"/dev/ptmx".as_ptr(),
+            std::ptr::null(),
+            libc::MS_BIND,
+            std::ptr::null(),
+        ) != 0
+        {
+            return Err(errno());
+        }
+    }
+    Ok(())
 }
 
 fn errno() -> i32 {
     io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }
 
-fn unshare() -> Result<(), i32> {
+fn unshare(flags: libc::c_int) -> Result<(), i32> {
     let mut waits = RETRY_MS.iter();
     loop {
         // SAFETY: only changes the namespaces of this process.
-        if unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNET) } == 0 {
+        if unsafe { libc::unshare(flags) } == 0 {
             return Ok(());
         }
         let errno = errno();
@@ -395,7 +510,7 @@ mod tests {
 
     #[test]
     fn every_step_reaches_the_parent() {
-        let net = OwnNet::new().unwrap();
+        let net = OwnNet::new(true, None).unwrap();
         let (read, write) = (net.report_read.as_raw_fd(), net.report_write.as_raw_fd());
         assert_eq!(net.failure(), None, "nothing was sent");
         send(write, Ok(()));

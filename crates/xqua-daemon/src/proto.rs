@@ -355,6 +355,10 @@ fn parse_sandbox(value: &Value) -> Result<xqua_os::SandboxPolicy> {
             .get("own_loopback")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        own_pty: value
+            .get("own_pty")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         held_dirs: Vec::new(),
     })
 }
@@ -392,6 +396,7 @@ pub(crate) fn sandbox_value(policy: &xqua_os::SandboxPolicy) -> Value {
         "mode": policy.mode.as_str(),
         "network": policy.network,
         "own_loopback": policy.own_loopback,
+        "own_pty": policy.own_pty,
         "ro_paths": paths(&policy.ro_paths),
         "rw_paths": paths(&policy.rw_paths),
         "optional_ro_paths": paths(&policy.optional_ro_paths),

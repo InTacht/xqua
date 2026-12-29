@@ -275,6 +275,10 @@ pub struct SandboxPolicy {
     /// Ask for an own loopback while `network` is false. Only Linux has one, and only
     /// where the system allows it; [`SandboxStatus`] says whether the run got it.
     pub own_loopback: bool,
+    /// Ask for a private pseudo-terminal namespace (`/dev/pts`, `/dev/ptmx`).
+    /// On Linux, mounts a private `devpts` instance inside the child mount namespace
+    /// when user namespaces are permitted.
+    pub own_pty: bool,
     /// Open directories for entries of `ro_paths` and `rw_paths`, see
     /// [`SandboxPolicy::hold`].
     pub held_dirs: Vec<Arc<HeldDir>>,
@@ -284,6 +288,11 @@ impl SandboxPolicy {
     /// True when this policy asks for an own loopback and it would mean something.
     pub fn wants_own_loopback(&self) -> bool {
         self.own_loopback && !self.network && self.mode != SandboxMode::Off
+    }
+
+    /// True when this policy asks for a private PTY namespace.
+    pub fn wants_own_pty(&self) -> bool {
+        self.own_pty && self.mode != SandboxMode::Off
     }
 
     /// Give the access of the entry `dir.path()` of `ro_paths` or `rw_paths` to the
@@ -347,6 +356,7 @@ impl Default for SandboxPolicy {
             rw_files: Vec::new(),
             network: false,
             own_loopback: false,
+            own_pty: false,
             held_dirs: Vec::new(),
         }
     }

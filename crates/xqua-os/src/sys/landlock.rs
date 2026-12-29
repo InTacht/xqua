@@ -349,9 +349,13 @@ pub fn prepare_sandbox(
         let (ruleset, granted) =
             build_ruleset(policy, grants, tool_path, supervisor, abi, handled_net)?;
         close_covered_homes(&granted)?;
-        let own_net = match own_net {
-            true => Some(super::own_net::OwnNet::new().map_err(setup)?),
-            false => None,
+        let own_pty = failed.is_none() && policy.wants_own_pty() && super::own_net::pty_available();
+        let own_net = if own_net || own_pty {
+            use std::os::fd::AsRawFd;
+            let pty_ruleset = own_pty.then(|| (ruleset.as_raw_fd(), abi));
+            Some(super::own_net::OwnNet::new(own_net, pty_ruleset).map_err(setup)?)
+        } else {
+            None
         };
         Ok(PreparedSandbox {
             status,
@@ -729,6 +733,48 @@ fn access_mask(write: bool, is_dir: bool, handled: u64) -> u64 {
 }
 
 #[cfg(target_os = "linux")]
+pub(super) fn add_pty_rules_in_child(ruleset: std::os::fd::RawFd, abi: u32) -> Result<(), i32> {
+    const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
+    let handled = handled_access_fs(abi);
+    for (path, is_dir) in [(c"/dev/pts", true), (c"/dev/ptmx", false)] {
+        // SAFETY: static CStr paths; closes `fd` before returning.
+        let fd = unsafe { libc::open(path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO));
+        }
+        let attr = PathBeneathAttr {
+            allowed_access: access_mask(true, is_dir, handled) & !EXECUTE,
+            parent_fd: fd,
+        };
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_landlock_add_rule,
+                ruleset,
+                LANDLOCK_RULE_PATH_BENEATH,
+                &attr as *const PathBeneathAttr,
+                0u32,
+            )
+        };
+        let err = if rc != 0 {
+            Some(
+                std::io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(libc::EIO),
+            )
+        } else {
+            None
+        };
+        unsafe { libc::close(fd) };
+        if let Some(e) = err {
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 #[repr(C)]
 struct RulesetAttr {
     handled_access_fs: u64,
@@ -811,6 +857,7 @@ mod tests {
             rw_files: vec![crate::sandbox::dev_null()],
             network: false,
             own_loopback: false,
+            own_pty: false,
             held_dirs: Vec::new(),
         };
         let tool = std::env::current_exe().unwrap();
@@ -839,6 +886,7 @@ mod tests {
             rw_files: vec![crate::sandbox::dev_null()],
             network,
             own_loopback: false,
+            own_pty: false,
             held_dirs: Vec::new(),
         };
 
@@ -1120,5 +1168,68 @@ mod tests {
         let mut child = cmd.spawn().expect("spawn");
         drop(prepared);
         child.wait().expect("wait").code().unwrap_or(1)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_private_pty_works_and_hides_host_pts() {
+        if !crate::sys::own_net::pty_available() {
+            assert!(std::env::var_os("CI").is_none(), "CI needs private pty");
+            eprintln!("SKIP test_private_pty_works_and_hides_host_pts: userns/devpts unavailable");
+            return;
+        }
+        let policy = SandboxPolicy {
+            mode: SandboxMode::Require,
+            optional_ro_paths: crate::sandbox::system_optional_ro(true),
+            rw_files: vec![crate::sandbox::dev_null()],
+            network: true,
+            own_pty: true,
+            ..SandboxPolicy::default()
+        };
+        let script = "import os, pty\n\
+            before = sorted(os.listdir('/dev/pts'))\n\
+            assert before == ['ptmx'], f'unexpected host pts visible: {before}'\n\
+            m, s = pty.openpty()\n\
+            os.write(m, b'ping\\n')\n\
+            assert os.read(s, 5) == b'ping\\n'\n\
+            after = sorted(os.listdir('/dev/pts'))\n\
+            assert '0' in after and len(after) == 2, f'expected only 0 and ptmx: {after}'\n\
+            os.close(s); os.close(m)";
+        let argv = ["python3", "-S", "-c", script].map(String::from);
+        let mut tree = crate::ProcessTree::spawn_direct(&crate::DirectCommand {
+            argv: &argv,
+            tool_path: Path::new("/usr/bin/python3"),
+            invoked: "python3",
+            cwd: Path::new("/usr"),
+            env: &std::collections::BTreeMap::new(),
+            inherit: &[],
+            sandbox: Some(&policy),
+            grants: None,
+            stdio: crate::SupervisedStdio::PipedNullStdin,
+        })
+        .unwrap();
+        let status = tree.wait().unwrap();
+        assert!(status.success(), "private pty child failed: {status:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_rustc_policy_has_no_own_pty() {
+        let policy = SandboxPolicy::default();
+        assert!(!policy.own_pty);
+        assert!(!policy.wants_own_pty());
+        // Without own_pty, Landlock must refuse /dev/ptmx.
+        let policy_require = SandboxPolicy {
+            mode: SandboxMode::Require,
+            optional_ro_paths: crate::sandbox::system_optional_ro(false),
+            rw_files: vec![crate::sandbox::dev_null()],
+            ..SandboxPolicy::default()
+        };
+        let code = spawn_status(
+            Path::new("/usr/bin/python3"),
+            &policy_require,
+            &["-S", "-c", "open('/dev/ptmx', 'rb')"],
+        );
+        assert_ne!(code, 0, "/dev/ptmx must be denied when own_pty is false");
     }
 }

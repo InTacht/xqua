@@ -6426,6 +6426,7 @@ impl Coordinator<'_> {
             rw_files,
             network: self.sandbox_network,
             own_loopback: false,
+            own_pty: false,
             held_dirs: Vec::new(),
         }
     }

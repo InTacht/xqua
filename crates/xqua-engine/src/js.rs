@@ -1391,6 +1391,7 @@ fn build_sandbox_policy(inputs: &SandboxInputs<'_>) -> Result<SandboxPolicy> {
         rw_files: vec![dev_null()],
         network: false,
         own_loopback: false,
+        own_pty: false,
         held_dirs: Vec::new(),
     })
 }

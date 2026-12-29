@@ -1309,6 +1309,7 @@ enum EventEffect {
 
 fn resolve_symlinks_only(
     raw_path: &Path,
+    allow_private_pty: bool,
 ) -> std::result::Result<std::result::Result<PathBuf, String>, TruncateReason> {
     let mut queue: VecDeque<PathStep> = raw_path.components().map(step_from_component).collect();
     let mut cur = PathBuf::new();
@@ -1327,6 +1328,7 @@ fn resolve_symlinks_only(
                 if is_kernel_pseudo_fs(&cur)
                     && !(cur == Path::new("/dev") && !queue.is_empty())
                     && cur != Path::new("/dev/null")
+                    && !(allow_private_pty && is_private_pty_dev(&cur))
                 {
                     return Ok(Err(raw_path.to_string_lossy().into_owned()));
                 }
@@ -1399,7 +1401,7 @@ fn process_raw_event(
                         raw_path.display()
                     )));
                 }
-                let resolved = match resolve_symlinks_only(&raw_path)? {
+                let resolved = match resolve_symlinks_only(&raw_path, false)? {
                     Ok(p) => p,
                     Err(err_sample) => return Ok(EventEffect::NetAttempt(err_sample)),
                 };
@@ -1437,11 +1439,12 @@ fn process_raw_event(
                     raw_path.to_string_lossy().into_owned(),
                 ));
             }
-            let resolved = match resolve_symlinks_only(&raw_path)? {
+            let resolved = match resolve_symlinks_only(&raw_path, true)? {
                 Ok(p) => p,
                 Err(err_sample) => return Ok(EventEffect::UnexpectedWrite(err_sample)),
             };
             if resolved == Path::new("/dev/null")
+                || is_private_pty_dev(&resolved)
                 || matches_any_prefix(&resolved, allowed_rw_prefixes)
             {
                 return Ok(EventEffect::None);
@@ -1476,6 +1479,7 @@ fn process_raw_event(
             || (matches_any_prefix(path, allowed_ro_prefixes) && !is_shared_memory_file(path))
             || is_immutable_system_tree(path)
             || is_absent_terminfo_probe(path)
+            || (sense_impurities && is_private_pty_dev(path))
     };
 
     // `..` is popped by name below, which the kernel does not do when the
@@ -2261,7 +2265,7 @@ pub fn capture_confined_manifest(
             let Some(target_str) = target.to_str() else {
                 return Ok(truncated_capture(backend, "non_utf8_path"));
             };
-            let resolved = match resolve_symlinks_only(&candidate) {
+            let resolved = match resolve_symlinks_only(&candidate, false) {
                 Ok(Ok(p)) => p,
                 Ok(Err(sample)) => {
                     outside_samples.insert(sample);
@@ -2285,7 +2289,7 @@ pub fn capture_confined_manifest(
             continue;
         }
 
-        let resolved = match resolve_symlinks_only(&candidate) {
+        let resolved = match resolve_symlinks_only(&candidate, false) {
             Ok(Ok(p)) => p,
             Ok(Err(sample)) => {
                 outside_samples.insert(sample);
@@ -2635,6 +2639,20 @@ fn is_strict_ancestor_of_any(candidate: &Path, prefixes: &[PathBuf]) -> bool {
     prefixes
         .iter()
         .any(|prefix| is_strict_ancestor(candidate, prefix))
+}
+
+fn is_private_pty_dev(path: &Path) -> bool {
+    if path == Path::new("/dev/ptmx")
+        || path == Path::new("/dev/tty")
+        || path == Path::new("/dev/pts")
+        || path == Path::new("/dev/pts/ptmx")
+    {
+        return true;
+    }
+    path.strip_prefix("/dev/pts")
+        .ok()
+        .and_then(|rest| rest.to_str())
+        .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn is_kernel_pseudo_fs(path: &Path) -> bool {

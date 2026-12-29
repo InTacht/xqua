@@ -307,6 +307,7 @@ fn test_run_ephemeral_sandbox_and_stdio() {
         rw_files: vec![xqua_os::dev_null()],
         network: false,
         own_loopback: false,
+        own_pty: false,
         held_dirs: Vec::new(),
     };
     let require_policy = SandboxPolicy {

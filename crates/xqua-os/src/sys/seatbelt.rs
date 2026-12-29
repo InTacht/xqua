@@ -965,4 +965,34 @@ mod tests {
             assert_eq!(ok, network, "{stderr}");
         }
     }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_seatbelt_allows_openpty() {
+        let policy = SandboxPolicy {
+            mode: crate::SandboxMode::Require,
+            optional_ro_paths: crate::sandbox::system_optional_ro(false),
+            rw_files: vec![crate::sandbox::dev_null()],
+            own_pty: true,
+            ..SandboxPolicy::default()
+        };
+        let profile = prepare_sbpl(&policy, None, Path::new("/usr/bin/python3"), None).unwrap();
+        let out = Command::new("/usr/bin/sandbox-exec")
+            .args([
+                "-p",
+                &profile,
+                "/usr/bin/python3",
+                "-S",
+                "-c",
+                "import os, pty; m, s = pty.openpty(); os.write(m, b'ok\\n'); assert os.read(s, 3) == b'ok\\n'; os.close(s); os.close(m)",
+            ])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "seatbelt openpty failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }
