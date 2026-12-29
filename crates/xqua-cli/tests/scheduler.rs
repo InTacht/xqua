@@ -1320,9 +1320,15 @@ fn test_sibling_child_never_holds_action_lock() {
         let a = spec(format!(
             "echo started > {c}/a-started; while [ ! -e {c}/go ]; do sleep 0.02; done"
         ));
-        let b = spec(format!(
-            "for f in /proc/$$/fd/*; do readlink \"$f\"; done > {c}/b-fds; touch {c}/go"
-        ));
+        let b = if cfg!(target_os = "macos") {
+            spec(format!(
+                "lsof -a -p $$ -F n | sed -n 's/^n//p' > {c}/b-fds; touch {c}/go"
+            ))
+        } else {
+            spec(format!(
+                "for f in /proc/$$/fd/*; do readlink \"$f\"; done > {c}/b-fds; touch {c}/go"
+            ))
+        };
         let lock = |spec: &ActionSpec| {
             let key = scheduler.key(spec).expect("key").key;
             home.path("build/actions")

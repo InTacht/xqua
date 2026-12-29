@@ -1899,6 +1899,7 @@ fn test_vendor_materialize_dot_dot_filenames_and_rejects_unsafe_or_colliding() {
 
     // Legitimate `..y.js`, `a..b.rs`, `.cargo_vcs_info.json`, and (on Unix) `dir/a:b`
     // materialize cleanly. Colons are forbidden in Windows filenames.
+    #[allow(unused_mut)]
     let mut good_entries: Vec<(&str, &[u8])> = vec![
         ("Cargo.toml", b"[package]\nname = \"rolldown\"\n"),
         (".cargo_vcs_info.json", b"{}"),
@@ -2416,10 +2417,9 @@ fn test_path_policy_for_native_and_prelock_containment() {
 
 #[test]
 fn test_target_dir_config_precedence_and_safety() {
-    use crate::target_dir::{
-        TargetDirEnv, TargetDirRequest, TargetDirSource, resolve_target_dir,
-        validate_target_dir_chain,
-    };
+    #[cfg(unix)]
+    use crate::target_dir::validate_target_dir_chain;
+    use crate::target_dir::{TargetDirEnv, TargetDirRequest, TargetDirSource, resolve_target_dir};
 
     let dir = scratch("target-dir-unit");
     let host = real_host();

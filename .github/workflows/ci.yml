@@ -520,8 +520,8 @@ jobs:
         shell: bash
         run: xqua check -p xqua-cli --no-default-features
       - name: Clippy
-        # The Linux job does not see code that is only for macOS.
-        if: needs.changes.outputs.rust == 'true' && runner.os == 'macOS'
+        # The Linux job does not see code that is only for macOS or Windows.
+        if: needs.changes.outputs.rust == 'true' && runner.os != 'Linux'
         shell: bash
         run: xqua clippy --workspace --all-targets -- -D warnings
       - name: Build the CLI

@@ -17,8 +17,9 @@ pub mod watch;
 
 pub use client::{
     DaemonAvailability, DaemonStatus, SubmitOptions, WatchClient, cancel_action, ensure,
-    ensure_auto, hash_files, is_connection_error, is_intel_fallback_error, is_running, query_intel,
-    status, stop, submit, submit_outcome, submit_with_read_patch, watch_register,
+    ensure_auto, ensure_auto_with_env, hash_files, is_connection_error, is_intel_fallback_error,
+    is_running, query_intel, query_intel_with_env, status, stop, submit, submit_outcome,
+    submit_with_read_patch, watch_register,
 };
 pub use policy::{
     DaemonPolicy, auto_start_policy, auto_start_policy_with, is_ci, is_ci_with, should_auto_start,

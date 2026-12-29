@@ -2809,6 +2809,7 @@ mod tests {
 
     use super::*;
 
+    #[cfg(unix)]
     fn old_clock() -> CaptureClock {
         // Set t0 well in the future relative to freshly written test files only
         // when explicitly desired; for standard clean tests we compute from file stat.
@@ -3282,6 +3283,7 @@ mod tests {
 
         let t0 = clean_clock_for(&input);
         let phase1 = BTreeMap::new();
+        #[allow(unused_mut)]
         let mut events = vec![
             RawTraceEvent {
                 kind: RawTraceKind::Path,

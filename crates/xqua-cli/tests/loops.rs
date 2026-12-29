@@ -1,9 +1,8 @@
 //! End-to-end integration and adversarial tests for `xqua loops` and `xqua agents sync`.
 
-use std::{
-    path::{Path, PathBuf},
-    process::Command,
-};
+use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::process::Command;
 
 mod common;
 

@@ -199,47 +199,45 @@ pub fn share_file_with_mode(
 }
 
 fn is_reflink_fallback_error(err: &io::Error) -> bool {
-    if err.kind() == io::ErrorKind::Unsupported {
-        return true;
-    }
     #[cfg(unix)]
     {
-        matches!(
-            err.raw_os_error(),
-            Some(libc::EXDEV | libc::EOPNOTSUPP | libc::ENOSYS)
-        )
+        err.kind() == io::ErrorKind::Unsupported
+            || matches!(
+                err.raw_os_error(),
+                Some(libc::EXDEV | libc::EOPNOTSUPP | libc::ENOSYS)
+            )
     }
     #[cfg(not(unix))]
     {
-        false
+        err.kind() == io::ErrorKind::Unsupported
     }
 }
 
 fn is_hardlink_fallback_error(err: &io::Error) -> bool {
-    if err.kind() == io::ErrorKind::Unsupported {
-        return true;
-    }
     #[cfg(unix)]
     {
-        matches!(
-            err.raw_os_error(),
-            Some(libc::EXDEV | libc::EOPNOTSUPP | libc::ENOSYS | libc::EMLINK)
-        )
+        err.kind() == io::ErrorKind::Unsupported
+            || matches!(
+                err.raw_os_error(),
+                Some(libc::EXDEV | libc::EOPNOTSUPP | libc::ENOSYS | libc::EMLINK)
+            )
     }
     #[cfg(windows)]
     {
         // ERROR_NOT_SAME_DEVICE (17), ERROR_NOT_SUPPORTED (50).
-        matches!(err.raw_os_error(), Some(17 | 50))
+        err.kind() == io::ErrorKind::Unsupported || matches!(err.raw_os_error(), Some(17 | 50))
     }
     #[cfg(all(not(unix), not(windows)))]
     {
-        false
+        err.kind() == io::ErrorKind::Unsupported
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use super::*;
+    #[cfg(unix)]
     use crate::RealFs;
 
     #[cfg(unix)]

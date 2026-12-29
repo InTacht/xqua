@@ -596,6 +596,7 @@ fn is_executable(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use super::{resolve_tool, version_output};
 
     #[cfg(unix)]
