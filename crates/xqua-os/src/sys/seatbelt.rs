@@ -50,6 +50,7 @@ pub(crate) struct SbplSpec {
     pub(crate) rw_files: Vec<String>,
     pub(crate) exec_files: Vec<String>,
     pub(crate) network: bool,
+    pub(crate) own_pty: bool,
 }
 
 fn setup(error: io::Error) -> io::Error {
@@ -330,6 +331,7 @@ pub(crate) fn collect_sbpl_spec(
         rw_files: rw_files.into_iter().collect(),
         exec_files: exec_files.into_iter().collect(),
         network: policy.network,
+        own_pty: policy.own_pty,
     })
 }
 
@@ -460,6 +462,12 @@ pub(crate) fn render_sbpl(spec: &SbplSpec) -> io::Result<String> {
         let _ = writeln!(out, "(allow file-read* (literal \"{esc}\"))");
         let _ = writeln!(out, "(allow process-exec* (literal \"{esc}\"))");
         check_sbpl_len(&out)?;
+    }
+
+    if spec.own_pty {
+        out.push_str(
+            "(allow file-read* file-write* file-ioctl (literal \"/dev/ptmx\") (regex #\"^/dev/ttys[0-9]+$\"))\n",
+        );
     }
 
     if spec.network {
@@ -641,6 +649,7 @@ mod tests {
             rw_files: vec!["/dev/null".to_string()],
             exec_files: vec!["/usr/local/bin/tool".to_string()],
             network: false,
+            own_pty: false,
         };
         let rendered = render_sbpl(&spec).unwrap();
         assert!(rendered.starts_with("(version 1)\n(deny default)\n"));
@@ -758,6 +767,7 @@ mod tests {
             rw_files: vec!["/dev/null".to_string()],
             exec_files: vec!["/ws/target/deps/test-bin".to_string()],
             network: false,
+            own_pty: false,
         };
         let rendered = render_sbpl(&spec).unwrap();
         let pos = |needle: &str| rendered.find(needle).expect(needle);
@@ -966,6 +976,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_sbpl_gates_pty_devices_on_own_pty() {
+        let without = render_sbpl(&SbplSpec::default()).unwrap();
+        assert!(!without.contains("/dev/ptmx"));
+        assert!(!without.contains("^/dev/ttys[0-9]+$"));
+
+        let with = render_sbpl(&SbplSpec {
+            own_pty: true,
+            ..SbplSpec::default()
+        })
+        .unwrap();
+        assert!(with.contains(
+            "(allow file-read* file-write* file-ioctl (literal \"/dev/ptmx\") (regex #\"^/dev/ttys[0-9]+$\"))"
+        ));
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn test_seatbelt_allows_openpty() {
@@ -978,10 +1004,12 @@ mod tests {
         };
         let profile = prepare_sbpl(&policy, None, Path::new("/usr/bin/python3"), None).unwrap();
         let out = std::process::Command::new("/usr/bin/sandbox-exec")
+            .current_dir("/")
             .args([
                 "-p",
                 &profile,
                 "/usr/bin/python3",
+                "-I",
                 "-S",
                 "-c",
                 "import os, pty; m, s = pty.openpty(); os.write(m, b'ok\\n'); assert os.read(s, 3) == b'ok\\n'; os.close(s); os.close(m)",
