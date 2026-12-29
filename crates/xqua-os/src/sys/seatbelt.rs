@@ -899,7 +899,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn live_profile_loads_and_closes_secret_names() {
-        use std::{os::unix::net::UnixListener, process::Command};
+        use std::os::unix::net::UnixListener;
 
         let dir = xqua_test_support::scratch("sb-live");
         for sub in ["run", "state"] {
