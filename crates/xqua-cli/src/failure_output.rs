@@ -9,18 +9,32 @@ use serde_json::{Map, Value};
 use xqua_intel::DEFAULT_FAILURE_CONTEXT_BUDGET_BYTES;
 
 /// Counts of `data` that are left out at 0.
-const DATA_COUNTS: [&str; 4] = [
+const DATA_COUNTS: [&str; 9] = [
+    "fresh",
+    "racy",
+    "shared_hits",
+    "executed_portable",
+    "external_path_deps",
     "read_patch_verified",
     "read_patch_untraced",
     "read_patch_truncated",
     "diagnosis",
 ];
 
-/// Fields of `data.tests` that are left out at 0. The others always appear.
-const TEST_COUNTS: [&str; 9] = [
+/// Fields of `data.tests` that are left out at 0 or false. The others always appear.
+const TEST_COUNTS: [&str; 18] = [
+    "passed",
+    "failed",
+    "ignored",
+    "doctests_passed",
+    "doctests_failed",
+    "no_run",
+    "suites_executed",
+    "suites_replayed",
     "suites_replayed_confined",
     "suites_pruned",
     "suites_quarantined",
+    "suites_cancelled",
     "quarantined_failed",
     "flaky_suites",
     "doctests_executed",
@@ -65,7 +79,18 @@ pub fn shorten_failed_test(data: &mut Value) {
     let Some(data) = data.as_object_mut().filter(|_| failed) else {
         return;
     };
-    if let Some(receipt) = data.get_mut("receipt").and_then(Value::as_object_mut) {
+    let has_receipt_path = data
+        .get("receipt_path")
+        .and_then(Value::as_str)
+        .is_some_and(|path| !path.is_empty());
+    if has_receipt_path {
+        data.remove("receipt");
+        data.remove("target_dir");
+        data.remove("io");
+        data.remove("enginekey");
+        data.remove("read_patch_backend");
+        data.remove("read_patch_mode");
+    } else if let Some(receipt) = data.get_mut("receipt").and_then(Value::as_object_mut) {
         shorten_receipt(receipt);
     }
     if let Some(Value::Object(mut context)) = data.remove("failure_context") {
@@ -74,21 +99,48 @@ pub fn shorten_failed_test(data: &mut Value) {
     }
     drop_defaults(data, &DATA_COUNTS);
     if let Some(report) = data.get_mut("diagnostics").and_then(Value::as_object_mut) {
-        drop_defaults(report, &["suppressed_cascade", "machine_applicable_fixes"]);
+        drop_defaults(
+            report,
+            &[
+                "errors",
+                "warnings",
+                "deduplicated",
+                "suppressed_cascade",
+                "machine_applicable_fixes",
+            ],
+        );
         for item in objects(report.get_mut("items")) {
             shorten_item(item);
         }
     }
     if let Some(tests) = data.get_mut("tests").and_then(Value::as_object_mut) {
         drop_defaults(tests, &TEST_COUNTS);
-        for suite in objects(tests.get_mut("suite_reports")) {
-            suite.remove("test_key");
-            // Paths behind `withheld_reason`, which is about the test cache.
-            suite.remove("impure_samples");
-            drop_defaults(
-                suite,
-                &["flaky", "quarantined", "ignored", "read_patch_entries"],
-            );
+        if let Some(suites) = tests.get_mut("suite_reports").and_then(Value::as_array_mut) {
+            suites.retain(|suite| {
+                suite.get("failed").and_then(Value::as_u64).unwrap_or(0) > 0
+                    || suite
+                        .get("quarantined")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+            });
+            for suite in suites.iter_mut().filter_map(Value::as_object_mut) {
+                suite.remove("test_key");
+                // Paths behind `withheld_reason`, which is about the test cache.
+                suite.remove("impure_samples");
+                drop_defaults(
+                    suite,
+                    &[
+                        "passed",
+                        "ignored",
+                        "flaky",
+                        "quarantined",
+                        "read_patch_entries",
+                    ],
+                );
+            }
+            if suites.is_empty() {
+                tests.remove("suite_reports");
+            }
         }
     }
 }
@@ -257,7 +309,37 @@ mod tests {
             json!({
                 "engine": "native", "exit": 101, "state": "exited",
                 "receipt": {"incremental": {"on": true}, "units": [{}, {"origin": "local"}]},
-                "tests": {"failed": 1, "doctests_failed": 0},
+                "tests": {"failed": 1},
+            })
+        );
+    }
+
+    #[test]
+    fn receipt_path_drops_inline_receipt_and_passing_suites() {
+        let mut out = json!({
+            "engine": "native", "exit": 101, "state": "exited",
+            "receipt_path": "/h/receipt.json",
+            "target_dir": "/h/target",
+            "fresh": 0, "racy": 0, "shared_hits": 0,
+            "receipt": {"units": [{"key": "k"}]},
+            "tests": {
+                "failed": 1, "passed": 0, "doctests_failed": 0,
+                "suite_reports": [
+                    {"suite": "pass_lib", "failed": 0, "passed": 5, "quarantined": false},
+                    {"suite": "fail_it", "failed": 1, "passed": 0, "ignored": 0, "flaky": false, "quarantined": false, "read_patch_entries": 0, "test_key": "k", "impure_samples": ["x"]},
+                ],
+            },
+        });
+        shorten_failed_test(&mut out);
+        assert_eq!(
+            out,
+            json!({
+                "engine": "native", "exit": 101, "state": "exited",
+                "receipt_path": "/h/receipt.json",
+                "tests": {
+                    "failed": 1,
+                    "suite_reports": [{"suite": "fail_it", "failed": 1}],
+                },
             })
         );
     }

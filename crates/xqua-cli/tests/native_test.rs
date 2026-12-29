@@ -2157,8 +2157,8 @@ fn fail3b() { panic!("f3b"); }
     assert_eq!(tests["passed"], 3, "{env}");
     assert_eq!(tests["failed"], 3, "{env}");
     assert_eq!(tests["ignored"], 1, "{env}");
-    assert_eq!(tests["no_run"], false, "{env}");
-    assert_eq!(tests["suites_cancelled"], 0, "{env}");
+    assert!(!tests["no_run"].as_bool().unwrap_or(false), "{env}");
+    assert_eq!(tests["suites_cancelled"].as_u64().unwrap_or(0), 0, "{env}");
     assert!(!stderr(&out).contains("note: suite"), "{}", stderr(&out));
 }
 
