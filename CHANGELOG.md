@@ -7,9 +7,26 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-29
+
+### Breaking Changes
+
+- `xqua-home`, `xqua-engine`, and `xqua-cli`: `xqua test` now defaults `[test] sandbox` to `"auto"` instead of `"trace"` (#240). Rust test binaries and doctests run inside the OS sandbox (Landlock on Linux, Seatbelt on macOS, restricted token on Windows) with private PTY isolation and network open unless `[test] network = false`.
+  - **Impact**: Tests that read or write files outside the workspace, `$TMPDIR`, `target/tmp`, or toolchain/cargo-registry paths, or list directories above their temp directory, fail under the default `"auto"` sandbox (`xqua` prints a diagnostic note naming the mode and any denied/looked-up paths). Older generated `config.toml` files from `0.5.2`..`0.10.3` where `sandbox = "trace"` and `network = false` were written together as defaults also adopt `sandbox = "auto"` with network open unless explicitly configured.
+  - **Mitigation / Migration**: Pass `--sandbox trace` for a single run, or set `[test]\nsandbox = "trace"` in `~/.xqua/config.toml` to keep unsandboxed tracing globally. Repositories can tighten `[test] sandbox` to `"require"` in `xqua.toml`, but cannot loosen it below `"auto"`.
+  - **Rollback**: Set `[test]\nsandbox = "trace"` in `~/.xqua/config.toml` or downgrade via `xqua upgrade --version 0.12.1`.
+
+### Added
+
+- `xqua-os`, `xqua-daemon`, and `xqua-build`: isolate private pseudo-terminals (`own_pty`) inside sandboxed runs (`CLONE_NEWUSER | CLONE_NEWNS` private `devpts` + `/dev/ptmx` on Linux; Seatbelt `/dev/ptmx` and `^/dev/ttys[0-9]+$` rules on macOS) so PTY-using tests run safely inside the OS sandbox without touching host terminals (#237).
+- `xqua-os-sim` and `xqua-cas`: add power-loss crash simulation tests verifying write ordering and durability across `xqua-cas` and `xqua-os` (#238).
+
 ### Changed
 
-- `xqua-os`, `xqua-cas`, and `xqua-engine`: on APFS on macOS, use `F_BARRIERFSYNC` before a rename and a single `F_FULLFSYNC` on the parent directory afterward (reducing full drive flushes per durable write to one), and run shared-store publications on two dedicated publisher threads so drive flushes do not occupy compile job slots.
+- `xqua-os`, `xqua-cas`, and `xqua-engine`: on APFS on macOS, use `F_BARRIERFSYNC` before a rename and a single `F_FULLFSYNC` on the parent directory afterward (reducing full drive flushes per durable write to one), and run shared-store publications on two dedicated publisher threads so drive flushes do not occupy compile job slots (#238).
+- `xqua-engine`: emit `-C split-debuginfo=unpacked` on macOS dev/test compiles when debuginfo is enabled and not overridden in `rustflags`, skipping `dsymutil` (#239).
+- `xqua-test-support` and `xqua-eco-rust`: replace compile-time `CARGO_MANIFEST_DIR` and `build.rs` host-triple env embedding with runtime workspace discovery and compile-time `#[cfg]` host-triple detection so compiled units share cleanly across multiple git worktrees (#229, #235).
+- `xqua-cli`: compact `xqua test --json` envelopes by omitting inline `receipt`, `target_dir`, `io`, `enginekey`, `read_patch_backend`, and `read_patch_mode` when `receipt_path` is present, and omitting passing suites and zero-default counters (#213, #236).
 
 ## [0.12.1] - 2026-12-29
 
