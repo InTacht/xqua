@@ -496,6 +496,20 @@ pub(crate) fn make_writable(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn is_readonly_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::symlink_metadata(path)
+            .is_ok_and(|m| m.file_type().is_file() && m.permissions().mode() & 0o222 == 0)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::symlink_metadata(path)
+            .is_ok_and(|m| m.file_type().is_file() && m.permissions().readonly())
+    }
+}
+
 /// Make every file 0444 (0555 when executable) and every directory 0555.
 fn make_readonly(path: &Path) -> io::Result<()> {
     let meta = std::fs::symlink_metadata(path)?;
@@ -991,6 +1005,33 @@ impl Store {
             std::fs::create_dir_all(parent).map_err(io("build.shared_fetch"))?;
             let tmp = parent.join(format!(".xqua-fetch-{}", nonce()));
             let src = dir.join(&file.file);
+            if cfg!(target_os = "macos") && file.exec && is_exec(&src) && is_readonly_file(&src) {
+                match blob_of(&src) {
+                    Ok(got) if got == file.blob => {
+                        if std::fs::hard_link(&src, &tmp).is_ok() {
+                            if fs.rename(&tmp, target).is_ok() {
+                                continue;
+                            }
+                            let _ = std::fs::remove_file(&tmp);
+                        }
+                    }
+                    Ok(got) => {
+                        return Ok(Some(Corrupt {
+                            file: src.to_string_lossy().into_owned(),
+                            want: file.blob.clone(),
+                            got,
+                        }));
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        return Ok(Some(Corrupt {
+                            file: src.to_string_lossy().into_owned(),
+                            want: file.blob.clone(),
+                            got: keys::ABSENT.to_string(),
+                        }));
+                    }
+                    Err(error) => return Err(Error::from_io("build.shared_fetch", error)),
+                }
+            }
             let got = match copy_hashed(&src, &tmp) {
                 Ok(got) => got,
                 Err(error) => {
@@ -3746,5 +3787,37 @@ mod tests {
                 .join("meta/entry.json")
                 .exists()
         );
+    }
+
+    #[test]
+    fn test_fetch_exec_immutable_preserves_exec_and_rejects_tamper() {
+        let (dir, store) = store("fetch-exec-m6");
+        let host = Host::real();
+        let p = pre(70);
+        let k = pre(71);
+        let (mut entry, srcs) = outputs(&dir.join("out"), &p, &k, "exec-m6");
+        entry.outputs.get_mut("link").unwrap().exec = true;
+        #[cfg(unix)]
+        set_mode(&srcs["link"], 0o755).unwrap();
+        store
+            .publish_compile(&host, None, entry.clone(), &srcs)
+            .unwrap();
+
+        let dst_dir = dir.join("dst");
+        let mut dest = BTreeMap::new();
+        dest.insert("link".to_string(), dst_dir.join("bin"));
+        assert_eq!(store.fetch(host.fs, &entry, &dest).unwrap(), None);
+        #[cfg(unix)]
+        assert!(is_exec(&dst_dir.join("bin")));
+        if cfg!(target_os = "macos") {
+            assert!(is_readonly_file(&dst_dir.join("bin")));
+        }
+
+        // Tamper the shared file and confirm fetch detects corruption.
+        let shared_file = store.pre_dir(Kind::Compile, &p).join(&k).join("link");
+        set_mode(&shared_file, 0o644).unwrap();
+        std::fs::write(&shared_file, b"corrupt").unwrap();
+        set_mode(&shared_file, 0o555).unwrap();
+        assert!(store.fetch(host.fs, &entry, &dest).unwrap().is_some());
     }
 }

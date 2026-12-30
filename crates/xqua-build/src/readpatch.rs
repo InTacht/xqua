@@ -30,6 +30,10 @@ pub const READ_PATCH_TRACKED_VERSION: u32 = 2;
 /// recorded without a declared external root. It is bound to one root and one
 /// sandbox, and never leaves this machine.
 pub const READ_PATCH_PARENTS_VERSION: u32 = 3;
+/// Schema of a capture that also holds user git config facts (`$HOME/.gitconfig`,
+/// `$XDG_CONFIG_HOME/git/config`, or `$HOME/.config/git/config`). Bound to root,
+/// sandbox, and the unit's git config environment; never leaves this machine.
+pub const READ_PATCH_GIT_CONFIG_VERSION: u32 = 4;
 /// Maximum normalized workspace entries before failing closed as `Truncated`.
 pub const MAX_READPATCH_ENTRIES: usize = 8_192;
 /// Maximum entries captured in a confined Seatbelt input manifest before `Truncated`.
@@ -180,6 +184,64 @@ pub struct UnitSandbox<'a> {
     pub label: &'a str,
     /// Allowed roots.
     pub policy: Option<&'a SandboxPolicy>,
+    /// Allowed user git config paths from the unit's environment.
+    pub git_configs: &'a [String],
+}
+
+/// Returns the two user git config paths (`$HOME/.gitconfig` and
+/// `$XDG_CONFIG_HOME/git/config`, else `$HOME/.config/git/config`) from `env`
+/// when they are absolute and contain no `..` components.
+pub fn user_git_config_paths(env: &BTreeMap<String, String>) -> Vec<String> {
+    let clean_abs = |raw: &str| -> Option<PathBuf> {
+        if raw.is_empty() {
+            return None;
+        }
+        let path = Path::new(raw);
+        if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
+            return None;
+        }
+        Some(path.to_path_buf())
+    };
+    let mut out = Vec::new();
+    let home = xqua_os::env_get(env, "HOME")
+        .or_else(|| {
+            if cfg!(windows) {
+                xqua_os::env_get(env, "USERPROFILE")
+            } else {
+                None
+            }
+        })
+        .and_then(clean_abs);
+    if let Some(ref home_dir) = home
+        && let Some(s) = home_dir.join(".gitconfig").to_str()
+    {
+        out.push(s.to_string());
+    }
+    let xdg = xqua_os::env_get(env, "XDG_CONFIG_HOME").and_then(clean_abs);
+    let xdg_cfg = xdg
+        .map(|dir| dir.join("git/config"))
+        .or_else(|| home.map(|dir| dir.join(".config/git/config")));
+    if let Some(path) = xdg_cfg
+        && let Some(s) = path.to_str()
+        && !out.iter().any(|existing| existing == s)
+    {
+        out.push(s.to_string());
+    }
+    out
+}
+
+fn no_symlink_path(path: &Path) -> bool {
+    let mut cur = PathBuf::new();
+    for comp in path.components() {
+        cur.push(comp);
+        if matches!(comp, Component::Normal(_))
+            && let Ok(meta) = std::fs::symlink_metadata(&cur)
+            && meta.file_type().is_symlink()
+        {
+            return false;
+        }
+    }
+    true
 }
 
 impl UnitSandbox<'_> {
@@ -742,6 +804,13 @@ impl ParentCapture<'_> {
             .any(|known| path == Path::new(known))
     }
 
+    fn is_git_config(&self, path: &Path) -> bool {
+        self.sandbox
+            .git_configs
+            .iter()
+            .any(|known| path == Path::new(known))
+    }
+
     /// True for an absolute path that ties the capture to this machine.
     fn binds(&self, path: &str) -> bool {
         Path::new(path).is_absolute() && !self.host.contains(&path)
@@ -1097,6 +1166,10 @@ fn materialize(
                 entries.push(ReadPatchEntry::Absent { path: rel_path });
             }
             Some(st) if st.is_symlink => {
+                if external && parents.is_some_and(|p| p.is_git_config(&full)) {
+                    outside_samples.insert(rel_path);
+                    continue;
+                }
                 // Path became a symlink between traversal and materialization.
                 racy = true;
                 let target = std::fs::read_link(&full)
@@ -1215,6 +1288,11 @@ fn materialize(
 
     entries.sort();
     let bound = parents.filter(|capture| entries.iter().any(|e| capture.binds(e.path())));
+    let has_git_config = parents.is_some_and(|capture| {
+        entries
+            .iter()
+            .any(|e| capture.is_git_config(Path::new(e.path())))
+    });
     let external = !tracked.is_empty() || entries.iter().any(ReadPatchEntry::is_external);
     let sandbox_roots = bound.map(|capture| capture.sandbox.roots_digest(&entries));
     let outside_root = !outside_samples.is_empty();
@@ -1242,7 +1320,9 @@ fn materialize(
         status: ReadPatchStatus::Verified,
         backend,
         patch: Some(ReadPatch {
-            v: if bound.is_some() {
+            v: if has_git_config {
+                READ_PATCH_GIT_CONFIG_VERSION
+            } else if bound.is_some() {
                 READ_PATCH_PARENTS_VERSION
             } else if external {
                 READ_PATCH_TRACKED_VERSION
@@ -1750,6 +1830,19 @@ fn process_raw_event(
     if let Some(lookups) = lookups.as_deref_mut()
         && matches!(event.kind, RawTraceKind::Path | RawTraceKind::Content)
     {
+        if lookups.capture.is_git_config(&cur) {
+            let sample = cur.to_string_lossy().into_owned();
+            if direct
+                && no_symlink_path(&cur)
+                && let Some(path) = cur.to_str()
+            {
+                let flags = observed_paths.entry(path.to_string()).or_default();
+                flags.path = true;
+                flags.seen |= event.kind == RawTraceKind::Path;
+                return Ok(EventEffect::None);
+            }
+            return Ok(EventEffect::OutsideRoot(sample));
+        }
         let absent_only = lookups.capture.is_absent_only(&cur);
         if absent_only || is_parent_lookup(&cur, canonical_root) {
             let sample = cur.to_string_lossy().into_owned();
@@ -2002,7 +2095,7 @@ where
     FFile: FnMut(&Path) -> Result<Option<String>>,
     FDir: FnMut(&Path) -> Result<Option<String>>,
 {
-    if !(READ_PATCH_VERSION..=READ_PATCH_PARENTS_VERSION).contains(&patch.v) {
+    if !(READ_PATCH_VERSION..=READ_PATCH_GIT_CONFIG_VERSION).contains(&patch.v) {
         return Ok(ReadPatchVerification::Stale {
             reason: "version_mismatch".to_string(),
             path: None,
@@ -2092,6 +2185,19 @@ where
         if external && file_stat(&candidate).is_err() {
             return Ok(ReadPatchVerification::Stale {
                 reason: "external_unreadable".to_string(),
+                path: Some(entry.path().to_string()),
+            });
+        }
+        if external
+            && patch.v >= READ_PATCH_GIT_CONFIG_VERSION
+            && !entry.is_host_fact()
+            && !CERTIFICATE_DIRS.contains(&entry.path())
+            && !is_parent_lookup(&candidate, &canonical_root)
+            && (!sandbox.is_some_and(|s| s.git_configs.iter().any(|g| g == entry.path()))
+                || !no_symlink_path(&candidate))
+        {
+            return Ok(ReadPatchVerification::Stale {
+                reason: "git_config_changed".to_string(),
                 path: Some(entry.path().to_string()),
             });
         }
@@ -4071,7 +4177,7 @@ mod tests {
         );
 
         let version_bad = ReadPatch {
-            v: READ_PATCH_PARENTS_VERSION + 1,
+            v: READ_PATCH_GIT_CONFIG_VERSION + 1,
             ..fake_patch.clone()
         };
         assert_eq!(
@@ -4256,6 +4362,7 @@ mod tests {
     const LANDLOCK: UnitSandbox<'static> = UnitSandbox {
         label: "landlock-v4",
         policy: None,
+        git_configs: &[],
     };
 
     #[cfg(unix)]
@@ -4545,6 +4652,7 @@ mod tests {
         let sandbox = |label, policy| UnitSandbox {
             label,
             policy: Some(policy),
+            git_configs: &[],
         };
         let closed = SandboxPolicy {
             ro_paths: vec![world.ws.clone()],
@@ -5509,5 +5617,98 @@ mod tests {
                     .any(|s| s.contains("escape.txt"))
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_git_config_change_runs_script() {
+        let world = Parents::new("rp-git-config");
+        let home_a = world.up.join("home_a");
+        let home_b = world.up.join("home_b");
+        let xdg_a = world.up.join("xdg_a");
+        fs::create_dir_all(home_a.join(".config/git")).expect("home_a");
+        fs::create_dir_all(&home_b).expect("home_b");
+        fs::create_dir_all(xdg_a.join("git")).expect("xdg_a");
+
+        let mut env_a = BTreeMap::new();
+        env_a.insert("HOME".to_string(), home_a.to_str().unwrap().to_string());
+        let cfgs_a = user_git_config_paths(&env_a);
+        assert_eq!(cfgs_a.len(), 2);
+
+        let gitconfig_a = home_a.join(".gitconfig");
+        let xdg_default_a = home_a.join(".config/git/config");
+
+        let sb_a = UnitSandbox {
+            label: "landlock-v4",
+            policy: None,
+            git_configs: &cfgs_a,
+        };
+        // 1. Initially absent -> recorded as Absent, v=4, root-bound, not shareable.
+        let p_absent = world.capture_in(
+            &[
+                (RawTraceKind::Content, gitconfig_a.clone()),
+                (RawTraceKind::Content, xdg_default_a.clone()),
+            ],
+            MARGIN_NS * 10,
+            sb_a,
+        );
+        assert_eq!(p_absent.v, READ_PATCH_GIT_CONFIG_VERSION);
+        assert!(p_absent.is_root_bound());
+        assert!(!p_absent.is_shareable());
+        assert!(!p_absent.outside_root);
+        assert_eq!(check_in(&world.ws, &p_absent, Some(sb_a)), "fresh");
+
+        // 2. Creating ~/.gitconfig makes the absent patch stale.
+        fs::write(&gitconfig_a, "[user]\nname = a\n").expect("write gitconfig");
+        assert_eq!(check_in(&world.ws, &p_absent, Some(sb_a)), "absent_created");
+
+        // 3. Capture with existing ~/.gitconfig -> fresh, then modify -> stale, then delete -> stale.
+        let p_file = world.capture_in(
+            &[(RawTraceKind::Content, gitconfig_a.clone())],
+            MARGIN_NS * 10,
+            sb_a,
+        );
+        assert_eq!(p_file.v, READ_PATCH_GIT_CONFIG_VERSION);
+        assert_eq!(check_in(&world.ws, &p_file, Some(sb_a)), "fresh");
+
+        fs::write(&gitconfig_a, "[user]\nname = b\n").expect("modify gitconfig");
+        assert_eq!(check_in(&world.ws, &p_file, Some(sb_a)), "file_changed");
+
+        fs::remove_file(&gitconfig_a).expect("remove gitconfig");
+        assert_eq!(check_in(&world.ws, &p_file, Some(sb_a)), "file_changed");
+
+        // 4. Changing HOME or XDG_CONFIG_HOME invalidates the cached patch.
+        let mut env_b = BTreeMap::new();
+        env_b.insert("HOME".to_string(), home_b.to_str().unwrap().to_string());
+        let cfgs_b = user_git_config_paths(&env_b);
+        let sb_b = UnitSandbox {
+            label: "landlock-v4",
+            policy: None,
+            git_configs: &cfgs_b,
+        };
+        assert_eq!(
+            check_in(&world.ws, &p_absent, Some(sb_b)),
+            "git_config_changed"
+        );
+
+        let mut env_xdg = BTreeMap::new();
+        env_xdg.insert("HOME".to_string(), home_a.to_str().unwrap().to_string());
+        env_xdg.insert(
+            "XDG_CONFIG_HOME".to_string(),
+            xdg_a.to_str().unwrap().to_string(),
+        );
+        let cfgs_xdg = user_git_config_paths(&env_xdg);
+        assert!(cfgs_xdg.iter().any(|p| p.ends_with("xdg_a/git/config")));
+
+        // 5. Replacing ~/.gitconfig with a symlink sets outside_root.
+        let outside_target = world.up.join("outside.gitconfig");
+        fs::write(&outside_target, "[user]\nname = link\n").expect("outside");
+        std::os::unix::fs::symlink(&outside_target, &gitconfig_a).expect("symlink");
+        let p_sym = world.capture_in(
+            &[(RawTraceKind::Content, gitconfig_a.clone())],
+            MARGIN_NS * 10,
+            sb_a,
+        );
+        assert!(p_sym.outside_root);
     }
 }

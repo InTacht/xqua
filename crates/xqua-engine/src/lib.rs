@@ -22,6 +22,7 @@ pub mod go;
 mod graph;
 mod incremental;
 pub mod js;
+mod kept;
 mod keys;
 mod lints;
 mod lockfile_readers;

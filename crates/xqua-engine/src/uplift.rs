@@ -109,7 +109,12 @@ fn copy_into_held(host: &Host<'_>, dir: &HeldDir, src: &Path, name: &OsStr) -> i
         // Not on Windows, where renaming a read-only file fails with os error 5
         // (Access is denied). There the caller sets that bit on the destination.
         #[cfg(not(windows))]
-        output.set_permissions(input.metadata()?.permissions())?;
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = input.metadata()?.permissions();
+            perms.set_mode(perms.mode() | 0o200);
+            output.set_permissions(perms)?;
+        }
         dir.replace(&tmp, name)
     })();
     if let Err(err) = written {
