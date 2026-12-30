@@ -3975,6 +3975,16 @@ impl Coordinator<'_> {
             .backend
     }
 
+    fn unit_git_config_paths(&self, unit: usize) -> Vec<String> {
+        let mut env = self.plan.caller_env.clone();
+        if let Some(inv) = &self.invocations[unit] {
+            for (k, v) in &inv.env {
+                xqua_os::env_upsert(&mut env, k, v.clone());
+            }
+        }
+        xqua_build::user_git_config_paths(&env)
+    }
+
     fn verify_patch(
         &mut self,
         unit: usize,
@@ -3984,6 +3994,11 @@ impl Coordinator<'_> {
         let policy = patch
             .is_root_bound()
             .then(|| self.unit_policy(unit, self.kind(unit) == Kind::Run));
+        let git_configs = if patch.v >= xqua_build::READ_PATCH_GIT_CONFIG_VERSION {
+            self.unit_git_config_paths(unit)
+        } else {
+            Vec::new()
+        };
         let graph = &self.plan.graph;
         let stat = std::cell::RefCell::new(&mut self.stat);
         let mut hash_file = |path: &Path| -> Result<Option<String>> {
@@ -4003,6 +4018,7 @@ impl Coordinator<'_> {
             UnitSandbox {
                 label: &self.sandbox_label,
                 policy: policy.as_ref(),
+                git_configs: &git_configs,
             },
             &mut hash_file,
             &mut hash_dir,
@@ -5867,6 +5883,12 @@ impl Coordinator<'_> {
         let bytes = match std::fs::read(self.slot_path(unit)) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if self.placement[unit] != Some(Placement::Shared)
+                    && self.kept_eligible(unit)
+                    && self.try_kept(unit)?
+                {
+                    return Ok(Freshness::Fresh);
+                }
                 return Ok(Freshness::Stale(RerunReason {
                     code: "cold_slot".to_string(),
                     details: Vec::new(),
@@ -5898,20 +5920,91 @@ impl Coordinator<'_> {
             }));
         }
         let pre_incr = self.pre_incr[unit].as_ref();
-        if pre_incr.is_none_or(|(pre, _)| *pre != slot.pre) {
-            return self.check_slot(unit, slot);
+        let checked = if pre_incr.is_none_or(|(pre, _)| *pre != slot.pre) {
+            self.check_slot(unit, slot)
+        } else {
+            let clean = self.place_incremental(unit);
+            let checked = self.check_slot(unit, slot);
+            if !matches!(checked, Ok(Freshness::Fresh)) {
+                // The store is asked with the clean key first.
+                self.restore(unit, clean);
+            }
+            checked
+        }?;
+        if matches!(checked, Freshness::Fresh) {
+            return Ok(Freshness::Fresh);
         }
-        let clean = self.place_incremental(unit);
-        let checked = self.check_slot(unit, slot);
-        if !matches!(checked, Ok(Freshness::Fresh)) {
-            // The store is asked with the clean key first.
-            self.restore(unit, clean);
+        if self.placement[unit] != Some(Placement::Shared)
+            && self.kept_eligible(unit)
+            && self.try_kept(unit)?
+        {
+            return Ok(Freshness::Fresh);
         }
-        checked
+        Ok(checked)
     }
 
-    /// Whether what `slot` records still holds under the unit's present key.
-    fn check_slot(&mut self, unit: usize, slot: Slot) -> Result<Freshness> {
+    fn kept_eligible(&mut self, unit: usize) -> bool {
+        if self.gate || self.plan.unit_forces_checkout(unit) {
+            return false;
+        }
+        let target = self.plan.graph.units[unit].key.target;
+        if matches!(
+            target,
+            Target::Run
+                | Target::Example(_)
+                | Target::LibTest
+                | Target::BinTest(_)
+                | Target::Test(_)
+                | Target::ExampleTest(_)
+        ) {
+            return false;
+        }
+        let Some(inv) = self.invocations[unit].clone() else {
+            return false;
+        };
+        !self.links_with_project(unit, &inv)
+    }
+
+    fn try_kept(&mut self, unit: usize) -> Result<bool> {
+        let pre = self.pre[unit].clone();
+        let candidates = crate::kept::list(&self.layout.engine_dir, &pre);
+        for cand in candidates {
+            let Ok(slot) = serde_json::from_slice::<Slot>(&cand.slot_bytes) else {
+                continue;
+            };
+            if slot.v != 1
+                || slot.pre != pre
+                || slot.key != cand.key
+                || (slot.origin == Origin::Local && !self.incremental.is_on())
+            {
+                continue;
+            }
+            let Ok(manifest) = self.check_slot_inputs_inner(unit, &slot)? else {
+                continue;
+            };
+            let outputs = self.output_paths(unit);
+            if !crate::kept::restore(
+                &self.layout.engine_dir,
+                &pre,
+                &slot.key,
+                &outputs,
+                &slot.outputs,
+            )? {
+                continue;
+            }
+            self.write_slot(unit, &slot)?;
+            self.apply_fresh_compile_slot(unit, &slot, &manifest);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Verify slot `pre`, sandbox, manifest, env_deps, key, and ReadPatch without checking outputs on disk.
+    fn check_slot_inputs_inner(
+        &mut self,
+        unit: usize,
+        slot: &Slot,
+    ) -> Result<std::result::Result<BTreeMap<String, String>, Freshness>> {
         let graph = &self.plan.graph;
         let is_run = graph.units[unit].key.target == Target::Run;
         if slot.pre != self.pre[unit] {
@@ -5923,31 +6016,27 @@ impl Coordinator<'_> {
             } else {
                 Vec::new()
             };
-            return Ok(Freshness::Stale(RerunReason {
+            return Ok(Err(Freshness::Stale(RerunReason {
                 code: "pre_changed".to_string(),
                 details,
-            }));
+            })));
         }
         if self.sandbox_unenforced(unit, &slot.sandbox, slot.sandbox_network) {
-            return Ok(Freshness::Stale(RerunReason {
+            return Ok(Err(Freshness::Stale(RerunReason {
                 code: "sandbox_unenforced".to_string(),
                 details: Vec::new(),
-            }));
+            })));
         }
         let mut manifest = BTreeMap::new();
         let mut absent_inputs = Vec::new();
         for name in slot.manifest.keys() {
             let digest = self.current(unit, name)?;
-            // An absent input is always stale, as in cargo 1.97.1 ("the file
-            // is missing"): a script declaring `rerun-if-changed` on a path
-            // that does not exist (`../.git/HEAD` in a linked worktree) runs
-            // every time.
             if digest == ABSENT {
                 if !self.why_rerun {
-                    return Ok(Freshness::Stale(RerunReason {
+                    return Ok(Err(Freshness::Stale(RerunReason {
                         code: "input_absent".to_string(),
                         details: Vec::new(),
-                    }));
+                    })));
                 }
                 absent_inputs.push(name.clone());
                 if absent_inputs.len() >= MAX_WHY_DETAILS {
@@ -5958,10 +6047,10 @@ impl Coordinator<'_> {
             }
         }
         if !absent_inputs.is_empty() {
-            return Ok(Freshness::Stale(RerunReason {
+            return Ok(Err(Freshness::Stale(RerunReason {
                 code: "input_absent".to_string(),
                 details: absent_inputs,
-            }));
+            })));
         }
         let env_deps: BTreeMap<String, String> = slot
             .env_deps
@@ -5986,10 +6075,10 @@ impl Coordinator<'_> {
                 .take(MAX_WHY_DETAILS)
                 .collect();
             if !changed_inputs.is_empty() {
-                return Ok(Freshness::Stale(RerunReason {
+                return Ok(Err(Freshness::Stale(RerunReason {
                     code: "input_changed".to_string(),
                     details: changed_inputs,
-                }));
+                })));
             }
             let changed_envs: Vec<String> = slot
                 .env_deps
@@ -5999,27 +6088,81 @@ impl Coordinator<'_> {
                 .take(MAX_WHY_DETAILS)
                 .collect();
             if !changed_envs.is_empty() {
-                return Ok(Freshness::Stale(RerunReason {
+                return Ok(Err(Freshness::Stale(RerunReason {
                     code: "env_dep_changed".to_string(),
                     details: changed_envs,
-                }));
+                })));
             }
-            return Ok(Freshness::Stale(RerunReason {
+            return Ok(Err(Freshness::Stale(RerunReason {
                 code: "corrupt_slot".to_string(),
                 details: Vec::new(),
-            }));
+            })));
         }
-        // A slot naming a shared run root is fresh only while that root's
-        // published meta carries the slot's key.
         if is_run
             && self.placement[unit] == Some(Placement::Shared)
             && self.store.run_meta_key(&self.pre[unit]).as_deref() != Some(slot.key.as_str())
         {
-            return Ok(Freshness::Stale(RerunReason {
+            return Ok(Err(Freshness::Stale(RerunReason {
                 code: "shared_run_meta_changed".to_string(),
                 details: Vec::new(),
-            }));
+            })));
         }
+        match self.check_slot_read_patch(unit, slot)? {
+            Freshness::Fresh => {
+                if let Some(patch) = &slot.read_patch {
+                    self.observe_lockfile_reader(unit, patch);
+                }
+            }
+            stale => return Ok(Err(stale)),
+        }
+        Ok(Ok(manifest))
+    }
+
+    fn apply_fresh_compile_slot(
+        &mut self,
+        unit: usize,
+        slot: &Slot,
+        manifest: &BTreeMap<String, String>,
+    ) {
+        self.produced[unit] = Some(Produced {
+            rmeta: slot.outputs.get("rmeta").cloned(),
+            link: slot.outputs.get("link").cloned(),
+        });
+        if slot
+            .outputs
+            .get("diagnostics")
+            .is_some_and(|blob| !blob.is_empty() && blob != empty_diag_blob())
+        {
+            self.replay_diagnostics(unit);
+        }
+        if slot.origin == Origin::Local {
+            self.origin[unit] = Origin::Local;
+        }
+        self.key[unit] = slot.key.clone();
+        self.reports[unit].key = slot.key.clone();
+        self.reports[unit].fresh = true;
+        self.reports[unit].stable_path_eligible = self.stable_eligible(unit, manifest);
+        self.reports[unit].read_patch_status = if self.read_patch_mode == ReadPatchMode::Off {
+            "off".to_string()
+        } else {
+            slot.read_patch_status.clone()
+        };
+        self.reports[unit].read_patch_entries = if self.read_patch_mode == ReadPatchMode::Off {
+            0
+        } else {
+            slot.read_patch
+                .as_ref()
+                .map_or(0, |p| p.entries.len() as u32)
+        };
+    }
+
+    /// Whether what `slot` records still holds under the unit's present key.
+    fn check_slot(&mut self, unit: usize, slot: Slot) -> Result<Freshness> {
+        let is_run = self.plan.graph.units[unit].key.target == Target::Run;
+        let manifest = match self.check_slot_inputs_inner(unit, &slot)? {
+            Ok(manifest) => manifest,
+            Err(stale) => return Ok(stale),
+        };
         // Outputs must still carry their recorded digests.
         let outputs = self.output_paths(unit);
         let mut bad_outputs = Vec::new();
@@ -6061,14 +6204,6 @@ impl Coordinator<'_> {
                 details: bad_outputs,
             }));
         }
-        match self.check_slot_read_patch(unit, &slot)? {
-            Freshness::Fresh => {
-                if let Some(patch) = &slot.read_patch {
-                    self.observe_lockfile_reader(unit, patch);
-                }
-            }
-            stale => return Ok(stale),
-        }
         let graph = &self.plan.graph;
         if is_run {
             let text = std::fs::read(self.side_path(unit, "directives")).unwrap_or_default();
@@ -6090,38 +6225,28 @@ impl Coordinator<'_> {
                 bs_key: slot.key.clone(),
                 upstream: self.upstream[unit].clone(),
             });
-        } else {
-            self.produced[unit] = Some(Produced {
-                rmeta: slot.outputs.get("rmeta").cloned(),
-                link: slot.outputs.get("link").cloned(),
-            });
-            if slot
-                .outputs
-                .get("diagnostics")
-                .is_some_and(|blob| !blob.is_empty() && blob != empty_diag_blob())
-            {
-                self.replay_diagnostics(unit);
+            if slot.origin == Origin::Local {
+                self.origin[unit] = Origin::Local;
             }
-        }
-        if slot.origin == Origin::Local {
-            self.origin[unit] = Origin::Local;
-        }
-        self.key[unit] = slot.key.clone();
-        self.reports[unit].key = slot.key;
-        self.reports[unit].fresh = true;
-        self.reports[unit].stable_path_eligible = self.stable_eligible(unit, &manifest);
-        self.reports[unit].read_patch_status = if self.read_patch_mode == ReadPatchMode::Off {
-            "off".to_string()
+            self.key[unit] = slot.key.clone();
+            self.reports[unit].key = slot.key;
+            self.reports[unit].fresh = true;
+            self.reports[unit].stable_path_eligible = self.stable_eligible(unit, &manifest);
+            self.reports[unit].read_patch_status = if self.read_patch_mode == ReadPatchMode::Off {
+                "off".to_string()
+            } else {
+                slot.read_patch_status.clone()
+            };
+            self.reports[unit].read_patch_entries = if self.read_patch_mode == ReadPatchMode::Off {
+                0
+            } else {
+                slot.read_patch
+                    .as_ref()
+                    .map_or(0, |p| p.entries.len() as u32)
+            };
         } else {
-            slot.read_patch_status.clone()
-        };
-        self.reports[unit].read_patch_entries = if self.read_patch_mode == ReadPatchMode::Off {
-            0
-        } else {
-            slot.read_patch
-                .as_ref()
-                .map_or(0, |p| p.entries.len() as u32)
-        };
+            self.apply_fresh_compile_slot(unit, &slot, &manifest);
+        }
         if !slot.read_patch_backend.is_empty() {
             self.observed_read_patch_backend
                 .get_or_insert_with(|| slot.read_patch_backend.clone());
@@ -7346,6 +7471,17 @@ impl Coordinator<'_> {
                 let _ = std::fs::remove_file(self.slot_path(unit));
             } else {
                 self.write_slot(unit, &slot)?;
+                if self.kept_eligible(unit)
+                    && (!self.unit_needs_trace(unit) || slot.read_patch_status == "verified")
+                {
+                    crate::kept::save(
+                        &self.layout.engine_dir,
+                        &slot.pre,
+                        &slot.key,
+                        &keys::canon(&slot),
+                        &self.output_paths(unit),
+                    )?;
+                }
             }
             self.set(unit, Ev::ExitOk)?;
             return Ok(None);

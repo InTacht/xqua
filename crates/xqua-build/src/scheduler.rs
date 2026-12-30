@@ -988,9 +988,11 @@ impl<'a> Scheduler<'a> {
                 };
                 let captured = if external.parents {
                     let label = run.sandbox.label();
+                    let git_configs = crate::readpatch::user_git_config_paths(&child_env);
                     let unit_sandbox = UnitSandbox {
                         label: &label,
                         policy: sandbox.as_ref(),
+                        git_configs: &git_configs,
                     };
                     materialize_read_patch_with_parents(
                         run.trace,
