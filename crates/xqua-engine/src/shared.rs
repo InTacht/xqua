@@ -3795,7 +3795,8 @@ mod tests {
         let host = Host::real();
         let p = pre(70);
         let k = pre(71);
-        let (entry, srcs) = outputs(&dir.join("out"), &p, &k, "exec-m6");
+        let (mut entry, srcs) = outputs(&dir.join("out"), &p, &k, "exec-m6");
+        entry.outputs.get_mut("link").unwrap().exec = true;
         #[cfg(unix)]
         set_mode(&srcs["link"], 0o755).unwrap();
         store
@@ -3814,10 +3815,8 @@ mod tests {
 
         // Tamper the shared file and confirm fetch detects corruption.
         let shared_file = store.pre_dir(Kind::Compile, &p).join(&k).join("link");
-        #[cfg(unix)]
         set_mode(&shared_file, 0o644).unwrap();
         std::fs::write(&shared_file, b"corrupt").unwrap();
-        #[cfg(unix)]
         set_mode(&shared_file, 0o555).unwrap();
         assert!(store.fetch(host.fs, &entry, &dest).unwrap().is_some());
     }
