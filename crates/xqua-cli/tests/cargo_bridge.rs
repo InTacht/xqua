@@ -1346,14 +1346,24 @@ fn test_bridge_gate_recompiles_path_packages() {
         "alpha util-v1",
         "the P7b hazard is reproduced in dev mode"
     );
-    let gate = g.gate("build", &GATE_ARGV, &[]);
-    ok(&gate, "gate");
-    let text = stderr(&gate);
-    assert!(text.contains("Compiling util"), "{text}");
-    assert!(text.contains("Compiling app"), "{text}");
-    assert!(text.contains("Fresh alpha"), "{text}");
+    let gate1 = g.gate("build", &GATE_ARGV, &[]);
+    ok(&gate1, "gate1");
+    let text1 = stderr(&gate1);
+    assert!(text1.contains("Compiling util"), "{text1}");
+    assert!(text1.contains("Compiling app"), "{text1}");
+    assert!(text1.contains("Compiling alpha"), "{text1}");
     assert_eq!(run_bin(&app), "alpha util-v2");
-    assert_eq!(g.gate_records().len(), 1);
+
+    // Second gate run reuses its own isolated gate build dir: registry `alpha`
+    // stays Fresh while path packages still recompile.
+    let gate2 = g.gate("build", &GATE_ARGV, &[]);
+    ok(&gate2, "gate2");
+    let text2 = stderr(&gate2);
+    assert!(text2.contains("Compiling util"), "{text2}");
+    assert!(text2.contains("Compiling app"), "{text2}");
+    assert!(text2.contains("Fresh alpha"), "{text2}");
+    assert_eq!(run_bin(&app), "alpha util-v2");
+    assert_eq!(g.gate_records().len(), 2);
 }
 
 #[test]
