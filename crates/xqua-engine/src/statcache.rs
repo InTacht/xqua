@@ -86,12 +86,39 @@ pub(crate) struct StatCache {
     link_cap: LinkCap,
     /// Files actually hashed this run (for tests and the receipt).
     pub(crate) hashed: u64,
+    /// Running boot id; `None` when the kernel has none or inside unit suites.
+    boot_id: Option<xqua_os::BootId>,
 }
 
 impl StatCache {
     /// Load `path`; `bypass` (a gate) neither reads nor writes it.
     pub(crate) fn load(path: &Path, sentinels: Vec<Sentinel>, bypass: bool) -> Self {
-        let entries = if bypass {
+        let boot_id = if xqua_os::in_suite() {
+            None
+        } else {
+            xqua_os::boot_id()
+        };
+        Self::load_with_boot(path, sentinels, bypass, boot_id)
+    }
+
+    /// Load `path` scoped to an explicit `boot_id`.
+    pub(crate) fn load_with_boot(
+        path: &Path,
+        sentinels: Vec<Sentinel>,
+        bypass: bool,
+        boot_id: Option<xqua_os::BootId>,
+    ) -> Self {
+        let boot_ok = match boot_id {
+            Some(current) => {
+                std::fs::read_to_string(path.with_extension("boot"))
+                    .ok()
+                    .map(|text| text.trim().to_string())
+                    .as_deref()
+                    == Some(current.to_string().as_str())
+            }
+            None => true,
+        };
+        let entries = if bypass || !boot_ok {
             BTreeMap::new()
         } else {
             std::fs::read(path)
@@ -114,6 +141,7 @@ impl StatCache {
             refused: Vec::new(),
             link_cap: LINK_CAP,
             hashed: 0,
+            boot_id,
         }
     }
 
@@ -150,7 +178,20 @@ impl StatCache {
         }
         let tmp = self.path.with_extension("tmp");
         std::fs::write(&tmp, keys::canon(&self.entries))?;
-        xqua_os::replace_file(&tmp, &self.path)
+        xqua_os::replace_file(&tmp, &self.path)?;
+        if let Some(boot) = self.boot_id {
+            let boot_path = self.path.with_extension("boot");
+            let want = boot.to_string();
+            let current = std::fs::read_to_string(&boot_path)
+                .ok()
+                .map(|text| text.trim().to_string());
+            if current.as_deref() != Some(want.as_str()) {
+                let boot_tmp = self.path.with_extension("boot.tmp");
+                std::fs::write(&boot_tmp, format!("{want}\n"))?;
+                xqua_os::replace_file(&boot_tmp, &boot_path)?;
+            }
+        }
+        Ok(())
     }
 
     /// The sentinels rewritten at the start of this run.
@@ -1386,5 +1427,42 @@ mod tests {
         assert_eq!(hasher.calls(), 1);
         assert!(cache.entries.is_empty());
         assert!(!cache.dirty);
+    }
+
+    #[test]
+    fn test_statcache_boot_id_persists_and_invalidates_on_reboot() {
+        let dir = scratch("boot-id");
+        let file = dir.join("a.rs");
+        std::fs::write(&file, b"one").unwrap();
+        let cache_path = dir.join("statcache");
+        let sentinel = touch(&dir.join("clock")).unwrap();
+        let later = Sentinel {
+            mtime_ns: sentinel.mtime_ns + 5 * MARGIN_NS,
+            ..sentinel
+        };
+        let boot1 = xqua_os::BootId::parse("0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0").unwrap();
+        let boot2 = xqua_os::BootId::parse("1f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0").unwrap();
+
+        let mut cache = StatCache::load_with_boot(&cache_path, vec![later], false, Some(boot1));
+        assert!(cache.file(&file).unwrap().is_some());
+        assert_eq!(cache.hashed, 1);
+        cache.save().unwrap();
+        assert!(cache_path.with_extension("boot").exists());
+
+        // Same boot hits without re-hashing.
+        let mut same_boot = StatCache::load_with_boot(&cache_path, vec![later], false, Some(boot1));
+        assert!(same_boot.file(&file).unwrap().is_some());
+        assert_eq!(same_boot.hashed, 0);
+
+        // Changed boot discards stale statcache entries.
+        let mut next_boot = StatCache::load_with_boot(&cache_path, vec![later], false, Some(boot2));
+        assert!(next_boot.file(&file).unwrap().is_some());
+        assert_eq!(next_boot.hashed, 1);
+
+        // Missing .boot marker also discards stale entries.
+        std::fs::remove_file(cache_path.with_extension("boot")).unwrap();
+        let mut no_marker = StatCache::load_with_boot(&cache_path, vec![later], false, Some(boot1));
+        assert!(no_marker.file(&file).unwrap().is_some());
+        assert_eq!(no_marker.hashed, 1);
     }
 }

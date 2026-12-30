@@ -225,6 +225,30 @@ pub fn buildkey(checkout_id: &str, toolchain_id: &str, target: &str, flags_diges
     )
 }
 
+/// The 32 hex buildkey naming one isolated gate `--via cargo` build dir.
+pub fn gate_buildkey(
+    checkout_id: &str,
+    toolchain_id: &str,
+    target: &str,
+    flags_digest: &str,
+    sub: &str,
+    cargo_args: &[String],
+) -> String {
+    let count = (cargo_args.len() as u32).to_le_bytes();
+    let mut fields: Vec<&[u8]> = vec![
+        checkout_id.as_bytes(),
+        toolchain_id.as_bytes(),
+        target.as_bytes(),
+        flags_digest.as_bytes(),
+        sub.as_bytes(),
+        &count,
+    ];
+    for arg in cargo_args {
+        fields.push(arg.as_bytes());
+    }
+    hex_trunc(&hash("xqua/gatebuildkey/v1", &fields), 16)
+}
+
 /// The 32 hex vendor id: the digest of the exact `Cargo.lock` bytes.
 pub fn vendor_id(lock_bytes: &[u8]) -> String {
     hex_trunc(&hash("xqua/vendor/v1", &[lock_bytes]), 16)

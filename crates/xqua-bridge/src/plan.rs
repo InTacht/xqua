@@ -210,12 +210,23 @@ pub fn plan_with_cwd(
     })?;
     let rustflags = effective_rustflags_with(ctx.purpose, |name| std::env::var(name).ok());
     let cargo_home = home.path("build/cargo-homes").join(&ctx.checkout_id);
-    let buildkey = crate::buildkey(
-        &ctx.checkout_id,
-        &toolchain.identity.id,
-        &target,
-        &flags_digest,
-    );
+    let buildkey = if ctx.purpose == Purpose::Gate {
+        crate::gate_buildkey(
+            &ctx.checkout_id,
+            &toolchain.identity.id,
+            &target,
+            &flags_digest,
+            args.sub().as_str(),
+            &cargo_args.passed,
+        )
+    } else {
+        crate::buildkey(
+            &ctx.checkout_id,
+            &toolchain.identity.id,
+            &target,
+            &flags_digest,
+        )
+    };
     let build_dir = home.path("build/cargo/dirs").join(&buildkey);
 
     let mut path_packages = BTreeSet::new();

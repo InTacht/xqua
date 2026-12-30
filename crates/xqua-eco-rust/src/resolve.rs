@@ -570,6 +570,7 @@ struct SolverDep {
     optional: bool,
     default_features: bool,
     registry: Option<String>,
+    is_dev: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1136,6 +1137,7 @@ impl<'a> Solver<'a> {
                     optional: d.optional,
                     default_features: d.default_features,
                     registry: None,
+                    is_dev: d.kind == BuildDepKind::Dev,
                 })
                 .collect();
             let spv = SolverPkgVer {
@@ -1172,6 +1174,7 @@ impl<'a> Solver<'a> {
                         optional: false,
                         default_features: true,
                         registry: d.registry.clone(),
+                        is_dev: d.kind == DepKind::Dev,
                     })
                     .collect();
                 let spv = SolverPkgVer {
@@ -1313,6 +1316,7 @@ impl<'a> Solver<'a> {
                     optional: d.optional,
                     default_features: d.default_features,
                     registry: d.registry.clone(),
+                    is_dev: false,
                 })
                 .collect();
             self.registry_vers.insert(
@@ -2770,6 +2774,8 @@ impl<'a> Solver<'a> {
             });
         }
 
+        self.reject_active_cycles(&active_pkgs, edges)?;
+
         let (version, header_comments) = if !request.generate_fresh
             && let Some(existing) = request.existing_lock
         {
@@ -2791,6 +2797,83 @@ impl<'a> Solver<'a> {
             resolved_crates,
             resolver_version: self.policy.resolver_version,
         })
+    }
+
+    /// Reject directed cycles in active `Normal` / `Build` dependency edges
+    /// (excluding `Dev` edges, which Cargo permits).
+    fn reject_active_cycles(
+        &self,
+        active_pkgs: &[(PkgKey, usize)],
+        edges: &OptionalEdges,
+    ) -> Result<()> {
+        let mut idx_by_pkg: BTreeMap<(PkgKey, usize), usize> = BTreeMap::new();
+        for (i, pair) in active_pkgs.iter().enumerate() {
+            idx_by_pkg.insert(pair.clone(), i);
+        }
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); active_pkgs.len()];
+        for (i, (pkg_key, ver_idx)) in active_pkgs.iter().enumerate() {
+            let spv = self.pkg_ver(pkg_key, *ver_idx);
+            for (dep_idx, dep) in spv.deps.iter().enumerate() {
+                if dep.is_dev {
+                    continue;
+                }
+                if dep.optional && !edges.contains_key(&(pkg_key.clone(), *ver_idx, dep_idx)) {
+                    continue;
+                }
+                if let Some((ck, cv, _)) = self.dep_target(pkg_key, *ver_idx, dep_idx)
+                    && let Some(&target_idx) = idx_by_pkg.get(&(ck, cv))
+                {
+                    adj[i].push(target_idx);
+                }
+            }
+        }
+        // 0 = unvisited, 1 = visiting (on stack), 2 = done
+        let mut state = vec![0u8; active_pkgs.len()];
+        let mut stack: Vec<usize> = Vec::new();
+        fn dfs(
+            u: usize,
+            adj: &[Vec<usize>],
+            state: &mut [u8],
+            stack: &mut Vec<usize>,
+        ) -> Option<Vec<usize>> {
+            state[u] = 1;
+            stack.push(u);
+            for &v in &adj[u] {
+                if state[v] == 1 {
+                    let pos = stack.iter().position(|&x| x == v).unwrap_or(0);
+                    let mut cycle = stack[pos..].to_vec();
+                    cycle.push(v);
+                    return Some(cycle);
+                }
+                if state[v] == 0
+                    && let Some(cycle) = dfs(v, adj, state, stack)
+                {
+                    return Some(cycle);
+                }
+            }
+            stack.pop();
+            state[u] = 2;
+            None
+        }
+        for start in 0..active_pkgs.len() {
+            if state[start] == 0
+                && let Some(cycle) = dfs(start, &adj, &mut state, &mut stack)
+            {
+                let chain: Vec<String> = cycle
+                    .into_iter()
+                    .map(|i| {
+                        let (ref k, v) = active_pkgs[i];
+                        let spv = self.pkg_ver(k, v);
+                        format!("{} v{}", spv.name, spv.vers)
+                    })
+                    .collect();
+                return Err(Error::operational(
+                    "lock.cycle",
+                    format!("cyclic package dependency: {}", chain.join(" -> ")),
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -3888,5 +3971,63 @@ mod tests {
         )
         .expect("resolves");
         assert_eq!(locked(&out), ["app 0.1.0", "twice 1.0.0"]);
+    }
+
+    #[test]
+    fn test_rejects_active_normal_dep_cycle() {
+        let mut index = crates_io_index();
+        let mut a = mk_ver("cyc_a", "1.0.0");
+        a.deps.push(mk_dep("cyc_b", "^1.0"));
+        index.insert(a);
+        let mut b = mk_ver("cyc_b", "1.0.0");
+        b.deps.push(mk_dep("cyc_a", "^1.0"));
+        index.insert(b);
+
+        let err = generate(
+            "resolve-cycle-normal",
+            "[dependencies]\ncyc_a = \"1\"",
+            &mut index,
+        )
+        .expect_err("normal dep cycle must fail");
+        assert_eq!(err.code, "lock.cycle");
+    }
+
+    #[test]
+    fn test_allows_dev_dep_cycle() {
+        let dir = xqua_test_support::scratch("resolve-cycle-dev");
+        let (ws, root_info, path_packages) = load_test_ws(
+            &dir,
+            "[workspace]\nresolver = \"2\"\nmembers = [\"a\", \"b\"]\n",
+            &[
+                (
+                    "a/Cargo.toml",
+                    "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+                     [dependencies]\nb = { path = \"../b\" }\n",
+                ),
+                ("a/src/lib.rs", ""),
+                (
+                    "b/Cargo.toml",
+                    "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+                     [dev-dependencies]\na = { path = \"../a\" }\n",
+                ),
+                ("b/src/lib.rs", ""),
+            ],
+        );
+        let mut index = crates_io_index();
+        let out = resolve(
+            &ResolveRequest {
+                workspace: &ws,
+                root_info: &root_info,
+                path_packages,
+                existing_lock: None,
+                generate_fresh: true,
+                update_specs: Vec::new(),
+                precise: None,
+                msrv_cap: None,
+            },
+            &mut index,
+        )
+        .expect("dev-dep cycle must be allowed");
+        assert_eq!(locked(&out), ["a 0.1.0", "b 0.1.0"]);
     }
 }
