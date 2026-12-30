@@ -3131,3 +3131,44 @@ fn sandbox_trace_is_refused_where_it_means_nothing() {
         );
     }
 }
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn test_kept_undo_ring_replays_when_cas_cleared() {
+    let root = unique("test-kept-e2e");
+    let home = root.join("home");
+    let ws = root.join("ws");
+    write_home_config(&home, "");
+    write_file(
+        &ws.join("Cargo.toml"),
+        "[package]\nname = \"keptprobe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(
+        &ws.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"keptprobe\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(
+        &ws.join("src/lib.rs"),
+        "#[test]\nfn it_works() { assert_eq!(2 + 2, 4); }\n",
+    );
+    git(&ws, &["init", "-q", "-b", "main"]);
+    commit_all(&ws, "init");
+    adopt_toolchain(&home, &ws);
+    settle();
+
+    let first = ok_json(&home, &ws, &["test", "--json"]);
+    assert_eq!(first["data"]["tests"]["suites_replayed"], 0, "{first}");
+
+    // Clear CAS packs and records so only <engine_dir>/test-kept/ remains.
+    let _ = fs::remove_dir_all(home.join("cas/packs"));
+    let _ = fs::remove_dir_all(home.join("cas/records"));
+
+    let replay = ok_json(&home, &ws, &["test", "--json"]);
+    assert!(
+        replay["data"]["tests"]["suites_replayed"].as_u64().unwrap() >= 1,
+        "{replay}"
+    );
+}

@@ -798,6 +798,7 @@ impl CliMcpHandler {
                 json: true,
                 lock_timeout: Some(self.lock_timeout_secs),
                 affected,
+                granularity: None,
                 base,
                 parse_error: None,
                 read_patch,

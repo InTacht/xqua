@@ -82,13 +82,17 @@ pub fn parse_bridge_argv(argv: &[String]) -> Result<Option<BridgeArgs>> {
         .skip(2)
         .take_while(|token| token.as_str() != "--")
         .collect();
-    // R9: reject --affected / --base in declared gate argvs (even with --via cargo).
+    // R9: reject --affected / --base / --granularity in declared gate argvs (even with --via cargo).
     if before_sep.iter().any(|token| {
-        token.as_str() == "--affected" || token.as_str() == "--base" || token.starts_with("--base=")
+        token.as_str() == "--affected"
+            || token.as_str() == "--base"
+            || token.starts_with("--base=")
+            || token.as_str() == "--granularity"
+            || token.starts_with("--granularity=")
     }) {
         return Err(Error::usage(
             "gate.affected_forbidden",
-            "a gate run never accepts --affected or --base; gates must test the full declared scope",
+            "a gate run never accepts --affected, --base, or --granularity; gates must test the full declared scope",
         ));
     }
     // A literal `--` ends the xqua flags; a `--via` after it is not ours.

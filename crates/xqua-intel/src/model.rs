@@ -647,6 +647,40 @@ pub struct ChangedSymbol {
     pub file: String,
 }
 
+/// Test granularity for `xqua test --affected`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TestGranularity {
+    #[default]
+    Target,
+    Test,
+}
+
+/// Per-target test selection produced by `compute_test_reachability`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct SelectedTargetTests {
+    pub package: String,
+    pub target_kind: AffectedTargetKind,
+    pub target_name: String,
+    /// Exact `libtest` test paths (`--exact`) when `!wide_target`.
+    pub tests: Vec<String>,
+    /// True when conservative widening requires running the whole target.
+    pub wide_target: bool,
+    pub wide_reasons: Vec<String>,
+}
+
+/// Per-test reachability plan across Rust and polyglot targets.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestReachabilityPlan {
+    pub per_target: Vec<SelectedTargetTests>,
+    /// JS/TS project root -> affected test files (workspace-relative POSIX paths).
+    pub js_test_files: BTreeMap<String, Vec<String>>,
+    /// Python package name -> affected test files (workspace-relative POSIX paths).
+    pub py_test_files: BTreeMap<String, Vec<String>>,
+    /// Go package import path -> affected `Test*` names.
+    pub go_test_patterns: BTreeMap<String, Vec<String>>,
+}
+
 /// Request options for `compute_impact`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImpactRequest {

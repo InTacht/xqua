@@ -3,7 +3,7 @@
 //! `conformance.argv_unsupported` naming the token and `--via cargo`.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
@@ -213,6 +213,8 @@ pub struct EngineArgs {
     pub single_bin: bool,
     /// Optional affected-target filter attached by `xqua check|clippy|test --affected`.
     pub affected_filter: Option<AffectedFilter>,
+    /// Per-target exact test names from `--affected --granularity test`.
+    pub(crate) per_target_tests: BTreeMap<(String, String, String), Vec<String>>,
     /// Optional ReadPatch mode override for engine execution.
     pub read_patch: Option<ReadPatchMode>,
     /// Optional `--crate-type` override for `Mode::Rustc`.
@@ -350,6 +352,7 @@ impl EngineArgs {
             rustc_args: Vec::new(),
             test_config_override: None,
             pinned_quarantine: BTreeSet::new(),
+            per_target_tests: BTreeMap::new(),
             test_inputs: Vec::new(),
             gate_test_cache: None,
             gate_allow_quarantined: false,
@@ -488,6 +491,7 @@ impl EngineArgs {
             rustc_args: Vec::new(),
             test_config_override: None,
             pinned_quarantine: BTreeSet::new(),
+            per_target_tests: BTreeMap::new(),
             test_inputs: Vec::new(),
             gate_test_cache: None,
             gate_allow_quarantined: false,
@@ -731,6 +735,11 @@ impl EngineArgs {
         self.gate_allow_quarantined = allow;
     }
 
+    /// Set per-target exact test filters for `--affected --granularity test`.
+    pub fn set_per_target_tests(&mut self, map: BTreeMap<(String, String, String), Vec<String>>) {
+        self.per_target_tests = map;
+    }
+
     /// Set targets and doctests pruned by `-- <filter>` AST analysis.
     pub fn set_filter_prune(
         &mut self,
@@ -899,14 +908,17 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
         Some(pos) => &rest[..pos],
         None => rest,
     };
-    // R9: reject --affected / --base in declared gate argvs before the --via early return.
-    if before_sep
-        .iter()
-        .any(|token| token == "--affected" || token == "--base" || token.starts_with("--base="))
-    {
+    // R9: reject --affected / --base / --granularity in declared gate argvs before the --via early return.
+    if before_sep.iter().any(|token| {
+        token == "--affected"
+            || token == "--base"
+            || token.starts_with("--base=")
+            || token == "--granularity"
+            || token.starts_with("--granularity=")
+    }) {
         return Err(Error::usage(
             "gate.affected_forbidden",
-            "a gate run never accepts --affected or --base; gates must test the full declared scope",
+            "a gate run never accepts --affected, --base, or --granularity; gates must test the full declared scope",
         ));
     }
     if before_sep
@@ -979,6 +991,7 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
         rustc_args: Vec::new(),
         test_config_override: None,
         pinned_quarantine: BTreeSet::new(),
+        per_target_tests: BTreeMap::new(),
         test_inputs: Vec::new(),
         gate_test_cache: None,
         gate_allow_quarantined: false,

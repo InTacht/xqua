@@ -2696,3 +2696,107 @@ fn test_shared_out_dir_protected_during_test_run() {
     ok(&test_out, "test finishes after clean --all");
     assert_eq!(json(&test_out)["data"]["tests"]["passed"], 1);
 }
+
+#[test]
+fn test_affected_granularity_test_narrows_widens_and_refuses_bad_flags() {
+    let dir = xqua_test_support::scratch("granularity-test");
+    let home = dir.join("home");
+    write(&home.join("config.toml"), "[daemon]\nenabled = false\n");
+    let ws = dir.join("ws");
+    write(
+        &ws.join("rust-toolchain.toml"),
+        &format!("[toolchain]\nchannel = \"{TOOLCHAIN}\"\n"),
+    );
+    write(
+        &ws.join("Cargo.toml"),
+        "[package]\nname = \"gran\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        &ws.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"gran\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+        &ws.join("xqua.toml"),
+        "[workspace]\nschema = 1\nname = \"gran\"\nmembers = []\n\n\
+         [[gates.checks]]\nname = \"bad\"\nargv = [\"xqua\", \"test\", \"--affected\", \"--granularity\", \"test\"]\n",
+    );
+    write(
+        &ws.join("src/lib.rs"),
+        "pub struct Config { pub x: i32 }\n\
+         pub fn helper_a() -> i32 { 1 }\n\
+         pub fn helper_b() -> i32 { 2 }\n\
+         pub fn helper_c() -> i32 { 3 }\n\
+         #[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn test_a() { assert_eq!(helper_a(), 1); }\n    #[test]\n    fn test_b() { assert_eq!(helper_b(), 2); }\n    #[test]\n    fn test_c() { assert_eq!(helper_c(), 3); }\n}\n",
+    );
+    write(&ws.join(".gitignore"), "/target\n");
+    git(&ws, &["init", "-b", "main", "-q"]);
+    commit_all(&ws, "init");
+
+    // 1. --granularity test without --affected fails closed.
+    let bad = xqua(&home, &ws, &["test", "--granularity", "test", "--json"]);
+    assert!(!bad.status.success());
+    assert_eq!(error_code(&bad), "build.granularity_requires_affected");
+
+    // 2. Declared gate with --granularity refuses gate.affected_forbidden.
+    let gate_bad = xqua(&home, &ws, &["run", "--gate", "bad", "--json"]);
+    assert!(!gate_bad.status.success());
+    assert_eq!(error_code(&gate_bad), "gate.affected_forbidden");
+
+    // 3. Edit helper_a -> only test_a runs (passed == 1).
+    settle();
+    write(
+        &ws.join("src/lib.rs"),
+        "pub struct Config { pub x: i32 }\n\
+         pub fn helper_a() -> i32 { 1 + 0 }\n\
+         pub fn helper_b() -> i32 { 2 }\n\
+         pub fn helper_c() -> i32 { 3 }\n\
+         #[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn test_a() { assert_eq!(helper_a(), 1); }\n    #[test]\n    fn test_b() { assert_eq!(helper_b(), 2); }\n    #[test]\n    fn test_c() { assert_eq!(helper_c(), 3); }\n}\n",
+    );
+    let narrow = xqua(
+        &home,
+        &ws,
+        &[
+            "test",
+            "--affected",
+            "--granularity",
+            "test",
+            "--sandbox",
+            "auto",
+            "--json",
+        ],
+    );
+    ok(&narrow, "narrow granularity test");
+    let narrow_data = json(&narrow)["data"].clone();
+    assert_eq!(narrow_data["tests"]["passed"], 1, "{narrow_data}");
+    assert_eq!(
+        narrow_data["affected"]["granularity"], "test",
+        "{narrow_data}"
+    );
+
+    // 4. Edit Config struct -> widens conservatively and runs all 3 tests.
+    settle();
+    write(
+        &ws.join("src/lib.rs"),
+        "pub struct Config { pub x: i32, pub y: i32 }\n\
+         pub fn helper_a() -> i32 { 1 + 0 }\n\
+         pub fn helper_b() -> i32 { 2 }\n\
+         pub fn helper_c() -> i32 { 3 }\n\
+         #[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn test_a() { assert_eq!(helper_a(), 1); }\n    #[test]\n    fn test_b() { assert_eq!(helper_b(), 2); }\n    #[test]\n    fn test_c() { assert_eq!(helper_c(), 3); }\n}\n",
+    );
+    let wide = xqua(
+        &home,
+        &ws,
+        &[
+            "test",
+            "--affected",
+            "--granularity",
+            "test",
+            "--sandbox",
+            "auto",
+            "--json",
+        ],
+    );
+    ok(&wide, "wide granularity test");
+    let wide_data = json(&wide)["data"].clone();
+    assert_eq!(wide_data["tests"]["passed"], 3, "{wide_data}");
+}

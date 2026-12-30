@@ -24,6 +24,7 @@ mod parse_js;
 mod py_index;
 mod store;
 mod test_prune;
+mod test_reach;
 mod tree_fs;
 mod warm;
 
@@ -60,8 +61,9 @@ pub use model::{
     MAX_FAILURE_CONTEXT_ITEMS, MAX_INDEX_FILE_BYTES, MAX_MOD_DEPTH, MAX_SYMBOL_REFS,
     MAX_SYMBOLS_LIMIT, MAX_TYPE_SIG_LINES, MIN_CONTEXT_BUDGET_BYTES,
     MIN_FAILURE_CONTEXT_BUDGET_BYTES, ModDecl, PARSER_VERSION, ParseErrorEntry, ParseStatus,
-    ParsedTestFn, SymbolEntry, SymbolKind, SymbolQuery, SymbolsReport, TargetKind, Visibility,
-    WideningScope, clamp_failure_budget, normalize_fs_path, normalize_posix_rel, to_workspace_rel,
+    ParsedTestFn, SelectedTargetTests, SymbolEntry, SymbolKind, SymbolQuery, SymbolsReport,
+    TargetKind, TestGranularity, TestReachabilityPlan, Visibility, WideningScope,
+    clamp_failure_budget, normalize_fs_path, normalize_posix_rel, to_workspace_rel,
     validate_rel_input,
 };
 pub use store::base_index_key;
@@ -69,6 +71,7 @@ pub use test_prune::{
     PruneCandidateTarget, PruneTargetKind, TestFilterPrunePlan, TestFilterPruneRequest,
     prune_test_targets_for_filter, prune_test_targets_with_payload,
 };
+pub use test_reach::{compute_test_reachability, compute_test_reachability_with_payload};
 pub use warm::{
     IntelRpcRequest, IntelRpcResponse, MAX_DIRTY_BYTES_PER_REPO, MAX_DIRTY_FILE_ENTRIES_PER_REPO,
     MAX_SINGLE_WARM_ENTRY_BYTES, MAX_WARM_BYTES, MAX_WARM_COMMITS, MAX_WARM_REPOS,

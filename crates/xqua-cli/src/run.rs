@@ -2399,7 +2399,13 @@ fn gate_argv_carries_affected(argv: &[String]) -> bool {
     argv[2..]
         .iter()
         .take_while(|token| token.as_str() != "--")
-        .any(|token| token == "--affected" || token == "--base" || token.starts_with("--base="))
+        .any(|token| {
+            token == "--affected"
+                || token == "--base"
+                || token.starts_with("--base=")
+                || token == "--granularity"
+                || token.starts_with("--granularity=")
+        })
 }
 
 fn gate_argv_carries_why_rerun(argv: &[String]) -> bool {
