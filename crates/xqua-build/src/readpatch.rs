@@ -4177,7 +4177,7 @@ mod tests {
         );
 
         let version_bad = ReadPatch {
-            v: READ_PATCH_PARENTS_VERSION + 1,
+            v: READ_PATCH_GIT_CONFIG_VERSION + 1,
             ..fake_patch.clone()
         };
         assert_eq!(

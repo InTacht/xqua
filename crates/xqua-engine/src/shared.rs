@@ -3806,6 +3806,7 @@ mod tests {
         let mut dest = BTreeMap::new();
         dest.insert("link".to_string(), dst_dir.join("bin"));
         assert_eq!(store.fetch(host.fs, &entry, &dest).unwrap(), None);
+        #[cfg(unix)]
         assert!(is_exec(&dst_dir.join("bin")));
         if cfg!(target_os = "macos") {
             assert!(is_readonly_file(&dst_dir.join("bin")));
