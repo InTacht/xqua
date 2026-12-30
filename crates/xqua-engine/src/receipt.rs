@@ -100,6 +100,16 @@ pub(crate) struct Facts<'a> {
     pub(crate) why_rerun: Option<&'a [WhyRerunEntry]>,
     pub(crate) remote: Option<&'a crate::remote::RemoteRunStats>,
     pub(crate) test_cache_roots: Option<&'a TestCacheRoots>,
+    pub(crate) splice: SpliceReceiptSummary,
+}
+
+/// Summary of differential binary splicer activity in this run.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SpliceReceiptSummary {
+    pub(crate) spliced: usize,
+    pub(crate) baseline: usize,
+    pub(crate) fallback: usize,
+    pub(crate) reasons: Vec<String>,
 }
 
 /// A written receipt.
@@ -238,6 +248,18 @@ pub(crate) fn write(
                 "requested": plan.dev_codegen.requested.as_str(),
                 "active": plan.dev_codegen.active.as_str(),
                 "why_llvm": plan.dev_codegen.why_llvm,
+            }),
+        );
+        map.insert(
+            "link_splice".into(),
+            json!({
+                "requested": plan.link_splice.requested.as_str(),
+                "active": plan.link_splice.active.as_str(),
+                "why_off": plan.link_splice.why_off,
+                "spliced": facts.splice.spliced,
+                "baseline": facts.splice.baseline,
+                "fallback": facts.splice.fallback,
+                "reasons": facts.splice.reasons,
             }),
         );
         map.insert("shared_hits".into(), json!(facts.shared_hits));

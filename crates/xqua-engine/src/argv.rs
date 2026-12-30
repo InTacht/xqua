@@ -8,7 +8,7 @@ use std::{
 };
 
 use xqua_bridge::Purpose;
-use xqua_home::{DevCodegen, IncrementalMode, TestSandboxMode};
+use xqua_home::{DevCodegen, IncrementalMode, LinkSplice, TestSandboxMode};
 use xqua_os::{Error, ReadPatchMode, Result, SandboxMode};
 
 use crate::{Mode, incremental::OffWhy, progress::ProgressMode, test_run::os_sandbox_rank};
@@ -254,6 +254,12 @@ pub struct EngineArgs {
     pub(crate) dev_codegen_explicit: bool,
     /// True when invoked from `xqua prove` (forbids Cranelift).
     pub(crate) dev_codegen_forbid_prove: bool,
+    /// Requested differential binary splicer mode (`off`, `auto`, or `require`).
+    pub(crate) link_splice: Option<LinkSplice>,
+    /// True when `--link-splice` was explicitly passed on the CLI.
+    pub(crate) link_splice_explicit: bool,
+    /// True when invoked from `xqua prove` (forbids LinkSplice).
+    pub(crate) link_splice_forbid_prove: bool,
 }
 
 impl EngineArgs {
@@ -375,6 +381,9 @@ impl EngineArgs {
             dev_codegen: None,
             dev_codegen_explicit: false,
             dev_codegen_forbid_prove: false,
+            link_splice: None,
+            link_splice_explicit: false,
+            link_splice_forbid_prove: false,
         })
     }
 
@@ -518,6 +527,9 @@ impl EngineArgs {
             dev_codegen: None,
             dev_codegen_explicit: false,
             dev_codegen_forbid_prove: false,
+            link_splice: None,
+            link_splice_explicit: false,
+            link_splice_forbid_prove: false,
         })
     }
 
@@ -608,6 +620,22 @@ impl EngineArgs {
     /// Mark this run as `xqua prove` (forbids Cranelift).
     pub fn set_dev_codegen_prove(&mut self) {
         self.dev_codegen_forbid_prove = true;
+    }
+
+    /// Set the requested differential binary splicer mode (`explicit` = CLI `--link-splice`).
+    pub fn set_link_splice(&mut self, mode: LinkSplice, explicit: bool) {
+        self.link_splice = Some(mode);
+        self.link_splice_explicit = explicit;
+    }
+
+    /// Optional `--link-splice` override.
+    pub fn link_splice(&self) -> Option<LinkSplice> {
+        self.link_splice
+    }
+
+    /// Mark this run as `xqua prove` (forbids differential binary splicing).
+    pub fn set_link_splice_prove(&mut self) {
+        self.link_splice_forbid_prove = true;
     }
 
     /// Bound the sandbox of all project code in this run.
@@ -1043,6 +1071,9 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
         dev_codegen: None,
         dev_codegen_explicit: false,
         dev_codegen_forbid_prove: false,
+        link_splice: None,
+        link_splice_explicit: false,
+        link_splice_forbid_prove: false,
     };
     let mut progress_set = false;
     let mut index = 0;

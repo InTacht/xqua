@@ -800,6 +800,7 @@ fn grant_swap_before_spawn_is_changed() {
         stdio: crate::SupervisedStdio::PipedNullStdin,
         trace: None,
         trace_skip_dir: None,
+        trace_skip_dir_extra: None,
         trace_prefer_notify: false,
     });
     let error = spawned.err().expect("the swap is noticed").to_string();

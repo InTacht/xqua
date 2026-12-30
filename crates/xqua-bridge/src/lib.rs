@@ -24,7 +24,13 @@
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use xqua_build::RelPath;
+
+/// Compute the raw 32-byte SHA-256 digest of `bytes`.
+pub fn sha256(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
 use xqua_cas::hash::{hash, hex_encode, hex_trunc};
 use xqua_home::Home;
 

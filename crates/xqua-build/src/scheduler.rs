@@ -310,6 +310,7 @@ struct SpawnParams<'a> {
     stdio: EphemeralStdio,
     trace: Option<TraceRequest>,
     trace_skip_dir: Option<&'a Path>,
+    trace_skip_dir_extra: Option<&'a Path>,
     trace_prefer_notify: bool,
 }
 
@@ -553,7 +554,7 @@ impl<'a> Scheduler<'a> {
 
     /// Run or attach to one action.
     pub fn execute(&self, request: RunRequest) -> Result<Outcome> {
-        self.execute_inner(request, false, true, None)
+        self.execute_inner(request, false, true, None, None)
             .map(|(outcome, _)| outcome)
     }
 
@@ -570,7 +571,19 @@ impl<'a> Scheduler<'a> {
         request: RunRequest,
         trace_skip_dir: Option<PathBuf>,
     ) -> Result<Outcome> {
-        self.execute_inner(request, false, false, trace_skip_dir)
+        self.execute_inner(request, false, false, trace_skip_dir, None)
+            .map(|(outcome, _)| outcome)
+    }
+
+    /// As [`Self::execute_local_with_trace_skip_dir`], with an optional second
+    /// symlink-free skip directory (e.g. local differential splicer directory).
+    pub fn execute_local_with_trace_skip_dirs(
+        &self,
+        request: RunRequest,
+        trace_skip_dir: Option<PathBuf>,
+        trace_skip_dir_extra: Option<PathBuf>,
+    ) -> Result<Outcome> {
+        self.execute_inner(request, false, false, trace_skip_dir, trace_skip_dir_extra)
             .map(|(outcome, _)| outcome)
     }
 
@@ -582,7 +595,7 @@ impl<'a> Scheduler<'a> {
         &self,
         request: RunRequest,
     ) -> Result<(Outcome, Option<RankedFile>)> {
-        self.execute_inner(request, true, true, None)
+        self.execute_inner(request, true, true, None, None)
     }
 
     /// Push a finished result record to the configured remote cache (if any).
@@ -636,6 +649,7 @@ impl<'a> Scheduler<'a> {
         hold_lock: bool,
         record_success: bool,
         trace_skip_dir: Option<PathBuf>,
+        trace_skip_dir_extra: Option<PathBuf>,
     ) -> Result<(Outcome, Option<RankedFile>)> {
         let entered_ns = self.host.clock.mono_ns();
         self.host.barrier()?;
@@ -883,6 +897,7 @@ impl<'a> Scheduler<'a> {
                         sense_impurities: false,
                     }),
                     trace_skip_dir: trace_skip_dir.as_deref(),
+                    trace_skip_dir_extra: trace_skip_dir_extra.as_deref(),
                     trace_prefer_notify: prefer_notify,
                 },
                 cancel.clone(),
@@ -1194,6 +1209,7 @@ impl<'a> Scheduler<'a> {
                     stdio: request.stdio,
                     trace: None,
                     trace_skip_dir: None,
+                    trace_skip_dir_extra: None,
                     trace_prefer_notify: false,
                 },
                 request.cancel,
@@ -1278,6 +1294,7 @@ impl<'a> Scheduler<'a> {
                 stdio: request.stdio,
                 trace: request.trace,
                 trace_skip_dir: None,
+                trace_skip_dir_extra: None,
                 trace_prefer_notify: false,
             },
             request.cancel,
@@ -1606,6 +1623,7 @@ impl<'a> Scheduler<'a> {
                     stdio,
                     trace: active_trace,
                     trace_skip_dir: params.trace_skip_dir,
+                    trace_skip_dir_extra: params.trace_skip_dir_extra,
                     trace_prefer_notify: params.trace_prefer_notify,
                 };
                 let (tree, _status, handle) =

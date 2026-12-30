@@ -813,6 +813,7 @@ impl CliMcpHandler {
                 context_budget_bytes: opt_usize(args, "context_budget_bytes"),
                 ceiling: None,
                 dev_codegen: None,
+                link_splice: None,
             };
             let (raw_data, exit) = build::run_bridge(&home, host, &cli)?;
             let home = home.renew_lock_deadline(host.clock.mono_ns());

@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, path::PathBuf};
 
 use serde::{Serialize, Serializer};
-use xqua_home::{DevCodegen, RepoPosture, TestSandboxMode};
+use xqua_home::{DevCodegen, LinkSplice, RepoPosture, TestSandboxMode};
 use xqua_os::{GrantSpec, ReadPatchMode, SandboxMode};
 
 use crate::scope::ScopePolicy;
@@ -295,6 +295,12 @@ pub struct BuildConfig {
         serialize_with = "serialize_opt_dev_codegen"
     )]
     pub dev_codegen: Option<DevCodegen>,
+    /// Optional differential binary splicer mode (`off`, `auto`, or `require`).
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_opt_link_splice"
+    )]
+    pub link_splice: Option<LinkSplice>,
 }
 
 /// Workspace-wide `[js]` configuration declared in `xqua.toml`.
@@ -874,6 +880,16 @@ fn serialize_opt_read_patch_mode<S: Serializer>(
 
 fn serialize_opt_dev_codegen<S: Serializer>(
     mode: &Option<DevCodegen>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match mode {
+        Some(mode) => serializer.serialize_str(mode.as_str()),
+        None => serializer.serialize_none(),
+    }
+}
+
+fn serialize_opt_link_splice<S: Serializer>(
+    mode: &Option<LinkSplice>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     match mode {

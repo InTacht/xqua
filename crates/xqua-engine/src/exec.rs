@@ -733,6 +733,8 @@ struct ExecJob {
     scratch_claim: Option<Claim>,
     /// Canonical `incr_dir` skipped by ReadPatch when symlink-free.
     trace_skip_dir: Option<PathBuf>,
+    /// Optional second symlink-free dir skipped by ReadPatch (`splice_dir`).
+    trace_skip_dir_extra: Option<PathBuf>,
 }
 
 /// Remove a directory, if it is there.
@@ -1082,6 +1084,16 @@ struct Coordinator<'r> {
     cc_xqua_exe: Option<PathBuf>,
     /// Per-unit `XQUA_CC_CACHE_DIR` (local dev `Target::Run` units only).
     cc_cache_dir: Vec<Option<PathBuf>>,
+    /// Lazily staged `xqua-splice-cc` / `xqua-splice-link.exe` shim.
+    splice_shim: Option<Option<SpliceShim>>,
+    /// Per-unit `XQUA_LD_SPLICE_DIR` (eligible local dev/test leaf units only).
+    splice_dir: Vec<Option<PathBuf>>,
+}
+
+#[derive(Clone, Debug)]
+struct SpliceShim {
+    shim_bin: PathBuf,
+    real_ld: PathBuf,
 }
 
 fn is_terminal(state: State) -> bool {
@@ -1534,6 +1546,25 @@ impl PreparedEngine {
         } else {
             false
         };
+        let mut splice_summary = receipt::SpliceReceiptSummary::default();
+        for sdir in co.splice_dir.iter().flatten() {
+            if let Some(res) = crate::splice::read_last_result(sdir) {
+                match res.action {
+                    crate::splice::SpliceAction::Baseline => splice_summary.baseline += 1,
+                    crate::splice::SpliceAction::SplicedUnchanged
+                    | crate::splice::SpliceAction::SplicedInplace
+                    | crate::splice::SpliceAction::SplicedSegment => splice_summary.spliced += 1,
+                    crate::splice::SpliceAction::Fallback => {
+                        splice_summary.fallback += 1;
+                        if let Some(reason) = res.reason
+                            && !splice_summary.reasons.contains(&reason)
+                        {
+                            splice_summary.reasons.push(reason);
+                        }
+                    }
+                }
+            }
+        }
         let external_path_deps = plan.external_path_deps_outside_root(host);
         let written = receipt::write(
             host,
@@ -1579,6 +1610,7 @@ impl PreparedEngine {
                 why_rerun: why_rerun.as_deref(),
                 remote: co.remote_stats.as_ref(),
                 test_cache_roots: tests.as_ref().and_then(|t| t.test_cache_roots.as_ref()),
+                splice: splice_summary,
             },
             &confirmed,
         )?;
@@ -1873,6 +1905,8 @@ impl<'a> AttemptSetting<'a> {
             cc_bin_dir: None,
             cc_xqua_exe: None,
             cc_cache_dir: vec![None; n],
+            splice_shim: None,
+            splice_dir: vec![None; n],
             plan,
         };
         co.mark_local_units();
@@ -2287,7 +2321,11 @@ fn run_job(
                 looks: Some(Arc::clone(&looks)),
             };
             let outcome = if job.local {
-                sched.execute_local_with_trace_skip_dir(request, job.trace_skip_dir)
+                sched.execute_local_with_trace_skip_dirs(
+                    request,
+                    job.trace_skip_dir,
+                    job.trace_skip_dir_extra,
+                )
             } else {
                 sched.execute(request)
             };
@@ -3879,15 +3917,18 @@ impl Coordinator<'_> {
             ]),
         }
         allowed.extend(xqua_os::system_optional_ro(self.sandbox_network));
-        if is_run {
-            allowed.push(self.run_out[unit].clone());
+        if is_run || self.splice_dir[unit].is_some() {
+            if is_run {
+                allowed.push(self.run_out[unit].clone());
+            }
             if let Some(dir) = &self.cc_bin_dir {
                 allowed.push(dir.clone());
             }
             if let Some(exe) = &self.cc_xqua_exe {
                 allowed.push(exe.clone());
             }
-        } else if self.graph().pkg(unit).registry.is_none() {
+        }
+        if !is_run && self.graph().pkg(unit).registry.is_none() {
             allowed.push(rustc_args::artifacts(self.graph(), &self.layout, unit).out_dir);
             if self.graph().is_integration_test(unit) {
                 let tmp = self.plan.target_dir().join("tmp");
@@ -5317,8 +5358,30 @@ impl Coordinator<'_> {
             true
         });
         let uses_cranelift = rustc_args::uses_cranelift(self.plan, unit);
+        let require_splice_checkout = self.plan.link_splice.active
+            == xqua_home::LinkSplice::Require
+            && !self.gate
+            && u.key.mode == UnitMode::Build
+            && !u.key.profile.base_release
+            && u.key.profile.opt_level == "0"
+            && matches!(
+                u.lto,
+                crate::graph::Lto::Off
+                    | crate::graph::Lto::OnlyObject
+                    | crate::graph::Lto::ObjectAndBitcode
+            )
+            && matches!(
+                u.key.target,
+                Target::Bin(_)
+                    | Target::Example(_)
+                    | Target::LibTest
+                    | Target::BinTest(_)
+                    | Target::Test(_)
+                    | Target::ExampleTest(_)
+            );
         let portable = static_portable
             && !uses_cranelift
+            && !require_splice_checkout
             && !argv_norm.iter().any(|a| a.contains("<WS>"))
             && !has_ws_env;
         // A portable unit's process sees no caller name, so its key folds
@@ -5926,6 +5989,93 @@ impl Coordinator<'_> {
         self.cc_xqua_exe = Some(xqua_exe);
         self.cc_overlay = Some(Some(overlay.clone()));
         Ok(Some(overlay))
+    }
+
+    fn ensure_splice_shim(&mut self) -> Result<Option<SpliceShim>> {
+        if let Some(cached) = &self.splice_shim {
+            return Ok(cached.clone());
+        }
+        let Some(xqua_exe) = self.plan.args.xqua_exe.clone() else {
+            self.splice_shim = Some(None);
+            return Ok(None);
+        };
+        let xqua_exe = std::fs::canonicalize(&xqua_exe).unwrap_or(xqua_exe);
+        let own_env = &self.plan.default_env;
+        let own_path = xqua_os::env_get(own_env, "PATH").unwrap_or_default();
+
+        #[cfg(target_os = "macos")]
+        let real_ld = {
+            let dev_dir = xqua_os::env_get(own_env, "DEVELOPER_DIR").unwrap_or_default();
+            let sdkroot = xqua_os::env_get(own_env, "SDKROOT").unwrap_or_default();
+            let toolchains = xqua_os::env_get(own_env, "TOOLCHAINS").unwrap_or_default();
+            let cached = self.macos_sdk_cached(dev_dir, sdkroot, toolchains, own_path);
+            (!cached.real_clang.is_empty())
+                .then(|| PathBuf::from(&cached.real_clang))
+                .or_else(|| find_in_path(own_path, &["clang", "cc"]))
+        };
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let real_ld = find_in_path(own_path, &["cc", "gcc", "clang"]);
+        #[cfg(windows)]
+        let real_ld = {
+            let host_arch = msvc_arch(xqua_eco_rust::HOST_TRIPLE);
+            let mut cands = Vec::new();
+            let vc_tools = xqua_os::env_get(own_env, "VCTOOLSINSTALLDIR").unwrap_or_default();
+            if !vc_tools.is_empty() {
+                cands.push(
+                    Path::new(vc_tools)
+                        .join("bin")
+                        .join(format!("Host{host_arch}"))
+                        .join(host_arch)
+                        .join("link.exe"),
+                );
+            }
+            cands.extend(
+                std::env::split_paths(own_path)
+                    .map(|dir| dir.join("link.exe"))
+                    .filter(|cand| !is_git_usr_bin_link(cand)),
+            );
+            let mut found = cands.into_iter().find(|cand| {
+                if !cand.is_file() {
+                    return false;
+                }
+                let mut cmd = std::process::Command::new(cand);
+                cmd.env_clear().envs(own_env);
+                xqua_os::spawn_probe(&mut cmd)
+                    .is_ok_and(|out| is_msvc_linker_banner(&out.stdout, &out.stderr))
+            });
+            if found.is_none() {
+                let own_pf86 = xqua_os::env_get(own_env, "ProgramFiles(x86)")
+                    .unwrap_or(r"C:\Program Files (x86)");
+                found = find_msvc_link_via_vswhere(own_pf86, host_arch, host_arch, own_env);
+            }
+            found
+        };
+
+        let Some(real_ld) = real_ld else {
+            self.splice_shim = Some(None);
+            return Ok(None);
+        };
+
+        let cc_bin_dir = self
+            .cc_bin_dir
+            .clone()
+            .unwrap_or_else(|| self.layout.target_profile_dir.join("cc-bin"));
+        self.host
+            .fs
+            .create_dir_all(&cc_bin_dir)
+            .map_err(io("engine.cc_bin"))?;
+        #[cfg(windows)]
+        let shim_name = "xqua-splice-link.exe";
+        #[cfg(not(windows))]
+        let shim_name = "xqua-splice-cc";
+        let shim_bin = cc_bin_dir.join(shim_name);
+        stage_cc_link(&xqua_exe, &shim_bin).map_err(io("engine.cc_bin"))?;
+
+        let shim = SpliceShim { shim_bin, real_ld };
+        self.cc_bin_dir = Some(cc_bin_dir);
+        self.cc_xqua_exe = Some(xqua_exe);
+        self.splice_shim = Some(Some(shim.clone()));
+        Ok(Some(shim))
     }
 
     #[cfg(target_os = "windows")]
@@ -6872,12 +7022,70 @@ impl Coordinator<'_> {
     /// scratch and, when it holds one, a duplicate of its claim for the
     /// supervisor group.
     fn job(&mut self, unit: usize) -> Result<Job> {
-        let graph = &self.plan.graph;
-        let invocation = self.invocations[unit].clone().ok_or_else(|| {
+        let mut invocation = self.invocations[unit].clone().ok_or_else(|| {
             Error::invariant("engine.invalid_transition", "dispatch before prepare")
         })?;
-        let is_run = graph.units[unit].key.target == Target::Run;
+        let is_run = self.plan.graph.units[unit].key.target == Target::Run;
         let shared = self.placement[unit] == Some(Placement::Shared);
+        let splice_eligible = !is_run
+            && !self.gate
+            && !shared
+            && self.plan.link_splice.active != xqua_home::LinkSplice::Off
+            && {
+                let u = &self.plan.graph.units[unit];
+                u.key.mode == UnitMode::Build
+                    && (!self.plan.explicit_target || u.key.kind == CompileKind::Target)
+                    && !u.key.profile.base_release
+                    && u.key.profile.opt_level == "0"
+                    && matches!(
+                        u.lto,
+                        crate::graph::Lto::Off
+                            | crate::graph::Lto::OnlyObject
+                            | crate::graph::Lto::ObjectAndBitcode
+                    )
+                    && matches!(
+                        u.key.target,
+                        Target::Bin(_)
+                            | Target::Example(_)
+                            | Target::LibTest
+                            | Target::BinTest(_)
+                            | Target::Test(_)
+                            | Target::ExampleTest(_)
+                    )
+                    && self.plan.linker_for(u.key.kind).is_none()
+            }
+            && !invocation
+                .argv
+                .iter()
+                .any(|a| a.starts_with("-Clinker=") || a.starts_with("linker="));
+        if splice_eligible && let Some(shim) = self.ensure_splice_shim()? {
+            let sdir = self.layout.target_profile_dir.join("splice").join(format!(
+                "{}-{}",
+                self.plan.graph.pkg(unit).manifest.name,
+                self.plan.graph.units[unit].metadata
+            ));
+            invocation.argv.push("-C".into());
+            invocation
+                .argv
+                .push(format!("linker={}", shim.shim_bin.display()));
+            xqua_os::env_upsert(
+                &mut invocation.env,
+                "XQUA_LD_REAL",
+                shim.real_ld.to_string_lossy().into_owned(),
+            );
+            xqua_os::env_upsert(
+                &mut invocation.env,
+                "XQUA_LD_SPLICE_DIR",
+                sdir.to_string_lossy().into_owned(),
+            );
+            xqua_os::env_upsert(
+                &mut invocation.env,
+                "XQUA_LD_MODE",
+                self.plan.link_splice.active.as_str().to_string(),
+            );
+            self.splice_dir[unit] = Some(sdir);
+        }
+        let graph = &self.plan.graph;
         // The writable directories, open from here until the unit starts.
         let mut held = Vec::new();
         let tool = if is_run {
@@ -6944,6 +7152,10 @@ impl Coordinator<'_> {
                 let root = self.require_owned(dir.path())?;
                 let dir = HeldDir::create_below(root, dir.path());
                 held.push(dir.map_err(io("engine.incremental"))?);
+            }
+            if let Some(sdir) = &self.splice_dir[unit] {
+                let sroot = self.require_owned(sdir)?;
+                held.push(HeldDir::create_below(sroot, sdir).map_err(io("engine.out_dir"))?);
             }
             #[cfg(windows)]
             unlink_stale_link_outputs(&art);
@@ -7045,6 +7257,17 @@ impl Coordinator<'_> {
                 .ok()
                 .map(xqua_os::simplify_windows_verbatim);
         }
+        let mut trace_skip_dir_extra = None;
+        if !is_run
+            && let Some(sdir) = &self.splice_dir[unit]
+            && read_patch != ReadPatchMode::Off
+            && sdir.starts_with(&self.layout.engine_dir)
+            && dir_has_no_symlinks(sdir)
+        {
+            trace_skip_dir_extra = std::fs::canonicalize(sdir)
+                .ok()
+                .map(xqua_os::simplify_windows_verbatim);
+        }
         Ok(Job::Exec(Box::new(ExecJob {
             unit,
             local: self.local(unit),
@@ -7081,6 +7304,7 @@ impl Coordinator<'_> {
             known_inputs,
             crate_looks: self.crates.looks(),
             trace_skip_dir,
+            trace_skip_dir_extra,
         })))
     }
 
@@ -7102,12 +7326,15 @@ impl Coordinator<'_> {
             if let Some(dir) = self.incr_dir[unit].as_ref().filter(|_| self.incr[unit]) {
                 rw.push(dir.path().to_path_buf());
             }
+            if let Some(sdir) = &self.splice_dir[unit] {
+                rw.push(sdir.clone());
+            }
             if self.graph().is_integration_test(unit) && self.plan.withheld_target_dir().is_none() {
                 rw.push(self.plan.target_dir().join("tmp"));
             }
         }
         let mut ro = vec![ws_root.clone(), self.plan.sysroot.clone()];
-        if is_run {
+        if is_run || self.splice_dir[unit].is_some() {
             if let Some(dir) = &self.cc_bin_dir {
                 ro.push(dir.clone());
             }

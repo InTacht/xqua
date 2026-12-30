@@ -1984,6 +1984,7 @@ mod tests {
             rustc_args_forces_checkout: false,
             test_policy,
             dev_codegen: crate::plan::ResolvedDevCodegen::default(),
+            link_splice: crate::plan::ResolvedLinkSplice::default(),
         }
     }
 
