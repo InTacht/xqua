@@ -60,6 +60,9 @@ pub(crate) fn legacy_gate<'a>(
     repo_id: &str,
     commit: &str,
 ) -> Result<Option<LegacyGate<'a>>> {
+    if workspace.laws != Default::default() {
+        return Ok(None);
+    }
     let test = &workspace.test;
     let provable = match gate.kind() {
         GateKind::Test => {
@@ -90,11 +93,13 @@ pub(crate) fn legacy_gate<'a>(
     }))
 }
 
-/// `--via cargo` and `xqua prove` gates never applied `read_patch`.
+/// `--via cargo`, `xqua prove`, and `xqua laws` gates never applied `read_patch`.
 fn runs_without_tracing(argv: &[String]) -> bool {
     let mut words = argv.iter().map(String::as_str);
     words.next() == Some("xqua")
-        && (argv.get(1).is_some_and(|verb| verb == "prove")
+        && (argv
+            .get(1)
+            .is_some_and(|verb| verb == "prove" || verb == "laws")
             || words
                 .take_while(|word| *word != "--")
                 .any(|word| word == "--via" || word.starts_with("--via=")))

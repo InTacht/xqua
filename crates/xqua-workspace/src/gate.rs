@@ -151,6 +151,9 @@ impl Workspace {
         if self.go != Default::default() {
             settings.push(("go", content_key(&self.go)?));
         }
+        if self.laws != Default::default() {
+            settings.push(("laws", content_key(&self.laws)?));
+        }
         Ok(settings)
     }
 
@@ -243,6 +246,11 @@ mod tests {
             (TEST, "", "[js]\ntest_runner = \"vitest\"\n"),
             (TEST, "", "[python]\ntest_runner = \"pytest\"\n"),
             (TEST, "", "[go]\ncgo = true\n"),
+            (
+                TEST,
+                "",
+                "[laws]\npaths = [\"specs/**\"]\ntaint = \"deny\"\n",
+            ),
         ] {
             assert_ne!(
                 digest(argv, gate, rest),

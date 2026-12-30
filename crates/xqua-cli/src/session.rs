@@ -493,6 +493,34 @@ pub fn run(home: &Home, host: &Host<'_>, args: &SessionArgs) -> Result<Output> {
         }
         SessionCmd::Gate { id, .. } => {
             let id = SessionId::parse(id.clone())?;
+            let pre_status = sessions.status(id.as_str())?;
+            if pre_status.record.kind == SessionKind::Work
+                && !pre_status.record.workspace.is_empty()
+            {
+                let ws = Workspaces::new(home, host).load(&pre_status.record.workspace)?;
+                if ws.laws.effective_taint() == xqua_workspace::LawEnforcement::Deny
+                    || ws.laws.effective_check_mutation() == xqua_workspace::LawEnforcement::Deny
+                {
+                    for repo in &pre_status.record.repos {
+                        let ctx = crate::run::Context {
+                            session: Some(pre_status.record.clone()),
+                            repo_id: repo.repo_id.clone(),
+                            worktree: PathBuf::from(&repo.worktree),
+                            checkout: repo.checkout_id.clone(),
+                            gate_workspace: Some(ws.clone()),
+                        };
+                        let (_, report) = crate::laws::evaluate_laws(
+                            home,
+                            host,
+                            &ctx,
+                            std::path::Path::new(&repo.worktree),
+                            None,
+                            false,
+                        )?;
+                        crate::laws::enforce_laws_report(&report)?;
+                    }
+                }
+            }
             record_output(sessions.gate(id.as_str())?)
         }
         SessionCmd::Land { id, .. } => {
@@ -1465,6 +1493,7 @@ fn record_json(record: &SessionRecord) -> Value {
         "required_gates": record.required_gates,
         "protected_globs": record.protected_globs,
         "high_risk_globs": record.high_risk_globs,
+        "law_globs": record.law_globs,
         "high_risk_paths": record.listed_high_risk_paths(),
         "extra_approval_required": record.extra_approval_required(),
         "signing_required": record.signing_required,

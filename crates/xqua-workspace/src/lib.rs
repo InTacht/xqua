@@ -20,8 +20,9 @@ pub use config::{
 };
 pub use gate::GateKind;
 pub use model::{
-    BuildConfig, CheckoutKind, CheckoutRecord, DEFAULT_PROVE_ALLOWED_AXIOMS, GateSpec,
-    GateTestCachePolicy, Member, MemberStatus, ProveFormalSpec, ProveFuzzEngine, ProveFuzzSpec,
+    AutoresearchDirection, AutoresearchSpec, BuildConfig, CheckoutKind, CheckoutRecord,
+    DEFAULT_PROVE_ALLOWED_AXIOMS, GateSpec, GateTestCachePolicy, LawEnforcement, LawsPolicy,
+    Member, MemberStatus, MetricDecimal, ProveFormalSpec, ProveFuzzEngine, ProveFuzzSpec,
     ProveSimKind, ProveSimSpec, ProveSpec, ProveTargetKind, QueueApprovals, REPO_MAY,
     RemoteWorkspaceConfig, RepoMay, RustFormalBackend, SigningPolicy, TaskParamSpec, TaskParamType,
     TaskSpec, TrustedKey, Workspace, WorkspaceStatus, WorkspaceTestSpec, merge_posture,

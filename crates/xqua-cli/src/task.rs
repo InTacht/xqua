@@ -361,12 +361,14 @@ fn resolve_task_workspace(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (ws.tasks, ws.build.read_patch),
             Err(e) => return Err(Error::from_io("workspace.read", e)),
         };
+        let mut protected_globs = rec.protected_globs.clone();
+        protected_globs.extend(rec.law_globs.iter().cloned());
         return Ok(TaskContext {
             workspace_name: ws.name,
             ws_root,
             config_root: ws.root,
             tasks,
-            protected_globs: rec.protected_globs.clone(),
+            protected_globs,
             ws_build_read_patch,
             context,
         });
@@ -394,12 +396,14 @@ fn resolve_task_workspace(
                     Error::operational("workspace.utf8", "xqua.toml is not valid UTF-8")
                 })?;
                 let cfg = xqua_workspace::parse_toml(text)?;
+                let mut protected_globs = cfg.scope.protected;
+                protected_globs.extend(cfg.laws.paths);
                 return Ok(TaskContext {
                     workspace_name: cfg.name,
                     ws_root: dir.clone(),
                     config_root: dir,
                     tasks: cfg.tasks,
-                    protected_globs: cfg.scope.protected,
+                    protected_globs,
                     ws_build_read_patch: cfg.build.read_patch,
                     context,
                 });

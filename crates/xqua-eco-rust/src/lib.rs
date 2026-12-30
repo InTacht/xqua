@@ -121,6 +121,109 @@ pub const HOST_TRIPLE: &str = {
     }
 };
 
+/// Compare base and head `xqua.toml` bytes and return human-readable reasons if
+/// any verification gate, law policy, quarantine, or prove constraint was weakened.
+pub fn xqua_toml_weakening_reasons(base_bytes: &[u8], head_bytes: &[u8]) -> Vec<String> {
+    use std::{collections::BTreeSet, str::FromStr};
+
+    use toml_edit::{DocumentMut, Item};
+
+    let (Ok(base_str), Ok(head_str)) = (
+        std::str::from_utf8(base_bytes),
+        std::str::from_utf8(head_bytes),
+    ) else {
+        return Vec::new();
+    };
+    let (Ok(base_doc), Ok(head_doc)) = (
+        DocumentMut::from_str(base_str),
+        DocumentMut::from_str(head_str),
+    ) else {
+        return Vec::new();
+    };
+
+    fn str_set(item: Option<&Item>) -> BTreeSet<String> {
+        item.and_then(Item::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    fn enforcement_rank(item: Option<&Item>) -> u8 {
+        match item.and_then(Item::as_str) {
+            Some("deny") => 2,
+            Some("warn") => 1,
+            _ => 0,
+        }
+    }
+    fn aot_len(item: Option<&Item>) -> usize {
+        item.and_then(Item::as_array_of_tables)
+            .map_or(0, |a| a.len())
+    }
+
+    let mut reasons = Vec::new();
+    let base_gates_req = str_set(base_doc.get("gates").and_then(|g| g.get("required")));
+    let head_gates_req = str_set(head_doc.get("gates").and_then(|g| g.get("required")));
+    for missing in base_gates_req.difference(&head_gates_req) {
+        reasons.push(format!("removed required gate `{missing}`"));
+    }
+
+    let base_laws = base_doc.get("laws");
+    let head_laws = head_doc.get("laws");
+    let base_law_paths = str_set(base_laws.and_then(|l| l.get("paths")));
+    let head_law_paths = str_set(head_laws.and_then(|l| l.get("paths")));
+    for missing in base_law_paths.difference(&head_law_paths) {
+        reasons.push(format!("removed [laws].paths glob `{missing}`"));
+    }
+    let base_gov = str_set(base_laws.and_then(|l| l.get("governed")));
+    let head_gov = str_set(head_laws.and_then(|l| l.get("governed")));
+    for missing in base_gov.difference(&head_gov) {
+        reasons.push(format!("removed [laws].governed glob `{missing}`"));
+    }
+    if enforcement_rank(head_laws.and_then(|l| l.get("taint")))
+        < enforcement_rank(base_laws.and_then(|l| l.get("taint")))
+    {
+        reasons.push("weakened [laws].taint enforcement".to_string());
+    }
+    if enforcement_rank(head_laws.and_then(|l| l.get("check_mutation")))
+        < enforcement_rank(base_laws.and_then(|l| l.get("check_mutation")))
+    {
+        reasons.push("weakened [laws].check_mutation enforcement".to_string());
+    }
+
+    let base_q = str_set(base_doc.get("test").and_then(|t| t.get("quarantine")));
+    let head_q = str_set(head_doc.get("test").and_then(|t| t.get("quarantine")));
+    for added in head_q.difference(&base_q) {
+        reasons.push(format!("added [test].quarantine entry `{added}`"));
+    }
+
+    let base_prove = base_doc.get("prove");
+    let head_prove = head_doc.get("prove");
+    if base_prove
+        .and_then(|p| p.get("fail_on_unverified"))
+        .and_then(Item::as_bool)
+        == Some(true)
+        && head_prove
+            .and_then(|p| p.get("fail_on_unverified"))
+            .and_then(Item::as_bool)
+            != Some(true)
+    {
+        reasons.push("disabled [prove].fail_on_unverified".to_string());
+    }
+    if aot_len(head_prove.and_then(|p| p.get("fuzz")))
+        < aot_len(base_prove.and_then(|p| p.get("fuzz")))
+    {
+        reasons.push("removed [[prove.fuzz]] target".to_string());
+    }
+    if aot_len(head_prove.and_then(|p| p.get("sim")))
+        < aot_len(base_prove.and_then(|p| p.get("sim")))
+    {
+        reasons.push("removed [[prove.sim]] target".to_string());
+    }
+    reasons
+}
+
 #[cfg(test)]
 mod host_triple_tests {
     use super::HOST_TRIPLE;

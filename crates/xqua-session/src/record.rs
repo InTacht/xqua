@@ -511,6 +511,9 @@ fn render_record(record: &SessionRecord) -> String {
     doc["required_gates"] = Item::Value(Value::Array(string_array(&record.required_gates)));
     doc["protected_globs"] = Item::Value(Value::Array(string_array(&record.protected_globs)));
     doc["high_risk_globs"] = Item::Value(Value::Array(string_array(&record.high_risk_globs)));
+    if !record.law_globs.is_empty() {
+        doc["law_globs"] = Item::Value(Value::Array(string_array(&record.law_globs)));
+    }
     if record.signing_required {
         doc["signing_required"] = value(true);
     }
@@ -600,6 +603,7 @@ fn parse_record(bytes: &[u8]) -> Result<SessionRecord> {
     }
     let protected_globs = optional_globs(&doc, "protected_globs")?;
     let high_risk_globs = optional_globs(&doc, "high_risk_globs")?;
+    let law_globs = optional_globs(&doc, "law_globs")?;
     let signing_required = match doc.get("signing_required") {
         None => false,
         Some(item) => item.as_bool().ok_or_else(|| {
@@ -676,6 +680,7 @@ fn parse_record(bytes: &[u8]) -> Result<SessionRecord> {
         required_gates,
         protected_globs,
         high_risk_globs,
+        law_globs,
         signing_required,
         trusted_keys,
         repos,
@@ -1323,6 +1328,7 @@ mod tests {
             required_gates: Vec::new(),
             protected_globs: Vec::new(),
             high_risk_globs: Vec::new(),
+            law_globs: Vec::new(),
             signing_required: true,
             trusted_keys: vec![xqua_workspace::TrustedKey {
                 id: id.clone(),

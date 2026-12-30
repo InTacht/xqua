@@ -386,6 +386,7 @@ pub(crate) fn parse_workspace_bytes(bytes: &[u8], root: &Path) -> Result<Workspa
         python: config.python,
         go: config.go,
         queue_approvals: config.queue_approvals,
+        laws: config.laws,
     })
 }
 
