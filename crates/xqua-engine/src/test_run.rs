@@ -928,6 +928,54 @@ fn suite_id_for_unit(graph: &UnitGraph, unit: usize) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn lookup_cas_or_kept(
+    cas: &Cas<'_>,
+    remote: Option<&dyn xqua_build::RemoteActionStore>,
+    engine_dir: &Path,
+    suite_id: &str,
+    workspace_root: &Path,
+    stat: &Mutex<&mut StatCache>,
+    suite_key: &TestSuiteKey,
+    is_gate: bool,
+    sandbox_mode: TestSandboxMode,
+    allow_confined: bool,
+    open_network_label: Option<&str>,
+) -> Result<CacheLookup> {
+    let cas_hit = test_cache::lookup_cached_suite(
+        cas,
+        remote,
+        workspace_root,
+        stat,
+        suite_key,
+        is_gate,
+        sandbox_mode,
+        allow_confined,
+        open_network_label,
+    )?;
+    if !matches!(cas_hit, CacheLookup::Miss { .. }) || is_gate {
+        return Ok(cas_hit);
+    }
+    if let Some((record, stdout, stderr)) = crate::test_kept::lookup(
+        engine_dir,
+        suite_id,
+        workspace_root,
+        stat,
+        suite_key,
+        is_gate,
+        sandbox_mode,
+        allow_confined,
+        open_network_label,
+    )? {
+        return Ok(CacheLookup::HitLocal {
+            record,
+            stdout,
+            stderr,
+        });
+    }
+    Ok(cas_hit)
+}
+
 fn target_label_for_unit(graph: &UnitGraph, unit: usize) -> String {
     let key = &graph.units[unit].key;
     let m = &graph.packages[key.pkg].manifest;
@@ -2506,6 +2554,34 @@ pub(crate) fn run(
             );
         }
         let target_label = target_label_for_unit(graph, unit);
+        let target_exact_key = match u.key.target {
+            Target::LibTest => Some((
+                pkg_manifest.name.clone(),
+                "lib".to_string(),
+                pkg_manifest.name.clone(),
+            )),
+            Target::BinTest(i) => Some((
+                pkg_manifest.name.clone(),
+                "bin".to_string(),
+                pkg_manifest.bins[i].name.clone(),
+            )),
+            Target::Test(i) => Some((
+                pkg_manifest.name.clone(),
+                "test".to_string(),
+                pkg_manifest.tests[i].name.clone(),
+            )),
+            _ => None,
+        };
+        let mut effective_test_args = plan.args.test_args.clone();
+        if plan.args.test_name.is_none()
+            && effective_test_args.is_empty()
+            && let Some(ref key) = target_exact_key
+            && let Some(exact_tests) = plan.args.per_target_tests.get(key)
+            && !exact_tests.is_empty()
+        {
+            effective_test_args.push("--exact".to_string());
+            effective_test_args.extend(exact_tests.iter().cloned());
+        }
         let eff_confinement =
             confined_enabled.then(|| resolve_effective_confinement(test_cfg.confinement, is_it));
         let confinement_tag = eff_confinement.map(|mode| {
@@ -2527,7 +2603,7 @@ pub(crate) fn run(
                 out_dir,
                 own_directive_envs,
                 test_name: plan.args.test_name.as_deref(),
-                test_args: &plan.args.test_args,
+                test_args: &effective_test_args,
                 workers,
                 env_exec: &base_env.exec,
                 tokens,
@@ -2613,7 +2689,7 @@ pub(crate) fn run(
         if let Some(name) = &plan.args.test_name {
             argv.push(name.clone());
         }
-        argv.extend(plan.args.test_args.iter().cloned());
+        argv.extend(effective_test_args.iter().cloned());
         let workdir = pkg_manifest.dir.clone();
         let no_cache_reason = global_no_cache_reason.clone().or_else(|| {
             if quarantined {
@@ -2893,9 +2969,11 @@ pub(crate) fn run(
                     break;
                 }
                 let lookup = if spec.cache_eligible {
-                    test_cache::lookup_cached_suite(
+                    lookup_cas_or_kept(
                         cas,
                         remote,
+                        &layout.engine_dir,
+                        &spec.suite_id,
                         &plan.inputs.workspace_root,
                         &stat_mutex,
                         &spec.suite_key,
@@ -3005,6 +3083,7 @@ pub(crate) fn run(
                 host,
                 home,
                 plan,
+                &layout.engine_dir,
                 cas,
                 remote,
                 sched,
@@ -3342,6 +3421,15 @@ pub(crate) fn run(
                             &cap.outcome.stdout,
                             &cap.outcome.stderr,
                         )?;
+                        let _ = crate::test_kept::store(
+                            &layout.engine_dir,
+                            &spec.suite_id,
+                            record,
+                            rp_bytes,
+                            &cap.outcome.stdout,
+                            &cap.outcome.stderr,
+                            is_gate,
+                        );
                         record_cache_root(record, &mut root_records, &mut root_blobs);
                         if let Some(r) = remote
                             && r.can_write()
@@ -3429,9 +3517,11 @@ pub(crate) fn run(
             }
             doctests_started += 1;
             let lookup = if spec.cache_eligible {
-                test_cache::lookup_cached_suite(
+                lookup_cas_or_kept(
                     cas,
                     remote,
+                    &layout.engine_dir,
+                    &spec.suite_id,
                     &plan.inputs.workspace_root,
                     &stat_mutex,
                     &spec.suite_key,
@@ -3777,6 +3867,15 @@ pub(crate) fn run(
                             &cap.outcome.stdout,
                             &cap.outcome.stderr,
                         )?;
+                        let _ = crate::test_kept::store(
+                            &layout.engine_dir,
+                            &spec.suite_id,
+                            record,
+                            rp_bytes,
+                            &cap.outcome.stdout,
+                            &cap.outcome.stderr,
+                            is_gate,
+                        );
                         record_cache_root(record, &mut root_records, &mut root_blobs);
                         if let Some(r) = remote
                             && r.can_write()
@@ -3983,6 +4082,7 @@ fn run_parallel_suites(
     host: &Host<'_>,
     home: &Home,
     plan: &EnginePlan,
+    engine_dir: &Path,
     cas: &Cas<'_>,
     remote: Option<&dyn RemoteActionStore>,
     sched: &Scheduler<'_>,
@@ -4056,9 +4156,11 @@ fn run_parallel_suites(
                             remaining,
                         ));
                         let lookup = if spec.cache_eligible {
-                            test_cache::lookup_cached_suite(
+                            lookup_cas_or_kept(
                                 cas,
                                 remote,
+                                engine_dir,
+                                &spec.suite_id,
                                 &plan.inputs.workspace_root,
                                 stat_mutex,
                                 &spec.suite_key,

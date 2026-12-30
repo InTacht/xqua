@@ -127,6 +127,8 @@ pub struct BridgeCli {
     pub context_budget_bytes: Option<usize>,
     /// The bound of a native run.
     pub ceiling: Option<xqua_engine::NativeCeiling>,
+    /// Test granularity for `xqua test --affected`.
+    pub granularity: Option<xqua_intel::TestGranularity>,
 }
 
 impl BridgeCli {
@@ -224,6 +226,7 @@ fn split_argv_inner(raw: &[OsString], allow_run: bool) -> Option<BridgeCli> {
     let mut remote_require = false;
     let mut eco = EcosystemFilter::Auto;
     let mut sandbox = None;
+    let mut granularity: Option<xqua_intel::TestGranularity> = None;
     let mut no_failure_context = false;
     let mut context_budget_bytes = None;
     let mut parse_error: Option<(&'static str, String)> = None;
@@ -355,6 +358,27 @@ fn split_argv_inner(raw: &[OsString], allow_run: bool) -> Option<BridgeCli> {
                     ));
                 }
                 None => {}
+            }
+        } else if token == "--granularity" || token.starts_with("--granularity=") {
+            let value = match token.split_once('=') {
+                Some((_, value)) => Some(value),
+                None => {
+                    let next = raw.get(index + 1).filter(|next| *next != "--");
+                    index += usize::from(next.is_some());
+                    next.map(String::as_str)
+                }
+            };
+            index += 1;
+            match value {
+                Some("target") => granularity = Some(xqua_intel::TestGranularity::Target),
+                Some("test") => granularity = Some(xqua_intel::TestGranularity::Test),
+                _ if parse_error.is_none() => {
+                    parse_error = Some((
+                        "build.bad_arg",
+                        "--granularity must be target or test".to_string(),
+                    ));
+                }
+                _ => {}
             }
         } else if token == "--no-failure-context" {
             no_failure_context = true;
@@ -497,6 +521,7 @@ fn split_argv_inner(raw: &[OsString], allow_run: bool) -> Option<BridgeCli> {
         no_failure_context,
         context_budget_bytes,
         ceiling: None,
+        granularity,
     })
 }
 
@@ -957,6 +982,18 @@ pub fn run_bridge(home: &Home, host: &Host<'_>, cli: &BridgeCli) -> Result<(Valu
         return Err(Error::usage(
             "intel.unsupported_affected_subcommand",
             "--affected is only supported on `xqua check`, `xqua lint`, `xqua clippy`, and `xqua test`",
+        ));
+    }
+    if cli.granularity.is_some() && sub != "test" {
+        return Err(Error::usage(
+            "build.bad_arg",
+            "--granularity is only supported on `xqua test`",
+        ));
+    }
+    if cli.granularity == Some(xqua_intel::TestGranularity::Test) && !cli.affected {
+        return Err(Error::usage(
+            "build.granularity_requires_affected",
+            "--granularity test requires --affected",
         ));
     }
     if cli.base.is_some() && !cli.affected {
@@ -1716,6 +1753,7 @@ fn run_js_bridge_inner(
         .session
         .as_ref()
         .map(|_| canon_simplified(host, &context.worktree));
+    let mut gran_js_args: Vec<String> = Vec::new();
     if cli.affected {
         let request = xqua_intel::ImpactRequest {
             base_ref: cli.base.clone(),
@@ -1756,6 +1794,14 @@ fn run_js_bridge_inner(
                 }
                 return Ok((data, 0));
             }
+            if mode == xqua_engine::js::JsMode::Test
+                && cli.granularity == Some(xqua_intel::TestGranularity::Test)
+                && let Ok(reach) = xqua_intel::compute_test_reachability(home, host, &cwd, &impact)
+            {
+                for files in reach.js_test_files.into_values() {
+                    gran_js_args.extend(files);
+                }
+            }
         }
     }
     let config = home.config(host)?;
@@ -1766,6 +1812,9 @@ fn run_js_bridge_inner(
     options.manifest_path = manifest.clone();
     options.sandbox = sandbox;
     options.read_patch = read_patch;
+    if !gran_js_args.is_empty() && trailing_argv(&cli.argv).is_empty() {
+        options.extra_args = gran_js_args;
+    }
     if manifest_selects_js(manifest.as_deref())
         && manifest
             .as_ref()
@@ -2058,6 +2107,7 @@ fn run_py_bridge_inner(
         manifest.as_deref(),
     )?;
     xqua_eco_js::detect::check_py_lock_supported(&detected)?;
+    let mut gran_py_args: Vec<String> = Vec::new();
     if cli.affected {
         let request = xqua_intel::ImpactRequest {
             base_ref: cli.base.clone(),
@@ -2100,6 +2150,14 @@ fn run_py_bridge_inner(
                 }
                 return Ok((data, 0));
             }
+            if mode == xqua_engine::PyMode::Test
+                && cli.granularity == Some(xqua_intel::TestGranularity::Test)
+                && let Ok(reach) = xqua_intel::compute_test_reachability(home, host, &cwd, &impact)
+            {
+                for files in reach.py_test_files.into_values() {
+                    gran_py_args.extend(files);
+                }
+            }
         }
     }
     let config = home.config(host)?;
@@ -2108,6 +2166,9 @@ fn run_py_bridge_inner(
     let mut options = xqua_engine::PyRunOptions::new(mode, &cwd);
     options.manifest_path = manifest.clone().or(detected.py_manifest.clone());
     options.sandbox = sandbox;
+    if !gran_py_args.is_empty() && trailing_argv(&cli.argv).is_empty() {
+        options.extra_args = gran_py_args;
+    }
     options.read_patch = read_patch;
     options.extra_args = trailing_argv(&cli.argv);
     options.check = mode == xqua_engine::PyMode::Fmt
@@ -2371,6 +2432,7 @@ fn run_go_bridge_inner(
         manifest.as_deref(),
     )?;
     xqua_eco_js::detect::check_go_lock_supported(&detected)?;
+    let mut gran_go_args: Vec<String> = Vec::new();
     if cli.affected {
         let request = xqua_intel::ImpactRequest {
             base_ref: cli.base.clone(),
@@ -2413,6 +2475,16 @@ fn run_go_bridge_inner(
                 }
                 return Ok((data, 0));
             }
+            if mode == xqua_engine::GoMode::Test
+                && cli.granularity == Some(xqua_intel::TestGranularity::Test)
+                && let Ok(reach) = xqua_intel::compute_test_reachability(home, host, &cwd, &impact)
+            {
+                let pats: Vec<String> = reach.go_test_patterns.into_values().flatten().collect();
+                if !pats.is_empty() {
+                    gran_go_args.push("-run".to_string());
+                    gran_go_args.push(format!("^({})$", pats.join("|")));
+                }
+            }
         }
     }
     let config = home.config(host)?;
@@ -2422,7 +2494,11 @@ fn run_go_bridge_inner(
     options.manifest_path = manifest.clone().or(detected.go_mod.clone());
     options.sandbox = sandbox;
     options.read_patch = read_patch;
-    options.extra_args = trailing_argv(&cli.argv);
+    options.extra_args = if !gran_go_args.is_empty() && trailing_argv(&cli.argv).is_empty() {
+        gran_go_args
+    } else {
+        trailing_argv(&cli.argv)
+    };
     options.check = mode == xqua_engine::GoMode::Fmt
         && cli
             .argv
@@ -4289,6 +4365,13 @@ fn run_engine_affected(
     } else {
         None
     };
+    let mut selected_tests_plan: Option<Vec<xqua_intel::SelectedTargetTests>> = None;
+    let granularity_label =
+        if !is_check_mode && cli.granularity == Some(xqua_intel::TestGranularity::Test) {
+            "test"
+        } else {
+            "target"
+        };
     let (targets_empty, selected_count) = if let Some(reason) = widen_reason {
         if !impact.fallback_reasons.iter().any(|r| r == reason) {
             impact.fallback_reasons.push(reason.to_string());
@@ -4305,6 +4388,37 @@ fn run_engine_affected(
         (count == 0, count)
     } else {
         include_named_targets(&mut impact, args.argv());
+        if cli.granularity == Some(xqua_intel::TestGranularity::Test) {
+            let reach = xqua_intel::compute_test_reachability(home, host, policy_dir, &impact)?;
+            let mut keep = std::collections::BTreeSet::new();
+            let mut per_target = std::collections::BTreeMap::new();
+            for st in &reach.per_target {
+                if st.wide_target || !st.tests.is_empty() {
+                    keep.insert((st.package.clone(), st.target_kind, st.target_name.clone()));
+                }
+                if !st.wide_target && !st.tests.is_empty() {
+                    let kind_str = match st.target_kind {
+                        xqua_intel::AffectedTargetKind::Lib => "lib",
+                        xqua_intel::AffectedTargetKind::Bin => "bin",
+                        xqua_intel::AffectedTargetKind::Test => "test",
+                        xqua_intel::AffectedTargetKind::Doctest => "doctest",
+                    };
+                    per_target.insert(
+                        (
+                            st.package.clone(),
+                            kind_str.to_string(),
+                            st.target_name.clone(),
+                        ),
+                        st.tests.clone(),
+                    );
+                }
+            }
+            impact
+                .affected_targets
+                .retain(|t| keep.contains(&(t.package.clone(), t.kind, t.name.clone())));
+            args.set_per_target_tests(per_target);
+            selected_tests_plan = Some(reach.per_target);
+        }
         args.affected_filter = Some(to_engine_affected_filter(&impact.affected_targets));
         let count = impact.affected_targets.len();
         (count == 0, count)
@@ -4373,7 +4487,7 @@ fn run_engine_affected(
                 },
                 "affected": affected_metadata_json(
                     &impact,
-                    "target",
+                    granularity_label,
                     SelectedAffectedTargets::Test(&[]),
                     true,
                 ),
@@ -4435,12 +4549,18 @@ fn run_engine_affected(
             .map(engine_target_to_intel)
             .collect();
         let skipped_all = selected_targets.is_empty();
-        affected_metadata_json(
+        let mut meta = affected_metadata_json(
             &impact,
-            "target",
+            granularity_label,
             SelectedAffectedTargets::Test(&selected_targets),
             skipped_all,
-        )
+        );
+        if let Some(ref sel) = selected_tests_plan
+            && let Some(obj) = meta.as_object_mut()
+        {
+            obj.insert("selected_tests".to_string(), json!(sel));
+        }
+        meta
     };
     let mut data = built.data;
     if !is_check_mode && affected["skipped_all"] == true {
@@ -5102,6 +5222,7 @@ mod tests {
                 no_failure_context: false,
                 context_budget_bytes: None,
                 ceiling: None,
+                granularity: None,
             })
         );
 
@@ -5149,6 +5270,7 @@ mod tests {
                 no_failure_context: false,
                 context_budget_bytes: None,
                 ceiling: None,
+                granularity: None,
             })
         );
 
@@ -5179,6 +5301,7 @@ mod tests {
                 no_failure_context: false,
                 context_budget_bytes: None,
                 ceiling: None,
+                granularity: None,
             })
         );
 
@@ -5210,6 +5333,7 @@ mod tests {
                 no_failure_context: false,
                 context_budget_bytes: None,
                 ceiling: None,
+                granularity: None,
             })
         );
 
@@ -5242,6 +5366,7 @@ mod tests {
                 no_failure_context: false,
                 context_budget_bytes: None,
                 ceiling: None,
+                granularity: None,
             })
         );
 
@@ -5283,6 +5408,7 @@ mod tests {
                 no_failure_context: false,
                 context_budget_bytes: None,
                 ceiling: None,
+                granularity: None,
             })
         );
 

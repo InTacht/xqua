@@ -893,7 +893,7 @@ fn verify_blob_hash(expected: &BlobKey, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn verify_patch_with_stat(
+pub(crate) fn verify_patch_with_stat(
     workspace_root: &Path,
     patch: &ReadPatch,
     stat: &Mutex<&mut StatCache>,

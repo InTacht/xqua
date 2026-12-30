@@ -41,6 +41,7 @@ mod shared;
 mod statcache;
 mod test_access;
 mod test_cache;
+mod test_kept;
 mod test_posture;
 mod test_run;
 #[cfg(test)]

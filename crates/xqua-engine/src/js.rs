@@ -126,6 +126,7 @@ pub struct JsRunOptions {
     /// [`SupervisedCommand`]. When absent, the child is still a process tree
     /// via `spawn_direct` (no death-pipe supervisor).
     pub supervisor: Option<PathBuf>,
+    pub extra_args: Vec<String>,
 }
 
 impl JsRunOptions {
@@ -143,6 +144,7 @@ impl JsRunOptions {
             lint_tool: None,
             read_patch: ReadPatchMode::Off,
             supervisor: None,
+            extra_args: Vec::new(),
         }
     }
 }
@@ -1461,16 +1463,20 @@ fn build_argv(
             );
             argv
         }
-        JsMode::Test => match options.test_runner.unwrap_or(JsTestRunner::Node) {
-            JsTestRunner::Node => vec![tool, "--test".to_string()],
-            JsTestRunner::Bun => vec![tool, "test".to_string()],
-            JsTestRunner::Deno => vec![tool, "test".to_string()],
-            JsTestRunner::Vitest => vec![
-                tool,
-                "node_modules/vitest/vitest.mjs".to_string(),
-                "run".to_string(),
-            ],
-        },
+        JsMode::Test => {
+            let mut argv = match options.test_runner.unwrap_or(JsTestRunner::Node) {
+                JsTestRunner::Node => vec![tool, "--test".to_string()],
+                JsTestRunner::Bun => vec![tool, "test".to_string()],
+                JsTestRunner::Deno => vec![tool, "test".to_string()],
+                JsTestRunner::Vitest => vec![
+                    tool,
+                    "node_modules/vitest/vitest.mjs".to_string(),
+                    "run".to_string(),
+                ],
+            };
+            argv.extend(options.extra_args.iter().cloned());
+            argv
+        }
         JsMode::Lint => match options.lint_tool.unwrap_or(JsLintTool::Oxlint) {
             JsLintTool::Oxlint => vec![
                 tool,
