@@ -2977,23 +2977,6 @@ exit 0
         refused(&fx, &["build", "-p", "util", "--features", "nope"], &[]),
         "build.feature_unknown"
     );
-    // Explicit resolver "1" and virtual workspaces without `resolver` both build
-    // natively using Cargo v1 feature unification.
-    {
-        let root = fx.ws.join("Cargo.toml");
-        let saved = std::fs::read(&root).expect("root manifest");
-        edit("Cargo.toml", "resolver = \"2\"", "resolver = \"1\"");
-        ok(
-            &xqua(&fx.home, &fx.ws, &["build", "--json"]),
-            "resolver 1 native build",
-        );
-        edit("Cargo.toml", "resolver = \"1\"\n", "");
-        ok(
-            &xqua(&fx.home, &fx.ws, &["build", "--json"]),
-            "virtual workspace without resolver defaults to v1",
-        );
-        std::fs::write(&root, saved).expect("restore root");
-    }
     with(
         "Cargo.toml",
         "",
@@ -4968,4 +4951,29 @@ fn patch_crates_io_path_lock_test_and_metadata() {
     ok(&test_out, "test -p app with patch");
     let meta = xqua(&home, &ws, &["metadata", "--format-version", "1", "--json"]);
     ok(&meta, "metadata with patch");
+}
+
+#[test]
+fn test_engine_resolver_v1_and_virtual_workspace() {
+    let fx = fixture("e2d-resolver-v1");
+    let root = fx.ws.join("Cargo.toml");
+    let text = std::fs::read_to_string(&root).expect("root manifest");
+    assert!(text.contains("resolver = \"2\""));
+
+    std::fs::write(
+        &root,
+        text.replacen("resolver = \"2\"", "resolver = \"1\"", 1),
+    )
+    .expect("write resolver 1");
+    ok(
+        &xqua(&fx.home, &fx.ws, &["build", "--json"]),
+        "resolver 1 native build",
+    );
+
+    std::fs::write(&root, text.replacen("resolver = \"2\"\n", "", 1))
+        .expect("write virtual workspace");
+    ok(
+        &xqua(&fx.home, &fx.ws, &["build", "--json"]),
+        "virtual workspace without resolver defaults to v1",
+    );
 }

@@ -1073,7 +1073,9 @@ fn test_bridge_refusals() {
         refused_after(
             &fx,
             "Cargo.toml",
-            &format!("{root}\n[patch.crates-io]\nalpha = {{ path = \"util\" }}\n")
+            &format!(
+                "{root}\n[patch.crates-io]\nalpha = {{ git = \"https://example.com/alpha.git\" }}\n"
+            )
         ),
         "conformance.patch"
     );

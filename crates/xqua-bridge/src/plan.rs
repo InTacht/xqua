@@ -712,7 +712,7 @@ impl Plan {
 pub(crate) fn map_manifest_refusal(error: Error) -> Error {
     let code = match error.code.as_str() {
         "lock.git_source_unsupported" => "conformance.git_dependency",
-        "manifest.patch_unsupported" => "conformance.patch",
+        "manifest.patch_unsupported" | "manifest.patch_git_unsupported" => "conformance.patch",
         "manifest.replace_unsupported" | "lock.replace_unsupported" => "conformance.replace",
         "lock.registry_unsupported" => "conformance.alternate_registry",
         _ => return error,
