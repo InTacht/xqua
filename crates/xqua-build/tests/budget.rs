@@ -75,11 +75,11 @@ fn test_default_jobs_follow_memory() {
         (16, Some(64 * GIB), 16),
         (16, Some(16 * GIB), 8),
         (16, Some(15 * GIB), 7),
-        // As in every version before: a small machine, a container with a low
-        // limit, and unknown memory get 4, or the CPU count if that is lower.
-        (16, Some(2 * GIB), 4),
+        // A small machine or container with a known 2 GiB limit gets 1 job;
+        // unknown memory falls back to 4 (or CPU count if lower).
+        (16, Some(2 * GIB), 1),
         (16, None, 4),
-        (2, Some(2 * GIB), 2),
+        (2, Some(2 * GIB), 1),
         (1, Some(64 * GIB), 1),
         (4, Some(64 * GIB), 4),
     ] {
@@ -91,19 +91,19 @@ fn test_default_jobs_follow_memory() {
 }
 
 #[test]
-fn test_jobs_never_below_previous_default() {
+fn test_jobs_respects_known_memory_and_falls_back_when_unknown() {
     let mut config = config(1, "", None);
+    assert_eq!(Budget::from_config(&config).max_jobs(), 1);
+    config.jobs_cpu = 12;
+    assert_eq!(Budget::from_config(&config).max_jobs(), 4);
+
     for cpu in 1..=64 {
         for gib in 1..=256 {
             config.jobs_cpu = cpu;
             config.mem_bytes = default_job_memory(Some(gib * GIB));
             let jobs = Budget::from_config(&config).max_jobs();
-            assert!(
-                jobs >= cpu.min(4) && jobs <= cpu,
-                "{cpu} CPUs, {gib} GiB: {jobs}"
-            );
-            let memory = u64::from(jobs) * 2;
-            assert!(memory <= gib.max(8), "{cpu} CPUs, {gib} GiB: {jobs}");
+            let want = cpu.min((gib / 2).max(1) as u32);
+            assert_eq!(jobs, want, "{cpu} CPUs, {gib} GiB");
         }
     }
 }
@@ -118,8 +118,8 @@ fn test_requested_jobs_exceed_only_the_default() {
         // Never above the CPU count.
         ("", Some(100), 12),
         // A lower number limits the run, not the slots all runs share.
-        ("", Some(2), 4),
-        ("", None, 4),
+        ("", Some(2), 2),
+        ("", None, 2),
         // What the user wrote is a hard cap.
         (user, Some(8), 4),
         (one_key, Some(8), 4),
@@ -128,4 +128,13 @@ fn test_requested_jobs_exceed_only_the_default() {
         let budget = Budget::for_jobs(&config(12, keys, Some(4 * GIB)), requested);
         assert_eq!(budget.max_jobs(), want, "{keys:?}, -j {requested:?}");
     }
+}
+
+#[test]
+fn test_xqua_jobs_env_caps_default_without_cli_flag() {
+    let cfg = config(12, "", Some(32 * GIB));
+    let auto_budget = Budget::for_jobs_with_env(&cfg, None, Some("2"));
+    let cli_budget = Budget::for_jobs_with_env(&cfg, Some(6), Some("2"));
+    assert_eq!(auto_budget.max_jobs(), 2);
+    assert_eq!(cli_budget.max_jobs(), 12);
 }
