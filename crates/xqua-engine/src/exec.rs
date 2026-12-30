@@ -39,7 +39,9 @@ use crate::{
     diag::{self, FixCandidate},
     flags::{self, DroppedRoot},
     graph::{CompileKind, Target, UnitGraph, UnitMode},
-    incremental::{self, Barrier, FailureKind, IncrDir, Incremental, Marks, OffWhy, Origin},
+    incremental::{
+        self, Barrier, FailureKind, IncrDir, IncrLane, Incremental, Marks, OffWhy, Origin,
+    },
     keys::{
         self, ABSENT, BS_KEY, BsPre, ENV_UNKEYED, PreParts, RUSTC_KEY, RustcPre, SCRIPT_OUT,
         Tokens, UNSET,
@@ -96,6 +98,9 @@ pub(crate) enum Ev {
     /// A shared unit's claim was busy; its token was returned.
     ClaimBusy,
     BackoffElapsed,
+    /// Reverted from `Done` or `Ready` to `Waiting` when a downstream unit needs
+    /// real `.rmeta` bytes after an outline early-cutoff skip.
+    OutlinePromote,
 }
 
 /// The total transition table; any other pair is `engine.invalid_transition`.
@@ -114,6 +119,7 @@ pub(crate) fn transition(from: State, ev: Ev) -> Result<State> {
         (Running, SharedHit) => Done,
         (Running, ClaimBusy) => Deferred,
         (Deferred, BackoffElapsed) => Ready,
+        (Done | Ready, OutlinePromote) => Waiting,
         (Waiting | Ready | Deferred, PeerFailed) => Cancelled,
         (Waiting | Ready | Running | MetaReady | Deferred, Cancel) => Cancelled,
         _ => {
@@ -198,6 +204,9 @@ pub struct UnitReport {
     pub stable_path_eligible: bool,
     /// Final state.
     pub state: &'static str,
+    /// `true` when reused via AST outline early cutoff (`check`/`clippy`).
+    #[serde(default)]
+    pub outline_cutoff: bool,
     /// `portable` or `checkout` (the static portability rule).
     pub scope: &'static str,
     /// `shared`, `fallback:<why>`, or none for a checkout unit.
@@ -679,6 +688,12 @@ struct Slot {
     /// Left out when clean, as in the slots of older versions.
     #[serde(default, skip_serializing_if = "Origin::is_clean")]
     origin: Origin,
+    /// AST outline digest of this unit's source + upstream outlines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    outline: Option<String>,
+    /// Pre-key computed with upstream AST outlines instead of SVH `rmeta` digests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    outline_pre: Option<String>,
 }
 
 struct ExecJob {
@@ -1053,6 +1068,14 @@ struct Coordinator<'r> {
     origin: Vec<Origin>,
     /// The memo of [`Coordinator::on_local`], filled only when an origin is local.
     on_local: Vec<Option<bool>>,
+    /// Per-unit `pre` key computed with upstream AST outlines.
+    outline_pre: Vec<Option<String>>,
+    /// Per-unit AST outline digest produced by compile or fresh slot.
+    produced_outline: Vec<Option<String>>,
+    /// Units currently satisfied by outline early cutoff (no real `.rmeta` recompiled).
+    outline_skipped: Vec<bool>,
+    /// Units promoted to real compilation because a downstream unit needed their `.rmeta`.
+    forbid_outline_skip: Vec<bool>,
 }
 
 fn is_terminal(state: State) -> bool {
@@ -1269,7 +1292,7 @@ impl PreparedEngine {
             let co = attempt.co;
             repeat = Some(co.repeat_facts());
             // The failed attempt is over: its workers are joined and its claims are gone.
-            incremental::discard_local(host, &layout)?;
+            incremental::discard_local(host, &layout, IncrLane::for_mode(plan.args.mode))?;
             let carried = Carried {
                 stat: co.stat,
                 notes: co.notes,
@@ -1764,6 +1787,7 @@ impl<'a> AttemptSetting<'a> {
                     remote_hit: false,
                     trace_stops: None,
                     origin: Origin::Clean.as_str(),
+                    outline_cutoff: false,
                 })
                 .collect(),
             remaining: remaining_path(&plan.graph),
@@ -1835,6 +1859,10 @@ impl<'a> AttemptSetting<'a> {
             held_output: Vec::new(),
             origin: vec![Origin::Clean; n],
             on_local: vec![None; n],
+            outline_pre: vec![None; n],
+            produced_outline: vec![None; n],
+            outline_skipped: vec![false; n],
+            forbid_outline_skip: vec![false; n],
             plan,
         };
         co.mark_local_units();
@@ -2559,6 +2587,8 @@ impl Coordinator<'_> {
         self.states[unit] = next;
         if !is_terminal(prev) && is_terminal(next) {
             self.completed += 1;
+        } else if is_terminal(prev) && !is_terminal(next) {
+            self.completed = self.completed.saturating_sub(1);
         }
         match ev {
             Ev::ExitOk => {
@@ -2617,7 +2647,11 @@ impl Coordinator<'_> {
         let link = rustc_args::links(graph, unit);
         for dep in &u.deps {
             let state = self.states[dep.unit];
-            let ok = if dep.extern_name.is_some()
+            let wait_done_for_outline = !self.gate
+                && matches!(self.plan.args.mode, Mode::Check | Mode::Clippy)
+                && graph.pkg(dep.unit).registry.is_none();
+            let ok = if !wait_done_for_outline
+                && dep.extern_name.is_some()
                 && !link
                 && rustc_args::uses_rmeta(graph, unit, dep.unit)
             {
@@ -2757,6 +2791,10 @@ impl Coordinator<'_> {
                             // Another machine can still have a result.
                             self.prepare_unit(unit)?;
                         }
+                    }
+                    if self.promote_outline_deps(unit)? {
+                        progressed = true;
+                        continue;
                     }
                     self.host.barrier()?;
                     let Some(grant) = self.capacity.try_grant().map_err(io("engine.jobserver"))?
@@ -4599,6 +4637,8 @@ impl Coordinator<'_> {
             sandbox: entry.sandbox.clone(),
             sandbox_network: entry.sandbox_network,
             origin: Origin::of(self.local(unit)),
+            outline: None,
+            outline_pre: None,
         };
         self.write_slot(unit, &slot)?;
         self.directives[unit] = Some(directives);
@@ -4667,6 +4707,10 @@ impl Coordinator<'_> {
             (patch, Some(_)) => patch.clone(),
             (None, None) => None,
         };
+        let unit_outline = self.compute_unit_outline(unit, &manifest);
+        if unit_outline.is_some() {
+            self.produced_outline[unit] = unit_outline.clone();
+        }
         let slot = Slot {
             v: 1,
             pre: self.pre[unit].clone(),
@@ -4682,6 +4726,8 @@ impl Coordinator<'_> {
             sandbox: entry.sandbox.clone(),
             sandbox_network: entry.sandbox_network,
             origin: Origin::of(self.local(unit)),
+            outline: unit_outline,
+            outline_pre: self.outline_pre[unit].clone(),
         };
         self.write_slot(unit, &slot)?;
         self.produced[unit] = Some(Produced {
@@ -5323,10 +5369,116 @@ impl Coordinator<'_> {
         self.invocations[unit] = Some(invocation);
         self.scope[unit] = scope;
         self.placement[unit] = placement;
+        self.outline_pre[unit] = if self.outline_eligible_unit(unit) {
+            let mut outline_closure = closure_digests.clone();
+            for &dep in &closure {
+                if let Some(out_digest) = &self.produced_outline[dep] {
+                    outline_closure.insert(graph.units[dep].metadata.clone(), out_digest.clone());
+                }
+            }
+            let effective_scope = if placement == Some(Placement::Shared) {
+                &shared_scope
+            } else {
+                &checkout
+            };
+            let rp_out = RustcPre {
+                toolchain_id: &self.plan.inputs.toolchain.identity.id,
+                target: effective_target,
+                emit: u.emit,
+                argv_norm: &argv_norm,
+                env_norm: &env_norm,
+                wrapper: wrapper_bytes,
+                scope: effective_scope,
+                closure_digests: &outline_closure,
+                script_digests: &script_digests,
+                linker_id: &linker,
+                crate_root: &crate_root,
+                vendor_pkg_dir: &vendor_key,
+                caller_reads: &caller_reads,
+            };
+            Some(rp_out.key_in(keys::RUSTC_PRE))
+        } else {
+            None
+        };
         self.reports[unit].pre = pre.clone();
         self.pre[unit] = pre;
         self.pre_parts[unit] = parts;
         Ok(())
+    }
+
+    fn outline_eligible_unit(&self, unit: usize) -> bool {
+        if self.gate || !matches!(self.plan.args.mode, Mode::Check | Mode::Clippy) {
+            return false;
+        }
+        let graph = self.graph();
+        let u = &graph.units[unit];
+        matches!(u.key.mode, UnitMode::Check | UnitMode::Clippy)
+            && !matches!(u.key.target, Target::BuildScript | Target::Run)
+            && graph.pkg(unit).registry.is_none()
+            && !graph.pkg(unit).is_proc_macro()
+            && !rustc_args::links(graph, unit)
+    }
+
+    fn compute_unit_outline(
+        &self,
+        unit: usize,
+        manifest: &BTreeMap<String, String>,
+    ) -> Option<String> {
+        if !self.outline_eligible_unit(unit) {
+            return None;
+        }
+        let mut owned: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut non_rs: BTreeMap<String, String> = BTreeMap::new();
+        for (key, digest) in manifest {
+            if key.ends_with(".rs")
+                && let Some(path) = self.manifest_path(unit, key)
+            {
+                let bytes = std::fs::read(&path).ok()?;
+                owned.push((key.clone(), bytes));
+            } else {
+                non_rs.insert(key.clone(), digest.clone());
+            }
+        }
+        if owned.is_empty() {
+            return None;
+        }
+        let refs: Vec<(&str, &[u8])> = owned
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_slice()))
+            .collect();
+        let src_outline = xqua_eco_rust::outline::crate_outline_digest(&refs)?;
+        let out_pre = self.outline_pre[unit].as_deref().unwrap_or("");
+        Some(keys::key(
+            "xqua/outline/v1",
+            &[
+                out_pre.as_bytes(),
+                src_outline.as_bytes(),
+                &keys::canon(&non_rs),
+            ],
+        ))
+    }
+
+    fn promote_outline_deps(&mut self, unit: usize) -> Result<bool> {
+        let closure = self.closure(unit);
+        let skipped: Vec<usize> = closure
+            .into_iter()
+            .filter(|&d| self.outline_skipped[d])
+            .collect();
+        if skipped.is_empty() {
+            return Ok(false);
+        }
+        for d in skipped {
+            self.forbid_outline_skip[d] = true;
+            self.outline_skipped[d] = false;
+            self.produced[d] = None;
+            self.produced_outline[d] = None;
+            self.reports[d].fresh = false;
+            self.reports[d].outline_cutoff = false;
+            self.facts[d].result = None;
+            self.set(d, Ev::OutlinePromote)?;
+        }
+        self.set(unit, Ev::OutlinePromote)?;
+        Ok(true)
     }
 
     /// `linker_id`: explicit user/config/env linker hashed purely via filesystem
@@ -5992,7 +6144,7 @@ impl Coordinator<'_> {
             {
                 continue;
             }
-            let Ok(manifest) = self.check_slot_inputs_inner(unit, &slot)? else {
+            let Ok((manifest, _)) = self.check_slot_inputs_inner(unit, &slot, false)? else {
                 continue;
             };
             let outputs = self.output_paths(unit);
@@ -6012,27 +6164,42 @@ impl Coordinator<'_> {
         Ok(false)
     }
 
-    /// Verify slot `pre`, sandbox, manifest, env_deps, key, and ReadPatch without checking outputs on disk.
+    /// Verify slot `pre` (or `outline_pre` when eligible), sandbox, manifest,
+    /// env_deps, key, and ReadPatch without checking outputs on disk.
+    /// Returns `Ok((manifest, used_outline_cutoff))` on match.
+    #[allow(clippy::type_complexity)]
     fn check_slot_inputs_inner(
         &mut self,
         unit: usize,
         slot: &Slot,
-    ) -> Result<std::result::Result<BTreeMap<String, String>, Freshness>> {
+        allow_outline_cutoff: bool,
+    ) -> Result<std::result::Result<(BTreeMap<String, String>, bool), Freshness>> {
         let graph = &self.plan.graph;
         let is_run = graph.units[unit].key.target == Target::Run;
+        let mut used_outline_cutoff = false;
         if slot.pre != self.pre[unit] {
-            let details = if self.why_rerun {
-                slot.pre_parts
-                    .as_ref()
-                    .map(|old| self.pre_parts[unit].diff(old, MAX_WHY_DETAILS))
-                    .unwrap_or_default()
+            let can_outline = allow_outline_cutoff
+                && !is_run
+                && !self.forbid_outline_skip[unit]
+                && self.outline_eligible_unit(unit)
+                && self.outline_pre[unit].is_some()
+                && slot.outline_pre == self.outline_pre[unit];
+            if can_outline {
+                used_outline_cutoff = true;
             } else {
-                Vec::new()
-            };
-            return Ok(Err(Freshness::Stale(RerunReason {
-                code: "pre_changed".to_string(),
-                details,
-            })));
+                let details = if self.why_rerun {
+                    slot.pre_parts
+                        .as_ref()
+                        .map(|old| self.pre_parts[unit].diff(old, MAX_WHY_DETAILS))
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                return Ok(Err(Freshness::Stale(RerunReason {
+                    code: "pre_changed".to_string(),
+                    details,
+                })));
+            }
         }
         if self.sandbox_unenforced(unit, &slot.sandbox, slot.sandbox_network) {
             return Ok(Err(Freshness::Stale(RerunReason {
@@ -6079,7 +6246,7 @@ impl Coordinator<'_> {
                 &keys::canon(&env_deps),
             ],
         );
-        if key != slot.key {
+        if !used_outline_cutoff && key != slot.key {
             let changed_inputs: Vec<String> = slot
                 .manifest
                 .iter()
@@ -6111,6 +6278,34 @@ impl Coordinator<'_> {
                 details: Vec::new(),
             })));
         }
+        if used_outline_cutoff {
+            let changed_inputs: Vec<String> = slot
+                .manifest
+                .iter()
+                .filter(|(k, v)| manifest.get(*k) != Some(*v))
+                .map(|(k, _)| k.clone())
+                .take(MAX_WHY_DETAILS)
+                .collect();
+            if !changed_inputs.is_empty() {
+                return Ok(Err(Freshness::Stale(RerunReason {
+                    code: "input_changed".to_string(),
+                    details: changed_inputs,
+                })));
+            }
+            let changed_envs: Vec<String> = slot
+                .env_deps
+                .iter()
+                .filter(|(k, v)| env_deps.get(*k) != Some(*v))
+                .map(|(k, _)| k.clone())
+                .take(MAX_WHY_DETAILS)
+                .collect();
+            if !changed_envs.is_empty() {
+                return Ok(Err(Freshness::Stale(RerunReason {
+                    code: "env_dep_changed".to_string(),
+                    details: changed_envs,
+                })));
+            }
+        }
         if is_run
             && self.placement[unit] == Some(Placement::Shared)
             && self.store.run_meta_key(&self.pre[unit]).as_deref() != Some(slot.key.as_str())
@@ -6128,7 +6323,7 @@ impl Coordinator<'_> {
             }
             stale => return Ok(Err(stale)),
         }
-        Ok(Ok(manifest))
+        Ok(Ok((manifest, used_outline_cutoff)))
     }
 
     fn apply_fresh_compile_slot(
@@ -6141,6 +6336,7 @@ impl Coordinator<'_> {
             rmeta: slot.outputs.get("rmeta").cloned(),
             link: slot.outputs.get("link").cloned(),
         });
+        self.produced_outline[unit] = slot.outline.clone();
         if slot
             .outputs
             .get("diagnostics")
@@ -6172,10 +6368,11 @@ impl Coordinator<'_> {
     /// Whether what `slot` records still holds under the unit's present key.
     fn check_slot(&mut self, unit: usize, slot: Slot) -> Result<Freshness> {
         let is_run = self.plan.graph.units[unit].key.target == Target::Run;
-        let manifest = match self.check_slot_inputs_inner(unit, &slot)? {
-            Ok(manifest) => manifest,
-            Err(stale) => return Ok(stale),
-        };
+        let (manifest, used_outline_cutoff) =
+            match self.check_slot_inputs_inner(unit, &slot, true)? {
+                Ok(ok) => ok,
+                Err(stale) => return Ok(stale),
+            };
         // Outputs must still carry their recorded digests.
         let outputs = self.output_paths(unit);
         let mut bad_outputs = Vec::new();
@@ -6258,6 +6455,10 @@ impl Coordinator<'_> {
                     .map_or(0, |p| p.entries.len() as u32)
             };
         } else {
+            if used_outline_cutoff {
+                self.outline_skipped[unit] = true;
+                self.reports[unit].outline_cutoff = true;
+            }
             self.apply_fresh_compile_slot(unit, &slot, &manifest);
         }
         if !slot.read_patch_backend.is_empty() {
@@ -7463,6 +7664,10 @@ impl Coordinator<'_> {
             .as_ref()
             .map(|p| p.outside_root_samples.clone())
             .unwrap_or_default();
+        let unit_outline = self.compute_unit_outline(unit, &manifest);
+        if unit_outline.is_some() {
+            self.produced_outline[unit] = unit_outline.clone();
+        }
         let slot = Slot {
             v: 1,
             pre: self.pre[unit].clone(),
@@ -7478,6 +7683,8 @@ impl Coordinator<'_> {
             sandbox: record.sandbox.clone(),
             sandbox_network: record.network,
             origin: Origin::of(local),
+            outline: unit_outline,
+            outline_pre: self.outline_pre[unit].clone(),
         };
         // The key counts on the trace to show every read of a registry unit.
         let untraced = needs_trace

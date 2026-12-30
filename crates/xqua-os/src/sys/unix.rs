@@ -2045,6 +2045,67 @@ pub fn stdout_closed() -> bool {
 #[cfg(test)]
 pub(crate) static DESCRIPTOR_FLAGS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Read-only `MAP_SHARED` memory mapping backed by a regular file descriptor.
+pub struct SysMappedBytes {
+    ptr: *mut libc::c_void,
+    len: usize,
+}
+
+// SAFETY: `SysMappedBytes` owns a read-only `PROT_READ` `MAP_SHARED` mapping and
+// never mutates its backing pages.
+unsafe impl Send for SysMappedBytes {}
+// SAFETY: Shared immutable slice access across threads is sound for a read-only mapping.
+unsafe impl Sync for SysMappedBytes {}
+
+impl SysMappedBytes {
+    pub fn as_slice(&self) -> &[u8] {
+        // SAFETY: `ptr` was mapped for `self.len` bytes with `PROT_READ` and remains
+        // valid until `Drop`.
+        unsafe { std::slice::from_raw_parts(self.ptr.cast::<u8>(), self.len) }
+    }
+}
+
+impl Drop for SysMappedBytes {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` and `self.len` came from a successful `libc::mmap`.
+        unsafe {
+            let _ = libc::munmap(self.ptr, self.len);
+        }
+    }
+}
+
+/// Map a non-empty regular file read-only via `MAP_SHARED`.
+/// Returns `Ok(None)` for empty/non-regular files or if `mmap` fails, so callers
+/// can fall back to `std::fs::read`.
+pub fn mmap_read_only(path: &Path) -> io::Result<Option<SysMappedBytes>> {
+    let file = File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() == 0 {
+        return Ok(None);
+    }
+    let Ok(len) = usize::try_from(meta.len()) else {
+        return Ok(None);
+    };
+    if len > isize::MAX as usize {
+        return Ok(None);
+    }
+    // SAFETY: `file.as_raw_fd()` is a valid open descriptor for `len` bytes.
+    let ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ,
+            libc::MAP_SHARED,
+            file.as_raw_fd(),
+            0,
+        )
+    };
+    if ptr == libc::MAP_FAILED {
+        return Ok(None);
+    }
+    Ok(Some(SysMappedBytes { ptr, len }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
