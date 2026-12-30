@@ -24,6 +24,7 @@ mod jobserver;
 mod link;
 mod lock;
 mod memory;
+mod mmap;
 mod probe;
 mod process;
 mod quiet;
@@ -66,6 +67,7 @@ pub use lock::{
     lock_with, lock_with_stop, rank_floor, try_lock, try_lock_file, try_lock_with,
 };
 pub use memory::usable_memory;
+pub use mmap::MappedBytes;
 pub use probe::{
     TRUSTED_TOOLCHAINS_ENV, XQUA_SHIM_MARKER_PREFIX, XQUA_SHIM_MARKER_SUFFIX, exec_passthrough,
     is_xqua_shim_binary, spawn_probe, trusted_toolchain_dir,

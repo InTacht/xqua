@@ -285,7 +285,13 @@ fn test_v2_crate_records_are_not_trusted() {
     hold_recorded(&home, SET_A, &trees, run);
     let ours = crate_stat::path(&home, SET_A);
     let old = crate_stat::path_v2(&home, SET_A);
-    let text = std::fs::read_to_string(&ours).expect("records");
+    assert!(
+        std::fs::read(&ours).expect("slab").starts_with(b"XQSB"),
+        "expected XQSB slab"
+    );
+    let loaded = crate_stat::load(&home, SET_A, boot(1));
+    let encoded = crate_stat::encode(SET_A, &loaded);
+    let text = String::from_utf8(encoded).expect("records");
     let (head, rest) = text.split_once('\n').expect("line");
     let words: Vec<&str> = head.split(' ').collect();
     let [magic, version, _, set, count] = words[..] else {

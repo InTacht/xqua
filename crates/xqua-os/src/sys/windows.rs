@@ -2570,6 +2570,20 @@ impl io::Write for WinIpcStream {
 pub type LocalIpcListener = WinIpcListener;
 pub type LocalIpcStream = WinIpcStream;
 
+/// Stub on Windows; `MappedBytes::open` reads into an owned buffer so open
+/// mapping handles never block `replace_file` renames.
+pub struct SysMappedBytes;
+
+impl SysMappedBytes {
+    pub fn as_slice(&self) -> &[u8] {
+        &[]
+    }
+}
+
+pub fn mmap_read_only(_path: &Path) -> io::Result<Option<SysMappedBytes>> {
+    Ok(None)
+}
+
 #[cfg(test)]
 mod tests {
     use windows_sys::Win32::Foundation::GetHandleInformation;

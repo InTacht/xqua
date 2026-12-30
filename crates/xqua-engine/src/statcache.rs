@@ -121,9 +121,9 @@ impl StatCache {
         let entries = if bypass || !boot_ok {
             BTreeMap::new()
         } else {
-            std::fs::read(path)
+            xqua_os::MappedBytes::open(path)
                 .ok()
-                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .and_then(|bytes| decode_statcache(&bytes))
                 .unwrap_or_default()
         };
         StatCache {
@@ -177,7 +177,7 @@ impl StatCache {
             return Ok(());
         }
         let tmp = self.path.with_extension("tmp");
-        std::fs::write(&tmp, keys::canon(&self.entries))?;
+        std::fs::write(&tmp, encode_statcache(&self.entries))?;
         xqua_os::replace_file(&tmp, &self.path)?;
         if let Some(boot) = self.boot_id {
             let boot_path = self.path.with_extension("boot");
@@ -800,6 +800,55 @@ const DIR_KEY: &str = "dir\0";
 
 fn dir_cache_key(path: &Path) -> String {
     format!("{DIR_KEY}{}", path.to_string_lossy())
+}
+
+fn encode_statcache(entries: &BTreeMap<String, Entry>) -> Vec<u8> {
+    let mut w = xqua_cas::slab::SlabWriter::with_capacity(entries.len() * 96 + 16);
+    w.write_u32(entries.len() as u32);
+    for (path, entry) in entries {
+        w.write_str(path);
+        w.write_u64(entry.dev);
+        w.write_u64(entry.ino);
+        w.write_u64(entry.size);
+        w.write_i128(entry.mtime_ns);
+        w.write_i128(entry.ctime_ns);
+        w.write_str(&entry.blob);
+        w.write_i128(entry.hashed_at_ns);
+    }
+    xqua_cas::slab::encode_slab(xqua_cas::slab::SlabKind::StatCache, &w.into_bytes())
+}
+
+fn decode_statcache(bytes: &[u8]) -> Option<BTreeMap<String, Entry>> {
+    if bytes.starts_with(&xqua_cas::slab::SLAB_MAGIC) {
+        let body = xqua_cas::slab::decode_slab(bytes, xqua_cas::slab::SlabKind::StatCache)?;
+        let mut r = xqua_cas::slab::SlabReader::new(body);
+        let count = usize::try_from(r.read_u32()?).ok()?;
+        let mut entries = BTreeMap::new();
+        for _ in 0..count {
+            let path = r.read_str()?.to_string();
+            let dev = r.read_u64()?;
+            let ino = r.read_u64()?;
+            let size = r.read_u64()?;
+            let mtime_ns = r.read_i128()?;
+            let ctime_ns = r.read_i128()?;
+            let blob = r.read_str()?.to_string();
+            let hashed_at_ns = r.read_i128()?;
+            entries.insert(
+                path,
+                Entry {
+                    dev,
+                    ino,
+                    size,
+                    mtime_ns,
+                    ctime_ns,
+                    blob,
+                    hashed_at_ns,
+                },
+            );
+        }
+        return r.is_empty().then_some(entries);
+    }
+    serde_json::from_slice(bytes).ok()
 }
 
 #[cfg(test)]
@@ -1464,5 +1513,44 @@ mod tests {
         let mut no_marker = StatCache::load_with_boot(&cache_path, vec![later], false, Some(boot1));
         assert!(no_marker.file(&file).unwrap().is_some());
         assert_eq!(no_marker.hashed, 1);
+    }
+
+    #[test]
+    fn test_statcache_slab_roundtrip_legacy_json_fallback_and_corrupt() {
+        let dir = scratch("slab-compat");
+        let file = dir.join("a.rs");
+        std::fs::write(&file, b"one").unwrap();
+        let cache_path = dir.join("statcache");
+        let sentinel = touch(&dir.join("clock")).unwrap();
+        let later = Sentinel {
+            mtime_ns: sentinel.mtime_ns + 5 * MARGIN_NS,
+            ..sentinel
+        };
+        let boot1 = xqua_os::BootId::parse("0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0").unwrap();
+
+        let mut cache = StatCache::load_with_boot(&cache_path, vec![later], false, Some(boot1));
+        assert!(cache.file(&file).unwrap().is_some());
+        cache.save().unwrap();
+
+        // Saved file uses XQSB slab magic.
+        let saved = std::fs::read(&cache_path).unwrap();
+        assert!(saved.starts_with(&xqua_cas::slab::SLAB_MAGIC));
+
+        // Corrupt slab degrades to empty StatCache cleanly.
+        let mut corrupt = saved.clone();
+        let last = corrupt.len() - 1;
+        corrupt[last] ^= 0xFF;
+        std::fs::write(&cache_path, &corrupt).unwrap();
+        let mut degraded = StatCache::load_with_boot(&cache_path, vec![later], false, Some(boot1));
+        assert!(degraded.entries.is_empty());
+        assert!(degraded.file(&file).unwrap().is_some());
+        assert_eq!(degraded.hashed, 1);
+
+        // Legacy JSON format still loads cleanly.
+        std::fs::write(&cache_path, keys::canon(&degraded.entries)).unwrap();
+        let mut legacy = StatCache::load_with_boot(&cache_path, vec![later], false, Some(boot1));
+        assert_eq!(legacy.entries.len(), 1);
+        assert!(legacy.file(&file).unwrap().is_some());
+        assert_eq!(legacy.hashed, 0);
     }
 }

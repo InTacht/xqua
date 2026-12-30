@@ -4977,3 +4977,156 @@ fn test_engine_resolver_v1_and_virtual_workspace() {
         "virtual workspace without resolver defaults to v1",
     );
 }
+
+#[test]
+fn test_outline_rmeta_cutoff_and_lazy_promotion() {
+    let dir = xqua_test_support::scratch("outline-cutoff");
+    let home = dir.join("home");
+    write(&home.join("config.toml"), "[daemon]\nenabled = false\n");
+    let ws = dir.join("ws");
+    write(
+        &ws.join("rust-toolchain.toml"),
+        &format!("[toolchain]\nchannel = \"{TOOLCHAIN}\"\n"),
+    );
+    write(
+        &ws.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"a\", \"b\", \"c\"]\n",
+    );
+    write(
+        &ws.join("Cargo.lock"),
+        "version = 4\n\n\
+         [[package]]\nname = \"a\"\nversion = \"0.1.0\"\n\n\
+         [[package]]\nname = \"b\"\nversion = \"0.1.0\"\ndependencies = [\n \"a\",\n]\n\n\
+         [[package]]\nname = \"c\"\nversion = \"0.1.0\"\ndependencies = [\n \"b\",\n]\n",
+    );
+    write(
+        &ws.join("xqua.toml"),
+        "[workspace]\nschema = 1\nname = \"outline\"\nmembers = []\n\n\
+         [[gates.checks]]\nname = \"chk\"\nargv = [\"xqua\", \"check\", \"--workspace\"]\n",
+    );
+    write(
+        &ws.join("a/Cargo.toml"),
+        "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(&ws.join("a/src/lib.rs"), "pub fn val_a() -> i32 { 1 }\n");
+    write(
+        &ws.join("b/Cargo.toml"),
+        "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+         [dependencies]\na = { path = \"../a\" }\n",
+    );
+    write(
+        &ws.join("b/src/lib.rs"),
+        "pub fn val_b() -> i32 { a::val_a() + 1 }\n",
+    );
+    write(
+        &ws.join("c/Cargo.toml"),
+        "[package]\nname = \"c\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+         [dependencies]\nb = { path = \"../b\" }\n",
+    );
+    write(
+        &ws.join("c/src/main.rs"),
+        "fn main() { println!(\"{}\", b::val_b()); }\n",
+    );
+    write(&ws.join(".gitignore"), "/target\n");
+    git(&ws, &["init", "-q", "-b", "main"]);
+    commit_all(&ws, "init");
+    settle();
+
+    // 1. Cold check executes all 3 units.
+    let cold = xqua(&home, &ws, &["check", "--workspace", "--json"]);
+    ok(&cold, "cold check");
+    let cold_data = json(&cold)["data"].clone();
+    assert_eq!(cold_data["executed"], 3, "{cold_data}");
+
+    // 2. Body-only edit in a -> executes ONLY a (1 unit); b and c hit outline_cutoff.
+    write(
+        &ws.join("a/src/lib.rs"),
+        "pub fn val_a() -> i32 { let x = 2; x }\n",
+    );
+    settle();
+    let body_edit = xqua(&home, &ws, &["check", "--workspace", "--json"]);
+    ok(&body_edit, "body-only edit check");
+    let body_data = json(&body_edit)["data"].clone();
+    assert_eq!(body_data["executed"], 1, "{body_data}");
+    let body_receipt: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(body_data["receipt_path"].as_str().expect("receipt path")).expect("receipt"),
+    )
+    .expect("receipt json");
+    let units = body_receipt["units"].as_array().expect("units");
+    let b_unit = units
+        .iter()
+        .find(|u| u["unit"].as_str().is_some_and(|s| s.starts_with("b ")))
+        .expect("b unit");
+    let c_unit = units
+        .iter()
+        .find(|u| u["unit"].as_str().is_some_and(|s| s.starts_with("c ")))
+        .expect("c unit");
+    assert_eq!(b_unit["outline_cutoff"], true, "{b_unit}");
+    assert_eq!(c_unit["outline_cutoff"], true, "{c_unit}");
+
+    // 3. Edit c while a's body edit is in place -> lazy promotion compiles b and c cleanly (zero E0460).
+    write(
+        &ws.join("c/src/main.rs"),
+        "fn main() { let v = b::val_b(); println!(\"{v}\"); }\n",
+    );
+    settle();
+    let lazy = xqua(&home, &ws, &["check", "--workspace", "--json"]);
+    ok(&lazy, "lazy promotion check");
+    let lazy_data = json(&lazy)["data"].clone();
+    assert_eq!(lazy_data["executed"], 2, "{lazy_data}");
+
+    // 4. Signature edit in a -> recompiles a, b, and c (no false cutoff).
+    write(&ws.join("a/src/lib.rs"), "pub fn val_a() -> i64 { 2 }\n");
+    write(
+        &ws.join("b/src/lib.rs"),
+        "pub fn val_b() -> i64 { a::val_a() + 1 }\n",
+    );
+    settle();
+    let sig = xqua(&home, &ws, &["check", "--workspace", "--json"]);
+    ok(&sig, "signature edit check");
+    assert_eq!(json(&sig)["data"]["executed"], 3);
+
+    // 5. Gate mode never uses outline_cutoff.
+    commit_all(&ws, "update");
+    let before_receipts: std::collections::BTreeSet<std::path::PathBuf> =
+        std::fs::read_dir(home.join("build/receipts"))
+            .expect("receipts dir")
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.starts_with("engine-") && n.ends_with(".json"))
+            })
+            .collect();
+    let gate = xqua(&home, &ws, &["run", "--gate", "chk", "--json"]);
+    ok(&gate, "gate check");
+    let new_receipts: Vec<std::path::PathBuf> = std::fs::read_dir(home.join("build/receipts"))
+        .expect("receipts dir")
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.starts_with("engine-") && n.ends_with(".json"))
+                && !before_receipts.contains(p)
+        })
+        .collect();
+    assert_eq!(
+        new_receipts.len(),
+        1,
+        "expected one new gate receipt: {new_receipts:?}"
+    );
+    let latest = &new_receipts[0];
+    let gate_receipt: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(latest).expect("receipt")).expect("receipt json");
+    assert_eq!(gate_receipt["purpose"], "gate", "{gate_receipt}");
+    let gate_units = gate_receipt["units"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        gate_units.iter().all(|u| u["outline_cutoff"] != true),
+        "gate must never use outline_cutoff"
+    );
+}

@@ -21,13 +21,57 @@ use xqua_home::{Home, IncrementalMode};
 use xqua_os::{BootId, Error, Host, Result};
 
 use crate::{
-    graph::{Target, UnitGraph},
+    Mode,
+    graph::{Target, UnitGraph, UnitMode},
     keys,
     plan::EnginePlan,
     profile::{self, LtoSetting},
     rustc_args::Layout,
     statcache::StatCache,
 };
+
+/// Partitioned incremental lane so `check`, `clippy`, and `build` never
+/// thrash each other's `-C incremental` directories or local slot eviction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IncrLane {
+    Build,
+    Check,
+    Clippy,
+}
+
+impl IncrLane {
+    pub(crate) fn for_mode(mode: Mode) -> Self {
+        match mode {
+            Mode::Check => Self::Check,
+            Mode::Clippy => Self::Clippy,
+            Mode::Build | Mode::Test | Mode::Rustc => Self::Build,
+        }
+    }
+
+    pub(crate) fn for_unit_mode(mode: UnitMode) -> Self {
+        match mode {
+            UnitMode::Check => Self::Check,
+            UnitMode::Clippy => Self::Clippy,
+            UnitMode::Build | UnitMode::Run => Self::Build,
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Build => "build",
+            Self::Check => "check",
+            Self::Clippy => "clippy",
+        }
+    }
+
+    pub(crate) fn slot_suffix(self) -> &'static str {
+        match self {
+            Self::Build => "-build.json",
+            Self::Check => "-check.json",
+            Self::Clippy => "-clippy.json",
+        }
+    }
+}
 
 /// Why a run neither compiles incrementally nor uses such a result.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -202,9 +246,9 @@ impl IncrDir {
     }
 }
 
-/// Where the folders of all units of one profile are.
-fn root(layout: &Layout) -> PathBuf {
-    layout.target_profile_dir.join(DIR)
+/// Where the folders of all units of one profile and lane are.
+fn root(layout: &Layout, lane: IncrLane) -> PathBuf {
+    layout.target_profile_dir.join(DIR).join(lane.as_str())
 }
 
 /// The name of [`root`] in a profile directory.
@@ -213,7 +257,8 @@ pub(crate) const DIR: &str = "incr";
 pub(crate) fn unit_dir(graph: &UnitGraph, layout: &Layout, unit: usize) -> PathBuf {
     let u = &graph.units[unit];
     let name = graph.crate_name(unit);
-    root(layout).join(format!("{name}-{}-{}", u.metadata, u.key.mode.as_str()))
+    let lane = IncrLane::for_unit_mode(u.key.mode);
+    root(layout, lane).join(format!("{name}-{}-{}", u.metadata, u.key.mode.as_str()))
 }
 
 fn failed(path: &Path) -> impl Fn(std::io::Error) -> Error + '_ {
@@ -278,7 +323,12 @@ pub(crate) fn enter(
     boot: BootId,
     stat: &mut StatCache,
 ) -> Result<()> {
-    let dir = root(layout);
+    let legacy_boot = layout.target_profile_dir.join(DIR).join("boot");
+    if legacy_boot.exists() {
+        let _ = host.fs.remove_file(&legacy_boot);
+    }
+    let lane = IncrLane::for_mode(plan.args.mode);
+    let dir = root(layout, lane);
     let file = dir.join("boot");
     let now = identity(boot, &plan.inputs.toolchain.rustc)?;
     if std::fs::read(&file).is_ok_and(|old| old == now) {
@@ -294,9 +344,8 @@ pub(crate) fn enter(
     xqua_os::replace_unsynced(host.fs, &home.cas_tmp(), &file, &now).map_err(failed(&file))
 }
 
-/// Remove every local result and all folders, with the engine lock held. The slots go
-/// first: a run that is killed in between is followed by one that at worst repeats.
-pub(crate) fn discard_local(host: &Host<'_>, layout: &Layout) -> Result<()> {
+/// Remove local results and incremental state for `lane`, with the engine lock held.
+pub(crate) fn discard_local(host: &Host<'_>, layout: &Layout, lane: IncrLane) -> Result<()> {
     #[derive(Deserialize)]
     struct Slot {
         #[serde(default)]
@@ -304,10 +353,17 @@ pub(crate) fn discard_local(host: &Host<'_>, layout: &Layout) -> Result<()> {
     }
     host.barrier()?;
     kill_at("discard1");
+    let suffix = lane.slot_suffix();
     for dir in [&layout.host_units, &layout.target_units] {
-        for entry in std::fs::read_dir(dir).map_err(failed(dir))? {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in rd {
             let path = entry.map_err(failed(dir))?.path();
-            if path.extension().is_none_or(|ext| ext != "json") {
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !name.ends_with(suffix) {
                 continue;
             }
             let slot = std::fs::read(&path)
@@ -324,7 +380,7 @@ pub(crate) fn discard_local(host: &Host<'_>, layout: &Layout) -> Result<()> {
         }
     }
     kill_at("discard2");
-    remove(host, &root(layout))
+    remove(host, &root(layout, lane))
 }
 
 /// Why a unit failed, as far as it decides about the repeat.
@@ -695,5 +751,46 @@ mod tests {
         ] {
             assert!(!blames_source(&outcome, TYPES));
         }
+    }
+
+    #[test]
+    fn test_discard_local_only_touches_matching_lane() {
+        let dir = xqua_test_support::scratch("incr-lanes");
+        let host = Host::real();
+        let profile_dir = dir.join("debug");
+        let host_units = profile_dir.join("host-units");
+        let target_units = profile_dir.join("units");
+        std::fs::create_dir_all(&host_units).unwrap();
+        std::fs::create_dir_all(&target_units).unwrap();
+        let layout = Layout {
+            engine_dir: dir.clone(),
+            host_profile_dir: profile_dir.clone(),
+            host_deps: profile_dir.join("deps"),
+            host_build: profile_dir.join("build"),
+            host_units: host_units.clone(),
+            target_profile_dir: profile_dir.clone(),
+            target_deps: profile_dir.join("deps"),
+            target_build: profile_dir.join("build"),
+            target_units: target_units.clone(),
+            host_naming: crate::rustc_args::TargetNaming::default(),
+            target_naming: crate::rustc_args::TargetNaming::default(),
+            jobserver_auth: String::new(),
+            store_runs: PathBuf::new(),
+        };
+        let build_incr = root(&layout, IncrLane::Build).join("a-1-build");
+        let check_incr = root(&layout, IncrLane::Check).join("a-1-check");
+        std::fs::create_dir_all(&build_incr).unwrap();
+        std::fs::create_dir_all(&check_incr).unwrap();
+        let build_slot = target_units.join("a-1-build.json");
+        let check_slot = target_units.join("a-1-check.json");
+        std::fs::write(&build_slot, r#"{"origin":"local"}"#).unwrap();
+        std::fs::write(&check_slot, r#"{"origin":"local"}"#).unwrap();
+
+        discard_local(&host, &layout, IncrLane::Check).unwrap();
+
+        assert!(build_incr.exists(), "build incr dir must remain");
+        assert!(build_slot.exists(), "build local slot must remain");
+        assert!(!check_incr.exists(), "check incr dir must be removed");
+        assert!(!check_slot.exists(), "check local slot must be removed");
     }
 }

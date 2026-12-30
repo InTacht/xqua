@@ -34,7 +34,7 @@ use xqua_os::{BootId, FileStat, Result};
 use crate::{
     crate_dir::{self, CrateDir},
     vendor::Durability,
-    vendor_stat::{self, Clock, Cursor, MARGIN_NS, Tuple, entry_line, parse_entry, trusted},
+    vendor_stat::{self, Clock, Cursor, MARGIN_NS, Tuple, parse_entry, trusted},
 };
 
 const VERSION: u32 = 3;
@@ -359,7 +359,7 @@ pub(crate) fn path_v2(home: &Home, vendor_id: &str) -> PathBuf {
 
 /// The records of one lock set; empty when none hold under `validity`.
 pub(crate) fn load(home: &Home, vendor_id: &str, validity: Validity) -> Records {
-    let crates = std::fs::read(path(home, vendor_id))
+    let crates = xqua_os::MappedBytes::open(&path(home, vendor_id))
         .ok()
         .and_then(|bytes| decode(&bytes, vendor_id, validity))
         .unwrap_or_default();
@@ -401,11 +401,97 @@ pub(crate) fn store(home: &Home, vendor_id: &str, records: &Records) {
         xqua_os::random_16_hex().unwrap_or_default()
     ));
     let written = std::fs::create_dir_all(dir)
-        .and_then(|()| std::fs::write(&temp, encode(vendor_id, records)))
+        .and_then(|()| std::fs::write(&temp, encode_slab_bytes(vendor_id, records)))
         .and_then(|()| xqua_os::replace_file(&temp, &path));
     if written.is_err() {
         let _ = std::fs::remove_file(&temp);
     }
+}
+
+fn encode_slab_bytes(vendor_id: &str, records: &Records) -> Vec<u8> {
+    let mut w = xqua_cas::slab::SlabWriter::with_capacity(records.crates.len() * 256 + 64);
+    w.write_u32(VERSION);
+    w.write_str(&records.validity.word());
+    w.write_str(vendor_id);
+    w.write_u32(records.crates.len() as u32);
+    for (id, record) in &records.crates {
+        let stats = &record.stats;
+        w.write_str(id);
+        w.write_u64(stats.dev);
+        w.write_i128(record.hashed_at_ns);
+        w.write_u32(stats.other_devs.len() as u32);
+        for (rel, dev) in &stats.other_devs {
+            w.write_str(rel);
+            w.write_u64(*dev);
+        }
+        for list in [&stats.files, &stats.dirs] {
+            w.write_u32(list.len() as u32);
+            for (rel, (size, mtime_ns, ctime_ns, ino, mode)) in list {
+                w.write_str(rel);
+                w.write_u64(*size);
+                w.write_i128(*mtime_ns);
+                w.write_i128(*ctime_ns);
+                w.write_u64(*ino);
+                w.write_u32(*mode);
+            }
+        }
+    }
+    xqua_cas::slab::encode_slab(xqua_cas::slab::SlabKind::CrateStat, &w.into_bytes())
+}
+
+fn decode_slab_bytes(
+    bytes: &[u8],
+    vendor_id: &str,
+    validity: Validity,
+) -> Option<BTreeMap<String, Record>> {
+    let body = xqua_cas::slab::decode_slab(bytes, xqua_cas::slab::SlabKind::CrateStat)?;
+    let mut r = xqua_cas::slab::SlabReader::new(body);
+    if r.read_u32()? != VERSION || r.read_str()? != validity.word() || r.read_str()? != vendor_id {
+        return None;
+    }
+    let count = usize::try_from(r.read_u32()?).ok()?;
+    let mut records = BTreeMap::new();
+    for _ in 0..count {
+        let id = r.read_str()?.to_string();
+        let dev = r.read_u64()?;
+        let hashed_at_ns = r.read_i128()?;
+        let others = usize::try_from(r.read_u32()?).ok()?;
+        let mut other_devs = Vec::with_capacity(others);
+        for _ in 0..others {
+            other_devs.push((r.read_str()?.to_string(), r.read_u64()?));
+        }
+        let read_list = |r: &mut xqua_cas::slab::SlabReader<'_>| -> Option<Vec<(String, Tuple)>> {
+            let n = usize::try_from(r.read_u32()?).ok()?;
+            let mut out = Vec::with_capacity(n);
+            for _ in 0..n {
+                let rel = r.read_str()?.to_string();
+                let tuple = (
+                    r.read_u64()?,
+                    r.read_i128()?,
+                    r.read_i128()?,
+                    r.read_u64()?,
+                    r.read_u32()?,
+                );
+                out.push((rel, tuple));
+            }
+            Some(out)
+        };
+        let files = read_list(&mut r)?;
+        let dirs = read_list(&mut r)?;
+        records.insert(
+            id,
+            Record {
+                hashed_at_ns,
+                stats: CrateStats {
+                    dev,
+                    other_devs,
+                    files,
+                    dirs,
+                },
+            },
+        );
+    }
+    r.is_empty().then_some(records)
 }
 
 /// ```text
@@ -415,7 +501,9 @@ pub(crate) fn store(home: &Home, vendor_id: &str, records: &Records) {
 /// f <len>:<path> <size> <mtime> <ctime> <ino> <mode>
 /// d <len>:<path> <size> <mtime> <ctime> <ino> <mode>
 /// ```
-fn encode(vendor_id: &str, records: &Records) -> Vec<u8> {
+#[cfg(test)]
+pub(crate) fn encode(vendor_id: &str, records: &Records) -> Vec<u8> {
+    use crate::vendor_stat::entry_line;
     let mut out = format!(
         "xqua-crate-stat {VERSION} {} {vendor_id} {}\n",
         records.validity.word(),
@@ -444,6 +532,9 @@ fn encode(vendor_id: &str, records: &Records) -> Vec<u8> {
 }
 
 fn decode(bytes: &[u8], vendor_id: &str, validity: Validity) -> Option<BTreeMap<String, Record>> {
+    if bytes.starts_with(&xqua_cas::slab::SLAB_MAGIC) {
+        return decode_slab_bytes(bytes, vendor_id, validity);
+    }
     let mut cur = Cursor::new(bytes);
     if cur.word()? != "xqua-crate-stat"
         || cur.word()?.parse::<u32>().ok()? != VERSION
@@ -565,6 +656,14 @@ mod tests {
             for cut in 0..bytes.len() {
                 assert_eq!(decode(&bytes[..cut], "set", validity), None, "at {cut}");
             }
+            let slab = encode_slab_bytes("set", &records);
+            assert!(slab.starts_with(&xqua_cas::slab::SLAB_MAGIC));
+            assert_eq!(decode(&slab, "set", validity), Some(crates.clone()));
+            assert_eq!(decode(&slab, "other", validity), None);
+            let mut corrupt = slab.clone();
+            let last = corrupt.len() - 1;
+            corrupt[last] ^= 0x01;
+            assert_eq!(decode(&corrupt, "set", validity), None);
         }
     }
 }

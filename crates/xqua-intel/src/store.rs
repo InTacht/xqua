@@ -4,7 +4,10 @@
 
 use std::{io::Write, path::Path};
 
-use xqua_cas::hash::{canonical_json, hash, hash_bytes, hex_encode, hex_trunc};
+use xqua_cas::{
+    hash::{canonical_json, hash, hash_bytes, hex_encode, hex_trunc},
+    slab::{SLAB_MAGIC, SlabKind, SlabReader, SlabWriter, decode_slab, encode_slab},
+};
 use xqua_home::{Config, Home};
 use xqua_os::{Error, FileMode, Host, LockMode, Result, atomic_write, lock_with, try_lock_with};
 
@@ -84,6 +87,7 @@ where
     }
 
     let commits_dir = home.path("intel/commits");
+    let slabs_dir = home.path("intel/slabs");
     let locks_dir = home.path("intel/locks");
     let used_dir = home.path("intel/used");
     host.fs
@@ -99,6 +103,7 @@ where
     let shard = &key[0..2];
     let shard_lock = locks_dir.join(format!("{shard}.lock"));
     let commit_path = commits_dir.join(format!("{key}.json"));
+    let slab_path = slabs_dir.join(format!("{key}.slab"));
     let used_path = used_dir.join(&key);
 
     // Warm read path under rank 32 Shared.
@@ -112,7 +117,9 @@ where
         )?;
         match host.fs.read(&commit_path) {
             Ok(bytes) => {
-                if let Ok(file) = validate_base_bytes(&bytes, &key, tree_oid, workspace_rel) {
+                if let Ok(file) =
+                    validate_base_with_slab(host, &slab_path, &bytes, &key, tree_oid, workspace_rel)
+                {
                     // R1: update sidecar under intel/used/<key> (never touch <key>.json).
                     update_used_sidecar(host, &used_path);
                     drop(guard_32s);
@@ -191,6 +198,7 @@ where
         FileMode::Private,
     )
     .map_err(|e| Error::from_io("intel.index_write", e))?;
+    write_base_slab_sidecar(host, home, &slabs_dir, &slab_path, &encoded);
     update_used_sidecar(host, &used_path);
 
     // Drop rank 32 before entering auto-GC (which acquires 31 -> 32).
@@ -297,9 +305,13 @@ fn maybe_auto_gc(home: &Home, host: &Host<'_>, config: &Config, just_written_key
             continue;
         };
         let commit_path = commits_dir.join(format!("{}.json", candidate.key));
+        let slab_path = home
+            .path("intel/slabs")
+            .join(format!("{}.slab", candidate.key));
         let used_path = used_dir.join(&candidate.key);
         if host.fs.remove_file(&commit_path).is_ok() {
             let _ = host.fs.remove_file(&used_path);
+            let _ = host.fs.remove_file(&slab_path);
             count = count.saturating_sub(1);
             total_bytes = total_bytes.saturating_sub(candidate.size);
         }
@@ -375,4 +387,68 @@ fn used_mtime_ms(host: &Host<'_>, used_path: &Path) -> Option<u64> {
         }
     }
     None
+}
+
+fn validate_base_with_slab(
+    host: &Host<'_>,
+    slab_path: &Path,
+    json_bytes: &[u8],
+    expected_key: &str,
+    expected_tree_oid: &str,
+    expected_workspace_rel: &str,
+) -> std::result::Result<BaseIndexFile, &'static str> {
+    if let Ok(slab_bytes) = host.fs.read(slab_path)
+        && slab_bytes.starts_with(&SLAB_MAGIC)
+        && let Some(body) = decode_slab(&slab_bytes, SlabKind::IntelBase)
+    {
+        let mut r = SlabReader::new(body);
+        if let (Some(expected_hash), Some(raw_json)) = (r.read_bytes(), r.read_bytes())
+            && r.is_empty()
+            && expected_hash.len() == 32
+        {
+            let actual_json_hash = hash_bytes("xqua/intel/json/v1", json_bytes);
+            if actual_json_hash.as_slice() == expected_hash
+                && raw_json == json_bytes
+                && let Ok(text) = std::str::from_utf8(raw_json)
+                && let Ok(file) = serde_json::from_str::<BaseIndexFile>(text)
+                && file.schema == INDEX_SCHEMA
+                && file.parser == PARSER_VERSION
+                && file.key == expected_key
+                && file.tree_oid == expected_tree_oid
+                && file.workspace_rel == expected_workspace_rel
+            {
+                return Ok(file);
+            }
+        }
+    }
+    validate_base_bytes(
+        json_bytes,
+        expected_key,
+        expected_tree_oid,
+        expected_workspace_rel,
+    )
+}
+
+fn write_base_slab_sidecar(
+    host: &Host<'_>,
+    home: &Home,
+    slabs_dir: &Path,
+    slab_path: &Path,
+    json_bytes: &[u8],
+) {
+    if host.fs.create_dir_all(slabs_dir).is_err() {
+        return;
+    }
+    let json_hash = hash_bytes("xqua/intel/json/v1", json_bytes);
+    let mut w = SlabWriter::with_capacity(48 + json_bytes.len());
+    w.write_bytes(&json_hash);
+    w.write_bytes(json_bytes);
+    let slab = encode_slab(SlabKind::IntelBase, &w.into_bytes());
+    let _ = atomic_write(
+        host.fs,
+        &home.cas_tmp(),
+        slab_path,
+        &slab,
+        FileMode::Private,
+    );
 }

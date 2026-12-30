@@ -148,15 +148,21 @@ impl Fx {
 
     /// The folders of `name`, or of all crates.
     fn folders(&self, name: &str) -> Vec<PathBuf> {
-        let Ok(dirs) = std::fs::read_dir(self.engine().join("debug/incr")) else {
-            return Vec::new();
-        };
-        let dirs = dirs.map(|entry| entry.expect("entry").path());
-        dirs.filter(|dir| {
-            let found = dir.file_name().expect("name").to_string_lossy();
-            dir.is_dir() && found.starts_with(name)
-        })
-        .collect()
+        let mut out = Vec::new();
+        let incr_root = self.engine().join("debug/incr");
+        for lane in ["build", "check", "clippy"] {
+            let Ok(dirs) = std::fs::read_dir(incr_root.join(lane)) else {
+                continue;
+            };
+            for entry in dirs.flatten() {
+                let dir = entry.path();
+                let found = dir.file_name().expect("name").to_string_lossy();
+                if dir.is_dir() && found.starts_with(name) {
+                    out.push(dir);
+                }
+            }
+        }
+        out
     }
 
     fn folder(&self, name: &str) -> PathBuf {
@@ -175,10 +181,58 @@ impl Fx {
     fn damage(&self, picked: impl Fn(&Path) -> bool, change: impl Fn(&mut [u8])) -> usize {
         use std::os::unix::fs::MetadataExt;
 
+        use xqua_cas::slab::{
+            SLAB_MAGIC, SlabKind, SlabReader, SlabWriter, decode_slab, encode_slab,
+        };
+
+        #[derive(Clone)]
+        struct ScEntry {
+            dev: u64,
+            ino: u64,
+            size: u64,
+            mtime_ns: i128,
+            ctime_ns: i128,
+            blob: String,
+            hashed_at_ns: i128,
+        }
+
         let cache = self.engine().join("debug/statcache");
-        let mut entries: Value = std::fs::read(&cache)
-            .map(|bytes| serde_json::from_slice(&bytes).expect("statcache"))
-            .unwrap_or(json!({}));
+        let mut entries: std::collections::BTreeMap<String, ScEntry> = std::fs::read(&cache)
+            .ok()
+            .and_then(|bytes| {
+                if bytes.starts_with(&SLAB_MAGIC) {
+                    let body = decode_slab(&bytes, SlabKind::StatCache)?;
+                    let mut r = SlabReader::new(body);
+                    let count = usize::try_from(r.read_u32()?).ok()?;
+                    let mut map = std::collections::BTreeMap::new();
+                    for _ in 0..count {
+                        let path = r.read_str()?.to_string();
+                        let dev = r.read_u64()?;
+                        let ino = r.read_u64()?;
+                        let size = r.read_u64()?;
+                        let mtime_ns = r.read_i128()?;
+                        let ctime_ns = r.read_i128()?;
+                        let blob = r.read_str()?.to_string();
+                        let hashed_at_ns = r.read_i128()?;
+                        map.insert(
+                            path,
+                            ScEntry {
+                                dev,
+                                ino,
+                                size,
+                                mtime_ns,
+                                ctime_ns,
+                                blob,
+                                hashed_at_ns,
+                            },
+                        );
+                    }
+                    r.is_empty().then_some(map)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_default();
         let mut found = Vec::new();
         files_below(&self.engine(), &mut found);
         found.retain(|path| picked(path));
@@ -188,14 +242,27 @@ impl Fx {
             std::fs::write(path, bytes).expect("write");
             let stat = std::fs::metadata(path).expect("stat");
             if let Some(entry) = entries.get_mut(path.to_str().expect("path")) {
-                let ns = |secs: i64, nanos: i64| json!(secs * 1_000_000_000 + nanos);
-                entry["mtime_ns"] = ns(stat.mtime(), stat.mtime_nsec());
-                entry["ctime_ns"] = ns(stat.ctime(), stat.ctime_nsec());
+                let ns = |secs: i64, nanos: i64| (secs as i128) * 1_000_000_000 + (nanos as i128);
+                entry.mtime_ns = ns(stat.mtime(), stat.mtime_nsec());
+                entry.ctime_ns = ns(stat.ctime(), stat.ctime_nsec());
                 // Long after the write, so that the time says something.
-                entry["hashed_at_ns"] = ns(stat.mtime() + 60, 0);
+                entry.hashed_at_ns = (stat.mtime() as i128 + 60) * 1_000_000_000;
             }
         }
-        std::fs::write(&cache, entries.to_string()).expect("statcache");
+        let mut w = SlabWriter::new();
+        w.write_u32(u32::try_from(entries.len()).expect("count"));
+        for (path, e) in &entries {
+            w.write_str(path);
+            w.write_u64(e.dev);
+            w.write_u64(e.ino);
+            w.write_u64(e.size);
+            w.write_i128(e.mtime_ns);
+            w.write_i128(e.ctime_ns);
+            w.write_str(&e.blob);
+            w.write_i128(e.hashed_at_ns);
+        }
+        let encoded = encode_slab(SlabKind::StatCache, &w.into_bytes());
+        std::fs::write(&cache, encoded).expect("statcache");
         found.len()
     }
 
@@ -877,7 +944,7 @@ fn test_other_boot() {
 #[test]
 fn test_other_compiler_stat() {
     let fx = Fx::warm("incr-compiler");
-    let file = fx.engine().join("debug/incr/boot");
+    let file = fx.engine().join("debug/incr/build/boot");
     let mut boot: Value = serde_json::from_slice(&std::fs::read(&file).expect("boot")).unwrap();
     let files = boot["compiler"].as_array_mut().expect("files");
     let names: Vec<&str> = files.iter().filter_map(|file| file[0].as_str()).collect();

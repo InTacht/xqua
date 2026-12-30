@@ -10,6 +10,7 @@ pub mod hash;
 mod cas;
 pub mod journal;
 mod keys;
+pub mod slab;
 
 pub use cas::{
     Cas, Confirmed, GcReport, Notice, PACK_HEADER_BYTES, RootConfirm, RootsGuard, VerifyReport,
