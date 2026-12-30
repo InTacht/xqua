@@ -325,19 +325,26 @@ impl PackageLock {
     /// Returns `Ok(true)` when valid and canonical, `Ok(false)` when valid but unsorted,
     /// and `Err(_)` on parse, integrity, or URL errors.
     pub fn check_canonical(bytes: &[u8]) -> Result<bool> {
-        if crate::pnpm_lock::looks_like_pnpm_lock(bytes) {
+        Self::check_canonical_path(bytes, Path::new("package-lock.json"))
+    }
+
+    /// Dispatch canonical-order and integrity validation using `path` to choose
+    /// the lockfile parser when content sniffing alone is ambiguous.
+    pub fn check_canonical_path(bytes: &[u8], path: &Path) -> Result<bool> {
+        let name = path.file_name().and_then(|n| n.to_str());
+        if name == Some("pnpm-lock.yaml") || crate::pnpm_lock::looks_like_pnpm_lock(bytes) {
             return crate::pnpm_lock::check_pnpm_canonical(bytes);
         }
-        if crate::bun_lock::looks_like_bun_lock(bytes) {
+        if name == Some("bun.lock") || crate::bun_lock::looks_like_bun_lock(bytes) {
             return crate::bun_lock::check_bun_canonical(bytes);
         }
-        if crate::yarn_lock::looks_like_yarn_lock(bytes) {
+        if name == Some("yarn.lock") || crate::yarn_lock::looks_like_yarn_lock(bytes) {
             return crate::yarn_lock::check_yarn_canonical(bytes);
         }
-        if crate::deno_lock::looks_like_deno_lock(bytes) {
+        if name == Some("deno.lock") || crate::deno_lock::looks_like_deno_lock(bytes) {
             return crate::deno_lock::check_deno_canonical(bytes);
         }
-        let _parsed = Self::parse(bytes, Path::new("package-lock.json"))?;
+        let _parsed = Self::parse(bytes, path)?;
         let text = std::str::from_utf8(bytes)
             .map_err(|e| Error::operational("js.lock_invalid", e.to_string()))?;
         let mut de = serde_json::Deserializer::from_str(text);

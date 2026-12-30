@@ -1764,6 +1764,7 @@ mod tests {
                     members: Vec::new(),
                     workspace_package: BTreeMap::new(),
                     workspace_dependencies: BTreeMap::new(),
+                    patches: Vec::new(),
                     warnings: Vec::new(),
                 },
                 configs: Vec::new(),

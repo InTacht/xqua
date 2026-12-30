@@ -22,7 +22,7 @@ pub mod toolchain_cache;
 pub mod xqua_lock;
 
 pub use lock::{CargoLock, GitRef, LockPackage, LockSource, LockVersion, PackageId, PatchUnused};
-pub use manifest::{Dependency, Manifest, Member, Workspace};
+pub use manifest::{Dependency, Manifest, Member, PatchSpec, Workspace, is_crates_io_patch_source};
 pub use toolchain::{
     CargoVersion, LeanProbe, LeanToolchainSource, RealProbe, ResolvedLeanToolchain, RustcVersion,
     ToolchainIdentity, ToolchainInput, ToolchainProbe, check_lean_locked, lean_lib_digest,

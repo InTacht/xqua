@@ -1126,8 +1126,8 @@ fn test_native_lock_conformance_refusals_emit_via_cargo_guidance() {
         (
             "patch",
             "[package]\nname = \"c\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
-             [patch.crates-io]\nserde = { path = \"../serde\" }\n",
-            "manifest.patch_unsupported",
+             [patch.crates-io]\nserde = { git = \"https://example.com/serde.git\" }\n",
+            "manifest.patch_git_unsupported",
         ),
         (
             "replace",

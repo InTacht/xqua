@@ -437,7 +437,7 @@ fn test_shim_anti_recursion_post_upgrade_copy_and_transparent_fallback() {
     write_file(
         &ws_patch.join("Cargo.toml"),
         "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
-         [patch.crates-io]\nfoo = { path = \"../ws\" }\n",
+         [patch.crates-io]\nfoo = { git = \"https://example.com/foo.git\" }\n",
     );
     write_file(&ws_patch.join("src/lib.rs"), "pub fn p() {}\n");
     let patch_fallback = shim_cmd(&link_dir.join("cargo"), &home, &ws_patch, &path_env)

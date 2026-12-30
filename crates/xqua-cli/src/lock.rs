@@ -476,7 +476,7 @@ fn js_lock_prelude(
         .fs
         .read(&lock_path)
         .map_err(|e| Error::from_io("lock.read", e))?;
-    let sorted = xqua_eco_js::PackageLock::check_canonical(&bytes)?;
+    let sorted = xqua_eco_js::PackageLock::check_canonical_path(&bytes, &lock_path)?;
     let lock_name = lock_path.file_name().and_then(|name| name.to_str());
     let check_only_name = matches!(
         lock_name,

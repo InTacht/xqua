@@ -1124,6 +1124,7 @@ fn should_fallback(err: &Error) -> bool {
             "toolchain.no_channel"
                 | "toolchain.component_missing"
                 | "manifest.patch_unsupported"
+                | "manifest.patch_git_unsupported"
                 | "manifest.replace_unsupported"
                 | "manifest.cargo_features_unsupported"
                 | "lock.git_source_unsupported"
@@ -1529,6 +1530,7 @@ mod tests {
             "toolchain.no_channel",
             "toolchain.component_missing",
             "manifest.patch_unsupported",
+            "manifest.patch_git_unsupported",
             "manifest.replace_unsupported",
             "manifest.cargo_features_unsupported",
             "lock.git_source_unsupported",

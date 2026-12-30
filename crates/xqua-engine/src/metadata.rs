@@ -31,7 +31,7 @@ use xqua_os::{Error, Host, Result};
 use crate::{
     features::{self, Request},
     graph::{Package, PlatformFilter, RegistryPkg, dep_extern_name},
-    plan::{canon_simplified, match_lock_dep, probe_cfg},
+    plan::{canon_simplified, match_lock_dep, probe_cfg, workspace_patch_paths},
 };
 
 /// Resolution mode for [`run_metadata`].
@@ -756,6 +756,7 @@ fn load_metadata_packages(
     containment_ceiling: Option<&Path>,
 ) -> Result<(Vec<Package>, Vec<MetadataPackage>, Vec<usize>)> {
     let lock = &inputs.lock;
+    let patch_paths = workspace_patch_paths(host, &inputs.workspace)?;
     let ws_root = canon_simplified(host, &inputs.workspace_root);
     let mut by_lock: BTreeMap<usize, usize> = BTreeMap::new();
     let mut packages: Vec<Package> = Vec::new();
@@ -904,15 +905,24 @@ fn load_metadata_packages(
             if entry.kind == BuildDepKind::Dev && !allow_dev {
                 continue;
             }
-            let Some(dep_lidx) =
-                match_lock_dep(lock, lock_deps, &packages[p].manifest.name, &entry)?
+            let Some(dep_lidx) = match_lock_dep(
+                lock,
+                lock_deps,
+                &packages[p].manifest.name,
+                &entry,
+                &patch_paths,
+            )?
             else {
                 continue;
             };
             let dep = match by_lock.get(&dep_lidx) {
                 Some(&dep) => dep,
                 None => {
-                    let (pkg, meta_pkg) = load(dep_lidx, entry.path.as_deref())?;
+                    let dep_pkg = &lock.packages[dep_lidx];
+                    let patch_dir = patch_paths
+                        .get(&(dep_pkg.name.clone(), dep_pkg.version.to_string()))
+                        .map(PathBuf::as_path);
+                    let (pkg, meta_pkg) = load(dep_lidx, entry.path.as_deref().or(patch_dir))?;
                     let id = packages.len();
                     by_lock.insert(dep_lidx, id);
                     lock_of.push(dep_lidx);
@@ -932,7 +942,7 @@ fn load_metadata_packages(
 fn map_manifest_refusal(error: Error) -> Error {
     let code = match error.code.as_str() {
         "lock.git_source_unsupported" => "conformance.git_dependency",
-        "manifest.patch_unsupported" => "conformance.patch",
+        "manifest.patch_unsupported" | "manifest.patch_git_unsupported" => "conformance.patch",
         "manifest.replace_unsupported" | "lock.replace_unsupported" => "conformance.replace",
         "lock.registry_unsupported" => "conformance.alternate_registry",
         _ => return error,

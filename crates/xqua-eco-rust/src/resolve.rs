@@ -276,13 +276,40 @@ pub fn preflight_native_support(
         }
     }
 
-    if !generate_fresh && let Some(lock) = existing_lock {
-        if !lock.patch_unused.is_empty() {
+    for patch in &workspace.patches {
+        let source_ok = crate::manifest::is_crates_io_patch_source(&patch.source)
+            || allowed_custom_norm.as_deref().is_some_and(|allowed| {
+                normalize_loopback_registry_url(&patch.source).as_deref() == Some(allowed)
+            });
+        if !source_ok {
             return Err(Error::operational(
-                "conformance.patch_unsupported",
-                "existing Cargo.lock contains [[patch.unused]]; rerun with --via cargo",
+                "conformance.registry_unsupported",
+                format!(
+                    "{}: [patch.{}] targets unsupported registry; rerun with --via cargo",
+                    workspace.manifest_path.display(),
+                    patch.source
+                ),
             ));
         }
+        if let Some(reg) = &patch.registry
+            && reg != "crates-io"
+            && allowed_custom_norm.as_deref().is_none_or(|allowed| {
+                normalize_loopback_registry_url(reg).as_deref() != Some(allowed)
+            })
+        {
+            return Err(Error::operational(
+                "conformance.registry_unsupported",
+                format!(
+                    "{}: [patch.{}.{}] targets alternate registry `{reg}`; rerun with --via cargo",
+                    workspace.manifest_path.display(),
+                    patch.source,
+                    patch.name
+                ),
+            ));
+        }
+    }
+
+    if !generate_fresh && let Some(lock) = existing_lock {
         for pkg in &lock.packages {
             if pkg.replace.is_some() {
                 return Err(Error::operational(
@@ -1046,6 +1073,12 @@ struct Solver<'a> {
     registry_urls_eq: Vec<String>,
     /// Path packages keyed by normalized directory.
     path_by_dir: BTreeMap<PathBuf, (PkgKey, SolverPkgVer)>,
+    /// Patched path directories keyed by target crate name.
+    patched_paths: BTreeMap<String, Vec<PathBuf>>,
+    /// Patched registry version requirements keyed by target crate name.
+    patched_registry: BTreeMap<String, Vec<VersionReq>>,
+    /// Resolved `path_by_dir` keys for every path patch in `[patch]`.
+    patch_specs_path_dirs: Vec<PathBuf>,
     /// Cached registry crate index slices sorted descending by `vers`.
     crate_indices: BTreeMap<String, Vec<IndexCrateVersion>>,
     /// Converted `SolverPkgVer` for registry crates, keyed by `(name, idx)`.
@@ -1191,12 +1224,45 @@ impl<'a> Solver<'a> {
             });
         }
 
+        let mut patched_paths: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+        let mut patched_registry: BTreeMap<String, Vec<VersionReq>> = BTreeMap::new();
+        let mut patch_specs_path_dirs = Vec::new();
+        for patch in &request.workspace.patches {
+            if let Some(raw_dir) = &patch.path {
+                let norm = normalize(raw_dir);
+                let matched_dir = if path_by_dir.contains_key(&norm) {
+                    Some(norm)
+                } else {
+                    std::fs::canonicalize(raw_dir)
+                        .ok()
+                        .map(xqua_os::simplify_windows_verbatim)
+                        .filter(|canon| path_by_dir.contains_key(canon))
+                };
+                if let Some(dir) = matched_dir {
+                    let (_, spv) = &path_by_dir[&dir];
+                    patched_paths
+                        .entry(spv.name.clone())
+                        .or_default()
+                        .push(dir.clone());
+                    patch_specs_path_dirs.push(dir);
+                }
+            } else if let Some(req) = &patch.version_req {
+                patched_registry
+                    .entry(patch.package.clone())
+                    .or_default()
+                    .push(req.clone());
+            }
+        }
+
         Ok(Self {
             policy,
             index,
             active_lock_source,
             registry_urls_eq,
             path_by_dir,
+            patched_paths,
+            patched_registry,
+            patch_specs_path_dirs,
             crate_indices: BTreeMap::new(),
             registry_vers: BTreeMap::new(),
             pkgs: BTreeMap::new(),
@@ -1915,7 +1981,9 @@ impl<'a> Solver<'a> {
         let needed_crates: Vec<String> = spv
             .deps
             .iter()
-            .filter(|d| d.path.is_none() && !d.optional)
+            .filter(|d| {
+                d.path.is_none() && !d.optional && self.matching_path_patch(key, d).is_none()
+            })
             .map(|d| d.package.clone())
             .collect();
         self.prefetch_missing(&needed_crates)?;
@@ -1923,6 +1991,16 @@ impl<'a> Solver<'a> {
         for (dep_idx, dep) in spv.deps.iter().enumerate() {
             // Only features can activate it: `require_optional_edges`.
             if dep.optional {
+                continue;
+            }
+            if let Some((child_key, _)) = self.matching_path_patch(key, dep) {
+                self.single_rules.push(SingleEdgeRule {
+                    parent: key.clone(),
+                    parent_ver: ver_idx,
+                    child: child_key,
+                    valid_set: BTreeSet::from([0]),
+                    desc: format!("`{} {}` requires `{}`", spv.name, spv.vers, dep.package),
+                });
                 continue;
             }
             if let Some(dep_path) = &dep.path {
@@ -1994,6 +2072,32 @@ impl<'a> Solver<'a> {
     }
 
     /// Versions that satisfy a registry dependency, by compatibility bucket.
+    fn matching_path_patch(
+        &self,
+        parent: &PkgKey,
+        dep: &SolverDep,
+    ) -> Option<(PkgKey, SolverPkgVer)> {
+        if dep.path.is_some() {
+            return None;
+        }
+        if let Some(reg) = &dep.registry
+            && reg != "crates-io"
+            && !self.is_active_registry(reg)
+        {
+            return None;
+        }
+        let dirs = self.patched_paths.get(&dep.package)?;
+        dirs.iter()
+            .filter_map(|dir| self.path_by_dir.get(dir))
+            .filter(|(pkg_key, spv)| {
+                pkg_key != parent
+                    && dep.req.matches(&spv.vers)
+                    && direct_features_exist(&spv.features, &dep.features)
+            })
+            .max_by(|(_, a), (_, b)| a.vers.cmp(&b.vers))
+            .cloned()
+    }
+
     fn dep_buckets(&self, dep: &SolverDep) -> BTreeMap<CompatBucket, BTreeSet<usize>> {
         let mut buckets: BTreeMap<CompatBucket, BTreeSet<usize>> = BTreeMap::new();
         let slice = self.crate_indices.get(&dep.package);
@@ -2004,6 +2108,17 @@ impl<'a> Solver<'a> {
             {
                 let bucket = CompatBucket::from_version(&ver.vers);
                 buckets.entry(bucket).or_default().insert(idx);
+            }
+        }
+        if let Some(reqs) = self.patched_registry.get(&dep.package) {
+            let mut patched = buckets.clone();
+            let slice = slice.map(Vec::as_slice).unwrap_or(&[]);
+            patched.retain(|_, versions| {
+                versions.retain(|idx| reqs.iter().any(|req| req.matches(&slice[*idx].vers)));
+                !versions.is_empty()
+            });
+            if !patched.is_empty() {
+                buckets = patched;
             }
         }
         if self.policy.pin_locked {
@@ -2092,9 +2207,11 @@ impl<'a> Solver<'a> {
     ) -> Result<std::result::Result<bool, Conflict>> {
         let needed_crates: Vec<String> = edges
             .keys()
-            .map(|(parent, ver, dep_idx)| &self.pkg_ver(parent, *ver).deps[*dep_idx])
-            .filter(|d| d.path.is_none())
-            .map(|d| d.package.clone())
+            .filter_map(|(parent, ver, dep_idx)| {
+                let d = &self.pkg_ver(parent, *ver).deps[*dep_idx];
+                (d.path.is_none() && self.matching_path_patch(parent, d).is_none())
+                    .then(|| d.package.clone())
+            })
             .collect();
         self.prefetch_missing(&needed_crates)?;
 
@@ -2121,6 +2238,8 @@ impl<'a> Solver<'a> {
                     }
                     _ => return Ok(Err(unusable)),
                 }
+            } else if let Some((child, _)) = self.matching_path_patch(parent, &dep) {
+                (child, BTreeSet::from([0]))
             } else {
                 let mut bucket_matches = self.dep_buckets(&dep);
                 if bucket_matches.len() > 1 {
@@ -2504,6 +2623,7 @@ impl<'a> Solver<'a> {
         let same_crate = |(idx, dep): &(usize, &SolverDep)| {
             idx != dep_idx
                 && dep.path.is_none()
+                && self.matching_path_patch(parent, dep).is_none()
                 && dep.package == spv.deps[*dep_idx].package
                 && (spv.is_workspace_member || !dep.optional)
         };
@@ -2574,6 +2694,9 @@ impl<'a> Solver<'a> {
         if let Some(dir) = &dep.path {
             let (child, _) = self.path_by_dir.get(dir)?;
             return Some((child.clone(), self.pkgs.get(child)?.assigned?, None));
+        }
+        if let Some((child, _)) = self.matching_path_patch(parent, dep) {
+            return Some((child.clone(), self.pkgs.get(&child)?.assigned?, None));
         }
         let buckets = self.dep_buckets(dep);
         let (bucket, choice) = if buckets.len() > 1 {
@@ -2660,9 +2783,12 @@ impl<'a> Solver<'a> {
         let initial_crates: Vec<String> = path_entries
             .iter()
             .filter(|(_, spv)| spv.is_workspace_member)
-            .flat_map(|(_, spv)| spv.deps.iter())
-            .filter(|d| d.path.is_none())
-            .map(|d| d.package.clone())
+            .flat_map(|(key, spv)| {
+                spv.deps
+                    .iter()
+                    .filter(|d| d.path.is_none() && self.matching_path_patch(key, d).is_none())
+                    .map(|d| d.package.clone())
+            })
             .collect();
         self.prefetch_missing(&initial_crates)?;
 
@@ -2784,10 +2910,53 @@ impl<'a> Solver<'a> {
             (LockVersion::V4, Vec::new())
         };
 
+        let active_keys: BTreeSet<&PkgKey> = active_pkgs.iter().map(|(k, _)| k).collect();
+        let mut patch_unused = Vec::new();
+        for dir in &self.patch_specs_path_dirs {
+            if let Some((pkg_key, spv)) = self.path_by_dir.get(dir)
+                && !active_keys.contains(pkg_key)
+            {
+                patch_unused.push(crate::lock::PatchUnused {
+                    name: spv.name.clone(),
+                    version: spv.vers.clone(),
+                    source: None,
+                });
+            }
+        }
+        for (name, reqs) in &self.patched_registry {
+            for req in reqs {
+                let used = active_pkgs.iter().any(|(k, v)| {
+                    matches!(k.source, PkgSource::Registry) && {
+                        let spv = self.pkg_ver(k, *v);
+                        spv.name == *name && req.matches(&spv.vers)
+                    }
+                });
+                if !used
+                    && let Some(ver) = self
+                        .crate_indices
+                        .get(name)
+                        .and_then(|slice| slice.iter().find(|v| req.matches(&v.vers)))
+                {
+                    patch_unused.push(crate::lock::PatchUnused {
+                        name: name.clone(),
+                        version: ver.vers.clone(),
+                        source: Some(self.active_lock_source.clone()),
+                    });
+                }
+            }
+        }
+        patch_unused.sort_by(|a, b| {
+            a.name
+                .cmp(&b.name)
+                .then_with(|| a.version.cmp(&b.version))
+                .then_with(|| a.source.is_some().cmp(&b.source.is_some()))
+        });
+        patch_unused.dedup();
+
         let lock = CargoLock {
             version,
             packages,
-            patch_unused: Vec::new(),
+            patch_unused,
             metadata: None,
             header_comments,
         };
@@ -4029,5 +4198,82 @@ mod tests {
         )
         .expect("dev-dep cycle must be allowed");
         assert_eq!(locked(&out), ["a 0.1.0", "b 0.1.0"]);
+    }
+
+    #[test]
+    fn test_patch_crates_io_path_and_unused_and_registry_override() {
+        let dir1 = xqua_test_support::scratch("patch-path-active");
+        let (ws, root_info, path_packages) = load_test_ws(
+            &dir1,
+            "[workspace]\nresolver = \"2\"\nmembers = [\"app\"]\n[patch.crates-io]\nfoo = { path = \"local-foo\" }\n",
+            &[
+                (
+                    "app/Cargo.toml",
+                    "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nfoo = \"0.1\"\n",
+                ),
+                ("app/src/lib.rs", "pub fn f() -> u32 { foo::v() }\n"),
+                (
+                    "local-foo/Cargo.toml",
+                    "[package]\nname = \"foo\"\nversion = \"0.1.9\"\nedition = \"2021\"\n",
+                ),
+                ("local-foo/src/lib.rs", "pub fn v() -> u32 { 9 }\n"),
+            ],
+        );
+        let mut index = crates_io_index();
+        let out = resolve(
+            &ResolveRequest {
+                workspace: &ws,
+                root_info: &root_info,
+                path_packages,
+                existing_lock: None,
+                generate_fresh: true,
+                update_specs: Vec::new(),
+                precise: None,
+                msrv_cap: None,
+            },
+            &mut index,
+        )
+        .expect("path patch should resolve offline without index");
+        assert_eq!(locked(&out), ["app 0.1.0", "foo 0.1.9"]);
+        assert!(out.lock.patch_unused.is_empty());
+
+        let dir2 = xqua_test_support::scratch("patch-path-unused-and-reg");
+        let (ws2, root_info2, path_packages2) = load_test_ws(
+            &dir2,
+            "[workspace]\nresolver = \"2\"\nmembers = [\"app\"]\n[patch.crates-io]\nfoo = { path = \"local-foo\" }\nbar = \"=1.0.1\"\n",
+            &[
+                (
+                    "app/Cargo.toml",
+                    "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nbar = \"1\"\n",
+                ),
+                ("app/src/lib.rs", ""),
+                (
+                    "local-foo/Cargo.toml",
+                    "[package]\nname = \"foo\"\nversion = \"0.1.9\"\nedition = \"2021\"\n",
+                ),
+                ("local-foo/src/lib.rs", ""),
+            ],
+        );
+        let mut idx2 = crates_io_index();
+        idx2.insert(mk_ver("bar", "1.0.2"));
+        idx2.insert(mk_ver("bar", "1.0.1"));
+        let out2 = resolve(
+            &ResolveRequest {
+                workspace: &ws2,
+                root_info: &root_info2,
+                path_packages: path_packages2,
+                existing_lock: None,
+                generate_fresh: true,
+                update_specs: Vec::new(),
+                precise: None,
+                msrv_cap: None,
+            },
+            &mut idx2,
+        )
+        .expect("registry version patch + unused path patch");
+        assert_eq!(locked(&out2), ["app 0.1.0", "bar 1.0.1"]);
+        assert_eq!(out2.lock.patch_unused.len(), 1);
+        assert_eq!(out2.lock.patch_unused[0].name, "foo");
+        assert!(out2.lock.patch_unused[0].source.is_none());
     }
 }

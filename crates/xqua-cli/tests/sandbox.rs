@@ -2694,3 +2694,85 @@ mod consent {
         }
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn unix_cc_wrapper_shebang_on_path_runs_under_sandbox_require() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let ws = unique("cc-wrapper-ws");
+    let home = unique("cc-wrapper-home");
+    let bin_dir = Path::new("/tmp").join(format!("xqua-cc-wrapper-bin-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&bin_dir);
+    fs::create_dir_all(ws.join("src")).expect("ws src");
+    fs::create_dir_all(&home).expect("home");
+    fs::create_dir_all(&bin_dir).expect("bin_dir");
+    fs::write(home.join("config.toml"), "[daemon]\nenabled = false\n").expect("config");
+
+    fs::write(
+        ws.join("rust-toolchain.toml"),
+        "[toolchain]\nchannel = \"1.97.1\"\n",
+    )
+    .expect("rust-toolchain.toml");
+
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[package]\nname = \"cc-wrap-probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .expect("Cargo.toml");
+    fs::write(
+        ws.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"cc-wrap-probe\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("Cargo.lock");
+    fs::write(ws.join("src/main.rs"), "fn main() {}\n").expect("main.rs");
+
+    let old_path = std::env::var_os("PATH").unwrap_or_default();
+    let real_cc = std::env::split_paths(&old_path)
+        .map(|d| d.join("cc"))
+        .find(|p| p.is_file())
+        .expect("real cc on PATH");
+
+    let wrapper = bin_dir.join("cc");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\necho \"XQUA_CC_WRAPPER_RAN\" >&2\nexec \"{}\" \"$@\"\n",
+            real_cc.display()
+        ),
+    )
+    .expect("write cc wrapper");
+    let mut perms = fs::metadata(&wrapper).expect("stat").permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&wrapper, perms).expect("chmod");
+
+    let mut new_paths = vec![bin_dir.clone()];
+    new_paths.extend(std::env::split_paths(&old_path));
+    let joined_path = std::env::join_paths(new_paths).expect("join PATH");
+
+    let out = command(&home, &ws)
+        .env("PATH", joined_path)
+        .args([
+            "build",
+            "--sandbox",
+            "require",
+            "--read-patch",
+            "off",
+            "--json",
+        ])
+        .output()
+        .expect("run xqua build");
+    let _ = fs::remove_dir_all(&bin_dir);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "xqua build with #!/bin/sh cc wrapper failed:\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    let value: Value = serde_json::from_str(stdout.trim()).expect("json");
+    assert_eq!(value["ok"], true, "{value}");
+    assert!(
+        stderr.contains("XQUA_CC_WRAPPER_RAN"),
+        "expected wrapper marker in stderr, got:\n{stderr}"
+    );
+}

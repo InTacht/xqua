@@ -114,12 +114,24 @@ struct Resolver<'a> {
 }
 
 /// Resolve every selected member's request in one state.
+#[cfg(test)]
 pub(crate) fn resolve(
     pkgs: &[Package],
     roots: &[(usize, Request)],
     include_dev: bool,
 ) -> Result<FeatureMap> {
     resolve_inner(pkgs, roots, include_dev, None, false)
+}
+
+/// Resolve every selected member's request, optionally using Cargo V1 feature
+/// unification (`Normal` + `Build` + `Dev` unified per package).
+pub(crate) fn resolve_with_mode(
+    pkgs: &[Package],
+    roots: &[(usize, Request)],
+    include_dev: bool,
+    v1_unified: bool,
+) -> Result<FeatureMap> {
+    resolve_inner(pkgs, roots, include_dev, None, v1_unified)
 }
 
 /// Resolve features using an explicit [`PlatformFilter`] (supporting multi-target
