@@ -154,6 +154,38 @@ fn test_buildkey_inputs() {
         crate::buildkey("c1t", "1", "x", "f"),
         crate::buildkey("c1", "t1", "x", "f")
     );
+    let gate_check =
+        crate::gate_buildkey("c1", "t1", "x86_64-unknown-linux-gnu", "f1", "check", &[]);
+    let gate_test = crate::gate_buildkey("c1", "t1", "x86_64-unknown-linux-gnu", "f1", "test", &[]);
+    assert_ne!(base, gate_check);
+    assert_ne!(gate_check, gate_test);
+    assert_ne!(
+        gate_check,
+        crate::gate_buildkey(
+            "c1",
+            "t1",
+            "x86_64-unknown-linux-gnu",
+            "f1",
+            "check",
+            &["--all-targets".to_string()],
+        )
+    );
+    let gate_check =
+        crate::gate_buildkey("c1", "t1", "x86_64-unknown-linux-gnu", "f1", "check", &[]);
+    let gate_test = crate::gate_buildkey("c1", "t1", "x86_64-unknown-linux-gnu", "f1", "test", &[]);
+    assert_ne!(base, gate_check);
+    assert_ne!(gate_check, gate_test);
+    assert_ne!(
+        gate_check,
+        crate::gate_buildkey(
+            "c1",
+            "t1",
+            "x86_64-unknown-linux-gnu",
+            "f1",
+            "check",
+            &["--all-targets".to_string()],
+        )
+    );
     let config = vec![("/w/.cargo/config.toml".to_string(), "a".repeat(64))];
     let flags = crate::flags_digest(None, &config);
     assert_eq!(flags.len(), 64);

@@ -227,6 +227,12 @@ impl LockArgs {
                 ));
             }
         };
+        if self.sandbox.is_some() && engine == ResolveEngine::Native {
+            return Err(Error::usage(
+                "lock.sandbox_requires_via_cargo",
+                "--sandbox requires --via cargo; the native resolver runs in-process without a subprocess",
+            ));
+        }
         let kind = if self.generate {
             ResolveKind::Generate
         } else {
@@ -1887,6 +1893,13 @@ mod tests {
         let err = bad_via.into_mode(SandboxMode::Auto).unwrap_err();
         assert_eq!(err.code, "conformance.unsupported");
         assert_eq!(err.exit, xqua_os::EXIT_OPERATIONAL);
+
+        let mut native_sb = base_args();
+        native_sb.update = true;
+        native_sb.sandbox = Some("require".into());
+        let err = native_sb.into_mode(SandboxMode::Auto).unwrap_err();
+        assert_eq!(err.code, "lock.sandbox_requires_via_cargo");
+        assert_eq!(err.exit, xqua_os::EXIT_USAGE);
     }
 
     #[test]
