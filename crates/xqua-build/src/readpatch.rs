@@ -1072,6 +1072,7 @@ fn materialize(
 
     let mut observed_symlinks: BTreeMap<String, (String, FileStat)> = BTreeMap::new();
     let mut observed_paths: BTreeMap<String, ObservedFlags> = BTreeMap::new();
+    let mut written_excluded: BTreeSet<PathBuf> = BTreeSet::new();
     let mut outside_samples: BTreeSet<String> = BTreeSet::new();
     let mut unexpected_write_samples: BTreeSet<String> = BTreeSet::new();
     let mut network_attempt_samples: BTreeSet<String> = BTreeSet::new();
@@ -1094,6 +1095,9 @@ fn materialize(
             &scratch_prefixes,
             &home_prefixes,
             excluded(event.kind),
+            &exclude_prefixes,
+            cfg.record_output_reads,
+            &mut written_excluded,
             &allowed_ro_prefixes,
             &tracked_prefixes,
             &allowed_rw_prefixes,
@@ -1162,6 +1166,9 @@ fn materialize(
             &scratch_prefixes,
             &home_prefixes,
             excluded(RawTraceKind::Content),
+            &exclude_prefixes,
+            cfg.record_output_reads,
+            &mut BTreeSet::new(),
             &allowed_ro_prefixes,
             &tracked_prefixes,
             &allowed_rw_prefixes,
@@ -1522,6 +1529,9 @@ fn process_raw_event(
     scratch_prefixes: &[PathBuf],
     home_prefixes: &[PathBuf],
     exclude_prefixes: &[PathBuf],
+    all_exclude_prefixes: &[PathBuf],
+    record_output_reads: bool,
+    written_excluded: &mut BTreeSet<PathBuf>,
     allowed_ro_prefixes: &[PathBuf],
     tracked_prefixes: &[PathBuf],
     allowed_rw_prefixes: &[PathBuf],
@@ -1803,6 +1813,22 @@ fn process_raw_event(
     }
 
     if path_is_inside(&cur, canonical_root) {
+        if record_output_reads
+            && matches!(
+                event.kind,
+                RawTraceKind::WriteCreate | RawTraceKind::WriteMutation
+            )
+            && matches_any_prefix(&cur, all_exclude_prefixes)
+        {
+            written_excluded.insert(cur.clone());
+        }
+        if record_output_reads
+            && event.kind == RawTraceKind::Content
+            && matches_any_prefix(&cur, all_exclude_prefixes)
+            && written_excluded.contains(&cur)
+        {
+            return Ok(EventEffect::None);
+        }
         if should_skip_inside_root(
             &cur,
             canonical_root,
@@ -5829,5 +5855,82 @@ mod tests {
 
         fs::write(main_git.join("refs/heads/main"), "2222222\n").unwrap();
         assert_eq!(check_in(&world.ws, &patch, Some(sb)), "file_changed");
+    }
+
+    #[test]
+    fn test_record_output_reads_distinguishes_preexisting_from_written_tmp() {
+        let dir = xqua_test_support::scratch("rp-output-reads");
+        let ws = dir.join("ws");
+        let scratch = dir.join("scratch");
+        let home = dir.join("home");
+        let tmp = ws.join("target/tmp");
+        fs::create_dir_all(&tmp).expect("tmp");
+        fs::create_dir_all(&scratch).expect("scratch");
+        fs::create_dir_all(&home).expect("home");
+        let preexisting = tmp.join("seed.txt");
+        let self_written = tmp.join("out.txt");
+        fs::write(&preexisting, b"seed").expect("write seed");
+        fs::write(&self_written, b"old").expect("write out");
+        let t0 = clean_clock_for(&preexisting);
+        let excludes = [PathBuf::from("target/tmp")];
+        let empty = BTreeMap::new();
+        let rw_dirs = [scratch.as_path(), tmp.as_path()];
+        let cfg = NormalizeConfig {
+            root: &ws,
+            scratch_dir: &scratch,
+            home_root: &home,
+            exclude_under_root: &excludes,
+            record_output_reads: true,
+            allowed_external_ro: &[],
+            allowed_rw_dirs: &rw_dirs,
+            exempt_home_root: false,
+            sense_impurities: true,
+            sysfs: SysfsReads::Impure,
+            pre_output_parent_stats: &empty,
+            t0,
+            staged_snapshots: None,
+            looks: None,
+            crate_reads: None,
+        };
+        let events = vec![
+            RawTraceEvent {
+                kind: RawTraceKind::Content,
+                abs_path: preexisting.to_string_lossy().as_bytes().to_vec(),
+            },
+            RawTraceEvent {
+                kind: RawTraceKind::WriteCreate,
+                abs_path: self_written.to_string_lossy().as_bytes().to_vec(),
+            },
+            RawTraceEvent {
+                kind: RawTraceKind::Content,
+                abs_path: self_written.to_string_lossy().as_bytes().to_vec(),
+            },
+        ];
+        let cap = materialize_read_patch(
+            TraceOutcome::Captured {
+                backend: ReadPatchBackend::SeccompTraceV1,
+                stops: 0,
+                events,
+            },
+            ReadPatchMode::Auto,
+            &cfg,
+        )
+        .expect("materialize");
+        let patch = cap.patch.expect("patch");
+        assert!(!patch.racy, "written-then-read tmp file must not mark racy");
+        assert!(
+            patch.entries.iter().any(
+                |e| matches!(e, ReadPatchEntry::File { path, .. } if path == "target/tmp/seed.txt")
+            ),
+            "pre-existing tmp read must be recorded: {:?}",
+            patch.entries
+        );
+        assert!(
+            !patch.entries.iter().any(
+                |e| matches!(e, ReadPatchEntry::File { path, .. } if path == "target/tmp/out.txt")
+            ),
+            "self-written tmp read must stay excluded: {:?}",
+            patch.entries
+        );
     }
 }

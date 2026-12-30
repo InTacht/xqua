@@ -924,6 +924,7 @@ fn parse_bins(
     path: &Path,
 ) -> Result<Vec<BinTarget>> {
     let mut explicit = Vec::new();
+    let mut seen_names = BTreeSet::new();
     for table in array_of_tables(doc, "bin", path)? {
         let bin_name = table
             .get("name")
@@ -931,6 +932,18 @@ fn parse_bins(
             .ok_or_else(|| parse_error(path, "a [[bin]] entry has no name"))?
             .to_string();
         check_name(path, "bin", &bin_name)?;
+        if bin_name == "deps" {
+            return Err(parse_error(
+                path,
+                "bin target name `deps` is reserved because it collides with the deps directory",
+            ));
+        }
+        if !seen_names.insert(bin_name.clone()) {
+            return Err(parse_error(
+                path,
+                format!("duplicate [[bin]] target name `{bin_name}`"),
+            ));
+        }
         let bin_path = match table.get("path").and_then(Item::as_str) {
             Some(text) => PathBuf::from(text),
             None => {
@@ -1010,6 +1023,12 @@ fn parse_bins(
         if names.contains(&bin_name) || paths.contains(&bin_path) {
             continue;
         }
+        if bin_name == "deps" {
+            return Err(parse_error(
+                path,
+                "bin target name `deps` is reserved because it collides with the deps directory",
+            ));
+        }
         explicit.push(BinTarget {
             name: bin_name,
             path: bin_path,
@@ -1031,6 +1050,7 @@ fn parse_tests(
     path: &Path,
 ) -> Result<Vec<TestTarget>> {
     let mut explicit = Vec::new();
+    let mut seen_names = BTreeSet::new();
     for table in array_of_tables(doc, "test", path)? {
         let test_name = table
             .get("name")
@@ -1038,6 +1058,12 @@ fn parse_tests(
             .ok_or_else(|| parse_error(path, "a [[test]] entry has no name"))?
             .to_string();
         check_name(path, "test", &test_name)?;
+        if !seen_names.insert(test_name.clone()) {
+            return Err(parse_error(
+                path,
+                format!("duplicate [[test]] target name `{test_name}`"),
+            ));
+        }
         let test_path = match table.get("path").and_then(Item::as_str) {
             Some(text) => PathBuf::from(text),
             None => {
@@ -1129,6 +1155,7 @@ fn parse_examples(
     path: &Path,
 ) -> Result<Vec<ExampleTarget>> {
     let mut explicit = Vec::new();
+    let mut seen_names = BTreeSet::new();
     for table in array_of_tables(doc, "example", path)? {
         let name = table
             .get("name")
@@ -1136,6 +1163,12 @@ fn parse_examples(
             .ok_or_else(|| parse_error(path, "an [[example]] entry has no name"))?
             .to_string();
         check_name(path, "example", &name)?;
+        if !seen_names.insert(name.clone()) {
+            return Err(parse_error(
+                path,
+                format!("duplicate [[example]] target name `{name}`"),
+            ));
+        }
         let source = match table.get("path").and_then(Item::as_str) {
             Some(text) => PathBuf::from(text),
             // A published crate may leave the source out: that fails only
@@ -1971,4 +2004,54 @@ fn parse_profile(table: &dyn TableLike, at: &str, level: Level) -> Result<Profil
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod target_validation_tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_targets_and_reserved_deps_bin_refused() {
+        let host = Host::real();
+        let dir = xqua_test_support::scratch("build-manifest-targets");
+        std::fs::create_dir_all(dir.join("src")).expect("src");
+        std::fs::create_dir_all(dir.join("tests")).expect("tests");
+        std::fs::create_dir_all(dir.join("examples")).expect("examples");
+        std::fs::write(dir.join("src/a.rs"), "fn main() {}\n").expect("a.rs");
+        std::fs::write(dir.join("src/b.rs"), "fn main() {}\n").expect("b.rs");
+        std::fs::write(dir.join("tests/t.rs"), "").expect("t.rs");
+        std::fs::write(dir.join("examples/e.rs"), "fn main() {}\n").expect("e.rs");
+
+        for (label, toml, needle) in [
+            (
+                "reserved deps bin",
+                "[package]\nname = \"p\"\nversion = \"0.1.0\"\n[[bin]]\nname = \"deps\"\npath = \"src/a.rs\"\n",
+                "reserved",
+            ),
+            (
+                "duplicate bin",
+                "[package]\nname = \"p\"\nversion = \"0.1.0\"\n[[bin]]\nname = \"app\"\npath = \"src/a.rs\"\n[[bin]]\nname = \"app\"\npath = \"src/b.rs\"\n",
+                "duplicate [[bin]]",
+            ),
+            (
+                "duplicate test",
+                "[package]\nname = \"p\"\nversion = \"0.1.0\"\n[[test]]\nname = \"t\"\npath = \"tests/t.rs\"\n[[test]]\nname = \"t\"\npath = \"tests/t.rs\"\n",
+                "duplicate [[test]]",
+            ),
+            (
+                "duplicate example",
+                "[package]\nname = \"p\"\nversion = \"0.1.0\"\n[[example]]\nname = \"e\"\npath = \"examples/e.rs\"\n[[example]]\nname = \"e\"\npath = \"examples/e.rs\"\n",
+                "duplicate [[example]]",
+            ),
+        ] {
+            let manifest_path = dir.join("Cargo.toml");
+            std::fs::write(&manifest_path, toml).expect("write Cargo.toml");
+            let err = parse_build_manifest(&host, &manifest_path, None).expect_err(label);
+            assert!(
+                err.message.contains(needle),
+                "{label}: unexpected error {}",
+                err.message
+            );
+        }
+    }
 }

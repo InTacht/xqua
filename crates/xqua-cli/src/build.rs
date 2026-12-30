@@ -2791,6 +2791,11 @@ pub(crate) fn resolve_workspace_for_policy(
     policy_dir: &Path,
 ) -> Result<Option<xqua_workspace::Workspace>> {
     if let Some(ctx) = context
+        && let Some(workspace) = ctx.gate_workspace.as_ref()
+    {
+        return Ok(Some(workspace.clone()));
+    }
+    if let Some(ctx) = context
         && let Some(workspace) = ctx.session_workspace(home, host)?
     {
         return Ok(Some(workspace));
