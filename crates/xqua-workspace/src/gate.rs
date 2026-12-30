@@ -142,6 +142,15 @@ impl Workspace {
             settings.push(("grant.access", grant.access().as_str().to_string()));
             settings.push(("grant.path", grant.declared().to_string()));
         }
+        if self.js != Default::default() {
+            settings.push(("js", content_key(&self.js)?));
+        }
+        if self.python != Default::default() {
+            settings.push(("python", content_key(&self.python)?));
+        }
+        if self.go != Default::default() {
+            settings.push(("go", content_key(&self.go)?));
+        }
         Ok(settings)
     }
 
@@ -231,6 +240,9 @@ mod tests {
             (TEST, "", "[test]\nstrict_ro_workspace = false\n"),
             (TEST, "", "[test]\ncache = \"require\"\n"),
             (TEST, "", "[test]\nconfinement = \"package\"\n"),
+            (TEST, "", "[js]\ntest_runner = \"vitest\"\n"),
+            (TEST, "", "[python]\ntest_runner = \"pytest\"\n"),
+            (TEST, "", "[go]\ncgo = true\n"),
         ] {
             assert_ne!(
                 digest(argv, gate, rest),

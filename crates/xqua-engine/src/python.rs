@@ -1672,8 +1672,8 @@ fn build_sandbox_policy(
         ro_override_paths: Vec::new(),
         rw_files: vec![dev_null()],
         network: false,
-        own_loopback: false,
-        own_pty: false,
+        own_loopback: true,
+        own_pty: options.mode == PyMode::Test,
         held_dirs: Vec::new(),
     })
 }
