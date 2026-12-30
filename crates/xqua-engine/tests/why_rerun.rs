@@ -349,6 +349,7 @@ fn test_why_rerun_pre_changed_parts_legacy_and_clippy_wrapper() {
         serde_json::from_slice(&std::fs::read(lib_slot_path).unwrap()).unwrap();
     slot_json.as_object_mut().unwrap().remove("pre_parts");
     std::fs::write(lib_slot_path, serde_json::to_vec(&slot_json).unwrap()).unwrap();
+    let _ = std::fs::remove_dir_all(engine_dir.join("kept"));
 
     write_file(&ws.join("data.txt"), "a\n");
     settle();

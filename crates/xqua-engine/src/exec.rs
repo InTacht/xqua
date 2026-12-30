@@ -5885,7 +5885,7 @@ impl Coordinator<'_> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if self.placement[unit] != Some(Placement::Shared)
                     && self.kept_eligible(unit)
-                    && self.try_kept(unit)?
+                    && self.try_kept(unit, None)?
                 {
                     return Ok(Freshness::Fresh);
                 }
@@ -5919,6 +5919,7 @@ impl Coordinator<'_> {
                 details: Vec::new(),
             }));
         }
+        let active_key = slot.key.clone();
         let pre_incr = self.pre_incr[unit].as_ref();
         let checked = if pre_incr.is_none_or(|(pre, _)| *pre != slot.pre) {
             self.check_slot(unit, slot)
@@ -5936,7 +5937,7 @@ impl Coordinator<'_> {
         }
         if self.placement[unit] != Some(Placement::Shared)
             && self.kept_eligible(unit)
-            && self.try_kept(unit)?
+            && self.try_kept(unit, Some(&active_key))?
         {
             return Ok(Freshness::Fresh);
         }
@@ -5965,10 +5966,13 @@ impl Coordinator<'_> {
         !self.links_with_project(unit, &inv)
     }
 
-    fn try_kept(&mut self, unit: usize) -> Result<bool> {
+    fn try_kept(&mut self, unit: usize, active_key: Option<&str>) -> Result<bool> {
         let pre = self.pre[unit].clone();
         let candidates = crate::kept::list(&self.layout.engine_dir, &pre);
         for cand in candidates {
+            if active_key == Some(cand.key.as_str()) {
+                continue;
+            }
             let Ok(slot) = serde_json::from_slice::<Slot>(&cand.slot_bytes) else {
                 continue;
             };
@@ -7472,6 +7476,7 @@ impl Coordinator<'_> {
             } else {
                 self.write_slot(unit, &slot)?;
                 if self.kept_eligible(unit)
+                    && self.read_patch_mode != ReadPatchMode::Off
                     && (!self.unit_needs_trace(unit) || slot.read_patch_status == "verified")
                 {
                     crate::kept::save(
