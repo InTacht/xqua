@@ -733,6 +733,31 @@ pub(crate) fn build_context(
 }
 
 /// Like [`build_context`], validating and anchoring at an optional `--manifest-path`.
+pub(crate) fn verified_self_exe_path(host: &Host<'_>) -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let exe = std::env::current_exe().ok()?;
+        let canon = host.fs.canonicalize(&exe).ok()?;
+        let self_meta = std::fs::metadata("/proc/self/exe").ok()?;
+        let canon_meta = std::fs::metadata(&canon).ok()?;
+        if (self_meta.dev(), self_meta.ino()) != (canon_meta.dev(), canon_meta.ino()) {
+            return None;
+        }
+        Some(canon)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let exe = xqua_os::self_exe().program().ok()?;
+        Some(
+            host.fs
+                .canonicalize(&exe)
+                .map(xqua_os::simplify_windows_verbatim)
+                .unwrap_or(exe),
+        )
+    }
+}
+
 pub(crate) fn build_context_for_manifest(
     home: &Home,
     host: &Host<'_>,
@@ -3180,13 +3205,8 @@ pub fn execute_engine_with_opts(
     if let Some(mp) = &canon_mp {
         effective_args.set_manifest_path(mp.clone());
     }
-    if let Ok(exe) = std::env::current_exe() {
-        let canon = host
-            .fs
-            .canonicalize(&exe)
-            .map(xqua_os::simplify_windows_verbatim)
-            .unwrap_or(exe);
-        effective_args.set_xqua_exe(canon);
+    if let Some(exe) = verified_self_exe_path(host) {
+        effective_args.set_xqua_exe(exe);
     }
     if xqua_daemon::is_ci() {
         effective_args.set_incremental_off(xqua_engine::OffWhy::Ci);
