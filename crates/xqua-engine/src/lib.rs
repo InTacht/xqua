@@ -39,6 +39,7 @@ pub mod remote;
 mod rustc_args;
 mod script;
 mod shared;
+pub mod splice;
 mod statcache;
 mod test_access;
 mod test_cache;

@@ -15,7 +15,7 @@ use toml_edit::{
 use xqua_cas::hash::{argv_digest, hex_decode_32, is_hex16, pubkey_id};
 use xqua_git::{GitRef, RepoId, validate_oid};
 use xqua_home::{
-    DevCodegen, FlakeDetectMode, MAX_FLAKE_RETRIES, MAX_QUARANTINE_THRESHOLD,
+    DevCodegen, FlakeDetectMode, LinkSplice, MAX_FLAKE_RETRIES, MAX_QUARANTINE_THRESHOLD,
     MAX_QUARANTINE_TTL_SECS, MIN_QUARANTINE_THRESHOLD, QuarantineMode, RemoteMode, TestCacheMode,
     TestConfinementMode, TestEnvIsolation, TestSandboxMode, invalid_test_env_allowlist_reason,
 };
@@ -761,16 +761,26 @@ fn parse_build(item: Option<&Item>) -> Result<BuildConfig> {
     let table = item
         .as_table_like()
         .ok_or_else(|| invalid_schema("[build] must be a table"))?;
-    check_keys(table, &["read_patch", "dev_codegen"], "build")?;
+    check_keys(
+        table,
+        &["read_patch", "dev_codegen", "link_splice"],
+        "build",
+    )?;
     let read_patch = optional_read_patch_item(table.get("read_patch"), "build.read_patch")?;
     let dev_codegen = optional_enum(
         table.get("dev_codegen"),
         DevCodegen::parse,
         "build.dev_codegen must be llvm or cranelift",
     )?;
+    let link_splice = optional_enum(
+        table.get("link_splice"),
+        LinkSplice::parse,
+        "build.link_splice must be off, auto, or require",
+    )?;
     Ok(BuildConfig {
         read_patch,
         dev_codegen,
+        link_splice,
     })
 }
 
@@ -3479,7 +3489,7 @@ mod tests {
 
     #[test]
     fn build_tasks_and_gates_read_patch_validation() {
-        use xqua_home::DevCodegen;
+        use xqua_home::{DevCodegen, LinkSplice};
         use xqua_os::ReadPatchMode;
 
         assert!(!RESERVED_TABLES.contains(&"build"));
@@ -3489,7 +3499,8 @@ mod tests {
             absent.build,
             BuildConfig {
                 read_patch: None,
-                dev_codegen: None
+                dev_codegen: None,
+                link_splice: None,
             }
         );
 
@@ -3498,7 +3509,8 @@ mod tests {
             empty_build.build,
             BuildConfig {
                 read_patch: None,
-                dev_codegen: None
+                dev_codegen: None,
+                link_splice: None,
             }
         );
 
@@ -3514,6 +3526,7 @@ mod tests {
                 BuildConfig {
                     read_patch: Some(expected),
                     dev_codegen: None,
+                    link_splice: None,
                 }
             );
         }
@@ -3524,11 +3537,22 @@ mod tests {
             BuildConfig {
                 read_patch: None,
                 dev_codegen: Some(DevCodegen::Cranelift),
+                link_splice: None,
             }
         );
         let bad_cg = parse(&with_tasks("[build]\ndev_codegen = \"gcc\"\n"))
             .expect_err("invalid dev_codegen");
         assert_eq!(bad_cg.code, "workspace.invalid_schema");
+
+        let ls = parse(&with_tasks("[build]\nlink_splice = \"require\"\n")).expect("link_splice");
+        assert_eq!(
+            ls.build,
+            BuildConfig {
+                read_patch: None,
+                dev_codegen: None,
+                link_splice: Some(LinkSplice::Require),
+            }
+        );
 
         let inline_build = parse(&format!(
             "build = {{ read_patch = \"require\" }}\n\n{}",
@@ -3540,6 +3564,7 @@ mod tests {
             BuildConfig {
                 read_patch: Some(ReadPatchMode::Require),
                 dev_codegen: None,
+                link_splice: None,
             }
         );
 

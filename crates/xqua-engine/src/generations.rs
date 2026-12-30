@@ -350,16 +350,17 @@ pub(crate) fn record_and_prune(
     }
 
     // Pass 2: if this single engine dir still exceeds `budget_bytes`, drop the folders
-    // of incremental compiles, which only save time, then the oldest non-current
-    // tracked generations, then untracked legacy artifacts.
+    // of incremental compiles and splice caches, which only save time, then the oldest
+    // non-current tracked generations, then untracked legacy artifacts.
     let mut current_bytes = tree_bytes(engine_dir);
-    let folders = incremental_folders(engine_dir);
-    if current_bytes > budget_bytes && !folders.is_empty() {
+    let mut cache_folders = incremental_folders(engine_dir);
+    cache_folders.extend(splice_folders(engine_dir));
+    if current_bytes > budget_bytes && !cache_folders.is_empty() {
         if !barrier_called {
             host.barrier()?;
             barrier_called = true;
         }
-        let (cnt, bytes) = remove_rel_paths(engine_dir, &folders, &BTreeSet::new());
+        let (cnt, bytes) = remove_rel_paths(engine_dir, &cache_folders, &BTreeSet::new());
         total_removed += cnt;
         total_reclaimed = total_reclaimed.saturating_add(bytes);
         current_bytes = current_bytes.saturating_sub(bytes);
@@ -485,6 +486,7 @@ pub(crate) fn prune_engine_dir(
     }
 
     prune_candidates.extend(incremental_folders(engine_dir));
+    prune_candidates.extend(splice_folders(engine_dir));
 
     // Legacy / untracked artifact grouping across every `<profile_dir>`.
     for profile_dir in discover_profile_dirs(engine_dir) {
@@ -538,6 +540,16 @@ fn incremental_folders(engine_dir: &Path) -> Vec<String> {
     discover_profile_dirs(engine_dir)
         .iter()
         .map(|dir| dir.join(incremental::DIR))
+        .filter(|dir| dir.is_dir())
+        .filter_map(|dir| rel_forward(engine_dir, &dir))
+        .collect()
+}
+
+/// The folders of binary splicer baselines in every profile directory.
+fn splice_folders(engine_dir: &Path) -> Vec<String> {
+    discover_profile_dirs(engine_dir)
+        .iter()
+        .map(|dir| dir.join("splice"))
         .filter(|dir| dir.is_dir())
         .filter_map(|dir| rel_forward(engine_dir, &dir))
         .collect()

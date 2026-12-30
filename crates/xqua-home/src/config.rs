@@ -247,6 +247,39 @@ impl DevCodegen {
     }
 }
 
+/// `[build] link_splice`: reversible differential binary splicer for local dev/test links.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LinkSplice {
+    /// Never use the differential binary splicer.
+    Off,
+    /// Use the splicer for eligible local dev/test links, failing closed to the linker.
+    #[default]
+    Auto,
+    /// Require splicing on warm local dev/test links (refuses fallback once a baseline exists).
+    Require,
+}
+
+impl LinkSplice {
+    /// Parse a CLI or config spelling.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "off" => Some(Self::Off),
+            "auto" => Some(Self::Auto),
+            "require" => Some(Self::Require),
+            _ => None,
+        }
+    }
+
+    /// Stable lowercase spelling (`off`, `auto`, or `require`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Auto => "auto",
+            Self::Require => "require",
+        }
+    }
+}
+
 impl IncrementalMode {
     /// Parse a CLI or config spelling.
     pub fn parse(text: &str) -> Option<Self> {
@@ -764,6 +797,8 @@ pub struct Config {
     pub build_incremental: IncrementalMode,
     /// Dev-only codegen backend (`llvm` or `cranelift`).
     pub build_dev_codegen: DevCodegen,
+    /// Differential binary splicer mode (`off`, `auto`, or `require`).
+    pub build_link_splice: LinkSplice,
     /// Intel commit-index disk budget in bytes (0 disables caching).
     pub intel_budget_bytes: u64,
     /// Maximum cached commit indexes (0 disables caching).
@@ -854,6 +889,7 @@ impl Default for Config {
             build_read_patch: ReadPatchMode::Auto,
             build_incremental: IncrementalMode::Off,
             build_dev_codegen: DevCodegen::Llvm,
+            build_link_splice: LinkSplice::Auto,
             intel_budget_bytes: 512 * 1024 * 1024,
             intel_max_commits: 64,
             intel_max_file_bytes: 4 * 1024 * 1024,
@@ -1274,6 +1310,7 @@ impl Config {
             )?;
             config.build_incremental = incremental_field(build)?;
             config.build_dev_codegen = dev_codegen_field(build)?;
+            config.build_link_splice = link_splice_field(build)?;
             unknown_keys(
                 build,
                 &[
@@ -1292,6 +1329,7 @@ impl Config {
                     "read_patch",
                     "incremental",
                     "dev_codegen",
+                    "link_splice",
                 ],
                 "build",
                 &mut warnings,
@@ -1506,7 +1544,8 @@ impl Config {
              sandbox = \"{}\"\n\
              read_patch = \"{}\"\n\
              incremental = \"{}\"\n\
-             dev_codegen = \"{}\"\n\n\
+             dev_codegen = \"{}\"\n\
+             link_splice = \"{}\"\n\n\
              [intel]\nbudget_bytes = {}\nmax_commits = {}\n\
              max_file_bytes = {}\nmax_files = {}\n\n\
              [remote]\nurl = {}\nmode = \"{}\"\ntoken_env = {}\n\
@@ -1562,6 +1601,7 @@ impl Config {
             self.build_read_patch.as_str(),
             self.build_incremental.as_str(),
             self.build_dev_codegen.as_str(),
+            self.build_link_splice.as_str(),
             self.intel_budget_bytes,
             self.intel_max_commits,
             self.intel_max_file_bytes,
@@ -2308,6 +2348,16 @@ fn dev_codegen_field(table: &Table) -> Result<DevCodegen> {
     };
     let mode = item.as_str().and_then(DevCodegen::parse);
     mode.ok_or_else(|| Error::operational("config.type", "dev_codegen must be llvm or cranelift"))
+}
+
+fn link_splice_field(table: &Table) -> Result<LinkSplice> {
+    let Some(item) = table.get("link_splice") else {
+        return Ok(LinkSplice::default());
+    };
+    let mode = item.as_str().and_then(LinkSplice::parse);
+    mode.ok_or_else(|| {
+        Error::operational("config.type", "link_splice must be off, auto, or require")
+    })
 }
 
 fn remote_mode_field(table: &Table, key: &str, default: RemoteMode) -> Result<RemoteMode> {

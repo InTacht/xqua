@@ -186,6 +186,8 @@ pub struct EnginePlan {
     pub(crate) test_policy: TestPolicyConfig,
     /// Resolved dev-only codegen backend (`llvm` or `cranelift`).
     pub(crate) dev_codegen: ResolvedDevCodegen,
+    /// Resolved differential binary splicer policy.
+    pub(crate) link_splice: ResolvedLinkSplice,
 }
 
 /// Resolved dev-only codegen backend for this run.
@@ -195,6 +197,14 @@ pub(crate) struct ResolvedDevCodegen {
     pub(crate) active: DevCodegen,
     pub(crate) why_llvm: Option<&'static str>,
     pub(crate) backend_digest: Option<String>,
+}
+
+/// Resolved differential binary splicer mode for this run.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ResolvedLinkSplice {
+    pub(crate) requested: xqua_home::LinkSplice,
+    pub(crate) active: xqua_home::LinkSplice,
+    pub(crate) why_off: Option<&'static str>,
 }
 
 impl EnginePlan {
@@ -798,7 +808,20 @@ pub fn plan_with_cwd(
     let rustfmt = Some(rustdoc.with_file_name(format!("rustfmt{}", std::env::consts::EXE_SUFFIX)))
         .filter(|path| path.is_file());
     let read_patch = args.read_patch.unwrap_or(config.build_read_patch);
-    let is_release = crate::profile::chain(&root.profiles, &profile).0;
+    let (is_release, profile_chain) = crate::profile::chain(&root.profiles, &profile);
+    let mut primary_opt_level = if is_release { "3" } else { "0" };
+    let mut primary_lto_on = false;
+    for p in &profile_chain {
+        if let Some(o) = &p.opt_level {
+            primary_opt_level = o.as_str();
+        }
+        if let Some(l) = p.lto {
+            primary_lto_on = !matches!(
+                crate::profile::LtoSetting::from(l),
+                crate::profile::LtoSetting::False | crate::profile::LtoSetting::Off
+            );
+        }
+    }
     let dev_codegen = resolve_dev_codegen(
         host,
         args,
@@ -808,6 +831,16 @@ pub fn plan_with_cwd(
         &sysroot,
         &inputs.toolchain.version.full,
         &inputs.toolchain.channel,
+    )?;
+    let link_splice = resolve_link_splice(
+        args,
+        config,
+        ctx.purpose,
+        is_release,
+        primary_opt_level,
+        primary_lto_on,
+        &target,
+        &flags,
     )?;
     let incremental = Incremental::decide(
         &incremental::Asked {
@@ -868,6 +901,131 @@ pub fn plan_with_cwd(
         rustc_args_forces_checkout,
         test_policy,
         dev_codegen,
+        link_splice,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_link_splice(
+    args: &EngineArgs,
+    config: &Config,
+    purpose: Purpose,
+    is_release: bool,
+    opt_level: &str,
+    lto_on: bool,
+    target: &str,
+    flags: &flags::ResolvedFlags,
+) -> Result<ResolvedLinkSplice> {
+    use xqua_home::LinkSplice;
+    let requested = args.link_splice.unwrap_or(config.build_link_splice);
+    if requested == LinkSplice::Off {
+        return Ok(ResolvedLinkSplice {
+            requested,
+            active: LinkSplice::Off,
+            why_off: None,
+        });
+    }
+    if purpose == Purpose::Gate {
+        if args.link_splice_explicit || requested == LinkSplice::Require {
+            return Err(Error::usage(
+                "gate.link_splice_forbidden",
+                "--link-splice is forbidden in gates",
+            ));
+        }
+        return Ok(ResolvedLinkSplice {
+            requested,
+            active: LinkSplice::Off,
+            why_off: Some("gate"),
+        });
+    }
+    if args.link_splice_forbid_prove {
+        if args.link_splice_explicit || requested == LinkSplice::Require {
+            return Err(Error::usage(
+                "build.link_splice_forbidden",
+                "--link-splice is forbidden in xqua prove",
+            ));
+        }
+        return Ok(ResolvedLinkSplice {
+            requested,
+            active: LinkSplice::Off,
+            why_off: Some("prove"),
+        });
+    }
+    if is_release {
+        if args.link_splice_explicit || requested == LinkSplice::Require {
+            return Err(Error::usage(
+                "build.link_splice_forbidden",
+                "--link-splice is forbidden with --release or release profiles",
+            ));
+        }
+        return Ok(ResolvedLinkSplice {
+            requested,
+            active: LinkSplice::Off,
+            why_off: Some("release"),
+        });
+    }
+    if opt_level != "0" {
+        if args.link_splice_explicit || requested == LinkSplice::Require {
+            return Err(Error::usage(
+                "build.link_splice_forbidden",
+                "--link-splice is forbidden when opt-level != 0",
+            ));
+        }
+        return Ok(ResolvedLinkSplice {
+            requested,
+            active: LinkSplice::Off,
+            why_off: Some("opt_level"),
+        });
+    }
+    if lto_on {
+        if args.link_splice_explicit || requested == LinkSplice::Require {
+            return Err(Error::usage(
+                "build.link_splice_forbidden",
+                "--link-splice is forbidden when lto is enabled",
+            ));
+        }
+        return Ok(ResolvedLinkSplice {
+            requested,
+            active: LinkSplice::Off,
+            why_off: Some("lto"),
+        });
+    }
+    if target != HOST_TRIPLE {
+        if requested == LinkSplice::Require {
+            return Err(Error::usage(
+                "build.link_splice_forbidden",
+                "--link-splice require is unsupported for cross-target builds",
+            ));
+        }
+        return Ok(ResolvedLinkSplice {
+            requested,
+            active: LinkSplice::Off,
+            why_off: Some("cross_target"),
+        });
+    }
+    let has_custom_linker = flags.target_linker.is_some()
+        || args
+            .rustc_args
+            .windows(2)
+            .any(|w| w[0] == "-C" && w[1].starts_with("linker="))
+        || args.rustc_args.iter().any(|a| a.starts_with("-Clinker="));
+    if has_custom_linker {
+        if requested == LinkSplice::Require {
+            return Err(Error::usage(
+                "build.link_splice_forbidden",
+                "--link-splice require cannot override a custom -C linker=",
+            ));
+        }
+        return Ok(ResolvedLinkSplice {
+            requested,
+            active: LinkSplice::Off,
+            why_off: Some("custom_linker"),
+        });
+    }
+    Ok(ResolvedLinkSplice {
+        requested,
+        active: requested,
+        why_off: None,
     })
 }
 

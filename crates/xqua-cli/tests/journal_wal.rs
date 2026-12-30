@@ -528,6 +528,7 @@ fn test_spawn_sites_enumerated() {
         "xqua-os/src/",
         "xqua-build/src/scheduler.rs",
         "xqua-engine/src/cc_shim.rs",
+        "xqua-engine/src/splice/mod.rs",
         "xqua-git/src/git.rs",
         "xqua-daemon/src/client.rs",
         "xqua-cli/src/upgrade.rs",

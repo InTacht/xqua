@@ -67,6 +67,9 @@ pub struct BridgeCliArgs {
     /// Dev-only codegen backend (`llvm` or `cranelift`).
     #[arg(long = "dev-codegen", value_name = "BACKEND")]
     pub dev_codegen: Option<String>,
+    /// Differential binary splicer mode (`off`, `auto`, or `require`).
+    #[arg(long = "link-splice", value_name = "MODE")]
+    pub link_splice: Option<String>,
     /// OS sandbox of this run in place of `[build] sandbox`: auto, require, or
     /// off. For `test` it names the sandbox of the test binaries, which is off
     /// (trace) unless you turn it on; there it can strengthen the build but never
@@ -134,6 +137,8 @@ pub struct BridgeCli {
     pub granularity: Option<xqua_intel::TestGranularity>,
     /// `--dev-codegen <llvm|cranelift>` override.
     pub dev_codegen: Option<DevCodegen>,
+    /// `--link-splice <off|auto|require>` override.
+    pub link_splice: Option<xqua_home::LinkSplice>,
 }
 
 impl BridgeCli {
@@ -228,6 +233,7 @@ fn split_argv_inner(raw: &[OsString], allow_run: bool) -> Option<BridgeCli> {
     let mut read_patch = None;
     let mut incremental = None;
     let mut dev_codegen = None;
+    let mut link_splice = None;
     let mut no_remote = false;
     let mut remote_require = false;
     let mut eco = EcosystemFilter::Auto;
@@ -381,6 +387,26 @@ fn split_argv_inner(raw: &[OsString], allow_run: bool) -> Option<BridgeCli> {
                     parse_error = Some((
                         "build.bad_dev_codegen",
                         "dev-codegen must be llvm or cranelift".to_string(),
+                    ));
+                }
+                None => {}
+            }
+        } else if token == "--link-splice" || token.starts_with("--link-splice=") {
+            let value = match token.split_once('=') {
+                Some((_, value)) => Some(value),
+                None => {
+                    let next = raw.get(index + 1).filter(|next| *next != "--");
+                    index += usize::from(next.is_some());
+                    next.map(String::as_str)
+                }
+            };
+            index += 1;
+            match value.and_then(xqua_home::LinkSplice::parse) {
+                Some(mode) => link_splice = Some(mode),
+                None if parse_error.is_none() => {
+                    parse_error = Some((
+                        "build.bad_link_splice",
+                        "link-splice must be off, auto, or require".to_string(),
                     ));
                 }
                 None => {}
@@ -549,6 +575,7 @@ fn split_argv_inner(raw: &[OsString], allow_run: bool) -> Option<BridgeCli> {
         ceiling: None,
         granularity,
         dev_codegen,
+        link_splice,
     })
 }
 
@@ -706,6 +733,31 @@ pub(crate) fn build_context(
 }
 
 /// Like [`build_context`], validating and anchoring at an optional `--manifest-path`.
+pub(crate) fn verified_self_exe_path(host: &Host<'_>) -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let exe = std::env::current_exe().ok()?;
+        let canon = host.fs.canonicalize(&exe).ok()?;
+        let self_meta = std::fs::metadata("/proc/self/exe").ok()?;
+        let canon_meta = std::fs::metadata(&canon).ok()?;
+        if (self_meta.dev(), self_meta.ino()) != (canon_meta.dev(), canon_meta.ino()) {
+            return None;
+        }
+        Some(canon)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let exe = xqua_os::self_exe().program().ok()?;
+        Some(
+            host.fs
+                .canonicalize(&exe)
+                .map(xqua_os::simplify_windows_verbatim)
+                .unwrap_or(exe),
+        )
+    }
+}
+
 pub(crate) fn build_context_for_manifest(
     home: &Home,
     host: &Host<'_>,
@@ -1077,6 +1129,9 @@ fn run_rust_bridge(
         }
         if let Some(mode) = cli.dev_codegen {
             engine.set_dev_codegen(mode, true);
+        }
+        if let Some(mode) = cli.link_splice {
+            engine.set_link_splice(mode, true);
         }
         if engine.quarantine_list() || engine.quarantine_clear().is_some() {
             return run_quarantine_cmd(home, host, cli, &engine);
@@ -3150,13 +3205,8 @@ pub fn execute_engine_with_opts(
     if let Some(mp) = &canon_mp {
         effective_args.set_manifest_path(mp.clone());
     }
-    if let Ok(exe) = std::env::current_exe() {
-        let canon = host
-            .fs
-            .canonicalize(&exe)
-            .map(xqua_os::simplify_windows_verbatim)
-            .unwrap_or(exe);
-        effective_args.set_xqua_exe(canon);
+    if let Some(exe) = verified_self_exe_path(host) {
+        effective_args.set_xqua_exe(exe);
     }
     if xqua_daemon::is_ci() {
         effective_args.set_incremental_off(xqua_engine::OffWhy::Ci);
@@ -3186,6 +3236,11 @@ pub fn execute_engine_with_opts(
             && let Some(mode) = ws.build.dev_codegen
         {
             effective_args.set_dev_codegen(mode, false);
+        }
+        if effective_args.link_splice().is_none()
+            && let Some(mode) = ws.build.link_splice
+        {
+            effective_args.set_link_splice(mode, false);
         }
     }
     let args = &effective_args;
@@ -5267,6 +5322,7 @@ mod tests {
                 ceiling: None,
                 granularity: None,
                 dev_codegen: None,
+                link_splice: None,
             })
         );
 
@@ -5316,6 +5372,7 @@ mod tests {
                 ceiling: None,
                 granularity: None,
                 dev_codegen: None,
+                link_splice: None,
             })
         );
 
@@ -5348,6 +5405,7 @@ mod tests {
                 ceiling: None,
                 granularity: None,
                 dev_codegen: None,
+                link_splice: None,
             })
         );
 
@@ -5381,6 +5439,7 @@ mod tests {
                 ceiling: None,
                 granularity: None,
                 dev_codegen: None,
+                link_splice: None,
             })
         );
 
@@ -5415,6 +5474,7 @@ mod tests {
                 ceiling: None,
                 granularity: None,
                 dev_codegen: None,
+                link_splice: None,
             })
         );
 
@@ -5458,6 +5518,7 @@ mod tests {
                 ceiling: None,
                 granularity: None,
                 dev_codegen: None,
+                link_splice: None,
             })
         );
 

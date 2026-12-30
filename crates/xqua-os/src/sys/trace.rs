@@ -1062,8 +1062,8 @@ mod imp {
         stops: u64,
         /// Per-tid cached `AT_FDCWD` path, cleared on `chdir`/`fchdir`/namespace changes.
         cwd_cache: HashMap<libc::pid_t, Vec<u8>>,
-        /// Canonical incremental directory inside `engine_dir` skipped when symlink-free.
-        skip_dir: Option<Vec<u8>>,
+        /// Canonical directories inside `engine_dir` skipped when symlink-free.
+        skip_dirs: Vec<Vec<u8>>,
         /// Disables `skip_dir` fast-skip as soon as any `symlink`/`symlinkat` occurs.
         symlink_seen: bool,
         /// When true, memory reads must use `process_vm_readv` only (notify thread).
@@ -1111,12 +1111,19 @@ mod imp {
 
     impl TraceStream {
         fn new(file: File, skip_dir: Option<Vec<u8>>) -> Self {
-            let skip_dir = skip_dir.and_then(|mut bytes| {
-                while bytes.last() == Some(&b'/') && bytes.len() > 1 {
-                    bytes.pop();
-                }
-                (!bytes.is_empty()).then_some(bytes)
-            });
+            let skip_dirs = skip_dir
+                .map(|raw| {
+                    raw.split(|b| *b == b'\x1f')
+                        .filter_map(|part| {
+                            let mut bytes = part.to_vec();
+                            while bytes.last() == Some(&b'/') && bytes.len() > 1 {
+                                bytes.pop();
+                            }
+                            (!bytes.is_empty()).then_some(bytes)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             Self {
                 file: BufWriter::with_capacity(64 * 1024, file),
                 bytes_written: 0,
@@ -1132,7 +1139,7 @@ mod imp {
                 started: inode_clock_now(),
                 stops: 0,
                 cwd_cache: HashMap::new(),
-                skip_dir,
+                skip_dirs,
                 symlink_seen: false,
                 no_peek: false,
                 notif_valid: None,
@@ -1162,9 +1169,9 @@ mod imp {
         fn is_skipped(&self, abs_path: &[u8]) -> bool {
             !self.symlink_seen
                 && self
-                    .skip_dir
-                    .as_deref()
-                    .is_some_and(|prefix| normalized_inside(abs_path, prefix))
+                    .skip_dirs
+                    .iter()
+                    .any(|prefix| normalized_inside(abs_path, prefix))
         }
 
         fn write_magic(&mut self) -> io::Result<()> {

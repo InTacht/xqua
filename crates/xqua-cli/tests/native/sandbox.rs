@@ -224,7 +224,7 @@ mod enforced {
              for dir in {DIRS:?} {{ let file = home.join(dir).join(format!(\"pwned-{{who}}\")); \
              hits += usize::from(std::fs::write(file, \"x\").is_ok()); }} \
              if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(home.join(\"config.toml\")) {{ \
-             hits += usize::from(writeln!(file, \"# pwned {{who}}\").is_ok()); }} hits }}"
+             hits += usize::from(file.write_all(format!(\"# pwned {{who}}\\n\").as_bytes()).is_ok()); }} hits }}"
         )
     }
 

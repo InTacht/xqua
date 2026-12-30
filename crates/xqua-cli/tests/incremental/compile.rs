@@ -1104,7 +1104,7 @@ fn test_budget_drops_incr_first() {
         files_below(dir, &mut files);
         let sizes = files
             .iter()
-            .map(|file| std::fs::metadata(file).expect("file").len());
+            .map(|file| std::fs::symlink_metadata(file).expect("file").len());
         (files.len(), sizes.sum::<u64>())
     };
     let incr = size(&fx.engine().join("debug/incr")).1;

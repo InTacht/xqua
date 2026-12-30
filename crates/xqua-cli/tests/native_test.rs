@@ -1366,7 +1366,7 @@ fn test_test_oracle_cargo_1971() {
     // The recorder rustc and rustdoc write argv logs beside the workspace.
     std::fs::write(
         fx.home.join("config.toml"),
-        "[gc]\ngrace_secs = 0\n\n[daemon]\nenabled = false\n[build]\nsandbox = \"off\"\n[test]\nsandbox = \"trace\"\n",
+        "[gc]\ngrace_secs = 0\n\n[daemon]\nenabled = false\n[build]\nsandbox = \"off\"\nlink_splice = \"off\"\n[test]\nsandbox = \"trace\"\n",
     )
     .expect("config");
     let scratch = fx.dir.join("oracle");

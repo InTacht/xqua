@@ -262,10 +262,21 @@ impl SysChild {
             let fg_flag = if foreground { "1" } else { "0" };
             let sense_impurities = spec.trace.is_some_and(|req| req.sense_impurities);
             let impurity_flag = if sense_impurities { "1" } else { "0" };
-            let skip_dir_arg = spec
-                .trace_skip_dir
-                .filter(|_| !sense_impurities)
-                .map_or(std::ffi::OsStr::new(""), Path::as_os_str);
+            let skip_dir_arg = if sense_impurities {
+                std::ffi::OsString::new()
+            } else {
+                let mut combined = std::ffi::OsString::new();
+                for dir in [spec.trace_skip_dir, spec.trace_skip_dir_extra]
+                    .into_iter()
+                    .flatten()
+                {
+                    if !combined.is_empty() {
+                        combined.push("\x1f");
+                    }
+                    combined.push(dir.as_os_str());
+                }
+                combined
+            };
             let notify_flag = if spec.trace_prefer_notify && !sense_impurities {
                 "1"
             } else {
