@@ -378,6 +378,7 @@ pub fn prepare_sandbox(
                 })
             };
         };
+        super::unix::check_supervisor_program(sup).map_err(setup)?;
         let sbpl = super::seatbelt::prepare_sbpl(policy, grants, tool_path, Some(sup))?;
         Ok(PreparedSandbox {
             status: SandboxStatus::Enforced {

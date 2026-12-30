@@ -795,23 +795,37 @@ struct ParsedOutput {
 fn parse_test_output(stdout: &[u8]) -> ParsedOutput {
     let mut parsed = ParsedOutput::default();
     let text = String::from_utf8_lossy(stdout);
+    let mut in_captured_stdout = false;
     for line in text.lines() {
         let trimmed = line.trim();
+        if trimmed.starts_with("---- ") && trimmed.ends_with(" stdout ----") {
+            in_captured_stdout = true;
+            continue;
+        }
         if let Some(rest) = trimmed.strip_prefix("test result:")
             && let Some((_, stats)) = rest.split_once('.')
         {
+            in_captured_stdout = false;
+            let (mut p, mut f, mut i) = (0usize, 0usize, 0usize);
             for part in stats.split(';') {
                 let mut words = part.split_whitespace();
                 if let (Some(num), Some(label)) = (words.next(), words.next())
                     && let Ok(count) = num.parse::<usize>()
                 {
                     match label {
-                        "passed" => parsed.passed += count,
-                        "failed" => parsed.failed += count,
-                        "ignored" => parsed.ignored += count,
+                        "passed" => p = count,
+                        "failed" => f = count,
+                        "ignored" => i = count,
                         _ => {}
                     }
                 }
+            }
+            parsed.passed = p;
+            parsed.failed = f;
+            parsed.ignored = i;
+        } else if in_captured_stdout {
+            if trimmed == "failures:" {
+                in_captured_stdout = false;
             }
         } else if let Some(rest) = trimmed.strip_prefix("test ")
             && let Some(name) = rest.strip_suffix(" ... FAILED")
@@ -1768,7 +1782,7 @@ fn evaluate_executed_capture(
             scratch_dir,
             home_root: home.root(),
             exclude_under_root: &exclude,
-            record_output_reads: false,
+            record_output_reads: true,
             allowed_external_ro: &exempt,
             allowed_rw_dirs: &allowed_rw,
             exempt_home_root: false,
@@ -5011,5 +5025,41 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
             ..pol
         };
         assert!(estimate_sbpl_bytes(&huge_pol) > MAX_SBPL_BYTES);
+    }
+
+    #[test]
+    fn parse_test_output_ignores_captured_child_failure_summaries() {
+        let out = b"\
+running 2 tests
+test ok_case ... ok
+test outer_case ... FAILED
+
+failures:
+
+---- outer_case stdout ----
+running 1 test
+test inner_child ... FAILED
+
+failures:
+
+---- inner_child stdout ----
+thread 'inner_child' panicked at src/lib.rs:3:1:
+boom
+
+failures:
+    inner_child
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+failures:
+    outer_case
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+";
+        let parsed = parse_test_output(out);
+        assert_eq!(parsed.passed, 1);
+        assert_eq!(parsed.failed, 1);
+        assert_eq!(parsed.ignored, 0);
+        assert_eq!(parsed.failing, vec!["outer_case".to_string()]);
     }
 }

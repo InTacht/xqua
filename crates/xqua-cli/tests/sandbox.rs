@@ -2524,6 +2524,71 @@ mod path_grants {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn test_build_script_udp_isolated_by_own_loopback() {
+    use std::{net::UdpSocket, time::Duration};
+
+    if !xqua_os::require_satisfiable(false) {
+        return;
+    }
+    let dir = unique("build-udp-isolation");
+    let home = dir.join("home");
+    let ws = dir.join("ws");
+    fs::create_dir_all(home.clone()).expect("home");
+    fs::create_dir_all(ws.join("src")).expect("src");
+    fs::write(home.join("config.toml"), "[daemon]\nenabled = false\n").expect("config");
+
+    let sock = UdpSocket::bind("127.0.0.1:0").expect("bind udp");
+    sock.set_read_timeout(Some(Duration::from_millis(200)))
+        .expect("timeout");
+    let port = sock.local_addr().expect("addr").port();
+
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[package]\nname = \"udp-probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .expect("Cargo.toml");
+    fs::write(
+        ws.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"udp-probe\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("Cargo.lock");
+    fs::write(ws.join("src/lib.rs"), "pub fn ok() {}\n").expect("lib.rs");
+    fs::write(
+        ws.join("build.rs"),
+        format!(
+            "use std::net::UdpSocket;\n\
+             fn main() {{\n\
+                 if let Ok(s) = UdpSocket::bind(\"127.0.0.1:0\") {{\n\
+                     let _ = s.send_to(b\"leak\", \"127.0.0.1:{port}\");\n\
+                 }}\n\
+             }}\n"
+        ),
+    )
+    .expect("build.rs");
+    adopt_toolchain(&home, &ws);
+
+    let out = output(&home, &ws, &["check", "--sandbox", "require", "--json"]);
+    assert!(
+        out.status.success(),
+        "check failed: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let body = json_stdout(&out);
+    if body["receipt"]["sandbox"]
+        .as_str()
+        .is_some_and(|s| s.contains("own-loopback"))
+    {
+        let mut buf = [0u8; 16];
+        assert!(
+            sock.recv_from(&mut buf).is_err(),
+            "build script UDP packet escaped own_loopback"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// Tasks and gates that ask to run without a sandbox or with network access.
 mod consent {
     use serde_json::json;

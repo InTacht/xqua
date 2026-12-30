@@ -2537,6 +2537,23 @@ fn prepare_gate(
         ));
     }
     let (commit, commit_tree) = git.head(&context.worktree)?;
+    if context.session.is_none()
+        && let Ok(rel_toml) = workspace
+            .root
+            .join("xqua.toml")
+            .strip_prefix(&context.worktree)
+    {
+        let rel_str = rel_toml.to_string_lossy().replace('\\', "/");
+        if git
+            .tree_file(&context.worktree, &commit, &rel_str)?
+            .is_none()
+        {
+            return Err(Error::usage(
+                "gate.uncommitted_config",
+                "xqua.toml in the worktree is not committed in HEAD",
+            ));
+        }
+    }
     // The action input tree comes from committed blob content, never from the
     // worktree. The worktree tree is computed separately from actual bytes and
     // must be identical: a status-clean worktree can still differ from HEAD

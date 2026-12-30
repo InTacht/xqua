@@ -6722,7 +6722,7 @@ impl Coordinator<'_> {
             ro_override_paths: Vec::new(),
             rw_files,
             network: self.sandbox_network,
-            own_loopback: false,
+            own_loopback: !self.sandbox_network,
             own_pty: false,
             held_dirs: Vec::new(),
         }

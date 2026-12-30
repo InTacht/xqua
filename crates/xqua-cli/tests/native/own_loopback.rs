@@ -529,7 +529,10 @@ fn open_network_stays_in_the_host_namespace() {
 }
 
 #[test]
-fn compile_units_get_no_namespace() {
+fn compile_units_get_own_namespace() {
+    if !available("compile_units_get_own_namespace") {
+        return;
+    }
     let dir = super::unique("own-units");
     let build_rs = "fn main() { let ns = std::fs::read_link(\"/proc/self/ns/net\").unwrap();\n\
          let tcp = std::net::TcpListener::bind(\"127.0.0.1:0\").is_ok();\n\
@@ -538,8 +541,12 @@ fn compile_units_get_no_namespace() {
     let out = output(&home, &ws, &["build"]);
     let text = [out.stdout, out.stderr].concat();
     let text = String::from_utf8_lossy(&text);
-    let want = format!("ns={} tcp=false", own_namespace());
-    assert!(text.contains(&want), "{want}: {text}");
+    let own = format!("ns={}", own_namespace());
+    assert!(!text.contains(&own), "should not share host {own}: {text}");
+    assert!(
+        text.contains("tcp=true"),
+        "own_loopback allows local tcp: {text}"
+    );
 }
 
 /// Without any setting, for a task and for the programs of `xqua exec`.

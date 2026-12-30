@@ -1049,3 +1049,44 @@ fn cancelled_granted_gate_seals_no_gate_evidence() {
     assert!(world.gate_ids().is_empty());
     assert_eq!(world.entries("build/scratch/ephemeral"), 0);
 }
+
+#[test]
+fn sessionless_gate_refuses_uncommitted_worktree_xqua_toml() {
+    let dir = xqua_test_support::scratch("gs-uncommitted-wt");
+    let home = dir.join("home");
+    let wt = dir.join("wt");
+    fs::create_dir_all(&home).expect("home");
+    fs::create_dir_all(&wt).expect("wt");
+    fs::write(home.join("config.toml"), "[daemon]\nenabled = false\n").expect("config");
+
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&wt)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Tester")
+            .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+            .env("GIT_COMMITTER_NAME", "Tester")
+            .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+            .output()
+            .expect("git");
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    };
+    run_git(&["init", "-b", "main"]);
+    fs::write(wt.join(".gitignore"), "/xqua.toml\n").expect("gitignore");
+    run_git(&["add", ".gitignore"]);
+    run_git(&["commit", "-m", "init"]);
+    fs::write(
+        wt.join("xqua.toml"),
+        "[workspace]\nschema = 1\nname = \"wt\"\nmembers = []\n\n\
+         [gates]\nrequired = [\"check\"]\n\
+         [[gates.checks]]\nname = \"check\"\nargv = [\"true\"]\n",
+    )
+    .expect("xqua.toml");
+
+    let out = common::xqua(&home, &wt, &["run", "--gate", "check", "--json"]);
+    assert!(!out.status.success());
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(body["error"]["code"], "gate.uncommitted_config", "{body}");
+}

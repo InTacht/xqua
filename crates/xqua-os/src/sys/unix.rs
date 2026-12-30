@@ -611,13 +611,37 @@ fn supervision_pipe() -> io::Result<(File, File)> {
     Ok(unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) })
 }
 
+/// Verify that `path` exists, is a regular file, and has an executable bit set.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn check_supervisor_program(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("supervisor is not a regular file: {}", path.display()),
+        ));
+    }
+    if (meta.permissions().mode() & 0o111) == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("supervisor is not executable: {}", path.display()),
+        ));
+    }
+    Ok(())
+}
+
 /// The program to start as supervisor when the caller configured `configured`.
 /// Only a process that is not `xqua` itself (a library test) uses the path.
 fn supervisorprogram(configured: &Path) -> io::Result<PathBuf> {
-    match crate::self_exe::captured() {
-        Some(running) => running.program(),
-        None => Ok(configured.to_path_buf()),
-    }
+    let path = match crate::self_exe::captured() {
+        Some(running) => running.program()?,
+        None => configured.to_path_buf(),
+    };
+    #[cfg(target_os = "macos")]
+    check_supervisor_program(&path)?;
+    Ok(path)
 }
 
 /// The tool environment as the supervisor reads it: a byte length, then one
@@ -2085,5 +2109,24 @@ mod tests {
                 let _ = std::fs::remove_file(&dst);
             }
         }
+    }
+
+    #[test]
+    fn check_supervisor_program_validates_regular_executable_file() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let dir = xqua_test_support::scratch("sup-check");
+        assert!(check_supervisor_program(&dir.join("missing")).is_err());
+        assert!(check_supervisor_program(&dir).is_err());
+
+        let non_exec = dir.join("non_exec");
+        fs::write(&non_exec, b"x").expect("write non_exec");
+        fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).expect("chmod 644");
+        assert!(check_supervisor_program(&non_exec).is_err());
+
+        let exec_file = dir.join("exec");
+        fs::write(&exec_file, b"x").expect("write exec");
+        fs::set_permissions(&exec_file, fs::Permissions::from_mode(0o755)).expect("chmod 755");
+        check_supervisor_program(&exec_file).expect("executable file passes");
     }
 }
