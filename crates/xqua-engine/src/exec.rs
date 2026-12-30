@@ -8676,9 +8676,10 @@ fn stage_cc_link(src: &Path, dst: &Path) -> std::io::Result<()> {
             dst.file_name().and_then(|n| n.to_str()).unwrap_or("bin")
         ));
         let _ = std::fs::remove_file(&tmp);
-        if let Err(err) =
-            std::fs::hard_link(src, &tmp).or_else(|_| std::os::unix::fs::symlink(src, &tmp))
-        {
+        // Always symlink on Unix so `src` (`xqua_exe`) never gets its
+        // `st_nlink` or `st_ctime` mutated, which would trip `SelfExe`
+        // (`native.exe_changed`) on macOS.
+        if let Err(err) = std::os::unix::fs::symlink(src, &tmp) {
             let _ = std::fs::remove_file(&tmp);
             return Err(err);
         }
