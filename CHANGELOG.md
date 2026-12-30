@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-30
+
+### Added
+
+- `xqua-workspace` and `xqua-engine`: bind non-default `[js]`, `[python]`, and `[go]` workspace config sections into `gate_settings` digests and enable `own_loopback` + Test-mode `own_pty` isolation for JS, Python, and Go engine runs (#260).
+- `xqua-eco-rust`, `xqua-engine`, and `xqua-cli`: add native `[patch.<source>]` path and registry overrides (refusing git patches with `manifest.patch_git_unsupported`), Cargo feature resolver 1 support in the native engine, Unix `#!` shebang `cc` wrapper `PATH`/sandbox resolution, and `xqua lock --check` parity across `package-lock.json`, `pnpm-lock.yaml`, `bun.lock`, `yarn.lock`, and `deno.lock` (#261).
+
 ## [0.17.0] - 2026-12-30
 
 ### Fixed
