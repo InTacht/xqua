@@ -8,7 +8,7 @@ use std::{
 };
 
 use xqua_bridge::Purpose;
-use xqua_home::{IncrementalMode, TestSandboxMode};
+use xqua_home::{DevCodegen, IncrementalMode, TestSandboxMode};
 use xqua_os::{Error, ReadPatchMode, Result, SandboxMode};
 
 use crate::{Mode, incremental::OffWhy, progress::ProgressMode, test_run::os_sandbox_rank};
@@ -246,6 +246,14 @@ pub struct EngineArgs {
     pub pruned_targets: BTreeSet<AffectedTarget>,
     /// Package names whose doctests were pruned by `-- <filter>` AST analysis.
     pub pruned_doctests: BTreeSet<String>,
+    /// Path to the `xqua` binary for `xqua-cc` multi-call staging (CLI only).
+    pub(crate) xqua_exe: Option<PathBuf>,
+    /// Requested dev-only codegen backend (`llvm` or `cranelift`).
+    pub(crate) dev_codegen: Option<DevCodegen>,
+    /// True when `--dev-codegen` was explicitly passed on the CLI.
+    pub(crate) dev_codegen_explicit: bool,
+    /// True when invoked from `xqua prove` (forbids Cranelift).
+    pub(crate) dev_codegen_forbid_prove: bool,
 }
 
 impl EngineArgs {
@@ -363,6 +371,10 @@ impl EngineArgs {
             incremental_off: None,
             pruned_targets: BTreeSet::new(),
             pruned_doctests: BTreeSet::new(),
+            xqua_exe: None,
+            dev_codegen: None,
+            dev_codegen_explicit: false,
+            dev_codegen_forbid_prove: false,
         })
     }
 
@@ -502,6 +514,10 @@ impl EngineArgs {
             incremental_off: None,
             pruned_targets: BTreeSet::new(),
             pruned_doctests: BTreeSet::new(),
+            xqua_exe: None,
+            dev_codegen: None,
+            dev_codegen_explicit: false,
+            dev_codegen_forbid_prove: false,
         })
     }
 
@@ -571,6 +587,27 @@ impl EngineArgs {
     /// stays.
     pub fn set_incremental_off(&mut self, why: OffWhy) {
         self.incremental_off.get_or_insert(why);
+    }
+
+    /// Record the `xqua` executable path for staging `xqua-cc` / `xqua-c++`.
+    pub fn set_xqua_exe(&mut self, exe: PathBuf) {
+        self.xqua_exe = Some(exe);
+    }
+
+    /// Set the requested dev codegen backend (`explicit` = CLI `--dev-codegen`).
+    pub fn set_dev_codegen(&mut self, mode: DevCodegen, explicit: bool) {
+        self.dev_codegen = Some(mode);
+        self.dev_codegen_explicit = explicit;
+    }
+
+    /// Optional `--dev-codegen` override.
+    pub fn dev_codegen(&self) -> Option<DevCodegen> {
+        self.dev_codegen
+    }
+
+    /// Mark this run as `xqua prove` (forbids Cranelift).
+    pub fn set_dev_codegen_prove(&mut self) {
+        self.dev_codegen_forbid_prove = true;
     }
 
     /// Bound the sandbox of all project code in this run.
@@ -1002,6 +1039,10 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
         incremental_off: None,
         pruned_targets: BTreeSet::new(),
         pruned_doctests: BTreeSet::new(),
+        xqua_exe: None,
+        dev_codegen: None,
+        dev_codegen_explicit: false,
+        dev_codegen_forbid_prove: false,
     };
     let mut progress_set = false;
     let mut index = 0;

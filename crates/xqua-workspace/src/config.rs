@@ -15,9 +15,9 @@ use toml_edit::{
 use xqua_cas::hash::{argv_digest, hex_decode_32, is_hex16, pubkey_id};
 use xqua_git::{GitRef, RepoId, validate_oid};
 use xqua_home::{
-    FlakeDetectMode, MAX_FLAKE_RETRIES, MAX_QUARANTINE_THRESHOLD, MAX_QUARANTINE_TTL_SECS,
-    MIN_QUARANTINE_THRESHOLD, QuarantineMode, RemoteMode, TestCacheMode, TestConfinementMode,
-    TestEnvIsolation, TestSandboxMode, invalid_test_env_allowlist_reason,
+    DevCodegen, FlakeDetectMode, MAX_FLAKE_RETRIES, MAX_QUARANTINE_THRESHOLD,
+    MAX_QUARANTINE_TTL_SECS, MIN_QUARANTINE_THRESHOLD, QuarantineMode, RemoteMode, TestCacheMode,
+    TestConfinementMode, TestEnvIsolation, TestSandboxMode, invalid_test_env_allowlist_reason,
 };
 use xqua_os::{Error, GrantAccess, GrantSpec, MAX_GRANTS, ReadPatchMode, Result, SandboxMode};
 
@@ -761,9 +761,17 @@ fn parse_build(item: Option<&Item>) -> Result<BuildConfig> {
     let table = item
         .as_table_like()
         .ok_or_else(|| invalid_schema("[build] must be a table"))?;
-    check_keys(table, &["read_patch"], "build")?;
+    check_keys(table, &["read_patch", "dev_codegen"], "build")?;
     let read_patch = optional_read_patch_item(table.get("read_patch"), "build.read_patch")?;
-    Ok(BuildConfig { read_patch })
+    let dev_codegen = optional_enum(
+        table.get("dev_codegen"),
+        DevCodegen::parse,
+        "build.dev_codegen must be llvm or cranelift",
+    )?;
+    Ok(BuildConfig {
+        read_patch,
+        dev_codegen,
+    })
 }
 
 fn parse_js(item: Option<&Item>) -> Result<JsWorkspaceConfig> {
@@ -3471,15 +3479,28 @@ mod tests {
 
     #[test]
     fn build_tasks_and_gates_read_patch_validation() {
+        use xqua_home::DevCodegen;
         use xqua_os::ReadPatchMode;
 
         assert!(!RESERVED_TABLES.contains(&"build"));
 
         let absent = parse(&with_tasks("")).expect("absent [build]");
-        assert_eq!(absent.build, BuildConfig { read_patch: None });
+        assert_eq!(
+            absent.build,
+            BuildConfig {
+                read_patch: None,
+                dev_codegen: None
+            }
+        );
 
         let empty_build = parse(&with_tasks("[build]\n")).expect("empty [build]");
-        assert_eq!(empty_build.build, BuildConfig { read_patch: None });
+        assert_eq!(
+            empty_build.build,
+            BuildConfig {
+                read_patch: None,
+                dev_codegen: None
+            }
+        );
 
         for (raw, expected) in [
             ("auto", ReadPatchMode::Auto),
@@ -3491,10 +3512,23 @@ mod tests {
             assert_eq!(
                 parsed.build,
                 BuildConfig {
-                    read_patch: Some(expected)
+                    read_patch: Some(expected),
+                    dev_codegen: None,
                 }
             );
         }
+
+        let cg = parse(&with_tasks("[build]\ndev_codegen = \"cranelift\"\n")).expect("dev_codegen");
+        assert_eq!(
+            cg.build,
+            BuildConfig {
+                read_patch: None,
+                dev_codegen: Some(DevCodegen::Cranelift),
+            }
+        );
+        let bad_cg = parse(&with_tasks("[build]\ndev_codegen = \"gcc\"\n"))
+            .expect_err("invalid dev_codegen");
+        assert_eq!(bad_cg.code, "workspace.invalid_schema");
 
         let inline_build = parse(&format!(
             "build = {{ read_patch = \"require\" }}\n\n{}",
@@ -3504,7 +3538,8 @@ mod tests {
         assert_eq!(
             inline_build.build,
             BuildConfig {
-                read_patch: Some(ReadPatchMode::Require)
+                read_patch: Some(ReadPatchMode::Require),
+                dev_codegen: None,
             }
         );
 

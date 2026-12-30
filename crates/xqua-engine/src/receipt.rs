@@ -232,6 +232,14 @@ pub(crate) fn write(
         .collect();
     let mut value = value;
     if let Some(map) = value.as_object_mut() {
+        map.insert(
+            "dev_codegen".into(),
+            json!({
+                "requested": plan.dev_codegen.requested.as_str(),
+                "active": plan.dev_codegen.active.as_str(),
+                "why_llvm": plan.dev_codegen.why_llvm,
+            }),
+        );
         map.insert("shared_hits".into(), json!(facts.shared_hits));
         map.insert("shared_published".into(), json!(facts.shared_published));
         map.insert("executed_portable".into(), json!(facts.executed_portable));

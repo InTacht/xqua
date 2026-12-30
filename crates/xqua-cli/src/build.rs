@@ -29,7 +29,7 @@ use xqua_cas::{
     hash::{hash, hex_encode},
 };
 use xqua_eco_js::{EcosystemFilter, EcosystemKind, discover_workspace};
-use xqua_home::{Home, IncrementalMode, TestSandboxMode};
+use xqua_home::{DevCodegen, Home, IncrementalMode, TestSandboxMode};
 use xqua_os::{Error, Host, ReadPatchMode, Result, SandboxMode};
 use xqua_record::{
     Actor, CommandSpec, EventLog, EvidenceBody, EvidenceLog, Receipts, Subject, VerificationSummary,
@@ -64,6 +64,9 @@ pub struct BridgeCliArgs {
     /// `[build] incremental`: auto or off. The results stay in this checkout.
     #[arg(long, value_name = "MODE")]
     pub incremental: Option<String>,
+    /// Dev-only codegen backend (`llvm` or `cranelift`).
+    #[arg(long = "dev-codegen", value_name = "BACKEND")]
+    pub dev_codegen: Option<String>,
     /// OS sandbox of this run in place of `[build] sandbox`: auto, require, or
     /// off. For `test` it names the sandbox of the test binaries, which is off
     /// (trace) unless you turn it on; there it can strengthen the build but never
@@ -129,6 +132,8 @@ pub struct BridgeCli {
     pub ceiling: Option<xqua_engine::NativeCeiling>,
     /// Test granularity for `xqua test --affected`.
     pub granularity: Option<xqua_intel::TestGranularity>,
+    /// `--dev-codegen <llvm|cranelift>` override.
+    pub dev_codegen: Option<DevCodegen>,
 }
 
 impl BridgeCli {
@@ -222,6 +227,7 @@ fn split_argv_inner(raw: &[OsString], allow_run: bool) -> Option<BridgeCli> {
     let mut base = None;
     let mut read_patch = None;
     let mut incremental = None;
+    let mut dev_codegen = None;
     let mut no_remote = false;
     let mut remote_require = false;
     let mut eco = EcosystemFilter::Auto;
@@ -355,6 +361,26 @@ fn split_argv_inner(raw: &[OsString], allow_run: bool) -> Option<BridgeCli> {
                     parse_error = Some((
                         "build.bad_incremental",
                         "incremental must be auto or off".to_string(),
+                    ));
+                }
+                None => {}
+            }
+        } else if token == "--dev-codegen" || token.starts_with("--dev-codegen=") {
+            let value = match token.split_once('=') {
+                Some((_, value)) => Some(value),
+                None => {
+                    let next = raw.get(index + 1).filter(|next| *next != "--");
+                    index += usize::from(next.is_some());
+                    next.map(String::as_str)
+                }
+            };
+            index += 1;
+            match value.and_then(DevCodegen::parse) {
+                Some(mode) => dev_codegen = Some(mode),
+                None if parse_error.is_none() => {
+                    parse_error = Some((
+                        "build.bad_dev_codegen",
+                        "dev-codegen must be llvm or cranelift".to_string(),
                     ));
                 }
                 None => {}
@@ -522,6 +548,7 @@ fn split_argv_inner(raw: &[OsString], allow_run: bool) -> Option<BridgeCli> {
         context_budget_bytes,
         ceiling: None,
         granularity,
+        dev_codegen,
     })
 }
 
@@ -1047,6 +1074,9 @@ fn run_rust_bridge(
         }
         if let Some(ceiling) = cli.ceiling {
             engine.set_ceiling(ceiling);
+        }
+        if let Some(mode) = cli.dev_codegen {
+            engine.set_dev_codegen(mode, true);
         }
         if engine.quarantine_list() || engine.quarantine_clear().is_some() {
             return run_quarantine_cmd(home, host, cli, &engine);
@@ -3120,6 +3150,14 @@ pub fn execute_engine_with_opts(
     if let Some(mp) = &canon_mp {
         effective_args.set_manifest_path(mp.clone());
     }
+    if let Ok(exe) = std::env::current_exe() {
+        let canon = host
+            .fs
+            .canonicalize(&exe)
+            .map(xqua_os::simplify_windows_verbatim)
+            .unwrap_or(exe);
+        effective_args.set_xqua_exe(canon);
+    }
     if xqua_daemon::is_ci() {
         effective_args.set_incremental_off(xqua_engine::OffWhy::Ci);
     }
@@ -3143,6 +3181,11 @@ pub fn execute_engine_with_opts(
         effective_args.set_pinned_quarantine(ws.test.quarantine.iter().cloned().collect());
         if effective_args.test_inputs().is_empty() {
             effective_args.set_test_inputs(ws.test.inputs.clone());
+        }
+        if effective_args.dev_codegen().is_none()
+            && let Some(mode) = ws.build.dev_codegen
+        {
+            effective_args.set_dev_codegen(mode, false);
         }
     }
     let args = &effective_args;
@@ -5223,6 +5266,7 @@ mod tests {
                 context_budget_bytes: None,
                 ceiling: None,
                 granularity: None,
+                dev_codegen: None,
             })
         );
 
@@ -5271,6 +5315,7 @@ mod tests {
                 context_budget_bytes: None,
                 ceiling: None,
                 granularity: None,
+                dev_codegen: None,
             })
         );
 
@@ -5302,6 +5347,7 @@ mod tests {
                 context_budget_bytes: None,
                 ceiling: None,
                 granularity: None,
+                dev_codegen: None,
             })
         );
 
@@ -5334,6 +5380,7 @@ mod tests {
                 context_budget_bytes: None,
                 ceiling: None,
                 granularity: None,
+                dev_codegen: None,
             })
         );
 
@@ -5367,6 +5414,7 @@ mod tests {
                 context_budget_bytes: None,
                 ceiling: None,
                 granularity: None,
+                dev_codegen: None,
             })
         );
 
@@ -5409,6 +5457,7 @@ mod tests {
                 context_budget_bytes: None,
                 ceiling: None,
                 granularity: None,
+                dev_codegen: None,
             })
         );
 

@@ -1287,6 +1287,7 @@ fn compile_phase_1(
             engine_args.set_sandbox_override(mode);
         }
         engine_args.set_incremental_off(xqua_engine::OffWhy::Prove);
+        engine_args.set_dev_codegen_prove();
         // Ensure we compile in the requested mode (`Mode::Build` for bins, `Mode::Test --no-run`
         // for tests/lib) and release all engine locks before returning.
         debug_assert!(matches!(engine_args.mode(), Mode::Build | Mode::Test));

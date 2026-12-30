@@ -9,6 +9,7 @@
 
 mod argv;
 mod capacity;
+pub mod cc_shim;
 mod clock;
 mod depinfo;
 mod diag;

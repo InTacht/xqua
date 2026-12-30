@@ -189,6 +189,7 @@ fn main() -> anyhow::Result<()> {
     {
         std::process::exit(xqua_daemon::serve());
     }
+    xqua_engine::cc_shim::dispatch_if_requested();
     lock_wait::take();
     let mut raw: Vec<std::ffi::OsString> = std::env::args_os().collect();
     if let Some(arg0) = raw.first()

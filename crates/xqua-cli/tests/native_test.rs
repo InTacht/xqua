@@ -1137,7 +1137,7 @@ fn vv_proc(tokens: &[String]) -> Proc {
     }
 }
 
-const ENV_DROPPED: [&str; 11] = [
+const ENV_DROPPED: [&str; 20] = [
     "PATH",
     "HOME",
     "TERM",
@@ -1149,6 +1149,15 @@ const ENV_DROPPED: [&str; 11] = [
     "CFLAGS",
     "CXXFLAGS",
     "CARGO_MAKEFLAGS",
+    "CC",
+    "CXX",
+    "SDKROOT",
+    "XQUA_CC_CACHE_DIR",
+    "XQUA_CC_MACOS_SKIP_PROBE_DSYM",
+    "XQUA_CC_REAL_CC",
+    "XQUA_CC_REAL_CC_DIGEST",
+    "XQUA_CC_REAL_CXX",
+    "XQUA_CC_REAL_CXX_DIGEST",
 ];
 
 struct Norm {

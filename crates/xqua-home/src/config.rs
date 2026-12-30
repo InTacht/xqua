@@ -218,6 +218,35 @@ pub enum IncrementalMode {
     Auto,
 }
 
+/// `[build] dev_codegen`: codegen backend for dev builds/tests (`llvm` or `cranelift`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DevCodegen {
+    /// Standard LLVM backend (default).
+    #[default]
+    Llvm,
+    /// Cranelift backend for dev builds/tests (`-Zcodegen-backend=cranelift`).
+    Cranelift,
+}
+
+impl DevCodegen {
+    /// Parse a CLI or config spelling.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "llvm" => Some(Self::Llvm),
+            "cranelift" => Some(Self::Cranelift),
+            _ => None,
+        }
+    }
+
+    /// Stable lowercase spelling (`llvm` or `cranelift`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Llvm => "llvm",
+            Self::Cranelift => "cranelift",
+        }
+    }
+}
+
 impl IncrementalMode {
     /// Parse a CLI or config spelling.
     pub fn parse(text: &str) -> Option<Self> {
@@ -733,6 +762,8 @@ pub struct Config {
     pub build_read_patch: ReadPatchMode,
     /// Incremental compiles of workspace crates in dev runs.
     pub build_incremental: IncrementalMode,
+    /// Dev-only codegen backend (`llvm` or `cranelift`).
+    pub build_dev_codegen: DevCodegen,
     /// Intel commit-index disk budget in bytes (0 disables caching).
     pub intel_budget_bytes: u64,
     /// Maximum cached commit indexes (0 disables caching).
@@ -822,6 +853,7 @@ impl Default for Config {
             build_sandbox: SandboxMode::Auto,
             build_read_patch: ReadPatchMode::Auto,
             build_incremental: IncrementalMode::Off,
+            build_dev_codegen: DevCodegen::Llvm,
             intel_budget_bytes: 512 * 1024 * 1024,
             intel_max_commits: 64,
             intel_max_file_bytes: 4 * 1024 * 1024,
@@ -1241,6 +1273,7 @@ impl Config {
                 ReadPatchMode::parse,
             )?;
             config.build_incremental = incremental_field(build)?;
+            config.build_dev_codegen = dev_codegen_field(build)?;
             unknown_keys(
                 build,
                 &[
@@ -1258,6 +1291,7 @@ impl Config {
                     "sandbox",
                     "read_patch",
                     "incremental",
+                    "dev_codegen",
                 ],
                 "build",
                 &mut warnings,
@@ -1471,7 +1505,8 @@ impl Config {
              shared_gc_interval_secs = {}\n\
              sandbox = \"{}\"\n\
              read_patch = \"{}\"\n\
-             incremental = \"{}\"\n\n\
+             incremental = \"{}\"\n\
+             dev_codegen = \"{}\"\n\n\
              [intel]\nbudget_bytes = {}\nmax_commits = {}\n\
              max_file_bytes = {}\nmax_files = {}\n\n\
              [remote]\nurl = {}\nmode = \"{}\"\ntoken_env = {}\n\
@@ -1526,6 +1561,7 @@ impl Config {
             self.build_sandbox.as_str(),
             self.build_read_patch.as_str(),
             self.build_incremental.as_str(),
+            self.build_dev_codegen.as_str(),
             self.intel_budget_bytes,
             self.intel_max_commits,
             self.intel_max_file_bytes,
@@ -2266,6 +2302,14 @@ fn incremental_field(table: &Table) -> Result<IncrementalMode> {
     mode.ok_or_else(|| Error::operational("config.type", "incremental must be off or auto"))
 }
 
+fn dev_codegen_field(table: &Table) -> Result<DevCodegen> {
+    let Some(item) = table.get("dev_codegen") else {
+        return Ok(DevCodegen::default());
+    };
+    let mode = item.as_str().and_then(DevCodegen::parse);
+    mode.ok_or_else(|| Error::operational("config.type", "dev_codegen must be llvm or cranelift"))
+}
+
 fn remote_mode_field(table: &Table, key: &str, default: RemoteMode) -> Result<RemoteMode> {
     match table.get(key) {
         None => Ok(default),
@@ -2621,6 +2665,28 @@ mod tests {
         }
         for bad in ["\"on\"", "\"require\"", "true", "1"] {
             let text = format!("[build]\nincremental = {bad}\n");
+            let error = Config::parse(text.as_bytes()).expect_err(bad);
+            assert_eq!(error.code, "config.type");
+        }
+    }
+
+    #[test]
+    fn test_home_config_dev_codegen() {
+        let (plain, _) = Config::parse(b"[build]\n").expect("plain");
+        assert_eq!(plain.build_dev_codegen, DevCodegen::Llvm);
+        for (raw, want) in [
+            ("llvm", DevCodegen::Llvm),
+            ("cranelift", DevCodegen::Cranelift),
+        ] {
+            let text = format!("[build]\ndev_codegen = \"{raw}\"\n");
+            let (config, warnings) = Config::parse(text.as_bytes()).expect("known");
+            assert!(warnings.is_empty(), "{warnings:?}");
+            assert_eq!(config.build_dev_codegen, want);
+            let (again, _) = Config::parse(config.render().as_bytes()).expect("render");
+            assert_eq!(again.build_dev_codegen, want);
+        }
+        for bad in ["\"gcc\"", "\"miri\"", "true", "1"] {
+            let text = format!("[build]\ndev_codegen = {bad}\n");
             let error = Config::parse(text.as_bytes()).expect_err(bad);
             assert_eq!(error.code, "config.type");
         }

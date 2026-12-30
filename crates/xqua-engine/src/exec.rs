@@ -1076,6 +1076,12 @@ struct Coordinator<'r> {
     outline_skipped: Vec<bool>,
     /// Units promoted to real compilation because a downstream unit needed their `.rmeta`.
     forbid_outline_skip: Vec<bool>,
+    /// Lazily staged `xqua-cc` / `xqua-c++` overlay for `Target::Run` units.
+    cc_overlay: Option<Option<rustc_args::ScriptCcOverlay>>,
+    cc_bin_dir: Option<PathBuf>,
+    cc_xqua_exe: Option<PathBuf>,
+    /// Per-unit `XQUA_CC_CACHE_DIR` (local dev `Target::Run` units only).
+    cc_cache_dir: Vec<Option<PathBuf>>,
 }
 
 fn is_terminal(state: State) -> bool {
@@ -1863,6 +1869,10 @@ impl<'a> AttemptSetting<'a> {
             produced_outline: vec![None; n],
             outline_skipped: vec![false; n],
             forbid_outline_skip: vec![false; n],
+            cc_overlay: None,
+            cc_bin_dir: None,
+            cc_xqua_exe: None,
+            cc_cache_dir: vec![None; n],
             plan,
         };
         co.mark_local_units();
@@ -3871,6 +3881,12 @@ impl Coordinator<'_> {
         allowed.extend(xqua_os::system_optional_ro(self.sandbox_network));
         if is_run {
             allowed.push(self.run_out[unit].clone());
+            if let Some(dir) = &self.cc_bin_dir {
+                allowed.push(dir.clone());
+            }
+            if let Some(exe) = &self.cc_xqua_exe {
+                allowed.push(exe.clone());
+            }
         } else if self.graph().pkg(unit).registry.is_none() {
             allowed.push(rustc_args::artifacts(self.graph(), &self.layout, unit).out_dir);
             if self.graph().is_integration_test(unit) {
@@ -4976,14 +4992,32 @@ impl Coordinator<'_> {
         let static_portable = self.static_portable(unit);
         let local_input = self.local(unit) && self.marks.stands(Barrier::Place);
         if u.key.target == Target::Run {
-            let unit_tokens = ext_tokens.as_ref().unwrap_or(&self.tokens);
             let compile = graph.script_compile(unit);
             let script_digest = self.produced[compile]
                 .as_ref()
                 .and_then(|p| p.link.clone())
                 .unwrap_or_default();
+            let cc_eligible = (u.key.kind == CompileKind::Host
+                || self.plan.target == xqua_eco_rust::HOST_TRIPLE)
+                && self.layout.naming_for(u.key.kind).env != "msvc";
+            let cc_overlay = if cc_eligible {
+                self.ensure_cc_overlay()?
+            } else {
+                None
+            };
+            let unit_tokens = ext_tokens.as_ref().unwrap_or(&self.tokens);
+            let target_triple = if u.key.kind == CompileKind::Host {
+                xqua_eco_rust::HOST_TRIPLE
+            } else {
+                self.plan.target.as_str()
+            };
+            let unit_cc_cache = self
+                .layout
+                .target_profile_dir
+                .join("cc-cache")
+                .join(format!("{}-{}", graph.pkg(unit).manifest.name, u.metadata));
             let checkout_out = rustc_args::out_dir(graph, &self.layout, unit);
-            let local_env = rustc_args::script_env(
+            let mut local_env = rustc_args::script_env(
                 self.plan,
                 &self.layout,
                 unit,
@@ -4991,6 +5025,16 @@ impl Coordinator<'_> {
                 &checkout_out,
                 self.plan.jobs,
             );
+            if let Some(overlay) = &cc_overlay {
+                let cache_for_local =
+                    (!self.gate && !static_portable).then_some(unit_cc_cache.as_path());
+                rustc_args::apply_script_cc_overlay(
+                    &mut local_env,
+                    overlay,
+                    target_triple,
+                    cache_for_local,
+                );
+            }
             // The script can read below the `OUT_DIR` of a dependency that
             // gave it `DEP_*` values and of every crate linked into it, so it
             // reruns when such an output changed. The name cannot be a
@@ -5028,7 +5072,7 @@ impl Coordinator<'_> {
                     .values()
                     .any(|v| v.contains("<WS>") || v.contains("<PKG>"));
             let (pre, parts, env, out, scope, placement) = if portable {
-                let env = rustc_args::script_env(
+                let mut env = rustc_args::script_env(
                     self.plan,
                     &self.layout,
                     unit,
@@ -5036,6 +5080,9 @@ impl Coordinator<'_> {
                     &checkout_out,
                     self.home_cpu,
                 );
+                if let Some(overlay) = &cc_overlay {
+                    rustc_args::apply_script_cc_overlay(&mut env, overlay, target_triple, None);
+                }
                 let mut norm = keyed_norm(&env, &unit_tokens.with(&checkout_out, "<OUT_DIR>"));
                 xqua_os::env_remove(&mut norm, "OUT_DIR");
                 let meta16 = u.metadata.clone();
@@ -5068,7 +5115,7 @@ impl Coordinator<'_> {
                         .join("build")
                         .join(format!("{}-{meta16}", graph.pkg(unit).manifest.name))
                         .join("out");
-                    let env = rustc_args::script_env(
+                    let mut env = rustc_args::script_env(
                         self.plan,
                         &self.layout,
                         unit,
@@ -5076,6 +5123,9 @@ impl Coordinator<'_> {
                         &out,
                         self.home_cpu,
                     );
+                    if let Some(overlay) = &cc_overlay {
+                        rustc_args::apply_script_cc_overlay(&mut env, overlay, target_triple, None);
+                    }
                     (
                         shared_pre,
                         parts,
@@ -5085,6 +5135,16 @@ impl Coordinator<'_> {
                         Some(placement),
                     )
                 } else {
+                    if let Some(overlay) = &cc_overlay
+                        && !self.gate
+                    {
+                        rustc_args::apply_script_cc_overlay(
+                            &mut env,
+                            overlay,
+                            target_triple,
+                            Some(unit_cc_cache.as_path()),
+                        );
+                    }
                     let norm = keyed_norm(&env, unit_tokens);
                     let bs = BsPre {
                         script_digest: &script_digest,
@@ -5119,6 +5179,9 @@ impl Coordinator<'_> {
                     None,
                 )
             };
+            self.cc_cache_dir[unit] =
+                (cc_overlay.is_some() && !self.gate && placement != Some(Placement::Shared))
+                    .then_some(unit_cc_cache);
             let program = rustc_args::script_bin(graph, &self.layout, compile);
             self.invocations[unit] = Some(Invocation {
                 argv: vec![program.to_string_lossy().into_owned()],
@@ -5253,8 +5316,11 @@ impl Coordinator<'_> {
             }
             true
         });
-        let portable =
-            static_portable && !argv_norm.iter().any(|a| a.contains("<WS>")) && !has_ws_env;
+        let uses_cranelift = rustc_args::uses_cranelift(self.plan, unit);
+        let portable = static_portable
+            && !uses_cranelift
+            && !argv_norm.iter().any(|a| a.contains("<WS>"))
+            && !has_ws_env;
         // A portable unit's process sees no caller name, so its key folds
         // none; a checkout unit folds the caller names it reads (none in a gate).
         let caller_reads: BTreeMap<String, String> = if portable {
@@ -5318,9 +5384,28 @@ impl Coordinator<'_> {
         } else {
             None
         };
-        let wrapper_bytes: &[u8] = match &wrapper_key {
+        let wrapper_bytes_owned: Option<String> = if let Some(k) = &wrapper_key {
+            Some(k.clone())
+        } else if uses_cranelift {
+            Some(format!(
+                "cranelift:{}",
+                self.plan
+                    .dev_codegen
+                    .backend_digest
+                    .as_deref()
+                    .unwrap_or("unknown")
+            ))
+        } else {
+            None
+        };
+        let wrapper_bytes: &[u8] = match &wrapper_bytes_owned {
             Some(k) => k.as_bytes(),
             None => b"none",
+        };
+        let pre_domain = if uses_cranelift {
+            keys::RUSTC_PRE_CRANELIFT
+        } else {
+            keys::RUSTC_PRE
         };
         let effective_target = unit_target(self.plan, unit);
         let pre_in = |domain: &str, scope: &str| {
@@ -5344,7 +5429,7 @@ impl Coordinator<'_> {
         let incremental = self.incr_dir[unit].is_some();
         self.pre_incr[unit] = incremental.then(|| pre_in(keys::RUSTC_PRE_INCR, &checkout));
         let (pre, parts, scope, placement) = if portable {
-            let (shared_pre, shared_parts) = pre_in(keys::RUSTC_PRE, &shared_scope);
+            let (shared_pre, shared_parts) = pre_in(pre_domain, &shared_scope);
             let placement = match force {
                 Some(why) => Placement::Fallback(why),
                 None => shared::place(
@@ -5359,11 +5444,11 @@ impl Coordinator<'_> {
             if placement == Placement::Shared {
                 (shared_pre, shared_parts, Scope::Portable, Some(placement))
             } else {
-                let (fb_pre, fb_parts) = pre_in(keys::RUSTC_PRE, &checkout);
+                let (fb_pre, fb_parts) = pre_in(pre_domain, &checkout);
                 (fb_pre, fb_parts, Scope::Portable, Some(placement))
             }
         } else {
-            let (co_pre, co_parts) = pre_in(keys::RUSTC_PRE, &checkout);
+            let (co_pre, co_parts) = pre_in(pre_domain, &checkout);
             (co_pre, co_parts, Scope::Checkout, None)
         };
         self.invocations[unit] = Some(invocation);
@@ -5659,11 +5744,10 @@ impl Coordinator<'_> {
         } else {
             let own_env = &self.plan.default_env;
             let own_path = xqua_os::env_get(own_env, "PATH").unwrap_or_default();
-            let xcrun = find_in_path(own_path, &["xcrun"])
-                .unwrap_or_else(|| PathBuf::from("/usr/bin/xcrun"));
+            let cached = self.macos_sdk_cached(dev_dir, sdkroot, "", own_path);
             (
-                probe_xcrun(&xcrun, "--show-sdk-path", own_env),
-                probe_xcrun(&xcrun, "--show-sdk-version", own_env),
+                cached.sdk_path.into_bytes(),
+                cached.sdk_version.into_bytes(),
             )
         };
         let base = keys::key(
@@ -5685,6 +5769,163 @@ impl Coordinator<'_> {
         );
         self.linker.insert(cache_key, base.clone());
         Ok(base)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn macos_sdk_cached(
+        &self,
+        dev_dir: &str,
+        sdkroot: &str,
+        toolchains: &str,
+        own_path: &str,
+    ) -> crate::cc_shim::MacosSdkCache {
+        let cfg_dir = self.home_root.join("build/engine/cfg");
+        let cache_path =
+            crate::cc_shim::MacosSdkCache::cache_path(&cfg_dir, dev_dir, sdkroot, toolchains);
+        let xcrun =
+            find_in_path(own_path, &["xcrun"]).unwrap_or_else(|| PathBuf::from("/usr/bin/xcrun"));
+        let xcrun_stat = crate::cc_shim::stat_stamp(&xcrun);
+        let xcode_select_target = std::fs::read_link("/var/db/xcode_select_link")
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned());
+        if let Some(hit) = crate::cc_shim::MacosSdkCache::load_if_fresh(
+            &cache_path,
+            dev_dir,
+            sdkroot,
+            toolchains,
+            xcrun_stat.as_ref(),
+            xcode_select_target.as_deref(),
+        ) {
+            return hit;
+        }
+        let own_env = &self.plan.default_env;
+        let sdk_path_bytes = probe_xcrun(&xcrun, &["--show-sdk-path"], own_env);
+        let sdk_ver_bytes = probe_xcrun(&xcrun, &["--show-sdk-version"], own_env);
+        let sdk_path = String::from_utf8_lossy(&sdk_path_bytes).trim().to_string();
+        let sdk_version = String::from_utf8_lossy(&sdk_ver_bytes).trim().to_string();
+        let real_clang = probe_xcrun(&xcrun, &["--find", "clang"], own_env);
+        let real_clang = {
+            let s = String::from_utf8_lossy(&real_clang).trim().to_string();
+            if s.is_empty() {
+                find_in_path(own_path, &["clang", "cc"])
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            } else {
+                s
+            }
+        };
+        let real_clangxx = {
+            let p = Path::new(&real_clang).with_file_name("clang++");
+            if p.is_file() {
+                p.to_string_lossy().into_owned()
+            } else {
+                find_in_path(own_path, &["clang++", "c++"])
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            }
+        };
+        let sdk_settings_stat = (!sdk_path.is_empty())
+            .then(|| crate::cc_shim::stat_stamp(&Path::new(&sdk_path).join("SDKSettings.json")))
+            .flatten();
+        let entry = crate::cc_shim::MacosSdkCache {
+            v: 1,
+            developer_dir: dev_dir.to_string(),
+            sdkroot: sdkroot.to_string(),
+            toolchains: toolchains.to_string(),
+            sdk_path,
+            sdk_version,
+            real_clang,
+            real_clangxx,
+            xcrun_stat,
+            xcode_select_target,
+            sdk_settings_stat,
+        };
+        let _ = entry.save(&cache_path);
+        entry
+    }
+
+    fn ensure_cc_overlay(&mut self) -> Result<Option<rustc_args::ScriptCcOverlay>> {
+        if let Some(cached) = &self.cc_overlay {
+            return Ok(cached.clone());
+        }
+        let Some(xqua_exe) = self.plan.args.xqua_exe.clone() else {
+            self.cc_overlay = Some(None);
+            return Ok(None);
+        };
+        let xqua_exe = std::fs::canonicalize(&xqua_exe).unwrap_or(xqua_exe);
+        let own_env = &self.plan.default_env;
+        let own_path = xqua_os::env_get(own_env, "PATH").unwrap_or_default();
+
+        #[cfg(target_os = "macos")]
+        let (real_cc, real_cxx, macos_sdk_root, skip_probe_dsym) = {
+            let dev_dir = xqua_os::env_get(own_env, "DEVELOPER_DIR").unwrap_or_default();
+            let sdkroot = xqua_os::env_get(own_env, "SDKROOT").unwrap_or_default();
+            let toolchains = xqua_os::env_get(own_env, "TOOLCHAINS").unwrap_or_default();
+            let cached = self.macos_sdk_cached(dev_dir, sdkroot, toolchains, own_path);
+            let cc = (!cached.real_clang.is_empty())
+                .then(|| PathBuf::from(&cached.real_clang))
+                .or_else(|| find_in_path(own_path, &["clang", "cc"]));
+            let cxx = (!cached.real_clangxx.is_empty())
+                .then(|| PathBuf::from(&cached.real_clangxx))
+                .or_else(|| find_in_path(own_path, &["clang++", "c++"]));
+            let sdk = (!cached.sdk_path.is_empty()).then_some(cached.sdk_path);
+            (cc, cxx, sdk, true)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let (real_cc, real_cxx, macos_sdk_root, skip_probe_dsym) = {
+            let cc = find_in_path(own_path, &["cc", "gcc", "clang"]);
+            let cxx = find_in_path(own_path, &["c++", "g++", "clang++"]);
+            (cc, cxx, None, false)
+        };
+
+        if real_cc.is_none() && real_cxx.is_none() {
+            self.cc_overlay = Some(None);
+            return Ok(None);
+        }
+
+        let cc_bin_dir = self.layout.target_profile_dir.join("cc-bin");
+        self.host
+            .fs
+            .create_dir_all(&cc_bin_dir)
+            .map_err(io("engine.cc_bin"))?;
+        let suffix = std::env::consts::EXE_SUFFIX;
+        let xqua_cc_bin = if real_cc.is_some() {
+            let dst = cc_bin_dir.join(format!("xqua-cc{suffix}"));
+            stage_cc_link(&xqua_exe, &dst).map_err(io("engine.cc_bin"))?;
+            Some(dst)
+        } else {
+            None
+        };
+        let xqua_cxx_bin = if real_cxx.is_some() {
+            let dst = cc_bin_dir.join(format!("xqua-c++{suffix}"));
+            stage_cc_link(&xqua_exe, &dst).map_err(io("engine.cc_bin"))?;
+            Some(dst)
+        } else {
+            None
+        };
+
+        let real_cc_digest = match &real_cc {
+            Some(p) => Some(self.file_blob(p)?),
+            None => None,
+        };
+        let real_cxx_digest = match &real_cxx {
+            Some(p) => Some(self.file_blob(p)?),
+            None => None,
+        };
+        let overlay = rustc_args::ScriptCcOverlay {
+            xqua_cc_bin,
+            xqua_cxx_bin,
+            real_cc,
+            real_cc_digest,
+            real_cxx,
+            real_cxx_digest,
+            macos_sdk_root,
+            skip_probe_dsym,
+        };
+        self.cc_bin_dir = Some(cc_bin_dir);
+        self.cc_xqua_exe = Some(xqua_exe);
+        self.cc_overlay = Some(Some(overlay.clone()));
+        Ok(Some(overlay))
     }
 
     #[cfg(target_os = "windows")]
@@ -6649,6 +6890,10 @@ impl Coordinator<'_> {
                 let _ = std::fs::remove_dir_all(&out);
             }
             held.push(HeldDir::create_below(root, &out).map_err(io("engine.out_dir"))?);
+            if let Some(cc_cache) = &self.cc_cache_dir[unit] {
+                let cc_root = self.require_owned(cc_cache)?;
+                held.push(HeldDir::create_below(cc_root, cc_cache).map_err(io("engine.out_dir"))?);
+            }
             // cargo runs the hard-linked `build-script-build` name on Unix; on
             // Windows, hard-linking an executed binary pins the inode and can
             // trigger LNK1104 on the next relink of `build_script_build-<hash>.exe`.
@@ -6790,6 +7035,15 @@ impl Coordinator<'_> {
             trace_skip_dir = std::fs::canonicalize(dir.path())
                 .ok()
                 .map(xqua_os::simplify_windows_verbatim);
+        } else if is_run
+            && let Some(cc_cache) = &self.cc_cache_dir[unit]
+            && read_patch != ReadPatchMode::Off
+            && cc_cache.starts_with(&self.layout.engine_dir)
+            && dir_has_no_symlinks(cc_cache)
+        {
+            trace_skip_dir = std::fs::canonicalize(cc_cache)
+                .ok()
+                .map(xqua_os::simplify_windows_verbatim);
         }
         Ok(Job::Exec(Box::new(ExecJob {
             unit,
@@ -6840,6 +7094,9 @@ impl Coordinator<'_> {
         let mut rw = Vec::new();
         if is_run {
             rw.push(self.run_out[unit].clone());
+            if let Some(cc_cache) = &self.cc_cache_dir[unit] {
+                rw.push(cc_cache.clone());
+            }
         } else {
             rw.push(rustc_args::artifacts(self.graph(), &self.layout, unit).out_dir);
             if let Some(dir) = self.incr_dir[unit].as_ref().filter(|_| self.incr[unit]) {
@@ -6850,6 +7107,14 @@ impl Coordinator<'_> {
             }
         }
         let mut ro = vec![ws_root.clone(), self.plan.sysroot.clone()];
+        if is_run {
+            if let Some(dir) = &self.cc_bin_dir {
+                ro.push(dir.clone());
+            }
+            if let Some(exe) = &self.cc_xqua_exe {
+                ro.push(exe.clone());
+            }
+        }
         // Artifacts only. The rest of the engine dir and the shared store holds
         // records that name and hash files the sandbox denies (`statcache`,
         // `units`, `entry.json`), and entries of other projects.
@@ -8379,12 +8644,61 @@ fn collect_link_args(argv: &[String]) -> Vec<String> {
 }
 
 #[cfg(target_os = "macos")]
-fn probe_xcrun(xcrun: &Path, flag: &str, env: &BTreeMap<String, String>) -> Vec<u8> {
+fn probe_xcrun(xcrun: &Path, args: &[&str], env: &BTreeMap<String, String>) -> Vec<u8> {
     let mut cmd = std::process::Command::new(xcrun);
-    cmd.arg(flag).env_clear().envs(env);
+    cmd.args(args).env_clear().envs(env);
     match xqua_os::spawn_probe(&mut cmd) {
         Ok(out) if out.status.success() => out.stdout,
         _ => Vec::new(),
+    }
+}
+
+fn stage_cc_link(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(sm), Ok(dm)) = (std::fs::metadata(src), std::fs::symlink_metadata(dst)) {
+            if dm.file_type().is_symlink() {
+                if std::fs::read_link(dst).ok().as_deref() == Some(src) {
+                    return Ok(());
+                }
+            } else if sm.dev() == dm.dev() && sm.ino() == dm.ino() {
+                return Ok(());
+            }
+        }
+        let parent = dst
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let tmp = parent.join(format!(
+            ".xqua-cc-{}-{}.tmp",
+            std::process::id(),
+            dst.file_name().and_then(|n| n.to_str()).unwrap_or("bin")
+        ));
+        let _ = std::fs::remove_file(&tmp);
+        // Always symlink on Unix so `src` (`xqua_exe`) never gets its
+        // `st_nlink` or `st_ctime` mutated, which would trip `SelfExe`
+        // (`native.exe_changed`) on macOS.
+        if let Err(err) = std::os::unix::fs::symlink(src, &tmp) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+        let res = xqua_os::Host::real().fs.rename(&tmp, dst);
+        if res.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        res
+    }
+    #[cfg(windows)]
+    {
+        if let (Ok(sm), Ok(dm)) = (std::fs::metadata(src), std::fs::metadata(dst))
+            && sm.len() == dm.len()
+            && sm.modified().ok() == dm.modified().ok()
+        {
+            return Ok(());
+        }
+        let _ = std::fs::remove_file(dst);
+        std::fs::hard_link(src, dst).or_else(|_| std::fs::copy(src, dst).map(|_| ()))
     }
 }
 

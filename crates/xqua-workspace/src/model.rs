@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, path::PathBuf};
 
 use serde::{Serialize, Serializer};
-use xqua_home::{RepoPosture, TestSandboxMode};
+use xqua_home::{DevCodegen, RepoPosture, TestSandboxMode};
 use xqua_os::{GrantSpec, ReadPatchMode, SandboxMode};
 
 use crate::scope::ScopePolicy;
@@ -289,6 +289,12 @@ pub struct BuildConfig {
         serialize_with = "serialize_opt_read_patch_mode"
     )]
     pub read_patch: Option<ReadPatchMode>,
+    /// Optional dev-only codegen backend override (`llvm` or `cranelift`).
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_opt_dev_codegen"
+    )]
+    pub dev_codegen: Option<DevCodegen>,
 }
 
 /// Workspace-wide `[js]` configuration declared in `xqua.toml`.
@@ -858,6 +864,16 @@ fn serialize_opt_sandbox_mode<S: Serializer>(
 
 fn serialize_opt_read_patch_mode<S: Serializer>(
     mode: &Option<ReadPatchMode>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match mode {
+        Some(mode) => serializer.serialize_str(mode.as_str()),
+        None => serializer.serialize_none(),
+    }
+}
+
+fn serialize_opt_dev_codegen<S: Serializer>(
+    mode: &Option<DevCodegen>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     match mode {

@@ -27,7 +27,7 @@ use xqua_eco_rust::{
     cfg::{Cfg, Platform, parse_cfg_list},
     manifest::Member,
 };
-use xqua_home::{Config, Home};
+use xqua_home::{Config, DevCodegen, Home};
 use xqua_os::{Error, HeldDir, Host, ReadPatchMode, Result, replace_unsynced};
 
 use crate::{
@@ -184,6 +184,17 @@ pub struct EnginePlan {
     pub(crate) rustc_args_forces_checkout: bool,
     /// Resolved `[test]` and gate test-cache/quarantine policy.
     pub(crate) test_policy: TestPolicyConfig,
+    /// Resolved dev-only codegen backend (`llvm` or `cranelift`).
+    pub(crate) dev_codegen: ResolvedDevCodegen,
+}
+
+/// Resolved dev-only codegen backend for this run.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ResolvedDevCodegen {
+    pub(crate) requested: DevCodegen,
+    pub(crate) active: DevCodegen,
+    pub(crate) why_llvm: Option<&'static str>,
+    pub(crate) backend_digest: Option<String>,
 }
 
 impl EnginePlan {
@@ -787,13 +798,27 @@ pub fn plan_with_cwd(
     let rustfmt = Some(rustdoc.with_file_name(format!("rustfmt{}", std::env::consts::EXE_SUFFIX)))
         .filter(|path| path.is_file());
     let read_patch = args.read_patch.unwrap_or(config.build_read_patch);
+    let is_release = crate::profile::chain(&root.profiles, &profile).0;
+    let dev_codegen = resolve_dev_codegen(
+        host,
+        args,
+        config,
+        ctx.purpose,
+        is_release,
+        &sysroot,
+        &inputs.toolchain.version.full,
+        &inputs.toolchain.channel,
+    )?;
     let incremental = Incremental::decide(
         &incremental::Asked {
             mode: args.incremental.unwrap_or(config.build_incremental),
             purpose: ctx.purpose,
-            off: args.incremental_off,
+            off: args.incremental_off.or_else(|| {
+                (dev_codegen.active == DevCodegen::Cranelift)
+                    .then_some(incremental::OffWhy::DevCodegen)
+            }),
             cargo_env: xqua_os::env_get(&caller_env, "CARGO_INCREMENTAL"),
-            release: crate::profile::chain(&root.profiles, &profile).0,
+            release: is_release,
         },
         &incremental::Machine {
             boot: &incremental::boot,
@@ -842,7 +867,139 @@ pub fn plan_with_cwd(
         flags,
         rustc_args_forces_checkout,
         test_policy,
+        dev_codegen,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_dev_codegen(
+    host: &Host<'_>,
+    args: &EngineArgs,
+    config: &Config,
+    purpose: Purpose,
+    is_release: bool,
+    sysroot: &Path,
+    rustc_vv: &str,
+    channel: &str,
+) -> Result<ResolvedDevCodegen> {
+    let requested = args.dev_codegen.unwrap_or(config.build_dev_codegen);
+    if requested == DevCodegen::Llvm {
+        return Ok(ResolvedDevCodegen {
+            requested,
+            active: DevCodegen::Llvm,
+            why_llvm: None,
+            backend_digest: None,
+        });
+    }
+    if purpose == Purpose::Gate {
+        if args.dev_codegen_explicit {
+            return Err(Error::usage(
+                "gate.dev_codegen_forbidden",
+                "--dev-codegen cranelift is forbidden in gates",
+            ));
+        }
+        return Ok(ResolvedDevCodegen {
+            requested,
+            active: DevCodegen::Llvm,
+            why_llvm: Some("gate"),
+            backend_digest: None,
+        });
+    }
+    if args.dev_codegen_forbid_prove {
+        if args.dev_codegen_explicit {
+            return Err(Error::usage(
+                "build.dev_codegen_forbidden",
+                "--dev-codegen cranelift is forbidden in xqua prove",
+            ));
+        }
+        return Ok(ResolvedDevCodegen {
+            requested,
+            active: DevCodegen::Llvm,
+            why_llvm: Some("prove"),
+            backend_digest: None,
+        });
+    }
+    if is_release {
+        if args.dev_codegen_explicit {
+            return Err(Error::usage(
+                "build.dev_codegen_forbidden",
+                "--dev-codegen cranelift is forbidden with --release or release profiles",
+            ));
+        }
+        return Ok(ResolvedDevCodegen {
+            requested,
+            active: DevCodegen::Llvm,
+            why_llvm: Some("release"),
+            backend_digest: None,
+        });
+    }
+    let allow_stable = {
+        #[cfg(feature = "test-hooks")]
+        {
+            std::env::var_os("XQUA_TEST_ALLOW_CRANELIFT_STABLE").is_some_and(|v| v == "1")
+        }
+        #[cfg(not(feature = "test-hooks"))]
+        {
+            false
+        }
+    };
+    let is_nightly = rustc_vv.contains("-nightly") || rustc_vv.contains("-dev") || allow_stable;
+    let backend_path = find_cranelift_backend(host, sysroot);
+    if !is_nightly || backend_path.is_none() {
+        return Err(Error::operational(
+            "build.codegen_backend_missing",
+            format!(
+                "dev codegen backend 'cranelift' is unavailable for toolchain `{channel}`: install a nightly toolchain with `rustup component add rustc-codegen-cranelift-preview`"
+            ),
+        ));
+    }
+    let backend_path = backend_path.expect("checked above");
+    let bytes = host.fs.read(&backend_path).map_err(|e| {
+        Error::operational(
+            "build.codegen_backend_missing",
+            format!(
+                "failed to read Cranelift backend {}: {e}",
+                backend_path.display()
+            ),
+        )
+    })?;
+    let backend_digest = hex_encode(&xqua_cas::hash::hash_bytes(
+        "xqua/codegen-backend/v1",
+        &bytes,
+    ));
+    Ok(ResolvedDevCodegen {
+        requested,
+        active: DevCodegen::Cranelift,
+        why_llvm: None,
+        backend_digest: Some(backend_digest),
+    })
+}
+
+fn find_cranelift_backend(host: &Host<'_>, sysroot: &Path) -> Option<PathBuf> {
+    let dir = sysroot
+        .join("lib")
+        .join("rustlib")
+        .join(HOST_TRIPLE)
+        .join("codegen-backends");
+    let entries = host.fs.read_dir(&dir).ok()?;
+    for entry in entries {
+        if entry.is_dir {
+            continue;
+        }
+        let name = entry.name.as_str();
+        let matches = if cfg!(windows) {
+            name.starts_with("rustc_codegen_cranelift") && name.ends_with(".dll")
+        } else if cfg!(target_os = "macos") {
+            name.starts_with("librustc_codegen_cranelift") && name.ends_with(".dylib")
+        } else {
+            name.starts_with("librustc_codegen_cranelift") && name.ends_with(".so")
+        };
+        let path = dir.join(name);
+        if matches && host.fs.metadata(&path).is_ok() {
+            return Some(path);
+        }
+    }
+    None
 }
 
 /// Load every package from the member manifests and the verified crate dirs,
@@ -2224,5 +2381,123 @@ mod tests {
         let dev_policy = TestPolicyConfig::resolve(&args, &cfg, Purpose::Dev);
         assert_eq!(dev_policy.gate_test_cache, GateTestCacheMode::Off);
         assert_eq!(dev_policy.test_inputs, ["data/*.json"]);
+    }
+
+    #[test]
+    fn test_resolve_dev_codegen_enforcement_and_synthetic_backend() {
+        let host = Host::real();
+        let tmp = std::env::temp_dir().join(format!("xqua-plan-cg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let backend_dir = tmp
+            .join("lib")
+            .join("rustlib")
+            .join(HOST_TRIPLE)
+            .join("codegen-backends");
+        std::fs::create_dir_all(&backend_dir).unwrap();
+        let dylib_name = if cfg!(windows) {
+            "rustc_codegen_cranelift-1.dll"
+        } else if cfg!(target_os = "macos") {
+            "librustc_codegen_cranelift-1.dylib"
+        } else {
+            "librustc_codegen_cranelift-1.so"
+        };
+        std::fs::write(backend_dir.join(dylib_name), b"fake-cranelift").unwrap();
+
+        let mut args = crate::parse_engine_argv(&["xqua".to_string(), "build".to_string()])
+            .unwrap()
+            .unwrap();
+        let cfg = Config::default();
+
+        // Explicit --dev-codegen cranelift forbidden in Gate, Prove, Release.
+        args.set_dev_codegen(DevCodegen::Cranelift, true);
+        let gate_err = resolve_dev_codegen(
+            &host,
+            &args,
+            &cfg,
+            Purpose::Gate,
+            false,
+            &tmp,
+            "rustc 1.100.0-nightly",
+            "nightly",
+        )
+        .unwrap_err();
+        assert_eq!(gate_err.code, "gate.dev_codegen_forbidden");
+
+        let rel_err = resolve_dev_codegen(
+            &host,
+            &args,
+            &cfg,
+            Purpose::Dev,
+            true,
+            &tmp,
+            "rustc 1.100.0-nightly",
+            "nightly",
+        )
+        .unwrap_err();
+        assert_eq!(rel_err.code, "build.dev_codegen_forbidden");
+
+        args.set_dev_codegen_prove();
+        let prove_err = resolve_dev_codegen(
+            &host,
+            &args,
+            &cfg,
+            Purpose::Dev,
+            false,
+            &tmp,
+            "rustc 1.100.0-nightly",
+            "nightly",
+        )
+        .unwrap_err();
+        assert_eq!(prove_err.code, "build.dev_codegen_forbidden");
+
+        // Passive config (explicit=false) downgrades cleanly to llvm with why_llvm.
+        let mut passive = crate::parse_engine_argv(&["xqua".to_string(), "build".to_string()])
+            .unwrap()
+            .unwrap();
+        passive.set_dev_codegen(DevCodegen::Cranelift, false);
+        let g = resolve_dev_codegen(
+            &host,
+            &passive,
+            &cfg,
+            Purpose::Gate,
+            false,
+            &tmp,
+            "rustc 1.100.0-nightly",
+            "nightly",
+        )
+        .unwrap();
+        assert_eq!(g.active, DevCodegen::Llvm);
+        assert_eq!(g.why_llvm, Some("gate"));
+
+        // Stable toolchain -> build.codegen_backend_missing.
+        let stable_err = resolve_dev_codegen(
+            &host,
+            &passive,
+            &cfg,
+            Purpose::Dev,
+            false,
+            &tmp,
+            "rustc 1.100.0",
+            "stable",
+        )
+        .unwrap_err();
+        assert_eq!(stable_err.code, "build.codegen_backend_missing");
+
+        // Nightly with dylib -> active Cranelift + backend_digest.
+        let ok = resolve_dev_codegen(
+            &host,
+            &passive,
+            &cfg,
+            Purpose::Dev,
+            false,
+            &tmp,
+            "rustc 1.100.0-nightly",
+            "nightly",
+        )
+        .unwrap();
+        assert_eq!(ok.active, DevCodegen::Cranelift);
+        assert!(ok.backend_digest.is_some());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

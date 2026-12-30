@@ -95,6 +95,8 @@ pub enum OffWhy {
     LowDisk,
     /// The second attempt of a run whose first one failed.
     Repeat,
+    /// `--dev-codegen cranelift` is active.
+    DevCodegen,
 }
 
 impl OffWhy {
@@ -111,6 +113,7 @@ impl OffWhy {
             OffWhy::NotLocalFs => "not_local_fs",
             OffWhy::LowDisk => "low_disk",
             OffWhy::Repeat => "repeat",
+            OffWhy::DevCodegen => "dev_codegen",
         }
     }
 }
