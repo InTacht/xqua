@@ -54,6 +54,9 @@ pub struct SupervisedCommand<'a> {
     /// Optional canonical directory inside the engine dir to skip tracing during
     /// incremental builds (must contain zero symlinks; ignored if a symlink is created).
     pub trace_skip_dir: Option<&'a Path>,
+    /// Prefer `SECCOMP_RET_USER_NOTIF` + `SYNC_WAKE_UP` on Linux x86_64 >= 6.6
+    /// for repeatable native build units.
+    pub trace_prefer_notify: bool,
 }
 
 /// A command with exact environment and stdio mode, spawned without an

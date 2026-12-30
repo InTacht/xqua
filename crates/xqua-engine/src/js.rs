@@ -1533,6 +1533,7 @@ fn spawn_js_tool(
             stdio: SupervisedStdio::PipedNullStdin,
             trace: trace.cloned(),
             trace_skip_dir: None,
+            trace_prefer_notify: false,
         };
         let (tree, _status, handle) = xqua_os::ProcessTree::spawn_supervised_traced(&spec)
             .map_err(|e| map_spawn(policy, e))?;

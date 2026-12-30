@@ -266,6 +266,11 @@ impl SysChild {
                 .trace_skip_dir
                 .filter(|_| !sense_impurities)
                 .map_or(std::ffi::OsStr::new(""), Path::as_os_str);
+            let notify_flag = if spec.trace_prefer_notify && !sense_impurities {
+                "1"
+            } else {
+                "0"
+            };
             command
                 .arg(super::trace::SUPERVISE_TRACE_FLAG)
                 .arg(env_fd.to_string())
@@ -276,6 +281,7 @@ impl SysChild {
                 .arg(fg_flag)
                 .arg(impurity_flag)
                 .arg(skip_dir_arg)
+                .arg(notify_flag)
                 .arg(&spec.argv[0])
                 .arg(spec.tool_path)
                 .args(&spec.argv[1..]);

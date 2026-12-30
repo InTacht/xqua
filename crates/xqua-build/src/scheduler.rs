@@ -310,6 +310,7 @@ struct SpawnParams<'a> {
     stdio: EphemeralStdio,
     trace: Option<TraceRequest>,
     trace_skip_dir: Option<&'a Path>,
+    trace_prefer_notify: bool,
 }
 
 struct Collected {
@@ -658,6 +659,7 @@ impl<'a> Scheduler<'a> {
             staged_snapshots,
             looks,
         } = request;
+        let looks_present = looks.is_some();
         let rp_root = read_patch_root.as_deref().unwrap_or(&workdir);
         let external =
             ExternalReads::classify(&spec, &base_env, sandbox.as_ref(), read_patch_allowed_ro);
@@ -852,27 +854,58 @@ impl<'a> Scheduler<'a> {
             .mono_ns()
             .saturating_sub(entered_ns)
             .saturating_sub(slot_wait_ns);
-        let run = self.spawn_and_collect(
-            SpawnParams {
-                tool_path: &spec.tool.tool_path,
-                invoked: &spec.tool.invoked,
-                argv: &spec.argv,
-                cwd: &cwd,
-                env: &child_env,
-                inherit: &inherited,
-                sandbox: sandbox.clone(),
-                grants: None,
-                use_supervisor: true,
-                stdio: EphemeralStdio::PipedNullStdin,
-                trace: Some(TraceRequest {
-                    mode: read_patch,
-                    sense_impurities: false,
-                }),
-                trace_skip_dir: trace_skip_dir.as_deref(),
-            },
-            cancel,
-            sink,
-        );
+        let shared_sink = Arc::new(Mutex::new(sink));
+        struct RetrySink(Arc<Mutex<Box<dyn Sink>>>);
+        impl Sink for RetrySink {
+            fn data(&mut self, stream: Stream, bytes: &[u8]) {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .data(stream, bytes);
+            }
+        }
+        let mut prefer_notify = looks_present && read_patch != ReadPatchMode::Off;
+        let run = loop {
+            let attempt = self.spawn_and_collect(
+                SpawnParams {
+                    tool_path: &spec.tool.tool_path,
+                    invoked: &spec.tool.invoked,
+                    argv: &spec.argv,
+                    cwd: &cwd,
+                    env: &child_env,
+                    inherit: &inherited,
+                    sandbox: sandbox.clone(),
+                    grants: None,
+                    use_supervisor: true,
+                    stdio: EphemeralStdio::PipedNullStdin,
+                    trace: Some(TraceRequest {
+                        mode: read_patch,
+                        sense_impurities: false,
+                    }),
+                    trace_skip_dir: trace_skip_dir.as_deref(),
+                    trace_prefer_notify: prefer_notify,
+                },
+                cancel.clone(),
+                Box::new(RetrySink(Arc::clone(&shared_sink))),
+            );
+            match attempt {
+                Ok(collected)
+                    if prefer_notify
+                        && matches!(
+                            &collected.trace,
+                            TraceOutcome::Untraced { reason, .. } if reason == "needs_ptrace"
+                        ) =>
+                {
+                    prefer_notify = false;
+                    if let Some(ref dir) = owned_scratch {
+                        let _ = self.host.fs.remove_dir_all(dir);
+                        let _ = self.host.fs.create_dir_all(dir);
+                    }
+                    continue;
+                }
+                other => break other,
+            }
+        };
         if let Some(dir) = owned_scratch {
             let _ = self.host.fs.remove_dir_all(&dir);
         }
@@ -1157,6 +1190,7 @@ impl<'a> Scheduler<'a> {
                     stdio: request.stdio,
                     trace: None,
                     trace_skip_dir: None,
+                    trace_prefer_notify: false,
                 },
                 request.cancel,
                 request.sink,
@@ -1240,6 +1274,7 @@ impl<'a> Scheduler<'a> {
                 stdio: request.stdio,
                 trace: request.trace,
                 trace_skip_dir: None,
+                trace_prefer_notify: false,
             },
             request.cancel,
             request.sink,
@@ -1567,6 +1602,7 @@ impl<'a> Scheduler<'a> {
                     stdio,
                     trace: active_trace,
                     trace_skip_dir: params.trace_skip_dir,
+                    trace_prefer_notify: params.trace_prefer_notify,
                 };
                 let (tree, _status, handle) =
                     ProcessTree::spawn_supervised_traced(&supervised).map_err(map_spawn)?;
