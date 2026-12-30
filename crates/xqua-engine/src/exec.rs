@@ -6492,6 +6492,13 @@ impl Coordinator<'_> {
             }
             #[cfg(windows)]
             unlink_stale_link_outputs(&art);
+            #[cfg(target_os = "macos")]
+            for path in [&art.link, &art.cdylib, &art.staticlib]
+                .into_iter()
+                .flatten()
+            {
+                let _ = std::fs::remove_file(path);
+            }
             // Only code that runs in the compiler can read them.
             if self.runs_project_code(unit) {
                 let stem = format!("{}-{}", graph.crate_name(unit), graph.units[unit].extra);
