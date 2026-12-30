@@ -5130,3 +5130,157 @@ fn test_outline_rmeta_cutoff_and_lazy_promotion() {
         "gate must never use outline_cutoff"
     );
 }
+
+#[test]
+fn test_xqua_cc_caches_c_objects_under_sandbox() {
+    let has_cc = ["cc", "gcc", "clang"].iter().any(|name| {
+        std::process::Command::new(name)
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    });
+    if !has_cc {
+        return;
+    }
+
+    let tmp = std::env::temp_dir().join(format!("xqua-cc-cli-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let home = tmp.join("home");
+    let ws = tmp.join("ws");
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    write(
+        &ws.join("Cargo.toml"),
+        "[package]\nname = \"ccapp\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write(&ws.join(".gitignore"), "/target\n");
+    write(
+        &ws.join("src/helper.c"),
+        "int helper_val(void) { return 42; }\n",
+    );
+    write(
+        &ws.join("build.rs"),
+        r#"use std::{env, path::PathBuf, process::Command};
+fn main() {
+    println!("cargo:rerun-if-changed=src/helper.c");
+    println!("cargo:rerun-if-env-changed=TEST_BUMP");
+    let cc = env::var("CC").expect("CC injected by xqua");
+    assert!(cc.contains("xqua-cc"), "expected xqua-cc, got {cc}");
+    let out = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let obj = out.join("helper.o");
+    let lib = out.join("libhelper.a");
+    let st = Command::new(&cc)
+        .args(["-c", "src/helper.c", "-o"])
+        .arg(&obj)
+        .status()
+        .expect("run cc");
+    assert!(st.success(), "cc failed");
+    let ar = Command::new("ar")
+        .args(["rcs"])
+        .arg(&lib)
+        .arg(&obj)
+        .status()
+        .expect("run ar");
+    assert!(ar.success(), "ar failed");
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static=helper");
+}
+"#,
+    );
+    write(
+        &ws.join("src/main.rs"),
+        "unsafe extern \"C\" { fn helper_val() -> i32; }\nfn main() { assert_eq!(unsafe { helper_val() }, 42); }\n",
+    );
+    commit_all(&ws, "init");
+
+    let first = xqua(
+        &home,
+        &ws,
+        &[
+            "build",
+            "--sandbox",
+            "auto",
+            "--read-patch",
+            "auto",
+            "--json",
+        ],
+    );
+    ok(&first, "first cc-shim build");
+
+    let engine_dir = PathBuf::from(
+        json(&first)["data"]["receipt"]["engine_dir"]
+            .as_str()
+            .unwrap(),
+    );
+    let cc_cache = engine_dir.join("debug/cc-cache");
+    let mut xqcc_count = 0usize;
+    if let Ok(dirs) = std::fs::read_dir(&cc_cache) {
+        for d in dirs.flatten() {
+            if let Ok(files) = std::fs::read_dir(d.path()) {
+                xqcc_count += files
+                    .flatten()
+                    .filter(|f| f.path().extension().and_then(|s| s.to_str()) == Some("xqcc"))
+                    .count();
+            }
+        }
+    }
+    assert!(
+        xqcc_count >= 1,
+        "expected .xqcc entry in {}",
+        cc_cache.display()
+    );
+
+    let bin = ws.join("target/debug/ccapp");
+    let run_out = std::process::Command::new(&bin)
+        .status()
+        .expect("run ccapp");
+    assert!(run_out.success());
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_dev_codegen_cranelift_enforcement_and_missing_backend() {
+    let fx = fixture("e2d-dev-codegen");
+    let ws = &fx.ws;
+    let home = &fx.home;
+
+    // 1. --dev-codegen cranelift --release fails with build.dev_codegen_forbidden.
+    let rel = xqua(
+        home,
+        ws,
+        &["build", "--release", "--dev-codegen", "cranelift", "--json"],
+    );
+    assert!(!rel.status.success());
+    assert_eq!(
+        json(&rel)["error"]["code"].as_str(),
+        Some("build.dev_codegen_forbidden")
+    );
+
+    // 2. --dev-codegen cranelift on stable toolchain fails with build.codegen_backend_missing.
+    let missing = xqua(home, ws, &["build", "--dev-codegen", "cranelift", "--json"]);
+    assert!(!missing.status.success());
+    assert_eq!(
+        json(&missing)["error"]["code"].as_str(),
+        Some("build.codegen_backend_missing")
+    );
+
+    // 3. --dev-codegen llvm succeeds and records dev_codegen in receipt.
+    let llvm = xqua(home, ws, &["build", "--dev-codegen", "llvm", "--json"]);
+    ok(&llvm, "dev-codegen llvm");
+    assert_eq!(
+        json(&llvm)["data"]["receipt"]["dev_codegen"]["active"].as_str(),
+        Some("llvm")
+    );
+
+    // 4. Gate with --dev-codegen cranelift is forbidden.
+    write(
+        &ws.join("xqua.toml"),
+        "[workspace]\nschema = 1\nname = \"e2d-dev-codegen\"\nmembers = []\n\n\
+         [gates]\nrequired = [\"chk\"]\n\n[[gates.checks]]\nname = \"chk\"\n\
+         argv = [\"xqua\", \"build\", \"--dev-codegen\", \"cranelift\"]\n",
+    );
+    commit_all(ws, "gate");
+    let gate = xqua(home, ws, &["run", "--gate", "chk", "--json"]);
+    assert!(!gate.status.success());
+}

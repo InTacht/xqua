@@ -21,6 +21,9 @@ pub(crate) const DIR_TREE: &str = "xqua/engine-tree/v1";
 /// [`RUSTC_PRE`] of a unit that is compiled with `-C incremental`. Its scope is always
 /// the checkout. Versions that do not know it compile such a unit again.
 pub(crate) const RUSTC_PRE_INCR: &str = "xqua/rustc-pre-incr/v1";
+/// [`RUSTC_PRE`] of a unit compiled with `--dev-codegen cranelift`. Its scope
+/// is always the checkout.
+pub(crate) const RUSTC_PRE_CRANELIFT: &str = "xqua/rustc-pre-cranelift/v1";
 /// The key of a local result, see `Coordinator::seal_local`.
 pub(crate) const LOCAL_KEY: &str = "xqua/local-key/v1";
 pub(crate) const PRE_PART: &str = "xqua/pre-part/v1";
@@ -386,6 +389,12 @@ pub(crate) const SCRIPT_ENV_UNKEYED: &[&str] = &[
     "TEMP",
     "TMP",
     "TMPDIR",
+    "XQUA_CC_CACHE_DIR",
+    "XQUA_CC_MACOS_SKIP_PROBE_DSYM",
+    "XQUA_CC_REAL_CC",
+    "XQUA_CC_REAL_CC_DIGEST",
+    "XQUA_CC_REAL_CXX",
+    "XQUA_CC_REAL_CXX_DIGEST",
     "XQUA_IN_ACTION",
 ];
 

@@ -753,6 +753,34 @@ pub(crate) fn rust_linkable_crate_type(crate_types: &[String]) -> Option<&'stati
     }
 }
 
+/// True when `unit` should compile with `-Zcodegen-backend=cranelift`.
+pub(crate) fn uses_cranelift(plan: &EnginePlan, unit: usize) -> bool {
+    if plan.dev_codegen.active != xqua_home::DevCodegen::Cranelift {
+        return false;
+    }
+    let graph = &plan.graph;
+    let u = &graph.units[unit];
+    if u.key.mode != UnitMode::Build || u.key.kind != CompileKind::Target {
+        return false;
+    }
+    if u.key.profile.base_release || u.key.profile.opt_level != "0" {
+        return false;
+    }
+    if !matches!(u.lto, Lto::Off | Lto::OnlyObject | Lto::ObjectAndBitcode) {
+        return false;
+    }
+    if matches!(u.key.target, Target::BuildScript | Target::Run) {
+        return false;
+    }
+    if graph.pkg(unit).is_proc_macro() || graph.target_for_host(unit) {
+        return false;
+    }
+    matches!(
+        TargetNaming::from_cfgs(&plan.target_cfgs).arch.as_str(),
+        "x86_64" | "aarch64"
+    )
+}
+
 /// The rustc invocation of a compile unit. `runs[r]` holds the directives
 /// of every finished `RunScript` unit `r` and `outs[r]` its `OUT_DIR`.
 pub(crate) fn compile(
@@ -998,6 +1026,10 @@ pub(crate) fn compile(
         a.push("-C".into());
         a.push(format!("linker={}", linker.arg));
     }
+    if uses_cranelift(plan, unit) {
+        a.push("-Z".into());
+        a.push("codegen-backend=cranelift".into());
+    }
     a.extend(u.key.extra_rustc_args.iter().cloned());
     a.extend(plan.rustflags_for(u.key.kind).iter().cloned());
     if is_clippy {
@@ -1144,7 +1176,7 @@ fn join_paths(paths: &[PathBuf]) -> String {
 }
 
 /// Execution environment of a `RunScript` unit, plus the mode-invariant
-/// dynamic library search path used to key `bs_pre`.
+/// dynamic library search path and `xqua-cc` identity used to key `bs_pre`.
 pub(crate) struct ScriptEnv {
     /// Exact cargo 1.97.1 environment passed to the spawned build script.
     pub(crate) exec: BTreeMap<String, String>,
@@ -1153,6 +1185,10 @@ pub(crate) struct ScriptEnv {
     /// `plan.config_env` explicitly sets that envvar, in which case `exec` is
     /// keyed verbatim.
     pub(crate) keyed_dylib_path: Option<(String, String)>,
+    /// Mode-invariant `(envvar, value)` for `xqua-cc` / `xqua-c++` (`CC` ->
+    /// `xqua-cc:<real_cc_digest>`) so `bs_pre` stays portable and independent
+    /// of the `xqua` binary path.
+    pub(crate) keyed_cc: Vec<(String, String)>,
 }
 
 impl ScriptEnv {
@@ -1161,7 +1197,117 @@ impl ScriptEnv {
         if let Some((var, value)) = &self.keyed_dylib_path {
             xqua_os::env_upsert(&mut norm, var, tokens.apply(value));
         }
+        for (var, value) in &self.keyed_cc {
+            xqua_os::env_upsert(&mut norm, var, value.clone());
+        }
         norm
+    }
+}
+
+/// Optional `xqua-cc` / `SDKROOT` overlay applied to a `Target::Run` `ScriptEnv`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ScriptCcOverlay {
+    pub(crate) xqua_cc_bin: Option<PathBuf>,
+    pub(crate) xqua_cxx_bin: Option<PathBuf>,
+    pub(crate) real_cc: Option<PathBuf>,
+    pub(crate) real_cc_digest: Option<String>,
+    pub(crate) real_cxx: Option<PathBuf>,
+    pub(crate) real_cxx_digest: Option<String>,
+    pub(crate) macos_sdk_root: Option<String>,
+    pub(crate) skip_probe_dsym: bool,
+}
+
+pub(crate) fn apply_script_cc_overlay(
+    script_env: &mut ScriptEnv,
+    overlay: &ScriptCcOverlay,
+    target_triple: &str,
+    cache_dir: Option<&Path>,
+) {
+    let target_env_suffix = target_triple.replace('-', "_");
+    let cc_set = ["CC", "HOST_CC", &format!("CC_{target_env_suffix}")]
+        .iter()
+        .any(|k| xqua_os::env_get(&script_env.exec, k).is_some());
+    let cxx_set = ["CXX", "HOST_CXX", &format!("CXX_{target_env_suffix}")]
+        .iter()
+        .any(|k| xqua_os::env_get(&script_env.exec, k).is_some());
+
+    if !cc_set
+        && let Some(shim) = &overlay.xqua_cc_bin
+        && let Some(real_cc) = &overlay.real_cc
+    {
+        xqua_os::env_upsert(
+            &mut script_env.exec,
+            "CC",
+            shim.to_string_lossy().into_owned(),
+        );
+        xqua_os::env_upsert(
+            &mut script_env.exec,
+            "XQUA_CC_REAL_CC",
+            real_cc.to_string_lossy().into_owned(),
+        );
+        if let Some(digest) = &overlay.real_cc_digest {
+            xqua_os::env_upsert(
+                &mut script_env.exec,
+                "XQUA_CC_REAL_CC_DIGEST",
+                digest.clone(),
+            );
+        }
+        let keyed_val = format!(
+            "xqua-cc:{}",
+            overlay.real_cc_digest.as_deref().unwrap_or("unknown")
+        );
+        script_env.keyed_cc.push(("CC".to_string(), keyed_val));
+    }
+
+    if !cxx_set
+        && let Some(shim) = &overlay.xqua_cxx_bin
+        && let Some(real_cxx) = &overlay.real_cxx
+    {
+        xqua_os::env_upsert(
+            &mut script_env.exec,
+            "CXX",
+            shim.to_string_lossy().into_owned(),
+        );
+        xqua_os::env_upsert(
+            &mut script_env.exec,
+            "XQUA_CC_REAL_CXX",
+            real_cxx.to_string_lossy().into_owned(),
+        );
+        if let Some(digest) = &overlay.real_cxx_digest {
+            xqua_os::env_upsert(
+                &mut script_env.exec,
+                "XQUA_CC_REAL_CXX_DIGEST",
+                digest.clone(),
+            );
+        }
+        let keyed_val = format!(
+            "xqua-cxx:{}",
+            overlay.real_cxx_digest.as_deref().unwrap_or("unknown")
+        );
+        script_env.keyed_cc.push(("CXX".to_string(), keyed_val));
+    }
+
+    if overlay.skip_probe_dsym {
+        xqua_os::env_upsert(
+            &mut script_env.exec,
+            "XQUA_CC_MACOS_SKIP_PROBE_DSYM",
+            "1".to_string(),
+        );
+    }
+
+    if let Some(sdk) = &overlay.macos_sdk_root
+        && xqua_os::env_get(&script_env.exec, "SDKROOT").is_none()
+        && target_triple.contains("apple")
+    {
+        xqua_os::env_upsert(&mut script_env.exec, "SDKROOT", sdk.clone());
+    }
+
+    if let Some(dir) = cache_dir {
+        xqua_os::env_upsert(
+            &mut script_env.exec,
+            "XQUA_CC_CACHE_DIR",
+            dir.to_string_lossy().into_owned(),
+        );
     }
 }
 
@@ -1325,6 +1471,7 @@ pub(crate) fn script_env(
     ScriptEnv {
         exec: env,
         keyed_dylib_path,
+        keyed_cc: Vec::new(),
     }
 }
 
@@ -1828,6 +1975,7 @@ mod tests {
             flags: crate::flags::ResolvedFlags::default(),
             rustc_args_forces_checkout: false,
             test_policy,
+            dev_codegen: crate::plan::ResolvedDevCodegen::default(),
         }
     }
 
@@ -3210,5 +3358,88 @@ mod tests {
                 .windows(2)
                 .any(|w| w == ["-C", "split-debuginfo=unpacked"])
         );
+    }
+
+    #[test]
+    fn test_uses_cranelift_and_script_cc_overlay() {
+        let kit = testkit::Kit::new("rustc-cranelift");
+        kit.pkg(
+            "app",
+            &[("src/lib.rs", "pub fn f() -> i32 { 1 }\n")],
+            &[],
+            &[],
+        );
+        let args_parsed =
+            crate::parse_engine_argv(&["xqua".into(), "build".into(), "-p".into(), "app".into()])
+                .unwrap()
+                .unwrap();
+        let (graph, _) = testkit::graph_args(
+            kit.load(),
+            &["app"],
+            &Profiles::default(),
+            ProfileName::Dev,
+            &args_parsed,
+        )
+        .unwrap();
+        let mut plan = test_plan(&kit, "xqua build -p app", graph, Purpose::Dev);
+        plan.dev_codegen = crate::plan::ResolvedDevCodegen {
+            requested: xqua_home::DevCodegen::Cranelift,
+            active: xqua_home::DevCodegen::Cranelift,
+            why_llvm: None,
+            backend_digest: Some("deadbeef".into()),
+        };
+        plan.target_cfgs = vec![Cfg::KeyPair("target_arch".into(), "x86_64".into())];
+        assert!(uses_cranelift(&plan, 0));
+
+        let layout = Layout::with_jobserver(&plan, String::new());
+        let map = build_map(&plan.graph);
+        let inv = compile(&plan, &layout, &map, 0, &[], &[]);
+        assert!(
+            inv.argv
+                .windows(2)
+                .any(|w| w == ["-Z", "codegen-backend=cranelift"]),
+            "{:?}",
+            inv.argv
+        );
+
+        // wasm32 is excluded from Cranelift.
+        plan.target_cfgs = vec![Cfg::KeyPair("target_arch".into(), "wasm32".into())];
+        assert!(!uses_cranelift(&plan, 0));
+
+        // ScriptCcOverlay respects user CC and normalizes keyed_norm.
+        let mut se = ScriptEnv {
+            exec: BTreeMap::new(),
+            keyed_dylib_path: None,
+            keyed_cc: Vec::new(),
+        };
+        let overlay = ScriptCcOverlay {
+            xqua_cc_bin: Some(PathBuf::from("/eng/cc-bin/xqua-cc")),
+            xqua_cxx_bin: Some(PathBuf::from("/eng/cc-bin/xqua-c++")),
+            real_cc: Some(PathBuf::from("/usr/bin/cc")),
+            real_cc_digest: Some("abc123".into()),
+            real_cxx: None,
+            real_cxx_digest: None,
+            macos_sdk_root: None,
+            skip_probe_dsym: false,
+        };
+        apply_script_cc_overlay(
+            &mut se,
+            &overlay,
+            "x86_64-unknown-linux-gnu",
+            Some(Path::new("/eng/cc-cache/app")),
+        );
+        assert_eq!(
+            se.exec.get("CC").map(String::as_str),
+            Some("/eng/cc-bin/xqua-cc")
+        );
+        assert_eq!(
+            se.exec.get("XQUA_CC_CACHE_DIR").map(String::as_str),
+            Some("/eng/cc-cache/app")
+        );
+        let tokens = crate::keys::Tokens::new(&[]);
+        let norm = se.keyed_norm(&tokens);
+        assert_eq!(norm.get("CC").map(String::as_str), Some("xqua-cc:abc123"));
+        assert!(!norm.contains_key("XQUA_CC_CACHE_DIR"));
+        assert!(!norm.contains_key("XQUA_CC_REAL_CC"));
     }
 }

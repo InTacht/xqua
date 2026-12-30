@@ -15,9 +15,9 @@ use toml_edit::{
 use xqua_cas::hash::{argv_digest, hex_decode_32, is_hex16, pubkey_id};
 use xqua_git::{GitRef, RepoId, validate_oid};
 use xqua_home::{
-    FlakeDetectMode, MAX_FLAKE_RETRIES, MAX_QUARANTINE_THRESHOLD, MAX_QUARANTINE_TTL_SECS,
-    MIN_QUARANTINE_THRESHOLD, QuarantineMode, RemoteMode, TestCacheMode, TestConfinementMode,
-    TestEnvIsolation, TestSandboxMode, invalid_test_env_allowlist_reason,
+    DevCodegen, FlakeDetectMode, MAX_FLAKE_RETRIES, MAX_QUARANTINE_THRESHOLD,
+    MAX_QUARANTINE_TTL_SECS, MIN_QUARANTINE_THRESHOLD, QuarantineMode, RemoteMode, TestCacheMode,
+    TestConfinementMode, TestEnvIsolation, TestSandboxMode, invalid_test_env_allowlist_reason,
 };
 use xqua_os::{Error, GrantAccess, GrantSpec, MAX_GRANTS, ReadPatchMode, Result, SandboxMode};
 
@@ -761,9 +761,17 @@ fn parse_build(item: Option<&Item>) -> Result<BuildConfig> {
     let table = item
         .as_table_like()
         .ok_or_else(|| invalid_schema("[build] must be a table"))?;
-    check_keys(table, &["read_patch"], "build")?;
+    check_keys(table, &["read_patch", "dev_codegen"], "build")?;
     let read_patch = optional_read_patch_item(table.get("read_patch"), "build.read_patch")?;
-    Ok(BuildConfig { read_patch })
+    let dev_codegen = optional_enum(
+        table.get("dev_codegen"),
+        DevCodegen::parse,
+        "build.dev_codegen must be llvm or cranelift",
+    )?;
+    Ok(BuildConfig {
+        read_patch,
+        dev_codegen,
+    })
 }
 
 fn parse_js(item: Option<&Item>) -> Result<JsWorkspaceConfig> {
