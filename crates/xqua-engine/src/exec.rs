@@ -716,6 +716,8 @@ struct ExecJob {
     /// The claim on the fixed scratch of a shared compile, held until the
     /// directory is removed.
     scratch_claim: Option<Claim>,
+    /// Canonical `incr_dir` skipped by ReadPatch when symlink-free.
+    trace_skip_dir: Option<PathBuf>,
 }
 
 /// Remove a directory, if it is there.
@@ -724,6 +726,37 @@ fn remove_dir(dir: &Path) -> std::io::Result<()> {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
     }
+}
+
+/// Returns true when `dir` and its descendants contain no symlinks.
+fn dir_has_no_symlinks(dir: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
+    }
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&cur) else {
+            return false;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return false;
+            };
+            let Ok(ft) = entry.file_type() else {
+                return false;
+            };
+            if ft.is_symlink() {
+                return false;
+            }
+            if ft.is_dir() {
+                stack.push(entry.path());
+            }
+        }
+    }
+    true
 }
 
 /// What [`Coordinator::registry_reads`] allows.
@@ -2216,7 +2249,7 @@ fn run_job(
                 looks: Some(Arc::clone(&looks)),
             };
             let outcome = if job.local {
-                sched.execute_local(request)
+                sched.execute_local_with_trace_skip_dir(request, job.trace_skip_dir)
             } else {
                 sched.execute(request)
             };
@@ -6402,6 +6435,16 @@ impl Coordinator<'_> {
             temporary.push(dir.path().to_path_buf());
             sandbox.hold(dir);
         }
+        let mut trace_skip_dir = None;
+        if let Some(dir) = self.incr_dir[unit].as_ref().filter(|_| self.incr[unit])
+            && read_patch != ReadPatchMode::Off
+            && dir.path().starts_with(&self.layout.engine_dir)
+            && dir_has_no_symlinks(dir.path())
+        {
+            trace_skip_dir = std::fs::canonicalize(dir.path())
+                .ok()
+                .map(xqua_os::simplify_windows_verbatim);
+        }
         Ok(Job::Exec(Box::new(ExecJob {
             unit,
             local: self.local(unit),
@@ -6437,6 +6480,7 @@ impl Coordinator<'_> {
             crate_reads,
             known_inputs,
             crate_looks: self.crates.looks(),
+            trace_skip_dir,
         })))
     }
 

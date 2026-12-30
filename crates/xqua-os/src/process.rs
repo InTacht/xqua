@@ -51,6 +51,9 @@ pub struct SupervisedCommand<'a> {
     pub stdio: SupervisedStdio,
     /// Optional ReadPatch syscall tracing request. `None` runs without tracing.
     pub trace: Option<crate::readpatch::TraceRequest>,
+    /// Optional canonical directory inside the engine dir to skip tracing during
+    /// incremental builds (must contain zero symlinks; ignored if a symlink is created).
+    pub trace_skip_dir: Option<&'a Path>,
 }
 
 /// A command with exact environment and stdio mode, spawned without an

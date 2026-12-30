@@ -262,6 +262,10 @@ impl SysChild {
             let fg_flag = if foreground { "1" } else { "0" };
             let sense_impurities = spec.trace.is_some_and(|req| req.sense_impurities);
             let impurity_flag = if sense_impurities { "1" } else { "0" };
+            let skip_dir_arg = spec
+                .trace_skip_dir
+                .filter(|_| !sense_impurities)
+                .map_or(std::ffi::OsStr::new(""), Path::as_os_str);
             command
                 .arg(super::trace::SUPERVISE_TRACE_FLAG)
                 .arg(env_fd.to_string())
@@ -271,6 +275,7 @@ impl SysChild {
                 .arg(mode.as_str())
                 .arg(fg_flag)
                 .arg(impurity_flag)
+                .arg(skip_dir_arg)
                 .arg(&spec.argv[0])
                 .arg(spec.tool_path)
                 .args(&spec.argv[1..]);

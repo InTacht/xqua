@@ -1295,6 +1295,7 @@ pub fn execute_request(
             grants: None,
             stdio: SupervisedStdio::PipedNullStdin,
             trace: trace_req,
+            trace_skip_dir: None,
         })
         .map_err(map_spawn_error)?
     } else {
