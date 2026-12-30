@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-30
+
+### Added
+
+- `xqua-build` and `xqua-engine`: record user git config reads (`GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM`, `HOME`/XDG/Windows git config) in `ReadPatch` v4 and bind them into unit sandbox facts (`READ_PATCH_GIT_CONFIG_VERSION = 4`) (#249).
+- `xqua-engine`: add a bounded local undo cache (`<engine_dir>/kept/<pre>/<key>/`, up to 3 entries per `pre`) for unshared compile units so reverting an edit hits without recompiling, while skipping `kept/` during gates, `ReadPatchMode::Off`, and same-key active slot invalidations (#249).
+
+### Changed
+
+- `xqua-engine`: skip redundant incremental directory verification on warm fresh compiles when the slot is already verified, and unlink stale hard-linked executables before macOS recompiles while keeping `0o200` owner-write on uplifted outputs (#247, #249).
+- `xqua-engine`: on macOS, hard-link immutable `0o555` shared executables in `Store::fetch` after BLAKE3 verification instead of copying (#249).
+- `xqua-os`: replace Linux `seccomp-trace-v1` ptrace-based syscall entry/exit stops with `SECCOMP_RET_USER_NOTIF` (`seccomp_unotify`) for lower tracing overhead (#248).
+
 ## [0.15.0] - 2026-12-29
 
 ### Added
