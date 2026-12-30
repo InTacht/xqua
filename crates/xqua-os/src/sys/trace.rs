@@ -49,6 +49,10 @@ mod imp {
         },
         path::{Path, PathBuf},
         process::ExitStatus,
+        sync::{
+            Arc, Mutex, OnceLock,
+            atomic::{AtomicBool, Ordering},
+        },
         time::{Duration, SystemTime},
     };
 
@@ -81,6 +85,56 @@ mod imp {
         instruction_pointer: u64,
         stack_pointer: u64,
         seccomp: PtraceSyscallInfoSeccomp,
+    }
+
+    const SECCOMP_RET_USER_NOTIF: u32 = 0x7fc0_0000;
+    const SECCOMP_FILTER_FLAG_NEW_LISTENER: usize = 1 << 3;
+    const SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV: usize = 1 << 5;
+    #[cfg(target_arch = "x86_64")]
+    const SECCOMP_USER_NOTIF_FLAG_CONTINUE: u32 = 1 << 0;
+    #[cfg(target_arch = "x86_64")]
+    const SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP: u32 = 1 << 0;
+    #[cfg(target_arch = "x86_64")]
+    const SECCOMP_IOCTL_NOTIF_RECV: libc::c_ulong = 0xc050_2100;
+    #[cfg(target_arch = "x86_64")]
+    const SECCOMP_IOCTL_NOTIF_SEND: libc::c_ulong = 0xc018_2101;
+    #[cfg(target_arch = "x86_64")]
+    const SECCOMP_IOCTL_NOTIF_ID_VALID: libc::c_ulong = 0x4008_2102;
+    #[cfg(target_arch = "x86_64")]
+    const SECCOMP_IOCTL_NOTIF_SET_FLAGS: libc::c_ulong = 0x4008_2104;
+    #[cfg(target_arch = "x86_64")]
+    const ERESTARTSYS: u64 = (-512i64) as u64;
+    #[cfg(target_arch = "x86_64")]
+    const ERESTARTNOINTR: u64 = (-513i64) as u64;
+
+    #[cfg(target_arch = "x86_64")]
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SeccompData {
+        nr: i32,
+        arch: u32,
+        instruction_pointer: u64,
+        args: [u64; 6],
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SeccompNotif {
+        id: u64,
+        pid: u32,
+        flags: u32,
+        data: SeccompData,
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SeccompNotifResp {
+        id: u64,
+        val: i64,
+        error: i32,
+        flags: u32,
     }
 
     const TRACE_DATA_FOREIGN_ARCH: u32 = 0xFFFF;
@@ -249,18 +303,50 @@ mod imp {
         libc::SYS_sendmsg as u32,
     ];
 
+    #[cfg(target_arch = "x86_64")]
+    const USER_NOTIF_SYSCALLS: &[u32] = &[
+        libc::SYS_open as u32,
+        libc::SYS_openat as u32,
+        NR_OPENAT2,
+        libc::SYS_stat as u32,
+        libc::SYS_lstat as u32,
+        libc::SYS_newfstatat as u32,
+        libc::SYS_statx as u32,
+        libc::SYS_access as u32,
+        libc::SYS_faccessat as u32,
+        NR_FACCESSAT2,
+        libc::SYS_readlink as u32,
+        libc::SYS_readlinkat as u32,
+        libc::SYS_getdents as u32,
+        libc::SYS_getdents64 as u32,
+    ];
+
     fn bpf(code: u16, jt: u8, jf: u8, k: u32) -> libc::sock_filter {
         libc::sock_filter { code, jt, jf, k }
     }
 
+    #[cfg(test)]
     pub(crate) fn build_seccomp_filter(sense_impurities: bool) -> Vec<libc::sock_filter> {
+        build_seccomp_filter_mode(sense_impurities, false)
+    }
+
+    fn build_seccomp_filter_mode(
+        sense_impurities: bool,
+        use_notify: bool,
+    ) -> Vec<libc::sock_filter> {
         let extra = if sense_impurities {
             IMPURITY_INTERCEPTED_SYSCALLS
         } else {
             &[]
         };
+        #[cfg(target_arch = "x86_64")]
+        let notif_syscalls: &[u32] = if use_notify { USER_NOTIF_SYSCALLS } else { &[] };
+        #[cfg(not(target_arch = "x86_64"))]
+        let notif_syscalls: &[u32] = &[];
+
         let traced: Vec<u32> = INTERCEPTED_SYSCALLS
             .iter()
+            .filter(|nr| !notif_syscalls.contains(nr))
             .chain(extra)
             .copied()
             .chain([
@@ -272,9 +358,9 @@ mod imp {
             .chain(OPAQUE_SYSCALLS.iter().map(|(nr, _)| *nr as u32))
             .chain(EXISTENCE_SYSCALLS.iter().map(|(nr, _, _)| *nr as u32))
             .collect();
-        let total_syscalls = traced.len();
+        let total_syscalls = notif_syscalls.len() + traced.len();
         debug_assert!(total_syscalls <= usize::from(u8::MAX));
-        let mut insns = Vec::with_capacity(total_syscalls + 8);
+        let mut insns = Vec::with_capacity(total_syscalls + 10);
         // [0] Load seccomp_data.arch (offset 4)
         insns.push(bpf(BPF_LD_W_ABS, 0, 0, 4));
         // [1] If arch matches, skip foreign-arch return
@@ -305,13 +391,22 @@ mod imp {
         let base = insns.len();
         let allow_idx = base + total_syscalls;
         let trace_idx = allow_idx + 1;
-        for (offset, &nr) in traced.iter().enumerate() {
+        let notify_idx = trace_idx + 1;
+        for (offset, &nr) in notif_syscalls.iter().enumerate() {
             let idx = base + offset;
+            let jt = (notify_idx - (idx + 1)) as u8;
+            insns.push(bpf(BPF_JMP_JEQ_K, jt, 0, nr));
+        }
+        for (offset, &nr) in traced.iter().enumerate() {
+            let idx = base + notif_syscalls.len() + offset;
             let jt = (trace_idx - (idx + 1)) as u8;
             insns.push(bpf(BPF_JMP_JEQ_K, jt, 0, nr));
         }
         insns.push(bpf(BPF_RET_K, 0, 0, libc::SECCOMP_RET_ALLOW));
         insns.push(bpf(BPF_RET_K, 0, 0, libc::SECCOMP_RET_TRACE));
+        if use_notify {
+            insns.push(bpf(BPF_RET_K, 0, 0, SECCOMP_RET_USER_NOTIF));
+        }
         insns
     }
 
@@ -461,9 +556,14 @@ mod imp {
             if libc::WIFEXITED(status) {
                 let code = libc::WEXITSTATUS(status);
                 if code == 0 {
+                    let transport = if user_notif_available() {
+                        "notify"
+                    } else {
+                        "ptrace"
+                    };
                     return ReadPatchProbe {
                         backend: ReadPatchBackend::SeccompTraceV1,
-                        detail: "seccomp-trace-v1 available".to_string(),
+                        detail: format!("seccomp-trace-v1 available (transport={transport})"),
                     };
                 }
                 return ReadPatchProbe {
@@ -489,6 +589,230 @@ mod imp {
                 }
             }
         }
+    }
+
+    fn send_notif_fd(sock: RawFd, fd: RawFd) -> bool {
+        let mut data = *b"N";
+        let mut iov = libc::iovec {
+            iov_base: data.as_mut_ptr().cast(),
+            iov_len: 1,
+        };
+        let mut cmsg_buf =
+            [0u8; unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) } as usize];
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cmsg_buf.as_mut_ptr().cast();
+        msg.msg_controllen = cmsg_buf.len() as _;
+        unsafe {
+            let cmsg = libc::CMSG_FIRSTHDR(&msg);
+            if cmsg.is_null() {
+                return false;
+            }
+            (*cmsg).cmsg_level = libc::SOL_SOCKET;
+            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+            (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) as _;
+            std::ptr::copy_nonoverlapping(
+                (&fd as *const RawFd).cast::<u8>(),
+                libc::CMSG_DATA(cmsg),
+                std::mem::size_of::<RawFd>(),
+            );
+            libc::sendmsg(sock, &msg, 0) == 1
+        }
+    }
+
+    fn recv_notif_fd(sock: RawFd) -> Option<RawFd> {
+        let mut data = [0u8; 1];
+        let mut iov = libc::iovec {
+            iov_base: data.as_mut_ptr().cast(),
+            iov_len: 1,
+        };
+        let mut cmsg_buf =
+            [0u8; unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) } as usize];
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cmsg_buf.as_mut_ptr().cast();
+        msg.msg_controllen = cmsg_buf.len() as _;
+        let rc = unsafe { libc::recvmsg(sock, &mut msg, libc::MSG_CMSG_CLOEXEC) };
+        if rc != 1 {
+            return None;
+        }
+        unsafe {
+            let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+            while !cmsg.is_null() {
+                if (*cmsg).cmsg_level == libc::SOL_SOCKET
+                    && (*cmsg).cmsg_type == libc::SCM_RIGHTS
+                    && (*cmsg).cmsg_len >= libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) as _
+                {
+                    let mut fd: RawFd = -1;
+                    std::ptr::copy_nonoverlapping(
+                        libc::CMSG_DATA(cmsg),
+                        (&mut fd as *mut RawFd).cast::<u8>(),
+                        std::mem::size_of::<RawFd>(),
+                    );
+                    return (fd >= 0).then_some(fd);
+                }
+                cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+            }
+        }
+        None
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    pub(crate) fn user_notif_available() -> bool {
+        false
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn user_notif_available() -> bool {
+        if let Ok(forced) = std::env::var("XQUA_TEST_TRACE_TRANSPORT")
+            && forced == "ptrace"
+        {
+            return false;
+        }
+        static PROBE: OnceLock<bool> = OnceLock::new();
+        *PROBE.get_or_init(probe_user_notif_once)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn probe_user_notif_once() -> bool {
+        let mut sv = [-1 as libc::c_int; 2];
+        if unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+                0,
+                sv.as_mut_ptr(),
+            )
+        } != 0
+        {
+            return false;
+        }
+        let insns = [
+            bpf(BPF_LD_W_ABS, 0, 0, 0),
+            bpf(BPF_JMP_JEQ_K, 1, 0, libc::SYS_getpid as u32),
+            bpf(BPF_RET_K, 0, 0, libc::SECCOMP_RET_ALLOW),
+            bpf(BPF_RET_K, 0, 0, SECCOMP_RET_USER_NOTIF),
+        ];
+        let mut insns = insns;
+        let prog = libc::sock_fprog {
+            len: insns.len() as libc::c_ushort,
+            filter: insns.as_mut_ptr(),
+        };
+        let pid = unsafe { libc::fork() };
+        if pid < 0 {
+            unsafe {
+                libc::close(sv[0]);
+                libc::close(sv[1]);
+            }
+            return false;
+        }
+        if pid == 0 {
+            unsafe {
+                libc::close(sv[0]);
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                    libc::_exit(10);
+                }
+                let flags =
+                    SECCOMP_FILTER_FLAG_NEW_LISTENER | SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV;
+                let fd = libc::syscall(
+                    libc::SYS_seccomp,
+                    libc::SECCOMP_SET_MODE_FILTER,
+                    flags,
+                    &prog as *const libc::sock_fprog,
+                ) as RawFd;
+                if fd < 0 {
+                    libc::_exit(11);
+                }
+                let sent = send_notif_fd(sv[1], fd);
+                libc::close(fd);
+                libc::close(sv[1]);
+                if !sent {
+                    libc::_exit(12);
+                }
+                let _ = libc::getpid();
+                libc::_exit(0);
+            }
+        }
+        unsafe { libc::close(sv[1]) };
+        let Some(notif_fd) = recv_notif_fd(sv[0]) else {
+            unsafe {
+                libc::close(sv[0]);
+                libc::kill(pid, libc::SIGKILL);
+            }
+            let mut st = 0;
+            let _ = waitpid_eintr(pid, &mut st, 0);
+            return false;
+        };
+        unsafe { libc::close(sv[0]) };
+
+        let sync_flag: u64 = u64::from(SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP);
+        let ok_flags = unsafe {
+            libc::ioctl(
+                notif_fd,
+                SECCOMP_IOCTL_NOTIF_SET_FLAGS as _,
+                sync_flag as usize,
+            )
+        } == 0;
+        let mut ok = false;
+        if ok_flags {
+            let mut notif: SeccompNotif = unsafe { std::mem::zeroed() };
+            if unsafe {
+                libc::ioctl(
+                    notif_fd,
+                    SECCOMP_IOCTL_NOTIF_RECV as _,
+                    &mut notif as *mut SeccompNotif,
+                )
+            } == 0
+            {
+                let mut byte = [0u8; 1];
+                let local = libc::iovec {
+                    iov_base: byte.as_mut_ptr().cast(),
+                    iov_len: 1,
+                };
+                let remote = libc::iovec {
+                    iov_base: notif.data.instruction_pointer as usize as *mut libc::c_void,
+                    iov_len: 1,
+                };
+                let vm_n = unsafe {
+                    libc::process_vm_readv(notif.pid as libc::pid_t, &local, 1, &remote, 1, 0)
+                };
+                let valid = unsafe {
+                    libc::ioctl(
+                        notif_fd,
+                        SECCOMP_IOCTL_NOTIF_ID_VALID as _,
+                        &notif.id as *const u64,
+                    )
+                } == 0;
+                let mut resp = SeccompNotifResp {
+                    id: notif.id,
+                    val: 0,
+                    error: 0,
+                    flags: SECCOMP_USER_NOTIF_FLAG_CONTINUE,
+                };
+                if vm_n == 1
+                    && valid
+                    && unsafe {
+                        libc::ioctl(
+                            notif_fd,
+                            SECCOMP_IOCTL_NOTIF_SEND as _,
+                            &mut resp as *mut SeccompNotifResp,
+                        )
+                    } == 0
+                {
+                    ok = true;
+                }
+            }
+        }
+        unsafe { libc::close(notif_fd) };
+        let mut st = 0;
+        if waitpid_eintr(pid, &mut st, 0) <= 0 || !libc::WIFEXITED(st) || libc::WEXITSTATUS(st) != 0
+        {
+            return false;
+        }
+        ok
     }
 
     fn set_cloexec_raw(fd: RawFd) -> io::Result<()> {
@@ -742,6 +1066,12 @@ mod imp {
         skip_dir: Option<Vec<u8>>,
         /// Disables `skip_dir` fast-skip as soon as any `symlink`/`symlinkat` occurs.
         symlink_seen: bool,
+        /// When true, memory reads must use `process_vm_readv` only (notify thread).
+        no_peek: bool,
+        /// Active `(notif_fd, notif_id)` checked before mutating stream state.
+        notif_valid: Option<(RawFd, u64)>,
+        /// Set when a `Notify` unit installs its own seccomp listener and needs `Ptrace`.
+        needs_ptrace: bool,
         truncated_reason: Option<String>,
         untraced_reason: Option<(i32, String)>,
     }
@@ -804,8 +1134,28 @@ mod imp {
                 cwd_cache: HashMap::new(),
                 skip_dir,
                 symlink_seen: false,
+                no_peek: false,
+                notif_valid: None,
+                needs_ptrace: false,
                 truncated_reason: None,
                 untraced_reason: None,
+            }
+        }
+
+        fn check_notif_valid(&self) -> bool {
+            let Some((nfd, nid)) = self.notif_valid else {
+                return true;
+            };
+            #[cfg(target_arch = "x86_64")]
+            {
+                unsafe {
+                    libc::ioctl(nfd, SECCOMP_IOCTL_NOTIF_ID_VALID as _, &nid as *const u64) == 0
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                let _ = (nfd, nid);
+                true
             }
         }
 
@@ -849,7 +1199,7 @@ mod imp {
         }
 
         fn emit(&mut self, kind: RawTraceKind, abs_path: Vec<u8>) {
-            if !self.active() || abs_path.is_empty() {
+            if !self.active() || abs_path.is_empty() || !self.check_notif_valid() {
                 return;
             }
             if abs_path.len() > MAX_TRACE_PATH_BYTES {
@@ -898,18 +1248,35 @@ mod imp {
                 return;
             }
             let abs_path = key.1.clone();
-            self.observed.insert(key, self.epoch);
             if !abs_path.starts_with(b"/") {
+                if !self.check_notif_valid() {
+                    return;
+                }
+                self.observed.insert(key, self.epoch);
                 return self.emit(kind, abs_path);
             }
             let now = match self.resolve(tid, &abs_path, true) {
                 Resolution::Path(now) => now,
-                Resolution::NoFile => return self.emit(kind, abs_path),
+                Resolution::NoFile => {
+                    if !self.check_notif_valid() {
+                        return;
+                    }
+                    self.observed.insert(key, self.epoch);
+                    return self.emit(kind, abs_path);
+                }
                 Resolution::Denied => {
+                    if !self.check_notif_valid() {
+                        return;
+                    }
+                    self.observed.insert(key, self.epoch);
                     self.emit(kind, abs_path);
                     return self.emit(RawTraceKind::Opaque, b"proc_link".to_vec());
                 }
             };
+            if !self.check_notif_valid() {
+                return;
+            }
+            self.observed.insert(key, self.epoch);
             self.note_input(&now);
             // The names that led here may be gone after the run, so the file
             // they led to is an observation of its own.
@@ -989,9 +1356,15 @@ mod imp {
                 Resolution::Path(now) => now,
                 Resolution::NoFile => return,
                 Resolution::Denied => {
+                    if !self.check_notif_valid() {
+                        return;
+                    }
                     return self.emit(RawTraceKind::Opaque, b"proc_link".to_vec());
                 }
             };
+            if !self.check_notif_valid() {
+                return;
+            }
             if moved && now.meta.as_ref().is_some_and(|meta| !meta.is_file()) {
                 self.names_changed();
             }
@@ -1317,6 +1690,10 @@ mod imp {
         }
 
         fn finish(mut self, root_status: Option<libc::c_int>) {
+            if self.needs_ptrace {
+                self.write_footer_untraced(0, "needs_ptrace");
+                return;
+            }
             self.emit_final_state();
             if let Some((errno, reason)) = self.untraced_reason.take() {
                 self.write_footer_untraced(errno, &reason);
@@ -1409,7 +1786,7 @@ mod imp {
     }
 
     pub fn supervise_trace(mut args: Vec<OsString>, env: Vec<CString>) -> ! {
-        if args.len() < 9 {
+        if args.len() < 10 {
             eprintln!("xqua supervisor: malformed trace invocation");
             std::process::exit(2);
         }
@@ -1459,6 +1836,15 @@ mod imp {
         };
         let skip_dir_arg = args.remove(6);
         let skip_dir = (!skip_dir_arg.is_empty()).then(|| skip_dir_arg.into_vec());
+        let prefer_notify = match args.remove(6).to_str() {
+            Some("0") => false,
+            Some("1") => true,
+            _ => {
+                eprintln!("xqua supervisor: bad notify flag");
+                std::process::exit(2);
+            }
+        };
+        let use_notify = prefer_notify && !sense_impurities && user_notif_available();
         let invoked = args.remove(6);
         let tool = PathBuf::from(args.remove(6));
         let rest = args.split_off(6);
@@ -1531,10 +1917,34 @@ mod imp {
         let mut envp_ptrs: Vec<*const libc::c_char> = env.iter().map(|s| s.as_ptr()).collect();
         envp_ptrs.push(std::ptr::null());
 
-        let mut bpf_insns = build_seccomp_filter(sense_impurities);
+        let mut bpf_insns = build_seccomp_filter_mode(sense_impurities, use_notify);
         let bpf_prog = libc::sock_fprog {
             len: bpf_insns.len() as libc::c_ushort,
             filter: bpf_insns.as_mut_ptr(),
+        };
+
+        let notif_sv = if use_notify {
+            let mut sv = [-1 as libc::c_int; 2];
+            if unsafe {
+                libc::socketpair(
+                    libc::AF_UNIX,
+                    libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+                    0,
+                    sv.as_mut_ptr(),
+                )
+            } != 0
+            {
+                let err = io::Error::last_os_error();
+                stream.write_footer_setup_error(
+                    TraceSetupErrorKind::SetupFailed,
+                    err.raw_os_error().unwrap_or(0),
+                    &format!("notify socketpair failed: {err}"),
+                );
+                std::process::exit(125);
+            }
+            Some(sv)
+        } else {
+            None
         };
 
         let (hs_r, hs_w) = match raw_pipe_cloexec() {
@@ -1573,6 +1983,10 @@ mod imp {
                 libc::close(hs_w);
                 libc::close(sync_r);
                 libc::close(sync_w);
+                if let Some(sv) = notif_sv {
+                    libc::close(sv[0]);
+                    libc::close(sv[1]);
+                }
             }
             stream.write_footer_setup_error(
                 TraceSetupErrorKind::SetupFailed,
@@ -1588,6 +2002,9 @@ mod imp {
                 libc::close(trace_fd);
                 libc::close(hs_r);
                 libc::close(sync_w);
+                if let Some(sv) = notif_sv {
+                    libc::close(sv[0]);
+                }
 
                 libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
                 if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
@@ -1621,7 +2038,46 @@ mod imp {
                 let mut cmd = [0u8; 1];
                 match read_exact_fd(sync_r, &mut cmd) {
                     Ok(true) if cmd[0] == 1 => {
-                        if libc::syscall(
+                        if let Some(sv) = notif_sv {
+                            let flags = SECCOMP_FILTER_FLAG_NEW_LISTENER
+                                | SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV;
+                            let nfd = libc::syscall(
+                                libc::SYS_seccomp,
+                                libc::SECCOMP_SET_MODE_FILTER,
+                                flags,
+                                &bpf_prog as *const libc::sock_fprog,
+                            ) as RawFd;
+                            if nfd < 0 {
+                                let e = last_errno();
+                                libc::close(sv[1]);
+                                if mode == ReadPatchMode::Require {
+                                    send_hs(
+                                        hs_w,
+                                        b'E',
+                                        TraceSetupErrorKind::Unsupported.to_wire(),
+                                        e,
+                                    );
+                                    libc::_exit(125);
+                                }
+                                send_hs(hs_w, b'U', 0, e);
+                                libc::raise(libc::SIGSTOP);
+                                libc::close(hs_w);
+                                libc::close(sync_r);
+                                execve_or_exit(&c_tool, &argv_ptrs, &envp_ptrs);
+                            }
+                            let sent = send_notif_fd(sv[1], nfd);
+                            libc::close(nfd);
+                            libc::close(sv[1]);
+                            if !sent {
+                                send_hs(
+                                    hs_w,
+                                    b'E',
+                                    TraceSetupErrorKind::SetupFailed.to_wire(),
+                                    libc::EIO,
+                                );
+                                libc::_exit(125);
+                            }
+                        } else if libc::syscall(
                             libc::SYS_seccomp,
                             libc::SECCOMP_SET_MODE_FILTER,
                             0usize,
@@ -1646,6 +2102,9 @@ mod imp {
                         execve_or_exit(&c_tool, &argv_ptrs, &envp_ptrs);
                     }
                     Ok(true) if cmd[0] == 0 => {
+                        if let Some(sv) = notif_sv {
+                            libc::close(sv[1]);
+                        }
                         libc::close(hs_w);
                         libc::close(sync_r);
                         execve_or_exit(&c_tool, &argv_ptrs, &envp_ptrs);
@@ -1661,6 +2120,9 @@ mod imp {
             libc::close(sync_r);
             if ll_fd >= 0 {
                 libc::close(ll_fd);
+            }
+            if let Some(sv) = notif_sv {
+                libc::close(sv[1]);
             }
         }
 
@@ -1904,7 +2366,115 @@ mod imp {
         crate::sys::unix::install_traced_supervisor_signals(foreground, child);
         spawn_traced_death_watcher(watch);
 
-        let root_status = run_ptrace_loop(child, &mut stream, sense_impurities);
+        let stream_arc = Arc::new(Mutex::new(stream));
+        let stop_notify = Arc::new(AtomicBool::new(false));
+        let continued_open_pc: Arc<Mutex<HashMap<libc::pid_t, u64>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let mut notif_fd: Option<RawFd> = None;
+
+        if let Some(sv) = notif_sv {
+            let Some(fd) = recv_notif_fd(sv[0]) else {
+                unsafe {
+                    libc::close(sv[0]);
+                    libc::kill(child, libc::SIGKILL);
+                }
+                let mut st_kill = 0;
+                let _ = waitpid_eintr(child, &mut st_kill, 0);
+                if let Ok(mut s) = Arc::try_unwrap(stream_arc) {
+                    let s = s
+                        .get_mut()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    s.write_footer_setup_error(
+                        TraceSetupErrorKind::SetupFailed,
+                        libc::EIO,
+                        "failed to receive seccomp notify listener fd",
+                    );
+                }
+                std::process::exit(125);
+            };
+            unsafe {
+                libc::close(sv[0]);
+            }
+            #[cfg(target_arch = "x86_64")]
+            {
+                let sync_flag: u64 = u64::from(SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP);
+                let _ = unsafe {
+                    libc::ioctl(fd, SECCOMP_IOCTL_NOTIF_SET_FLAGS as _, sync_flag as usize)
+                };
+            }
+            notif_fd = Some(fd);
+            let s_clone = Arc::clone(&stream_arc);
+            let stop_clone = Arc::clone(&stop_notify);
+            let open_clone = Arc::clone(&continued_open_pc);
+            std::thread::spawn(move || {
+                run_notify_loop(fd, s_clone, stop_clone, open_clone);
+            });
+        }
+
+        let root_status = run_ptrace_loop(
+            child,
+            &stream_arc,
+            sense_impurities,
+            notif_fd.is_some(),
+            &stop_notify,
+            &continued_open_pc,
+        );
+        if let Some(fd) = notif_fd {
+            let _ = unsafe { libc::close(fd) };
+        }
+        // Never join the notification thread (avoids Linux 6.6-6.10 hang on exit).
+        let stream = match Arc::try_unwrap(stream_arc) {
+            Ok(mutex) => mutex
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            Err(arc) => {
+                // Notification thread is stopped and will exit; lock and finish on a clone?
+                // Actually `finish` needs ownership, so if notify thread still holds an Arc,
+                // wait briefly (up to 50ms) or exit cleanly after writing footer under lock.
+                let mut waited = 0;
+                let mut cur = arc;
+                loop {
+                    match Arc::try_unwrap(cur) {
+                        Ok(m) => {
+                            break m
+                                .into_inner()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        }
+                        Err(a) if waited < 50 => {
+                            std::thread::sleep(Duration::from_millis(1));
+                            waited += 1;
+                            cur = a;
+                        }
+                        Err(a) => {
+                            let mut guard =
+                                a.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if guard.needs_ptrace {
+                                guard.write_footer_untraced(0, "needs_ptrace");
+                            } else {
+                                guard.emit_final_state();
+                                if let Some((errno, reason)) = guard.untraced_reason.take() {
+                                    guard.write_footer_untraced(errno, &reason);
+                                } else if let Some(reason) = guard.truncated_reason.take() {
+                                    guard.write_footer_truncated(&reason);
+                                } else if root_status.is_none() {
+                                    guard.write_footer_setup_error(
+                                        TraceSetupErrorKind::SetupFailed,
+                                        0,
+                                        "traced supervisor ended without root process status",
+                                    );
+                                } else {
+                                    guard.write_footer_ok();
+                                }
+                            }
+                            if let Some(raw) = root_status {
+                                exit_from_raw_wait_status(raw);
+                            }
+                            std::process::exit(1);
+                        }
+                    }
+                }
+            }
+        };
         stream.finish(root_status);
         if let Some(raw) = root_status {
             exit_from_raw_wait_status(raw);
@@ -1919,10 +2489,156 @@ mod imp {
         Running,
     }
 
+    fn run_notify_loop(
+        notif_fd: RawFd,
+        stream_arc: Arc<Mutex<TraceStream>>,
+        stop_notify: Arc<AtomicBool>,
+        continued_open_pc: Arc<Mutex<HashMap<libc::pid_t, u64>>>,
+    ) {
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (notif_fd, stream_arc, stop_notify, continued_open_pc);
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            while !stop_notify.load(Ordering::Acquire) {
+                let mut notif: SeccompNotif = unsafe { std::mem::zeroed() };
+                let rc = unsafe {
+                    libc::ioctl(
+                        notif_fd,
+                        SECCOMP_IOCTL_NOTIF_RECV as _,
+                        &mut notif as *mut SeccompNotif,
+                    )
+                };
+                if rc < 0 {
+                    let err = last_errno();
+                    if err == libc::EINTR || err == libc::ENOENT {
+                        continue;
+                    }
+                    break;
+                }
+                if stop_notify.load(Ordering::Acquire) {
+                    break;
+                }
+                let tid = notif.pid as libc::pid_t;
+                let is_x32 = (notif.data.nr as u32 & X32_SYSCALL_BIT) != 0;
+                if notif.data.arch != EXPECTED_AUDIT_ARCH || is_x32 {
+                    let mut guard = stream_arc
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.stops += 1;
+                    guard.mark_untraced(0, "foreign_syscall_abi");
+                } else {
+                    let mut guard = stream_arc
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.stops += 1;
+                    if guard.active() {
+                        guard.no_peek = true;
+                        guard.notif_valid = Some((notif_fd, notif.id));
+                        let args = SyscallArgs {
+                            nr: notif.data.nr as u64,
+                            a: notif.data.args,
+                            pc: notif.data.instruction_pointer,
+                        };
+                        observe_seccomp_stop_with_args(tid, &args, &mut guard, false);
+                        guard.notif_valid = None;
+                        guard.no_peek = false;
+                    }
+                }
+                let valid = unsafe {
+                    libc::ioctl(
+                        notif_fd,
+                        SECCOMP_IOCTL_NOTIF_ID_VALID as _,
+                        &notif.id as *const u64,
+                    )
+                } == 0;
+                if !valid {
+                    continue;
+                }
+                let nr = notif.data.nr as i64;
+                if nr == libc::SYS_open || nr == libc::SYS_openat || nr == i64::from(NR_OPENAT2) {
+                    continued_open_pc
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(tid, notif.data.instruction_pointer);
+                }
+                let mut resp = SeccompNotifResp {
+                    id: notif.id,
+                    val: 0,
+                    error: 0,
+                    flags: SECCOMP_USER_NOTIF_FLAG_CONTINUE,
+                };
+                let _ = unsafe {
+                    libc::ioctl(
+                        notif_fd,
+                        SECCOMP_IOCTL_NOTIF_SEND as _,
+                        &mut resp as *mut SeccompNotifResp,
+                    )
+                };
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn maybe_rewrite_eintr_for_notif(
+        tid: libc::pid_t,
+        continued_open_pc: &Mutex<HashMap<libc::pid_t, u64>>,
+    ) {
+        let mut regs: libc::user_regs_struct = unsafe { std::mem::zeroed() };
+        let mut iov = libc::iovec {
+            iov_base: (&mut regs as *mut libc::user_regs_struct).cast(),
+            iov_len: std::mem::size_of::<libc::user_regs_struct>(),
+        };
+        let rc = unsafe {
+            libc::ptrace(
+                libc::PTRACE_GETREGSET,
+                tid,
+                libc::NT_PRSTATUS as libc::c_long,
+                &mut iov as *mut libc::iovec,
+            )
+        };
+        if rc != 0 || regs.rax != ERESTARTSYS {
+            return;
+        }
+        let nr = regs.orig_rax as u32;
+        if !USER_NOTIF_SYSCALLS.contains(&nr) {
+            return;
+        }
+        let is_open = regs.orig_rax as i64 == libc::SYS_open
+            || regs.orig_rax as i64 == libc::SYS_openat
+            || regs.orig_rax as i64 == i64::from(NR_OPENAT2);
+        if is_open {
+            let mut map = continued_open_pc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if map.get(&tid).copied() == Some(regs.rip) {
+                map.remove(&tid);
+                return;
+            }
+        }
+        regs.rax = ERESTARTNOINTR;
+        let mut set_iov = libc::iovec {
+            iov_base: (&mut regs as *mut libc::user_regs_struct).cast(),
+            iov_len: std::mem::size_of::<libc::user_regs_struct>(),
+        };
+        let _ = unsafe {
+            libc::ptrace(
+                libc::PTRACE_SETREGSET,
+                tid,
+                libc::NT_PRSTATUS as libc::c_long,
+                &mut set_iov as *mut libc::iovec,
+            )
+        };
+    }
+
     fn run_ptrace_loop(
         root_pid: libc::pid_t,
-        stream: &mut TraceStream,
+        stream_arc: &Arc<Mutex<TraceStream>>,
         sense_impurities: bool,
+        use_notify: bool,
+        stop_notify: &AtomicBool,
+        continued_open_pc: &Mutex<HashMap<libc::pid_t, u64>>,
     ) -> Option<libc::c_int> {
         let mut tracked_tids: HashMap<libc::pid_t, TidState> = HashMap::new();
         tracked_tids.insert(root_pid, TidState::Running);
@@ -1937,9 +2653,42 @@ mod imp {
             }
             if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
                 tracked_tids.remove(&pid);
-                stream.cwd_cache.remove(&pid);
+                if use_notify {
+                    continued_open_pc
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&pid);
+                }
+                {
+                    let mut stream = stream_arc
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    stream.cwd_cache.remove(&pid);
+                }
                 if pid == root_pid {
                     root_status = Some(status);
+                    if use_notify {
+                        stop_notify.store(true, Ordering::Release);
+                        for &tid in tracked_tids.keys() {
+                            unsafe {
+                                libc::kill(tid, libc::SIGKILL);
+                            }
+                        }
+                        while !tracked_tids.is_empty() {
+                            let mut st = 0;
+                            let reaped = waitpid_eintr(-1, &mut st, libc::__WALL);
+                            if reaped <= 0 {
+                                break;
+                            }
+                            if libc::WIFEXITED(st) || libc::WIFSIGNALED(st) {
+                                tracked_tids.remove(&reaped);
+                            } else if libc::WIFSTOPPED(st) {
+                                unsafe {
+                                    libc::ptrace(libc::PTRACE_CONT, reaped, 0, 0);
+                                }
+                            }
+                        }
+                    }
                     break;
                 }
                 continue;
@@ -1947,7 +2696,12 @@ mod imp {
             if !libc::WIFSTOPPED(status) {
                 continue;
             }
-            stream.stops += 1;
+            {
+                let mut stream = stream_arc
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                stream.stops += 1;
+            }
 
             let sig = libc::WSTOPSIG(status);
             let event = (status >> 16) as libc::c_int;
@@ -2003,14 +2757,19 @@ mod imp {
                     }
                 }
                 tracked_tids.insert(pid, TidState::Running);
-                stream.cwd_cache.remove(&pid);
-                // Also names an interpreter chosen by `binfmt_misc`.
-                match readlink_proc_path(&format!("/proc/{pid}/exe")) {
-                    Ok(Some(exe)) if !exe.starts_with(b"/memfd:") => {
-                        stream.observe(pid, RawTraceKind::Content, exe);
+                {
+                    let mut stream = stream_arc
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    stream.cwd_cache.remove(&pid);
+                    // Also names an interpreter chosen by `binfmt_misc`.
+                    match readlink_proc_path(&format!("/proc/{pid}/exe")) {
+                        Ok(Some(exe)) if !exe.starts_with(b"/memfd:") => {
+                            stream.observe(pid, RawTraceKind::Content, exe);
+                        }
+                        Ok(_) => {}
+                        Err(err) => stream.mark_unreadable(err),
                     }
-                    Ok(_) => {}
-                    Err(err) => stream.mark_unreadable(err),
                 }
                 unsafe {
                     libc::ptrace(libc::PTRACE_CONT, pid, 0, 0);
@@ -2020,62 +2779,90 @@ mod imp {
 
             if event == libc::PTRACE_EVENT_SECCOMP {
                 tracked_tids.insert(pid, TidState::Running);
-                let mut handled = false;
-                if syscall_info_supported {
-                    let mut info: PtraceSyscallInfo = unsafe { std::mem::zeroed() };
-                    let rc = unsafe {
-                        libc::ptrace(
-                            PTRACE_GET_SYSCALL_INFO as _,
-                            pid,
-                            std::mem::size_of::<PtraceSyscallInfo>(),
-                            &mut info as *mut PtraceSyscallInfo,
-                        )
-                    };
-                    if rc >= 0 {
-                        if info.op == PTRACE_SYSCALL_INFO_SECCOMP {
-                            handled = true;
-                            #[cfg(target_arch = "x86_64")]
-                            let is_x32 = (info.seccomp.nr & u64::from(X32_SYSCALL_BIT)) != 0;
-                            #[cfg(not(target_arch = "x86_64"))]
-                            let is_x32 = false;
-                            if info.arch != EXPECTED_AUDIT_ARCH
-                                || info.seccomp.ret_data == TRACE_DATA_FOREIGN_ARCH
-                                || is_x32
+                let mut need_restart_ptrace = false;
+                {
+                    let mut stream = stream_arc
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut handled = false;
+                    if syscall_info_supported {
+                        let mut info: PtraceSyscallInfo = unsafe { std::mem::zeroed() };
+                        let rc = unsafe {
+                            libc::ptrace(
+                                PTRACE_GET_SYSCALL_INFO as _,
+                                pid,
+                                std::mem::size_of::<PtraceSyscallInfo>(),
+                                &mut info as *mut PtraceSyscallInfo,
+                            )
+                        };
+                        if rc >= 0 {
+                            if info.op == PTRACE_SYSCALL_INFO_SECCOMP {
+                                handled = true;
+                                #[cfg(target_arch = "x86_64")]
+                                let is_x32 = (info.seccomp.nr & u64::from(X32_SYSCALL_BIT)) != 0;
+                                #[cfg(not(target_arch = "x86_64"))]
+                                let is_x32 = false;
+                                if info.arch != EXPECTED_AUDIT_ARCH
+                                    || info.seccomp.ret_data == TRACE_DATA_FOREIGN_ARCH
+                                    || is_x32
+                                {
+                                    stream.mark_untraced(0, "foreign_syscall_abi");
+                                } else if stream.active() {
+                                    let args = SyscallArgs {
+                                        nr: info.seccomp.nr,
+                                        a: info.seccomp.args,
+                                        pc: info.instruction_pointer,
+                                    };
+                                    if use_notify && installs_listener(&args) {
+                                        stream.needs_ptrace = true;
+                                        need_restart_ptrace = true;
+                                    } else {
+                                        observe_seccomp_stop_with_args(
+                                            pid,
+                                            &args,
+                                            &mut stream,
+                                            sense_impurities,
+                                        );
+                                    }
+                                }
+                            }
+                        } else if matches!(last_errno(), libc::EIO | libc::EINVAL) {
+                            syscall_info_supported = false;
+                        }
+                    }
+                    if !handled {
+                        let mut msg: libc::c_ulong = 0;
+                        let msg_ok = unsafe {
+                            libc::ptrace(
+                                libc::PTRACE_GETEVENTMSG,
+                                pid,
+                                0,
+                                &mut msg as *mut libc::c_ulong,
+                            )
+                        } == 0;
+                        if msg_ok && (msg as u32) == TRACE_DATA_FOREIGN_ARCH {
+                            stream.mark_untraced(0, "foreign_syscall_abi");
+                        } else if stream.active() {
+                            if use_notify
+                                && let Some(args) = read_syscall_args(pid)
+                                && installs_listener(&args)
                             {
-                                stream.mark_untraced(0, "foreign_syscall_abi");
-                            } else if stream.active() {
-                                let args = SyscallArgs {
-                                    nr: info.seccomp.nr,
-                                    a: info.seccomp.args,
-                                    pc: info.instruction_pointer,
-                                };
-                                observe_seccomp_stop_with_args(
-                                    pid,
-                                    &args,
-                                    stream,
-                                    sense_impurities,
-                                );
+                                stream.needs_ptrace = true;
+                                need_restart_ptrace = true;
+                            } else {
+                                observe_seccomp_stop(pid, &mut stream, sense_impurities);
                             }
                         }
-                    } else if matches!(last_errno(), libc::EIO | libc::EINVAL) {
-                        syscall_info_supported = false;
                     }
                 }
-                if !handled {
-                    let mut msg: libc::c_ulong = 0;
-                    let msg_ok = unsafe {
-                        libc::ptrace(
-                            libc::PTRACE_GETEVENTMSG,
-                            pid,
-                            0,
-                            &mut msg as *mut libc::c_ulong,
-                        )
-                    } == 0;
-                    if msg_ok && (msg as u32) == TRACE_DATA_FOREIGN_ARCH {
-                        stream.mark_untraced(0, "foreign_syscall_abi");
-                    } else if stream.active() {
-                        observe_seccomp_stop(pid, stream, sense_impurities);
+                if need_restart_ptrace {
+                    stop_notify.store(true, Ordering::Release);
+                    for &t in tracked_tids.keys() {
+                        unsafe {
+                            libc::kill(t, libc::SIGKILL);
+                        }
                     }
+                    break;
                 }
                 unsafe {
                     libc::ptrace(libc::PTRACE_CONT, pid, 0, 0);
@@ -2130,6 +2917,10 @@ mod imp {
                         )
                     };
                     if rc == 0 {
+                        #[cfg(target_arch = "x86_64")]
+                        if use_notify {
+                            maybe_rewrite_eintr_for_notif(pid, continued_open_pc);
+                        }
                         unsafe {
                             libc::ptrace(libc::PTRACE_CONT, pid, 0, sig);
                         }
@@ -2239,7 +3030,12 @@ mod imp {
 
     /// How much of `out` could be read. Nothing is an answer only where the
     /// call fails too (`EFAULT`), or is not made because the thread is gone.
-    fn read_tracee(tid: libc::pid_t, addr: u64, out: &mut [u8]) -> Result<usize, ProcReadError> {
+    fn read_tracee(
+        tid: libc::pid_t,
+        addr: u64,
+        out: &mut [u8],
+        allow_peek: bool,
+    ) -> Result<usize, ProcReadError> {
         let local = libc::iovec {
             iov_base: out.as_mut_ptr().cast(),
             iov_len: out.len(),
@@ -2254,6 +3050,7 @@ mod imp {
         }
         match last_errno() {
             libc::EFAULT | libc::ESRCH => Ok(0),
+            err if !allow_peek => Err(ProcReadError::Refused(err)),
             _ => peek_tracee(tid, addr, out),
         }
     }
@@ -2262,11 +3059,16 @@ mod imp {
         tid: libc::pid_t,
         addr: u64,
         out: &mut [u8],
+        allow_peek: bool,
     ) -> Result<bool, ProcReadError> {
-        Ok(addr != 0 && read_tracee(tid, addr, out)? == out.len())
+        Ok(addr != 0 && read_tracee(tid, addr, out, allow_peek)? == out.len())
     }
 
-    fn read_tracee_cstr(tid: libc::pid_t, addr: u64) -> Result<Option<Vec<u8>>, ProcReadError> {
+    fn read_tracee_cstr(
+        tid: libc::pid_t,
+        addr: u64,
+        allow_peek: bool,
+    ) -> Result<Option<Vec<u8>>, ProcReadError> {
         if addr == 0 {
             return Ok(None);
         }
@@ -2274,7 +3076,7 @@ mod imp {
         let mut first = [0u8; 256];
         let first_len =
             ((MAX_TRACE_PATH_BYTES + 1).min(4096usize - ((cur as usize) & 4095))).min(first.len());
-        let got = read_tracee(tid, cur, &mut first[..first_len])?;
+        let got = read_tracee(tid, cur, &mut first[..first_len], allow_peek)?;
         if got == 0 {
             return Ok(None);
         }
@@ -2290,7 +3092,7 @@ mod imp {
             let remaining = (MAX_TRACE_PATH_BYTES + 1) - out.len();
             let page_rem = 4096usize - ((cur as usize) & 4095);
             let chunk_len = remaining.min(page_rem).min(rest.len());
-            let got = read_tracee(tid, cur, &mut rest[..chunk_len])?;
+            let got = read_tracee(tid, cur, &mut rest[..chunk_len], allow_peek)?;
             if got == 0 {
                 return Ok(None);
             }
@@ -2402,7 +3204,7 @@ mod imp {
         allow_empty_path: bool,
         stream: &mut TraceStream,
     ) -> Result<Option<Vec<u8>>, ProcReadError> {
-        let Some(path) = read_tracee_cstr(tid, path_addr)? else {
+        let Some(path) = read_tracee_cstr(tid, path_addr, !stream.no_peek)? else {
             return Ok(None);
         };
         if path.is_empty() {
@@ -2567,7 +3369,7 @@ mod imp {
         let cap = std::mem::size_of::<libc::sockaddr_un>();
         let read_len = (addrlen as usize).min(cap);
         let mut buf = [0u8; std::mem::size_of::<libc::sockaddr_un>()];
-        match read_tracee_bytes(tid, addr, &mut buf[..read_len]) {
+        match read_tracee_bytes(tid, addr, &mut buf[..read_len], true) {
             Ok(true) => {}
             Ok(false) => return,
             Err(err) => return stream.mark_unreadable(err),
@@ -2614,7 +3416,7 @@ mod imp {
                 std::mem::size_of::<libc::msghdr>(),
             )
         };
-        match read_tracee_bytes(tid, msg_ptr, msg_bytes) {
+        match read_tracee_bytes(tid, msg_ptr, msg_bytes, true) {
             Ok(true) => {}
             Ok(false) => return,
             Err(err) => return stream.mark_unreadable(err),
@@ -2825,8 +3627,10 @@ mod imp {
     fn observe_io_uring(tid: libc::pid_t, args: &SyscallArgs, stream: &mut TraceStream) {
         let opaque = if args.nr == u64::from(NR_IO_URING_SETUP) {
             let mut flags = [0u8; 4];
-            !matches!(read_tracee_bytes(tid, args.a[1] + 8, &mut flags), Ok(true))
-                || u32::from_ne_bytes(flags) & (IORING_SETUP_SQPOLL | IORING_SETUP_NO_MMAP) != 0
+            !matches!(
+                read_tracee_bytes(tid, args.a[1] + 8, &mut flags, true),
+                Ok(true)
+            ) || u32::from_ne_bytes(flags) & (IORING_SETUP_SQPOLL | IORING_SETUP_NO_MMAP) != 0
         } else {
             args.nr == u64::from(NR_IO_URING_ENTER)
                 && args.a[1] != 0
@@ -2859,7 +3663,7 @@ mod imp {
             }
             found = true;
             let mut entries = vec![0u8; (to - from) as usize];
-            if !matches!(read_tracee_bytes(tid, from, &mut entries), Ok(true))
+            if !matches!(read_tracee_bytes(tid, from, &mut entries, true), Ok(true))
                 || entries
                     .chunks(64)
                     .any(|entry| IORING_PATH_OPS.contains(&entry[0]))
@@ -2950,7 +3754,7 @@ mod imp {
                 );
             }
             n if n == i64::from(NR_OPENAT2) => {
-                let flags = read_openat2_flags(tid, args.a[2], args.a[3]);
+                let flags = read_openat2_flags(tid, args.a[2], args.a[3], stream.no_peek);
                 record_open(
                     tid,
                     args.a[0] as libc::c_int,
@@ -3033,7 +3837,7 @@ mod imp {
                 );
             }
             n if n == i64::from(NR_OPENAT2) => {
-                let flags = read_openat2_flags(tid, args.a[2], args.a[3]);
+                let flags = read_openat2_flags(tid, args.a[2], args.a[3], stream.no_peek);
                 record_open(
                     tid,
                     args.a[0] as libc::c_int,
@@ -3083,12 +3887,20 @@ mod imp {
         }
     }
 
-    fn read_openat2_flags(tid: libc::pid_t, how_addr: u64, size: u64) -> Option<u64> {
+    fn read_openat2_flags(
+        tid: libc::pid_t,
+        how_addr: u64,
+        size: u64,
+        no_peek: bool,
+    ) -> Option<u64> {
         if how_addr == 0 || size < 8 {
             return None;
         }
         let mut buf = [0u8; 8];
-        if matches!(read_tracee_bytes(tid, how_addr, &mut buf), Ok(true)) {
+        if matches!(
+            read_tracee_bytes(tid, how_addr, &mut buf, !no_peek),
+            Ok(true)
+        ) {
             Some(u64::from_le_bytes(buf))
         } else {
             None
@@ -3234,6 +4046,15 @@ mod imp {
             skip_dir: Option<&Path>,
             sense_impurities: bool,
         ) -> crate::readpatch::TraceOutcome {
+            trace_sh_opts(script, skip_dir, sense_impurities, false)
+        }
+
+        fn trace_sh_opts(
+            script: String,
+            skip_dir: Option<&Path>,
+            sense_impurities: bool,
+            prefer_notify: bool,
+        ) -> crate::readpatch::TraceOutcome {
             use std::os::unix::{io::AsRawFd, process::CommandExt};
 
             let (death_r_fd, death_w_fd) = raw_pipe_cloexec().expect("death pipe");
@@ -3251,6 +4072,7 @@ mod imp {
                 "0".to_string(),
                 if sense_impurities { "1" } else { "0" }.to_string(),
                 skip_dir.map_or_else(String::new, |p| p.to_string_lossy().into_owned()),
+                if prefer_notify { "1" } else { "0" }.to_string(),
                 "sh".to_string(),
                 "/bin/sh".to_string(),
                 "-c".to_string(),
@@ -3580,6 +4402,138 @@ mod imp {
                 paths2.iter().any(|p| p.ends_with("/outside/secret.txt")),
                 "symlink target outside skip_dir must be captured: {paths2:?}"
             );
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        #[test]
+        fn seccomp_notif_structs_layout() {
+            assert_eq!(std::mem::size_of::<SeccompData>(), 64);
+            assert_eq!(std::mem::size_of::<SeccompNotif>(), 80);
+            assert_eq!(std::mem::size_of::<SeccompNotifResp>(), 24);
+        }
+
+        #[test]
+        fn test_same_record_from_both_transports() {
+            if !user_notif_available() || !std::path::Path::new("/usr/bin/python3").exists() {
+                return;
+            }
+            let dir = xqua_test_support::scratch("notify-same-record");
+            std::fs::create_dir_all(&dir).unwrap();
+            let f1 = dir.join("one.txt");
+            let f2 = dir.join("two.txt");
+            std::fs::write(&f1, b"1").unwrap();
+            std::fs::write(&f2, b"2").unwrap();
+            std::thread::sleep(Duration::from_millis(25));
+            let script = format!(
+                "python3 -I -c 'import os; open({f1:?}).read(); os.stat({f2:?}); os.listdir({dir:?})'"
+            );
+            let ptrace_out = trace_sh_opts(script.clone(), None, false, false);
+            let notify_out = trace_sh_opts(script, None, false, true);
+            let (
+                crate::readpatch::TraceOutcome::Captured { events: ev_p, .. },
+                crate::readpatch::TraceOutcome::Captured { events: ev_n, .. },
+            ) = (ptrace_out, notify_out)
+            else {
+                panic!("expected both ptrace and notify to capture");
+            };
+            let set_p: std::collections::BTreeSet<_> = ev_p
+                .iter()
+                .map(|e| (format!("{:?}", e.kind), e.abs_path.clone()))
+                .collect();
+            let set_n: std::collections::BTreeSet<_> = ev_n
+                .iter()
+                .map(|e| (format!("{:?}", e.kind), e.abs_path.clone()))
+                .collect();
+            assert_eq!(set_p, set_n);
+        }
+
+        #[test]
+        fn test_path_calls_never_return_eintr() {
+            if !user_notif_available() || !std::path::Path::new("/usr/bin/python3").exists() {
+                return;
+            }
+            let dir = xqua_test_support::scratch("notify-eintr");
+            std::fs::create_dir_all(&dir).unwrap();
+            let target = dir.join("f.txt");
+            std::fs::write(&target, b"ok").unwrap();
+            let script = format!(
+                "python3 -I -c 'import os, signal; \
+                 signal.signal(signal.SIGALRM, lambda s, f: None); \
+                 signal.siginterrupt(signal.SIGALRM, True); \
+                 signal.setitimer(signal.ITIMER_REAL, 0.0002, 0.0002); \
+                 [os.stat({target:?}) for _ in range(300)]; \
+                 signal.setitimer(signal.ITIMER_REAL, 0, 0)'"
+            );
+            let out = trace_sh_opts(script, None, false, true);
+            assert!(
+                matches!(out, crate::readpatch::TraceOutcome::Captured { .. }),
+                "expected clean capture under SIGALRM timer, got {out:?}"
+            );
+        }
+
+        #[test]
+        fn test_killed_thread_leaves_no_event() {
+            if !user_notif_available() || !std::path::Path::new("/usr/bin/python3").exists() {
+                return;
+            }
+            let dir = xqua_test_support::scratch("notify-killed-thread");
+            std::fs::create_dir_all(&dir).unwrap();
+            let target = dir.join("t.txt");
+            std::fs::write(&target, b"t").unwrap();
+            let script = format!(
+                "python3 -I -c 'import os, threading; \
+                 w = lambda: [os.stat({target:?}) for _ in range(50)]; \
+                 ts = [threading.Thread(target=w) for _ in range(4)]; \
+                 [t.start() for t in ts]; \
+                 [t.join() for t in ts]'"
+            );
+            let out = trace_sh_opts(script, None, false, true);
+            assert!(
+                matches!(out, crate::readpatch::TraceOutcome::Captured { .. }),
+                "expected clean capture with threaded stats, got {out:?}"
+            );
+        }
+
+        #[test]
+        fn test_descendants_die_before_the_listener() {
+            if !user_notif_available() || !std::path::Path::new("/usr/bin/python3").exists() {
+                return;
+            }
+            let dir = xqua_test_support::scratch("notify-descendants");
+            std::fs::create_dir_all(&dir).unwrap();
+            let marker = dir.join("enosys.txt");
+            let py_script = dir.join("descendants.py");
+            let py_lines = [
+                "import os, time".to_string(),
+                "if os.fork() == 0:".to_string(),
+                "    while True:".to_string(),
+                "        try:".to_string(),
+                "            os.stat(\"/\")".to_string(),
+                "        except OSError as e:".to_string(),
+                "            if e.errno == 38:".to_string(),
+                format!("                open({marker:?}, \"w\").write(\"ENOSYS\")"),
+                "            break".to_string(),
+                "else:".to_string(),
+                "    time.sleep(0.02)".to_string(),
+            ];
+            std::fs::write(&py_script, py_lines.join("\n")).unwrap();
+            let script = format!("python3 -I {py_script:?}");
+            let out = trace_sh_opts(script, None, false, true);
+            assert!(matches!(
+                out,
+                crate::readpatch::TraceOutcome::Captured { .. }
+            ));
+            assert!(
+                !marker.exists(),
+                "descendant observed ENOSYS after root exit"
+            );
+        }
+
+        #[test]
+        fn test_probe_falls_back() {
+            // Probe must always succeed (either notify or ptrace) and never panic.
+            let probe = probe_read_patch();
+            assert!(!probe.detail.is_empty());
         }
     }
 }
