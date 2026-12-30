@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-30
+
+### Added
+
+- `xqua-eco-rust`, `xqua-engine`, and `xqua-cli`: add per-test reachability pruning (`--granularity test`) and an 8-deep local test-kept undo ring (`kept/`) so reverted edits replay without re-running unaffected tests (#263).
+- `xqua-engine`, `xqua-daemon`, and `xqua-intel`: add split `check`/`lint` incremental lanes, AST outline/body `.rmeta` short-circuiting, and `MAP_SHARED` `xquad` `XQSB` binary slabs (#264).
+- `xqua-engine` and `xqua-cli`: add built-in `xqua-cc` C/C++ object CAS, `MacosSdkCache` with probe `dsymutil` skipping, and opt-in `--dev-codegen cranelift` (#265).
+- `xqua-engine`, `xqua-os`, `xqua-build`, `xqua-home`, `xqua-workspace`, and `xqua-cli`: add a pure-Rust, zero-dependency reversible differential binary splicer (`--link-splice off|auto|require` via `xqua-splice-cc` / `xqua-splice-link.exe`) supporting ELF64 (`x86_64` / `aarch64` Mode 1 in-place and Mode 2 appended `PT_LOAD` RX/R with `PT_PHDR` + `PT_GNU_EH_FRAME` unwinding), Mach-O ARM64 (Mode 1 in-place + `LC_CODE_SIGNATURE` SHA-256 refresh), and PE32+/COFF `x86_64` (Mode 1 in-place + MSVC `/MAP`), plus `trace_skip_dir_extra`, `SelfExe` inode verification for shims, and over-budget `splice` cache pruning (#266).
+
 ## [0.18.0] - 2026-12-30
 
 ### Added
