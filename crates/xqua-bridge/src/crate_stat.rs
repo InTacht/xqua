@@ -502,7 +502,7 @@ fn decode_slab_bytes(
 /// d <len>:<path> <size> <mtime> <ctime> <ino> <mode>
 /// ```
 #[cfg(test)]
-fn encode(vendor_id: &str, records: &Records) -> Vec<u8> {
+pub(crate) fn encode(vendor_id: &str, records: &Records) -> Vec<u8> {
     use crate::vendor_stat::entry_line;
     let mut out = format!(
         "xqua-crate-stat {VERSION} {} {vendor_id} {}\n",
