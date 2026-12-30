@@ -281,6 +281,7 @@ pub(crate) fn parse_cacheable_compile(args: &[OsString]) -> Option<CacheableComp
             || s.starts_with("-Wp,")
             || s.starts_with("-fprofile")
             || s.starts_with("-fsanitize-coverage")
+            || (s.starts_with("-x") && s.ends_with("-header"))
         {
             return None;
         }
@@ -511,7 +512,10 @@ pub(crate) fn decode_xqcc(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
 }
 
 fn write_atomic(dest: &Path, bytes: &[u8]) -> io::Result<()> {
-    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
     let pid = std::process::id();
     let tmp = parent.join(format!(
@@ -567,6 +571,7 @@ fn hash_file_hex(path: &Path) -> io::Result<String> {
 }
 
 /// Stat fingerprint for `MacosSdkCache` invalidation.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct StatStamp {
     pub(crate) size: u64,
@@ -575,6 +580,7 @@ pub(crate) struct StatStamp {
 }
 
 /// Cached macOS SDK & real Xcode clang paths stored under `<home>/build/engine/cfg/`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct MacosSdkCache {
     pub(crate) v: u32,
@@ -590,6 +596,7 @@ pub(crate) struct MacosSdkCache {
     pub(crate) sdk_settings_stat: Option<StatStamp>,
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 impl MacosSdkCache {
     pub(crate) fn cache_path(
         cfg_dir: &Path,
@@ -665,6 +672,7 @@ impl MacosSdkCache {
     }
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn stat_stamp(path: &Path) -> Option<StatStamp> {
     let meta = fs::metadata(path).ok()?;
     let mtime_ns = meta
@@ -910,6 +918,21 @@ mod tests {
         assert!(fs::read_to_string(&obj).unwrap().contains("VAL 2"));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bare_relative_output_parent_resolves_to_dot() {
+        let parsed = parse_cacheable_compile(&os(&["-c", "foo.c", "-o", "foo.o"])).unwrap();
+        assert_eq!(parsed.output_obj, PathBuf::from("foo.o"));
+        let parent = parsed
+            .output_obj
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        assert_eq!(parent, Path::new("."));
+        assert!(
+            parse_cacheable_compile(&os(&["-xc-header", "-c", "foo.h", "-o", "foo.pch"])).is_none()
+        );
     }
 
     fn tempfile_dir(prefix: &str) -> PathBuf {

@@ -5145,10 +5145,9 @@ fn test_xqua_cc_caches_c_objects_under_sandbox() {
         return;
     }
 
-    let tmp = std::env::temp_dir().join(format!("xqua-cc-cli-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
-    let home = tmp.join("home");
-    let ws = tmp.join("ws");
+    let fx = fixture("e2d-cc-shim");
+    let home = &fx.home;
+    let ws = &fx.ws;
     std::fs::create_dir_all(ws.join("src")).unwrap();
     write(
         &ws.join("Cargo.toml"),
@@ -5192,11 +5191,13 @@ fn main() {
         &ws.join("src/main.rs"),
         "unsafe extern \"C\" { fn helper_val() -> i32; }\nfn main() { assert_eq!(unsafe { helper_val() }, 42); }\n",
     );
-    commit_all(&ws, "init");
+    let lock = xqua(home, ws, &["lock", "--update"]);
+    ok(&lock, "cc-shim lock update");
+    commit_all(ws, "init");
 
     let first = xqua(
-        &home,
-        &ws,
+        home,
+        ws,
         &[
             "build",
             "--sandbox",
@@ -5236,7 +5237,6 @@ fn main() {
         .status()
         .expect("run ccapp");
     assert!(run_out.success());
-    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 #[test]

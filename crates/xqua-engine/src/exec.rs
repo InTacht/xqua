@@ -5852,6 +5852,7 @@ impl Coordinator<'_> {
             self.cc_overlay = Some(None);
             return Ok(None);
         };
+        let xqua_exe = std::fs::canonicalize(&xqua_exe).unwrap_or(xqua_exe);
         let own_env = &self.plan.default_env;
         let own_path = xqua_os::env_get(own_env, "PATH").unwrap_or_default();
 
@@ -8665,8 +8666,27 @@ fn stage_cc_link(src: &Path, dst: &Path) -> std::io::Result<()> {
                 return Ok(());
             }
         }
-        let _ = std::fs::remove_file(dst);
-        std::fs::hard_link(src, dst).or_else(|_| std::os::unix::fs::symlink(src, dst))
+        let parent = dst
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let tmp = parent.join(format!(
+            ".xqua-cc-{}-{}.tmp",
+            std::process::id(),
+            dst.file_name().and_then(|n| n.to_str()).unwrap_or("bin")
+        ));
+        let _ = std::fs::remove_file(&tmp);
+        if let Err(err) =
+            std::fs::hard_link(src, &tmp).or_else(|_| std::os::unix::fs::symlink(src, &tmp))
+        {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+        let res = xqua_os::Host::real().fs.rename(&tmp, dst);
+        if res.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        res
     }
     #[cfg(windows)]
     {

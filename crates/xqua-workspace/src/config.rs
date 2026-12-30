@@ -3479,15 +3479,28 @@ mod tests {
 
     #[test]
     fn build_tasks_and_gates_read_patch_validation() {
+        use xqua_home::DevCodegen;
         use xqua_os::ReadPatchMode;
 
         assert!(!RESERVED_TABLES.contains(&"build"));
 
         let absent = parse(&with_tasks("")).expect("absent [build]");
-        assert_eq!(absent.build, BuildConfig { read_patch: None });
+        assert_eq!(
+            absent.build,
+            BuildConfig {
+                read_patch: None,
+                dev_codegen: None
+            }
+        );
 
         let empty_build = parse(&with_tasks("[build]\n")).expect("empty [build]");
-        assert_eq!(empty_build.build, BuildConfig { read_patch: None });
+        assert_eq!(
+            empty_build.build,
+            BuildConfig {
+                read_patch: None,
+                dev_codegen: None
+            }
+        );
 
         for (raw, expected) in [
             ("auto", ReadPatchMode::Auto),
@@ -3499,10 +3512,23 @@ mod tests {
             assert_eq!(
                 parsed.build,
                 BuildConfig {
-                    read_patch: Some(expected)
+                    read_patch: Some(expected),
+                    dev_codegen: None,
                 }
             );
         }
+
+        let cg = parse(&with_tasks("[build]\ndev_codegen = \"cranelift\"\n")).expect("dev_codegen");
+        assert_eq!(
+            cg.build,
+            BuildConfig {
+                read_patch: None,
+                dev_codegen: Some(DevCodegen::Cranelift),
+            }
+        );
+        let bad_cg = parse(&with_tasks("[build]\ndev_codegen = \"gcc\"\n"))
+            .expect_err("invalid dev_codegen");
+        assert_eq!(bad_cg.code, "workspace.invalid_schema");
 
         let inline_build = parse(&format!(
             "build = {{ read_patch = \"require\" }}\n\n{}",
@@ -3512,7 +3538,8 @@ mod tests {
         assert_eq!(
             inline_build.build,
             BuildConfig {
-                read_patch: Some(ReadPatchMode::Require)
+                read_patch: Some(ReadPatchMode::Require),
+                dev_codegen: None,
             }
         );
 

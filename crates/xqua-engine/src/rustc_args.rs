@@ -760,7 +760,10 @@ pub(crate) fn uses_cranelift(plan: &EnginePlan, unit: usize) -> bool {
     }
     let graph = &plan.graph;
     let u = &graph.units[unit];
-    if u.key.mode != UnitMode::Build || u.key.kind != CompileKind::Target {
+    if u.key.mode != UnitMode::Build {
+        return false;
+    }
+    if plan.explicit_target && u.key.kind == CompileKind::Host {
         return false;
     }
     if u.key.profile.base_release || u.key.profile.opt_level != "0" {
@@ -775,8 +778,13 @@ pub(crate) fn uses_cranelift(plan: &EnginePlan, unit: usize) -> bool {
     if graph.pkg(unit).is_proc_macro() || graph.target_for_host(unit) {
         return false;
     }
+    let cfgs = if u.key.kind == CompileKind::Host {
+        &plan.host_cfgs
+    } else {
+        &plan.target_cfgs
+    };
     matches!(
-        TargetNaming::from_cfgs(&plan.target_cfgs).arch.as_str(),
+        TargetNaming::from_cfgs(cfgs).arch.as_str(),
         "x86_64" | "aarch64"
     )
 }
@@ -3362,12 +3370,12 @@ mod tests {
 
     #[test]
     fn test_uses_cranelift_and_script_cc_overlay() {
-        let kit = testkit::Kit::new("rustc-cranelift");
+        let mut kit = testkit::Kit::new("rustc-cranelift");
         kit.pkg(
             "app",
+            true,
+            "",
             &[("src/lib.rs", "pub fn f() -> i32 { 1 }\n")],
-            &[],
-            &[],
         );
         let args_parsed =
             crate::parse_engine_argv(&["xqua".into(), "build".into(), "-p".into(), "app".into()])
@@ -3388,7 +3396,8 @@ mod tests {
             why_llvm: None,
             backend_digest: Some("deadbeef".into()),
         };
-        plan.target_cfgs = vec![Cfg::KeyPair("target_arch".into(), "x86_64".into())];
+        plan.host_cfgs = vec![Cfg::KeyPair("target_arch".into(), "x86_64".into())];
+        plan.target_cfgs = plan.host_cfgs.clone();
         assert!(uses_cranelift(&plan, 0));
 
         let layout = Layout::with_jobserver(&plan, String::new());
@@ -3403,7 +3412,8 @@ mod tests {
         );
 
         // wasm32 is excluded from Cranelift.
-        plan.target_cfgs = vec![Cfg::KeyPair("target_arch".into(), "wasm32".into())];
+        plan.host_cfgs = vec![Cfg::KeyPair("target_arch".into(), "wasm32".into())];
+        plan.target_cfgs = plan.host_cfgs.clone();
         assert!(!uses_cranelift(&plan, 0));
 
         // ScriptCcOverlay respects user CC and normalizes keyed_norm.
