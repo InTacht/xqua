@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-30
+
+### Fixed
+
+- `xqua-build` and `xqua-engine`: invalidate `StatCache` on host `boot_id` changes so stale metadata never survives reboots (#251).
+- `xqua-eco-rust`: detect and reject normal and build dependency cycles in the native lockfile resolver while permitting `dev-dependencies` cycles (#251).
+- `xqua-cli`, `xqua-os`, `xqua-engine`, and `xqua-session`: isolate cargo gate directories (`CARGO_TARGET_DIR` / `CARGO_HOME` per gate worktree) and report `--sandbox` honestly in `xqua lock` (#251).
+- `xqua-engine`: grant `AccessFs::Execute` on staged sibling `Target::Bin` binaries under Linux Landlock, suppress stale `/dev/ptmx` hints when denials are unrelated, and use `min(memory.high, memory.max)` with `XQUA_JOBS` / `< 4` memory-bounded job scaling on Linux cgroup v2 (#257).
+- `xqua-build`: treat resolved git worktree `gitdir`/`commondir` `HEAD` and ref files as tracked `ReadPatch` v2 inputs instead of `outside_root` (#257).
+- `xqua-git` and `xqua-session`: refresh local non-URL primary source branch tips before `xqua session land` and reject landing onto a diverging or non-pinned target branch (#257).
+- `xqua-engine` and `xqua-build`: ignore `test ... FAILED` lines inside captured stdout blocks when counting test results, distinguish preexisting vs test-written `target/tmp` reads (`record_output_reads`), isolate build-script UDP sockets via `own_loopback`, validate macOS supervisor program paths before Seatbelt launch, reject duplicate target names and `bin_name == "deps"`, and refuse sessionless `run --gate` when `xqua.toml` is uncommitted (#258).
+
 ## [0.16.0] - 2026-12-30
 
 ### Added
