@@ -3914,11 +3914,14 @@ impl Coordinator<'_> {
         let linker_arg = if is_run {
             None
         } else {
-            flags::effective_linker_arg(
+            let explicit = flags::effective_linker_arg(
                 self.plan.linker_for(u.key.kind),
                 self.plan.rustflags_for(u.key.kind),
                 &u.key.extra_rustc_args,
-            )
+            );
+            #[cfg(unix)]
+            let explicit = explicit.or_else(|| rustc_args::links(graph, unit).then_some("cc"));
+            explicit
         };
         let empty_env = BTreeMap::new();
         let cross_env = if is_run {

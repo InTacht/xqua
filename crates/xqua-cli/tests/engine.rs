@@ -2977,34 +2977,23 @@ exit 0
         refused(&fx, &["build", "-p", "util", "--features", "nope"], &[]),
         "build.feature_unknown"
     );
-    // An explicit resolver "1" refuses with its own code, the
-    // message names `--via cargo`, and that route builds it.
+    // Explicit resolver "1" and virtual workspaces without `resolver` both build
+    // natively using Cargo v1 feature unification.
     {
         let root = fx.ws.join("Cargo.toml");
         let saved = std::fs::read(&root).expect("root manifest");
         edit("Cargo.toml", "resolver = \"2\"", "resolver = \"1\"");
-        let out = xqua(&fx.home, &fx.ws, &["build", "--json"]);
-        assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
-        assert_eq!(error_code(&out), "conformance.resolver_v1");
-        let message = json(&out)["error"]["message"]
-            .as_str()
-            .unwrap_or("")
-            .to_string();
-        assert!(message.contains("--via cargo"), "{message}");
         ok(
-            &xqua(&fx.home, &fx.ws, &["check", "--json", "--via", "cargo"]),
-            "resolver 1 through --via cargo",
+            &xqua(&fx.home, &fx.ws, &["build", "--json"]),
+            "resolver 1 native build",
+        );
+        edit("Cargo.toml", "resolver = \"1\"\n", "");
+        ok(
+            &xqua(&fx.home, &fx.ws, &["build", "--json"]),
+            "virtual workspace without resolver defaults to v1",
         );
         std::fs::write(&root, saved).expect("restore root");
     }
-    // A virtual workspace without `resolver` defaults to resolver 1.
-    with(
-        "Cargo.toml",
-        "resolver = \"2\"\n",
-        "",
-        &["build"],
-        "conformance.resolver_v1",
-    );
     with(
         "Cargo.toml",
         "",
@@ -4924,4 +4913,59 @@ fn test_engine_exclude_and_build_artifacts() {
     let aff_data = &json(&aff)["data"];
     assert_eq!(aff_data["units"], 0, "{aff_data}");
     assert_eq!(aff_data["affected"]["skipped_all"], true, "{aff_data}");
+}
+
+#[test]
+fn patch_crates_io_path_lock_test_and_metadata() {
+    let dir = xqua_test_support::scratch("patch-e2e-ws");
+    let home = dir.join("home");
+    home_config(&home, "");
+    let ws = dir.join("ws");
+
+    write(
+        &ws.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"app\"]\n\n[patch.crates-io]\nfoo = { path = \"local-foo\" }\n",
+    );
+    write(
+        &ws.join("app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nfoo = \"0.1\"\n",
+    );
+    write(
+        &ws.join("app/src/lib.rs"),
+        "#[cfg(test)]\nmod tests {\n    #[test]\n    fn uses_patched_foo() {\n        assert_eq!(foo::patched_value(), 42);\n    }\n}\n",
+    );
+    write(
+        &ws.join("local-foo/Cargo.toml"),
+        "[package]\nname = \"foo\"\nversion = \"0.1.7\"\nedition = \"2021\"\n",
+    );
+    write(
+        &ws.join("local-foo/src/lib.rs"),
+        "pub fn patched_value() -> u32 { 42 }\n",
+    );
+    write(
+        &ws.join("rust-toolchain.toml"),
+        &format!("[toolchain]\nchannel = \"{TOOLCHAIN}\"\n"),
+    );
+
+    let generated = xqua(&home, &ws, &["lock", "--generate", "--json"]);
+    ok(&generated, "lock --generate");
+    let chk = xqua(&home, &ws, &["lock", "--check", "--json"]);
+    ok(&chk, "lock --check");
+    let test_out = xqua(
+        &home,
+        &ws,
+        &[
+            "test",
+            "-p",
+            "app",
+            "--sandbox",
+            "trace",
+            "--read-patch",
+            "off",
+            "--json",
+        ],
+    );
+    ok(&test_out, "test -p app with patch");
+    let meta = xqua(&home, &ws, &["metadata", "--format-version", "1", "--json"]);
+    ok(&meta, "metadata with patch");
 }

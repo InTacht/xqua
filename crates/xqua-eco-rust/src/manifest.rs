@@ -74,8 +74,27 @@ pub struct Workspace {
     pub workspace_package: BTreeMap<String, Value>,
     /// `[workspace.dependencies]`, keyed by table key.
     pub workspace_dependencies: BTreeMap<String, DependencySpec>,
+    /// `[patch.<source>]` entries from the workspace root manifest.
+    pub patches: Vec<PatchSpec>,
     /// Unknown-key warnings collected while parsing.
     pub warnings: Vec<String>,
+}
+
+/// One `[patch.<source>.<name>]` override entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PatchSpec {
+    /// The `[patch.<source>]` key (for example `"crates-io"`).
+    pub source: String,
+    /// The dependency table key in `[patch.<source>]`.
+    pub name: String,
+    /// The patched crate name (`package` if renamed, otherwise `name`).
+    pub package: String,
+    /// Optional version requirement.
+    pub version_req: Option<VersionReq>,
+    /// Path override, resolved relative to the manifest directory.
+    pub path: Option<PathBuf>,
+    /// Registry override name.
+    pub registry: Option<String>,
 }
 
 /// A raw dependency specification, before it is bound to a member.
@@ -117,6 +136,8 @@ pub struct Manifest {
     pub exclude: Vec<String>,
     /// `[dependencies]`, `[dev-dependencies]`, `[build-dependencies]`, target specific.
     pub dependencies: Vec<Dependency>,
+    /// `[patch.<source>]` entries.
+    pub patches: Vec<PatchSpec>,
     /// The parsed document, kept for unknown-key warnings.
     pub document: DocumentMut,
 }
@@ -301,12 +322,8 @@ pub fn parse_manifest(
             format!("{} uses [replace]", path.display()),
         ));
     }
-    if document.get("patch").is_some() {
-        return Err(Error::operational(
-            "manifest.patch_unsupported",
-            format!("{} uses [patch]", path.display()),
-        ));
-    }
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let patches = parse_patches(&document, dir, path)?;
     let is_workspace = document.get("workspace").is_some();
     let own_workspace_package = match table(&document, "workspace") {
         Some(workspace) => scalar_table(workspace.get("package").and_then(Item::as_table)),
@@ -371,8 +388,61 @@ pub fn parse_manifest(
         members,
         exclude,
         dependencies,
+        patches,
         document,
     })
+}
+
+fn parse_patches(document: &DocumentMut, dir: &Path, path: &Path) -> Result<Vec<PatchSpec>> {
+    let Some(patch_item) = document.get("patch") else {
+        return Ok(Vec::new());
+    };
+    let Some(patch_table) = patch_item.as_table_like() else {
+        return Err(Error::operational(
+            "manifest.parse",
+            format!("{}: [patch] must be a table", path.display()),
+        ));
+    };
+    let mut out = Vec::new();
+    for (source_key, source_item) in patch_table.iter() {
+        let Some(source_table) = source_item.as_table_like() else {
+            return Err(Error::operational(
+                "manifest.parse",
+                format!("{}: [patch.{source_key}] must be a table", path.display()),
+            ));
+        };
+        for (dep_key, dep_item) in source_table.iter() {
+            let spec = parse_dependency_spec(dep_key, dep_item, None)?;
+            if spec.git.is_some() {
+                return Err(Error::operational(
+                    "manifest.patch_git_unsupported",
+                    format!(
+                        "{} uses git in [patch.{source_key}.{dep_key}]",
+                        path.display()
+                    ),
+                ));
+            }
+            let version_req = match &spec.version {
+                Some(version) => Some(VersionReq::parse(version).map_err(|e| {
+                    Error::operational(
+                        "manifest.version_req",
+                        format!("{dep_key}: invalid version requirement {version:?}: {e}"),
+                    )
+                })?),
+                None => None,
+            };
+            let resolved_path = spec.path.as_ref().map(|p| normalize(&dir.join(p)));
+            out.push(PatchSpec {
+                source: source_key.to_string(),
+                name: dep_key.to_string(),
+                package: spec.package,
+                version_req,
+                path: resolved_path,
+                registry: spec.registry,
+            });
+        }
+    }
+    Ok(out)
 }
 
 fn scalar_table(table: Option<&Table>) -> BTreeMap<String, Value> {
@@ -878,6 +948,7 @@ pub fn load_workspace_bounded(
             members: vec![member],
             workspace_package: root.workspace_package.clone(),
             workspace_dependencies: root.workspace_dependencies.clone(),
+            patches: root.patches.clone(),
             warnings: Vec::new(),
         });
     }
@@ -994,6 +1065,7 @@ pub fn load_workspace_bounded(
         members,
         workspace_package: root.workspace_package,
         workspace_dependencies: root.workspace_dependencies,
+        patches: root.patches,
         warnings: Vec::new(),
     })
 }
@@ -1290,6 +1362,18 @@ pub fn path_closure_manifests(
             }
         }
     }
+    for patch in &workspace.patches {
+        if let Some(path) = &patch.path {
+            walk_path_dependency(
+                host,
+                path,
+                &member_dirs,
+                &mut root_cache,
+                &mut seen,
+                &mut out,
+            )?;
+        }
+    }
     out.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(out)
 }
@@ -1378,6 +1462,16 @@ fn walk_path_dependency(
         }
     }
     Ok(())
+}
+
+/// Whether a `[patch.<source>]` key targets crates.io.
+pub fn is_crates_io_patch_source(source: &str) -> bool {
+    matches!(
+        source.trim().trim_end_matches('/'),
+        "crates-io"
+            | "https://github.com/rust-lang/crates.io-index"
+            | "sparse+https://index.crates.io"
+    )
 }
 
 /// The crates.io sources xqua accepts.
@@ -1634,10 +1728,20 @@ fn validate_lock_with_closure(
                 } else if dep.git.is_some() {
                     matches!(package.source, Some(LockSource::Git { .. }))
                 } else {
-                    matches!(
-                        package.source,
-                        Some(LockSource::Registry { .. } | LockSource::Sparse { .. })
-                    )
+                    let path_patched = package.source.is_none()
+                        && workspace.patches.iter().any(|patch| {
+                            patch.path.is_some()
+                                && patch.package == dep.package
+                                && patch
+                                    .version_req
+                                    .as_ref()
+                                    .is_none_or(|req| req.matches(&package.version))
+                        });
+                    path_patched
+                        || matches!(
+                            package.source,
+                            Some(LockSource::Registry { .. } | LockSource::Sparse { .. })
+                        )
                 };
                 version_ok && kind_ok
             });

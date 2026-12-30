@@ -1393,12 +1393,55 @@ impl Candidate {
     }
 }
 
-fn push_tool_roots(variable: &str, exe: &Path, candidates: &mut Vec<Candidate>) {
+fn parse_shebang_interpreter(exe: &Path, path_env: &str, cwd: &Path) -> Option<PathBuf> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(exe).ok()?;
+    let mut buf = [0u8; 512];
+    let n = file.read(&mut buf).ok()?;
+    let head = buf.get(..n)?;
+    let rest = head.strip_prefix(b"#!")?;
+    let line_end = rest
+        .iter()
+        .position(|&b| b == b'\n' || b == b'\r')
+        .unwrap_or(rest.len());
+    let line = std::str::from_utf8(&rest[..line_end]).ok()?.trim();
+    let mut parts = line.split_whitespace();
+    let interp = parts.next()?;
+    let is_env = Path::new(interp).file_name().and_then(|s| s.to_str()) == Some("env");
+    if is_env {
+        for tok in parts {
+            if tok.starts_with('-') || tok.contains('=') {
+                continue;
+            }
+            return resolve_executable(tok, path_env, cwd);
+        }
+        None
+    } else {
+        resolve_executable(interp, path_env, cwd)
+    }
+}
+
+fn push_tool_roots_with_shebang(
+    variable: &str,
+    exe: &Path,
+    path_env: &str,
+    cwd: &Path,
+    candidates: &mut Vec<Candidate>,
+    depth: u8,
+) {
+    let shebang = if depth < 4 {
+        parse_shebang_interpreter(exe, path_env, cwd)
+    } else {
+        None
+    };
     let roots = [
         xqua_os::toolchain_root(exe),
         xqua_os::toolchain_link_root(exe),
     ];
-    if roots.iter().all(Option::is_none) {
+    let all_none = roots.iter().all(Option::is_none);
+    if shebang.is_some() || (depth > 0 && all_none) {
+        candidates.push(Candidate::new(variable, exe.to_path_buf()));
+    } else if all_none {
         candidates.push(Candidate {
             grantable: false,
             ..Candidate::new(variable, exe.to_path_buf())
@@ -1410,6 +1453,9 @@ fn push_tool_roots(variable: &str, exe: &Path, candidates: &mut Vec<Candidate>) 
             .flatten()
             .map(|root| Candidate::new(variable, root)),
     );
+    if let Some(interp_exe) = shebang {
+        push_tool_roots_with_shebang(variable, &interp_exe, path_env, cwd, candidates, depth + 1);
+    }
 }
 
 fn canonicalize_simplified(path: &Path) -> Option<PathBuf> {
@@ -1654,7 +1700,7 @@ fn collect_safe_external_ro_roots_with_homes(
     if let Some(raw) = linker_arg
         && let Some(exe) = resolve_executable(raw, path_env, cwd)
     {
-        push_tool_roots("linker", &exe, &mut candidates);
+        push_tool_roots_with_shebang("linker", &exe, path_env, cwd, &mut candidates, 0);
     }
 
     for (name, val) in cross_script_env {
@@ -1664,9 +1710,9 @@ fn collect_safe_external_ro_roots_with_homes(
             if let Some(first) = tokens.first()
                 && let Some(exe) = resolve_executable(first, path_env, cwd)
             {
-                push_tool_roots(name, &exe, &mut candidates);
+                push_tool_roots_with_shebang(name, &exe, path_env, cwd, &mut candidates, 0);
             } else if let Some(exe) = resolve_executable(val, path_env, cwd) {
-                push_tool_roots(name, &exe, &mut candidates);
+                push_tool_roots_with_shebang(name, &exe, path_env, cwd, &mut candidates, 0);
             }
         } else if is_dir_env_var(&upper) {
             let p = PathBuf::from(val);

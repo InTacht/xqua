@@ -896,7 +896,7 @@ pub(crate) fn resolve(host: &Host<'_>, home: &Home, plan: &mut EnginePlan) -> Re
         );
     }
     let canon_ws_root = canon_simplified(host, &inputs.workspace_root);
-    check_resolver(&root.resolver, &packages, &canon_ws_root)?;
+    let is_v1 = check_resolver(&root.resolver, &packages, &canon_ws_root)?;
     let mut seen_links: BTreeMap<&str, &str> = BTreeMap::new();
     for pkg in &packages {
         if let Some(links) = &pkg.manifest.links
@@ -936,7 +936,7 @@ pub(crate) fn resolve(host: &Host<'_>, home: &Home, plan: &mut EnginePlan) -> Re
     {
         eprintln!("{note}");
     }
-    let feature_map = features::resolve(&packages, &selection, include_dev)?;
+    let feature_map = features::resolve_with_mode(&packages, &selection, include_dev, is_v1)?;
     let selected: Vec<usize> = selection.iter().map(|(pkg, _)| *pkg).collect();
     let filter_prune_active = plan.ctx.purpose == Purpose::Dev
         && args.mode == crate::Mode::Test
@@ -1371,11 +1371,12 @@ fn config_env(
     out
 }
 
-fn check_resolver(resolver: &Option<String>, packages: &[Package], root: &Path) -> Result<()> {
+fn check_resolver(resolver: &Option<String>, packages: &[Package], root: &Path) -> Result<bool> {
     match resolver.as_deref() {
-        Some("2" | "3") => Ok(()),
+        Some("2" | "3") => Ok(false),
+        Some("1") => Ok(true),
         Some(other) => Err(refuse(
-            "conformance.resolver_v1",
+            "conformance.resolver_unsupported",
             format!("resolver = \"{other}\" is not supported"),
         )),
         None => {
@@ -1383,13 +1384,7 @@ fn check_resolver(resolver: &Option<String>, packages: &[Package], root: &Path) 
                 .iter()
                 .find(|pkg| pkg.member && pkg.manifest.dir == root)
                 .map(|pkg| pkg.manifest.edition.as_str());
-            match edition {
-                Some("2021" | "2024") => Ok(()),
-                _ => Err(refuse(
-                    "conformance.resolver_v1",
-                    "the workspace uses feature resolver 1",
-                )),
-            }
+            Ok(!matches!(edition, Some("2021" | "2024")))
         }
     }
 }
@@ -1410,6 +1405,7 @@ fn load_packages(
     cached: Option<&BTreeMap<String, BuildManifest>>,
 ) -> Result<Vec<Package>> {
     let lock = &inputs.lock;
+    let patch_paths = workspace_patch_paths(host, &inputs.workspace)?;
     let ws_root = canon_simplified(host, &inputs.workspace_root);
     let mut by_lock: BTreeMap<usize, usize> = BTreeMap::new();
     let mut packages: Vec<Package> = Vec::new();
@@ -1554,15 +1550,24 @@ fn load_packages(
             if (entry.kind == BuildDepKind::Dev && !allow_dev) || !(ok_target || ok_host) {
                 continue;
             }
-            let Some(dep_lidx) =
-                match_lock_dep(lock, lock_deps, &packages[p].manifest.name, &entry)?
+            let Some(dep_lidx) = match_lock_dep(
+                lock,
+                lock_deps,
+                &packages[p].manifest.name,
+                &entry,
+                &patch_paths,
+            )?
             else {
                 continue;
             };
             let dep = match by_lock.get(&dep_lidx) {
                 Some(&dep) => dep,
                 None => {
-                    let pkg = load(dep_lidx, entry.path.as_deref())?;
+                    let dep_pkg = &lock.packages[dep_lidx];
+                    let patch_dir = patch_paths
+                        .get(&(dep_pkg.name.clone(), dep_pkg.version.to_string()))
+                        .map(PathBuf::as_path);
+                    let pkg = load(dep_lidx, entry.path.as_deref().or(patch_dir))?;
                     let id = packages.len();
                     by_lock.insert(dep_lidx, id);
                     lock_of.push(dep_lidx);
@@ -1577,11 +1582,38 @@ fn load_packages(
     Ok(packages)
 }
 
+pub(crate) fn workspace_patch_paths(
+    host: &Host<'_>,
+    workspace: &xqua_eco_rust::Workspace,
+) -> Result<BTreeMap<(String, String), PathBuf>> {
+    let patch_dirs: BTreeSet<PathBuf> = workspace
+        .patches
+        .iter()
+        .filter_map(|p| p.path.as_deref())
+        .map(|p| canon_simplified(host, p))
+        .collect();
+    if patch_dirs.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mut out = BTreeMap::new();
+    for (pkg_dir, _, manifest) in xqua_eco_rust::manifest::path_closure_manifests(host, workspace)?
+    {
+        let canon_dir = canon_simplified(host, &pkg_dir);
+        if patch_dirs.contains(&canon_dir)
+            && let Some(name) = manifest.package_name
+        {
+            out.insert((name, manifest.package_version.to_string()), canon_dir);
+        }
+    }
+    Ok(out)
+}
+
 pub(crate) fn match_lock_dep(
     lock: &xqua_eco_rust::CargoLock,
     lock_deps: &[xqua_eco_rust::PackageId],
     pkg_name: &str,
     entry: &xqua_eco_rust::build_manifest::BuildDep,
+    patch_paths: &BTreeMap<(String, String), PathBuf>,
 ) -> Result<Option<usize>> {
     let mut candidates: Vec<usize> = lock_deps
         .iter()
@@ -1605,12 +1637,26 @@ pub(crate) fn match_lock_dep(
     if entry.path.is_some() {
         candidates.retain(|&c| lock.packages[c].source.is_none());
     } else {
-        candidates.retain(|&c| lock.packages[c].source.is_some());
+        candidates.retain(|&c| {
+            lock.packages[c].source.is_some()
+                || patch_paths.contains_key(&(
+                    lock.packages[c].name.clone(),
+                    lock.packages[c].version.to_string(),
+                ))
+        });
     }
     if candidates.len() > 1
         && let Some(req) = &entry.version_req
     {
         candidates.retain(|&c| req.matches(&lock.packages[c].version));
+    }
+    if candidates.len() > 1
+        && entry.path.is_none()
+        && candidates
+            .iter()
+            .any(|&c| lock.packages[c].source.is_none())
+    {
+        candidates.retain(|&c| lock.packages[c].source.is_none());
     }
     match candidates.as_slice() {
         [] => Ok(None),

@@ -352,8 +352,8 @@ fn test_manifest_refusals() {
             "manifest.replace_unsupported",
         ),
         (
-            "[workspace]\nmembers = []\n[patch.crates-io]\nfoo = { path = \"x\" }\n",
-            "manifest.patch_unsupported",
+            "[workspace]\nmembers = []\n[patch.crates-io]\nfoo = { git = \"https://example.com/foo.git\" }\n",
+            "manifest.patch_git_unsupported",
         ),
     ];
     for (index, (text, code)) in cases.iter().enumerate() {
@@ -1067,4 +1067,44 @@ fn test_external_sibling_workspace_deps_stale_lock_version_reports_lock_stale() 
     assert_eq!(err.code, "lock.stale");
     assert!(err.message.contains("0.1.0"), "{}", err.message);
     assert!(err.message.contains("0.3.0"), "{}", err.message);
+}
+
+#[test]
+fn test_patch_crates_io_path_closure_and_validate_lock() {
+    let base = scratch("patch-manifest");
+    write(
+        &base,
+        "ws/Cargo.toml",
+        "[workspace]\nresolver = \"2\"\nmembers = [\"app\"]\n[patch.crates-io]\nfoo = { path = \"../local-foo\" }\nbar = \"=1.2.3\"\n",
+    );
+    write(
+        &base,
+        "ws/app/Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nfoo = \"0.1\"\n",
+    );
+    write(&base, "ws/app/src/lib.rs", "");
+    write(
+        &base,
+        "local-foo/Cargo.toml",
+        "[package]\nname = \"foo\"\nversion = \"0.1.5\"\nedition = \"2021\"\n",
+    );
+    write(&base, "local-foo/src/lib.rs", "");
+
+    let host = Host::real();
+    let ws = manifest::load_workspace(&host, &base.join("ws/Cargo.toml")).expect("load_workspace");
+    assert_eq!(ws.patches.len(), 2);
+    assert_eq!(ws.patches[0].source, "crates-io");
+    assert_eq!(ws.patches[0].package, "foo");
+    assert!(ws.patches[0].path.is_some());
+    assert_eq!(ws.patches[1].package, "bar");
+    assert!(ws.patches[1].version_req.is_some());
+
+    let closure = manifest::path_closure(&host, &ws).expect("path_closure");
+    assert!(closure.contains(&("foo".to_string(), "0.1.5".to_string())));
+
+    let lock = CargoLock::parse(
+        b"version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\n \"foo\",\n]\n\n[[package]]\nname = \"foo\"\nversion = \"0.1.5\"\n\n[[patch.unused]]\nname = \"bar\"\nversion = \"1.2.3\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+    )
+    .expect("parse lock");
+    ws.validate_lock(&host, &lock).expect("validate_lock");
 }
