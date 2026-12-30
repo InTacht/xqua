@@ -2439,6 +2439,7 @@ impl<'a> Sessions<'a> {
             let (commit, tree) = git.head(&path)?;
             let repo_id = RepoId::parse(repo.repo_id.clone())?;
             let meta = git.open_meta(&repo_id)?;
+            git.refresh_local_primary(&meta)?;
             let pin = &member.pin;
             let tip = git.branch_tip(&meta, pin)?.ok_or_else(|| {
                 Error::invariant(
@@ -2446,6 +2447,19 @@ impl<'a> Sessions<'a> {
                     format!("landing branch {pin} does not exist for {}", repo.repo_id),
                 )
             })?;
+            let base_matches_pin = repo.base_ref == *pin
+                || repo.base_ref == format!("refs/heads/{pin}")
+                || (repo.base_ref.starts_with("commit:")
+                    && git.is_ancestor(&meta, &repo.base_commit, &tip)?);
+            if !base_matches_pin {
+                return Err(with_partial_context(Error::invariant(
+                    "land.base_mismatch",
+                    format!(
+                        "session started from base `{}` rather than landing branch `{pin}`; rebase onto `{pin}` or land manually",
+                        repo.base_ref
+                    ),
+                )));
+            }
             // Bind to the gated commit and tree under the session lock
             // before any ref moves, so a commit added after gating can never
             // land ungated.
@@ -2487,6 +2501,18 @@ impl<'a> Sessions<'a> {
                 return Err(with_partial_context(Error::invariant(
                     "land.not_fast_forward",
                     format!("session commit {commit} does not descend from {tip} on {pin}"),
+                )));
+            }
+            if let Some(source_tip) = git.primary_source_branch_tip(&meta, pin)?
+                && source_tip != tip
+                && source_tip != commit
+                && !git.is_ancestor(&meta, &source_tip, &commit)?
+            {
+                return Err(with_partial_context(Error::invariant(
+                    "land.not_fast_forward",
+                    format!(
+                        "local checkout moved {pin} to {source_tip}, which is not an ancestor of session commit {commit}"
+                    ),
                 )));
             }
             plans.push(LandPlan {

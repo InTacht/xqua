@@ -3999,6 +3999,11 @@ impl Coordinator<'_> {
         } else {
             Vec::new()
         };
+        let worktree_git_dirs = if patch.v >= xqua_build::READ_PATCH_GIT_CONFIG_VERSION {
+            xqua_build::worktree_git_dirs(&self.plan.inputs.workspace_root)
+        } else {
+            Vec::new()
+        };
         let graph = &self.plan.graph;
         let stat = std::cell::RefCell::new(&mut self.stat);
         let mut hash_file = |path: &Path| -> Result<Option<String>> {
@@ -4019,6 +4024,7 @@ impl Coordinator<'_> {
                 label: &self.sandbox_label,
                 policy: policy.as_ref(),
                 git_configs: &git_configs,
+                worktree_git_dirs: &worktree_git_dirs,
             },
             &mut hash_file,
             &mut hash_dir,
@@ -6693,6 +6699,11 @@ impl Coordinator<'_> {
         for root in self.external_ro_roots(unit, is_run).roots {
             if !optional.contains(&root) {
                 optional.push(root);
+            }
+        }
+        for git_dir in xqua_build::worktree_git_dirs(ws_root) {
+            if !optional.contains(&git_dir) {
+                optional.push(git_dir);
             }
         }
         #[cfg(not(windows))]

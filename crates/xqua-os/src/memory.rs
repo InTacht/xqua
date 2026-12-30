@@ -85,6 +85,14 @@ mod cgroup {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(_) => return None,
             }
+            if v1.is_none() {
+                match fs::read_to_string(dir.join("memory.high")) {
+                    Ok(text) if text.trim() == "max" => {}
+                    Ok(text) => limit = limit.min(text.trim().parse().ok()?),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(_) => return None,
+                }
+            }
             if dir == top {
                 return Some(limit);
             }
@@ -179,6 +187,24 @@ mod cgroup {
             let (dir, _) = limit_of("unreadable", "0::/a\n", &[v2]);
             fs::create_dir_all(dir.join("mount/a/memory.max")).unwrap();
             assert_eq!(limit(&dir.join("own"), &dir.join("mount")), None);
+            // cgroup v2 memory.high < memory.max caps the effective limit.
+            let seven = (7u64 << 30).to_string();
+            let nine = (9u64 << 30).to_string();
+            assert_eq!(
+                limit_of(
+                    "v2-high",
+                    "0::/a/b\n",
+                    &[
+                        v2,
+                        ("a/memory.max", nine.as_str()),
+                        ("a/memory.high", "max\n"),
+                        ("a/b/memory.max", nine.as_str()),
+                        ("a/b/memory.high", seven.as_str()),
+                    ],
+                )
+                .1,
+                Some(7u64 << 30)
+            );
             // No cgroups at all.
             assert_eq!(limit(&dir.join("none"), &dir), Some(u64::MAX));
         }

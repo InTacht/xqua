@@ -421,6 +421,24 @@ impl<'a> Git<'a> {
         self.fetch_source(&id, source_id, &source.value)
     }
 
+    /// The tip of `refs/xqua/sources/<primary>/heads/<name>` for a non-origin repo,
+    /// if a primary source is registered and has that branch.
+    pub fn primary_source_branch_tip(&self, repo: &RepoMeta, name: &str) -> Result<Option<String>> {
+        if repo.kind == RepoKind::Origin {
+            return Ok(None);
+        }
+        let Some(source_id) = repo.primary_source.as_deref() else {
+            return Ok(None);
+        };
+        let name = GitRef::parse(name.to_string())?;
+        let id = Self::id_of(repo)?;
+        let bare = self.bare_path(&id);
+        self.rev_parse(
+            &bare,
+            &format!("refs/xqua/sources/{source_id}/heads/{name}^{{commit}}"),
+        )
+    }
+
     /// Scan at most [`MAX_RECONCILE_SCAN`] first-parent commits from
     /// `target_commit` back toward `base_commit` and return the commit closest
     /// to `base_commit` whose git root tree OID equals `expected_tree`.

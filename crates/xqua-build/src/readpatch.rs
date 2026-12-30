@@ -186,6 +186,77 @@ pub struct UnitSandbox<'a> {
     pub policy: Option<&'a SandboxPolicy>,
     /// Allowed user git config paths from the unit's environment.
     pub git_configs: &'a [String],
+    /// Resolved linked git worktree `gitdir` / `commondir` directories.
+    pub worktree_git_dirs: &'a [PathBuf],
+}
+
+impl UnitSandbox<'_> {
+    /// True if `path` is a tracked git metadata file/dir inside a linked worktree's
+    /// `gitdir` or `commondir` (`HEAD`, `commondir`, `packed-refs`, or under `refs/`).
+    pub fn is_worktree_git_path(&self, path: &Path) -> bool {
+        self.worktree_git_dirs.iter().any(|dir| {
+            let Ok(rel) = path.strip_prefix(dir) else {
+                return false;
+            };
+            let mut comps = rel.components();
+            match comps.next() {
+                Some(Component::Normal(first)) => {
+                    let s = first.to_string_lossy();
+                    matches!(s.as_ref(), "HEAD" | "commondir" | "packed-refs" | "refs")
+                }
+                _ => false,
+            }
+        })
+    }
+}
+
+/// If `start` (or an ancestor) has a `.git` file pointing to a linked worktree
+/// (`gitdir: ...`), return the canonicalized `gitdir` and (if present) `commondir`.
+pub fn worktree_git_dirs(start: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut cur = Some(start);
+    while let Some(dir) = cur {
+        let dot_git = dir.join(".git");
+        if let Ok(meta) = std::fs::symlink_metadata(&dot_git) {
+            if meta.is_file()
+                && let Ok(text) = std::fs::read_to_string(&dot_git)
+                && let Some(raw) = text.lines().next().and_then(|l| l.strip_prefix("gitdir:"))
+            {
+                let raw = raw.trim();
+                if !raw.is_empty() {
+                    let p = Path::new(raw);
+                    let abs = if p.is_absolute() {
+                        p.to_path_buf()
+                    } else {
+                        dir.join(p)
+                    };
+                    if let Ok(canon_gitdir) = std::fs::canonicalize(&abs) {
+                        let commondir_file = canon_gitdir.join("commondir");
+                        if let Ok(common_raw) = std::fs::read_to_string(&commondir_file) {
+                            let common_raw = common_raw.trim();
+                            if !common_raw.is_empty() {
+                                let cp = Path::new(common_raw);
+                                let c_abs = if cp.is_absolute() {
+                                    cp.to_path_buf()
+                                } else {
+                                    canon_gitdir.join(cp)
+                                };
+                                if let Ok(canon_common) = std::fs::canonicalize(&c_abs)
+                                    && canon_common != canon_gitdir
+                                {
+                                    dirs.push(canon_common);
+                                }
+                            }
+                        }
+                        dirs.push(canon_gitdir);
+                    }
+                }
+            }
+            break;
+        }
+        cur = dir.parent();
+    }
+    dirs
 }
 
 /// Returns the two user git config paths (`$HOME/.gitconfig` and
@@ -809,6 +880,7 @@ impl ParentCapture<'_> {
             .git_configs
             .iter()
             .any(|known| path == Path::new(known))
+            || self.sandbox.is_worktree_git_path(path)
     }
 
     /// True for an absolute path that ties the capture to this machine.
@@ -2193,8 +2265,10 @@ where
             && !entry.is_host_fact()
             && !CERTIFICATE_DIRS.contains(&entry.path())
             && !is_parent_lookup(&candidate, &canonical_root)
-            && (!sandbox.is_some_and(|s| s.git_configs.iter().any(|g| g == entry.path()))
-                || !no_symlink_path(&candidate))
+            && (!sandbox.is_some_and(|s| {
+                s.git_configs.iter().any(|g| g == entry.path())
+                    || s.is_worktree_git_path(&candidate)
+            }) || !no_symlink_path(&candidate))
         {
             return Ok(ReadPatchVerification::Stale {
                 reason: "git_config_changed".to_string(),
@@ -4363,6 +4437,7 @@ mod tests {
         label: "landlock-v4",
         policy: None,
         git_configs: &[],
+        worktree_git_dirs: &[],
     };
 
     #[cfg(unix)]
@@ -4653,6 +4728,7 @@ mod tests {
             label,
             policy: Some(policy),
             git_configs: &[],
+            worktree_git_dirs: &[],
         };
         let closed = SandboxPolicy {
             ro_paths: vec![world.ws.clone()],
@@ -5642,6 +5718,7 @@ mod tests {
             label: "landlock-v4",
             policy: None,
             git_configs: &cfgs_a,
+            worktree_git_dirs: &[],
         };
         // 1. Initially absent -> recorded as Absent, v=4, root-bound, not shareable.
         let p_absent = world.capture_in(
@@ -5685,6 +5762,7 @@ mod tests {
             label: "landlock-v4",
             policy: None,
             git_configs: &cfgs_b,
+            worktree_git_dirs: &[],
         };
         assert_eq!(
             check_in(&world.ws, &p_absent, Some(sb_b)),
@@ -5710,5 +5788,46 @@ mod tests {
             sb_a,
         );
         assert!(p_sym.outside_root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_worktree_git_dirs_tracked_and_invalidates() {
+        let dir = xqua_test_support::scratch("rp-worktree-gitdir");
+        let main_git = dir.join("repo/.git");
+        let wt_git = main_git.join("worktrees/wt1");
+        let ws = dir.join("wt1");
+        fs::create_dir_all(main_git.join("refs/heads")).unwrap();
+        fs::create_dir_all(&wt_git).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join(".git"), format!("gitdir: {}\n", wt_git.display())).unwrap();
+        fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+        fs::write(wt_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(main_git.join("refs/heads/main"), "1111111\n").unwrap();
+
+        let git_dirs = worktree_git_dirs(&ws);
+        assert_eq!(git_dirs.len(), 2);
+
+        let sb = UnitSandbox {
+            label: "landlock-v4",
+            policy: None,
+            git_configs: &[],
+            worktree_git_dirs: &git_dirs,
+        };
+        let world = Parents::new("rp-worktree-gitdir-world");
+        let patch = world.capture_in(
+            &[
+                (RawTraceKind::Content, wt_git.join("HEAD")),
+                (RawTraceKind::Content, main_git.join("refs/heads/main")),
+            ],
+            MARGIN_NS * 10,
+            sb,
+        );
+        assert!(!patch.outside_root, "{patch:?}");
+        assert!(patch.is_root_bound());
+        assert_eq!(check_in(&world.ws, &patch, Some(sb)), "fresh");
+
+        fs::write(main_git.join("refs/heads/main"), "2222222\n").unwrap();
+        assert_eq!(check_in(&world.ws, &patch, Some(sb)), "file_changed");
     }
 }

@@ -3217,3 +3217,56 @@ fn session_abandon_keep_branch_preserves_unlanded_branch() {
         "branch should be deleted with keep_branch=false"
     );
 }
+
+#[test]
+fn land_refreshes_local_primary_and_rejects_diverged_checkout() {
+    let fixture = Fixture::new("land-refresh-diverge");
+    let repo = setup_workspace(&fixture, "w", false);
+    let host = fixture.host();
+    let sessions = Sessions::new(&fixture.home, &host);
+
+    let s = create_work(&fixture, "w", "ahead");
+    let s = sessions.open(&s.id).expect("open");
+    commit_in(
+        Path::new(&s.repos[0].worktree),
+        "session.txt",
+        "from-session\n",
+    );
+    let s = sessions.gate(&s.id).expect("gate");
+    assert_eq!(s.state, SessionState::Gated);
+
+    // Advance `main` directly in the original local checkout after session creation.
+    commit_in(&repo, "local.txt", "from-checkout\n");
+
+    let err = sessions
+        .land(&s.id)
+        .expect_err("diverged local checkout must block land");
+    assert_eq!(err.code, "land.not_fast_forward");
+}
+
+#[test]
+fn land_rejects_base_mismatch_when_started_from_non_pin() {
+    let fixture = Fixture::new("land-base-mismatch");
+    let repo = setup_workspace(&fixture, "w", false);
+    let host = fixture.host();
+    let sessions = Sessions::new(&fixture.home, &host);
+
+    // Create a `feature` branch off `main` in the primary checkout.
+    git_ok(&repo, &["checkout", "-b", "feature"]);
+    commit_in(&repo, "feature.txt", "feat\n");
+    git_ok(&repo, &["checkout", "main"]);
+
+    let mut req = NewSession::work("off-feature");
+    req.workspace = Some("w".to_string());
+    req.base = Some("feature".to_string());
+    let s = sessions.create(&req).expect("create off feature");
+    let s = sessions.open(&s.id).expect("open");
+    commit_in(Path::new(&s.repos[0].worktree), "work.txt", "work\n");
+    let s = sessions.gate(&s.id).expect("gate");
+    assert_eq!(s.state, SessionState::Gated);
+
+    let err = sessions
+        .land(&s.id)
+        .expect_err("landing non-pin base onto pin must be refused");
+    assert_eq!(err.code, "land.base_mismatch");
+}

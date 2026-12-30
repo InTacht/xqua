@@ -1180,6 +1180,15 @@ fn build_allowed_external_ro(
                 }
             }
         }
+        for u in &plan.graph.units {
+            if let Target::Bin(index) = u.key.target {
+                let name = &plan.graph.packages[u.key.pkg].manifest.bins[index].name;
+                let staged = engine_profile.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+                if staged.exists() && !allowed.contains(&staged) {
+                    allowed.push(staged);
+                }
+            }
+        }
     }
     for dir in plugin_search_dirs {
         if !allowed.contains(dir) {

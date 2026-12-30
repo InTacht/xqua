@@ -56,7 +56,7 @@ pub use readpatch::{
     capture_confined_manifest, hash_dir_listing, hash_regular_file_blob, is_immutable_system_tree,
     materialize_read_patch, materialize_read_patch_tracked, materialize_read_patch_with_parents,
     read_patch_status_allows_replay, record_replay_policy, user_git_config_paths,
-    verify_read_patch, verify_read_patch_sandboxed,
+    verify_read_patch, verify_read_patch_sandboxed, worktree_git_dirs,
 };
 pub use remote::*;
 pub use result::{ResultRecord, load_result, store_result};

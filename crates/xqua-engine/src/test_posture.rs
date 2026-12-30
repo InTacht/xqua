@@ -202,7 +202,8 @@ impl FailedSuite<'_> {
             _ => &[],
         };
         let mut notes = Vec::new();
-        let outside = Outside::of(host, self.policy, events);
+        let own_pty_active = self.policy.own_pty && self.status.is_enforced();
+        let outside = Outside::of(host, self.policy, own_pty_active, events);
         if outside.write.is_some() || !outside.reads.is_empty() {
             let what = match &outside.write {
                 Some(path) => format!(
@@ -359,7 +360,12 @@ impl Config {
 impl Outside {
     const NAMED_READS: usize = 3;
 
-    fn of(host: &Host<'_>, policy: &SandboxPolicy, events: &[RawTraceEvent]) -> Self {
+    fn of(
+        host: &Host<'_>,
+        policy: &SandboxPolicy,
+        own_pty_active: bool,
+        events: &[RawTraceEvent],
+    ) -> Self {
         let resolve_all = |paths: &[PathBuf]| -> Vec<PathBuf> {
             paths.iter().map(|path| resolve(host, path).0).collect()
         };
@@ -384,7 +390,7 @@ impl Outside {
         let (locks, writes): (Vec<PathBuf>, Vec<PathBuf>) =
             paths_of(&[RawTraceKind::WriteMutation])
                 .map(|path| resolve(host, path).0)
-                .filter(|path| !inside(path, &writable))
+                .filter(|path| !inside(path, &writable) && !(own_pty_active && is_terminal(path)))
                 .partition(|path| is_cargo_lock(path));
         let (mut configs, mut other) = (Vec::new(), Vec::new());
         let mut seen = BTreeSet::new();
@@ -913,11 +919,25 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn terminal_gets_its_own_advice() {
-        let (_dir, policy) = dirs("note-terminal");
+        let (_dir, mut policy) = dirs("note-terminal");
         let events = vec![event(RawTraceKind::WriteMutation, "/dev/ptmx")];
-        let named = notes(&policy, enforced(false), Some(events), &sandboxed(), false);
+        let named = notes(
+            &policy,
+            enforced(false),
+            Some(events.clone()),
+            &sandboxed(),
+            false,
+        );
         assert!(named[0].contains("no terminal. Skip those that need one, or run once"));
         assert!(!named[0].contains("temp directory"), "{named:?}");
+
+        // With own_pty active, /dev/ptmx is allowed and does not emit the stale no-terminal note.
+        policy.own_pty = true;
+        let with_pty = notes(&policy, enforced(false), Some(events), &sandboxed(), false);
+        assert!(
+            with_pty.iter().all(|n| !n.contains("no terminal")),
+            "{with_pty:?}"
+        );
     }
 
     #[cfg(unix)]

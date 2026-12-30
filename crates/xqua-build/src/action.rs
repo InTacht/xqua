@@ -232,14 +232,30 @@ impl Budget {
 
     /// The budget of a run that was asked for `requested` jobs. More than the
     /// default number raises it, up to the CPU count. A memory limit that the
-    /// user wrote stays a hard cap.
+    /// user wrote stays a hard cap. When `requested` is `None`, a positive
+    /// `XQUA_JOBS` environment variable caps the concurrency.
     pub fn for_jobs(config: &Config, requested: Option<u32>) -> Self {
+        let env_cap = std::env::var("XQUA_JOBS").ok();
+        Self::for_jobs_with_env(config, requested, env_cap.as_deref())
+    }
+
+    /// Like [`Budget::for_jobs`], with an explicit `XQUA_JOBS` value.
+    pub fn for_jobs_with_env(
+        config: &Config,
+        requested: Option<u32>,
+        xqua_jobs_env: Option<&str>,
+    ) -> Self {
         let mut budget = Self::from_config(config);
-        if let Some(jobs) = requested
-            && config.job_memory_source != JobMemorySource::User
+        if let Some(jobs) = requested {
+            if config.job_memory_source != JobMemorySource::User {
+                let wanted = u64::from(jobs.min(budget.cpu)).saturating_mul(budget.mem_per_job);
+                budget.mem_bytes = budget.mem_bytes.max(wanted);
+            }
+        } else if let Some(cap) = xqua_jobs_env
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|&n| n >= 1)
         {
-            let wanted = u64::from(jobs.min(budget.cpu)).saturating_mul(budget.mem_per_job);
-            budget.mem_bytes = budget.mem_bytes.max(wanted);
+            budget.cpu = budget.cpu.min(cap);
         }
         budget
     }
