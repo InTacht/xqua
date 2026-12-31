@@ -1651,6 +1651,15 @@ pub(crate) fn resolve_test_env(
     }
     xqua_os::env_upsert(&mut env, dylib_var, search.join(dylib_path_sep()));
     xqua_os::env_remove(&mut env, IN_ACTION_ENV);
+    if let Some(profile) = &plan.test_policy.capability_profile {
+        xqua_os::env_upsert(&mut env, "XQUA_CAPABILITY_PROFILE", profile.name.clone());
+        if let Some(ms) = profile.virtual_clock_ms {
+            xqua_os::env_upsert(&mut env, "XQUA_VIRTUAL_CLOCK_MS", ms.to_string());
+        }
+        for (k, v) in &profile.env_overrides {
+            xqua_os::env_upsert(&mut env, k, v.clone());
+        }
+    }
     ResolvedTestEnv {
         exec: env,
         env_isolated,

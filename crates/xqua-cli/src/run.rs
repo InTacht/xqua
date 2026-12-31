@@ -322,6 +322,12 @@ pub fn run_in_with_daemon(
         && bridge.is_none()
         && !is_prove_gate
         && matches!(command.as_slice(), [a, b, ..] if a == "xqua" && b == "laws");
+    let is_capabilities_gate = gate_info.is_some()
+        && engine.is_none()
+        && bridge.is_none()
+        && !is_prove_gate
+        && !is_laws_gate
+        && matches!(command.as_slice(), [a, b, ..] if a == "xqua" && b == "capabilities");
     let prove_needs_rust = if is_prove_gate {
         crate::prove::gate_needs_rust_build(home, host, &context, command)?
     } else {
@@ -461,7 +467,7 @@ pub fn run_in_with_daemon(
         Some(Lane::Native { verb, ceiling }) => Some((verb, ceiling)),
         Some(Lane::Sandboxed { .. }) | None => None,
     };
-    let runs_here = is_prove_gate || is_laws_gate || native_gate.is_some();
+    let runs_here = is_prove_gate || is_laws_gate || is_capabilities_gate || native_gate.is_some();
     let plain_spec = match (&bridge, &engine, runs_here) {
         (Some(_), _, _) | (_, Some(_), _) | (_, _, true) => None,
         (None, None, false) => {
@@ -536,6 +542,7 @@ pub fn run_in_with_daemon(
         && (exec_gate.is_some()
             || native_gate.is_some()
             || is_laws_gate
+            || is_capabilities_gate
             || !gate.spec.ro_paths.is_empty())
     {
         let read_patch = match gate.spec.read_patch.or(gate.ws_read_patch) {
@@ -549,6 +556,8 @@ pub fn run_in_with_daemon(
                     "read_patch = \"require\" cannot cover an xqua exec gate: the run of the binary is not traced"
                 } else if is_laws_gate {
                     "read_patch = \"require\" cannot cover an xqua laws gate: its run is not traced"
+                } else if is_capabilities_gate {
+                    "read_patch = \"require\" cannot cover an xqua capabilities gate: its run is not traced"
                 } else if native_gate.is_some() {
                     "read_patch = \"require\" cannot cover an xqua fmt or xqua sim gate: its run is not traced"
                 } else {
@@ -624,6 +633,19 @@ pub fn run_in_with_daemon(
     }
     if let (true, Some(gate)) = (is_laws_gate, &gate_info) {
         return run_laws_gate(
+            home,
+            host,
+            &context,
+            gate,
+            &actor,
+            &subject,
+            &events,
+            command,
+            args.no_cache,
+        );
+    }
+    if let (true, Some(gate)) = (is_capabilities_gate, &gate_info) {
+        return run_capabilities_gate(
             home,
             host,
             &context,
@@ -928,6 +950,7 @@ enum GateExtra<'a> {
     Uncached(&'a UncachedRun),
     Prove(&'a crate::prove::ProveGateDone),
     Laws,
+    Capabilities,
 }
 
 fn push_unique_items(target: &mut Vec<String>, items: Vec<String>) {
@@ -1030,6 +1053,16 @@ fn gate_proof_summary(
                 &mut assumptions,
                 vec![
                     "laws:in_process".to_string(),
+                    "readpatch:untraced".to_string(),
+                ],
+            );
+        }
+        GateExtra::Capabilities => {
+            push_unique_items(&mut executed, vec!["capabilities".to_string()]);
+            push_unique_items(
+                &mut assumptions,
+                vec![
+                    "capabilities:in_process".to_string(),
                     "readpatch:untraced".to_string(),
                 ],
             );
@@ -1235,7 +1268,11 @@ fn seal_gate(
         };
         let mut body_val = body.to_value();
         match extra {
-            GateExtra::None | GateExtra::Exec(..) | GateExtra::Uncached(_) | GateExtra::Laws => {}
+            GateExtra::None
+            | GateExtra::Exec(..)
+            | GateExtra::Uncached(_)
+            | GateExtra::Laws
+            | GateExtra::Capabilities => {}
             GateExtra::Engine(done) => {
                 if let Some(roots) = done.run.test_cache_roots()
                     && (!roots.records.is_empty() || !roots.blobs.is_empty())
@@ -1886,6 +1923,9 @@ fn run_engine_gate(
     effective_engine.set_gate_test_cache(gate_test_cache);
     effective_engine.set_test_inputs(gate.ws_test.inputs.clone());
     effective_engine.set_gate_allow_quarantined(gate.spec.allow_quarantined);
+    if let Some(profile) = &gate.capability_profile {
+        effective_engine.set_capability_profile(Some(profile.clone()));
+    }
     if gate_test_cache == xqua_engine::GateTestCacheMode::Off || no_cache {
         effective_engine.set_no_test_cache(true);
     }
@@ -2368,6 +2408,132 @@ fn run_laws_gate(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn run_capabilities_gate(
+    home: &Home,
+    host: &Host<'_>,
+    context: &Context,
+    gate: &PreparedGate,
+    actor: &Actor,
+    subject: &Subject,
+    events: &EventLog<'_>,
+    argv: &[String],
+    no_cache: bool,
+) -> Result<RunResult> {
+    let started_at = host.clock.wall_ms();
+    let done = match crate::capabilities::run_gate_capabilities(
+        home,
+        host,
+        context,
+        argv,
+        gate.spec.sandbox,
+        gate.spec.network,
+    ) {
+        Ok(done) => done,
+        Err(error) => {
+            let _ = events.append(
+                "run.failed",
+                actor.clone(),
+                subject.clone(),
+                json!({"code": error.code}),
+            );
+            return Err(error);
+        }
+    };
+    let ended_at = host.clock.wall_ms();
+    let home = &home.renew_lock_deadline(host.clock.mono_ns());
+    let outcome = ProcessOutcome::Exited { exit: done.exit };
+    let command = GateCommand {
+        tool: "xqua".to_string(),
+        argv: argv.to_vec(),
+        cwd: ".".to_string(),
+        started_at,
+        ended_at,
+        outcome,
+    };
+    seal_gate(
+        home,
+        host,
+        context,
+        gate,
+        actor,
+        subject,
+        &command,
+        done.action_evidence_id.clone(),
+        no_cache,
+        GateExtra::Capabilities,
+    )?;
+    let record = xqua_build::ResultRecord {
+        key: format!("capabilities-{}", done.action_evidence_id),
+        platform_key: String::new(),
+        task_key: String::new(),
+        tool: ToolId {
+            invoked: "xqua".to_string(),
+            tool_path: std::env::current_exe().unwrap_or_default(),
+            file_hash: String::new(),
+            version_hash: String::new(),
+        },
+        argv: argv.to_vec(),
+        cwd: ".".to_string(),
+        env: BTreeMap::new(),
+        inputs: gate
+            .inputs
+            .iter()
+            .map(|(mount, tree)| (mount.as_str().to_string(), tree.as_str().to_string()))
+            .collect(),
+        outputs: Vec::new(),
+        output_tree: String::new(),
+        outcome,
+        stdout_blob: String::new(),
+        stderr_blob: String::new(),
+        stdout_truncated: false,
+        stderr_truncated: false,
+        started_at,
+        ended_at,
+        duration_ms: ended_at.saturating_sub(started_at),
+        setup_ms: 0,
+        trace_stops: 0,
+        session: context
+            .session
+            .as_ref()
+            .map(|s| s.id.clone())
+            .unwrap_or_default(),
+        checkout: context.checkout.clone(),
+        host: format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS),
+        sandbox: gate.spec.sandbox.as_str().to_string(),
+        network: gate.spec.network,
+        own_loopback: false,
+        read_patch_status: "untraced".to_string(),
+        read_patch_backend: String::new(),
+        read_patch_blob: String::new(),
+        read_patch_entries: 0,
+        write_patch_blob: None,
+        write_patch_entries: None,
+    };
+    events
+        .append(
+            "run.completed",
+            actor.clone(),
+            subject.clone(),
+            json!({
+                "key": record.key,
+                "exit": done.exit,
+                "state": record.outcome.as_str(),
+                "sandbox": record.sandbox,
+                "evidence": done.action_evidence_id,
+            }),
+        )
+        .map_err(crate::output::event_after_change)?;
+    Ok(RunResult {
+        record,
+        replayed: false,
+        remote_origin: None,
+        remote: None,
+        path_grants: None,
+        remote_unapproved: None,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn execute(
     home: &Home,
     host: &Host<'_>,
@@ -2498,6 +2664,7 @@ struct PreparedGate {
     ws_read_patch: Option<ReadPatchMode>,
     ws_test: xqua_workspace::WorkspaceTestSpec,
     effective_test_cache: xqua_workspace::GateTestCachePolicy,
+    capability_profile: Option<xqua_engine::RuntimeCapabilityProfile>,
     inputs: BTreeMap<Mount, xqua_cas::TreeHash>,
     commit: String,
     commit_tree: String,
@@ -2709,6 +2876,18 @@ fn prepare_gate(
             crate::laws::evaluate_laws(home, host, context, &context.worktree, None, false)?;
         crate::laws::enforce_laws_report(&laws_report)?;
     }
+    if workspace.capabilities.enforce == xqua_workspace::CapabilityEnforcement::Deny
+        && !matches!(gate.argv.as_slice(), [a, b, ..] if a == "xqua" && b == "capabilities")
+    {
+        let (_, cap_report) = crate::capabilities::evaluate_capabilities(
+            home,
+            host,
+            context,
+            &context.worktree,
+            None,
+        )?;
+        crate::capabilities::enforce_capabilities_report(&cap_report)?;
+    }
     let (commit, commit_tree) = git.head(&context.worktree)?;
     if context.session.is_none()
         && let Ok(rel_toml) = workspace
@@ -2780,6 +2959,19 @@ fn prepare_gate(
     let mut inputs = BTreeMap::new();
     inputs.insert(Mount::parse("worktree")?, head_tree.clone());
     let effective_test_cache = workspace.effective_test_cache(name);
+    let capability_profile = if let Some(profile_name) = &gate.capability_profile {
+        workspace
+            .capabilities
+            .profile(profile_name)
+            .map(crate::capabilities::to_runtime_capability_profile)
+    } else if gate.kind() == GateKind::Test {
+        workspace
+            .capabilities
+            .effective_default_profile()
+            .map(crate::capabilities::to_runtime_capability_profile)
+    } else {
+        None
+    };
     let prepared = PreparedGate {
         spec: gate.clone(),
         settings: workspace.gate_settings(name)?,
@@ -2789,6 +2981,7 @@ fn prepare_gate(
         ws_read_patch: workspace.build.read_patch,
         ws_test: workspace.test.clone(),
         effective_test_cache,
+        capability_profile,
         inputs,
         commit,
         commit_tree,
@@ -3246,6 +3439,7 @@ mod tests {
             ws_read_patch: None,
             ws_test: workspace.test.clone(),
             effective_test_cache: workspace.effective_test_cache("g"),
+            capability_profile: None,
             inputs: BTreeMap::new(),
             commit: String::new(),
             commit_tree: String::new(),
@@ -3345,6 +3539,7 @@ mod tests {
             suite_reports: Vec::new(),
             test_cache_roots: None,
             test_witness_cap_exceeded: false,
+            capabilities_runtime: None,
         }
     }
 

@@ -294,7 +294,7 @@ jobs:
               progress target_dir signing_proof fmt cargoless_toolchain
               bridge_wsl lock_update cli session_leases events
             untraced: >-
-              readpatch shared_cache js_tsgo_flow laws_sentinel
+              readpatch shared_cache js_tsgo_flow laws_sentinel capabilities
             hooks: ""
           - part: 2
             default: >-
@@ -573,7 +573,7 @@ jobs:
       - name: Test portable native engine CLI
         if: needs.changes.outputs.rust == 'true'
         shell: bash
-        run: xqua test -p xqua-cli --no-fail-fast --read-patch off --test init --test engine_portable --test exec --test sandbox --test readpatch --test daemon_autostart --test warm_intel_daemon --test remote_cas --test remote_exec --test test_cache --test prove --test lock_update --test shim --test js_ecosystem --test js_tsgo_flow --test python_ecosystem --test go_ecosystem --test untrusted_repo --test laws_sentinel
+        run: xqua test -p xqua-cli --no-fail-fast --read-patch off --test init --test engine_portable --test exec --test sandbox --test readpatch --test daemon_autostart --test warm_intel_daemon --test remote_cas --test remote_exec --test test_cache --test prove --test lock_update --test shim --test js_ecosystem --test js_tsgo_flow --test python_ecosystem --test go_ecosystem --test untrusted_repo --test laws_sentinel --test capabilities
       - name: Simulation smoke
         if: needs.changes.outputs.rust == 'true'
         shell: bash

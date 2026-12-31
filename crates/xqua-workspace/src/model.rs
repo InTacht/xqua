@@ -1,6 +1,9 @@
 //! Workspace, member, gate, task, and checkout shapes.
 
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
 
 use serde::{Serialize, Serializer};
 use xqua_home::{DevCodegen, LinkSplice, RepoPosture, TestSandboxMode};
@@ -48,6 +51,8 @@ pub struct Workspace {
     pub queue_approvals: QueueApprovals,
     /// Read-only laws, taint/check-mutation sentinels, and autoresearch policy under `[laws]`.
     pub laws: LawsPolicy,
+    /// Universal capability profiles and enforcement policy under `[capabilities]`.
+    pub capabilities: CapabilitiesPolicy,
 }
 
 /// Enforcement level for `[laws].taint` and `[laws].check_mutation`.
@@ -406,6 +411,134 @@ impl LawsPolicy {
             None if !self.is_empty() => LawEnforcement::Warn,
             None => LawEnforcement::Off,
         }
+    }
+}
+
+/// Enforcement level for `[capabilities].enforce`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapabilityEnforcement {
+    /// Disabled.
+    #[default]
+    Off,
+    /// Surface capability findings in reports without failing gates.
+    Warn,
+    /// Fail closed when capability findings or unparsed governed files are present.
+    Deny,
+}
+
+impl CapabilityEnforcement {
+    /// Canonical lowercase spelling (`"off"`, `"warn"`, or `"deny"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Warn => "warn",
+            Self::Deny => "deny",
+        }
+    }
+
+    /// Parse `"off"`, `"warn"`, or `"deny"`.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "off" => Some(Self::Off),
+            "warn" => Some(Self::Warn),
+            "deny" => Some(Self::Deny),
+            _ => None,
+        }
+    }
+}
+
+/// Universal capability kind (`[capabilities.profiles].allow`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapabilityKind {
+    /// Filesystem read/write access.
+    Fs,
+    /// Network socket/HTTP access.
+    Net,
+    /// Wall/monotonic clock and sleep access.
+    Clock,
+    /// Process environment/argv/cwd access.
+    Env,
+    /// Child process spawning and signals.
+    Process,
+}
+
+impl CapabilityKind {
+    /// Canonical lowercase spelling (`"fs"`, `"net"`, `"clock"`, `"env"`, `"process"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fs => "fs",
+            Self::Net => "net",
+            Self::Clock => "clock",
+            Self::Env => "env",
+            Self::Process => "process",
+        }
+    }
+
+    /// Parse `"fs"`, `"net"`, `"clock"`, `"env"`, or `"process"`.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "fs" => Some(Self::Fs),
+            "net" => Some(Self::Net),
+            "clock" => Some(Self::Clock),
+            "env" => Some(Self::Env),
+            "process" => Some(Self::Process),
+            _ => None,
+        }
+    }
+}
+
+/// Named capability profile declared under `[[capabilities.profiles]]`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct CapabilityProfile {
+    /// Unique profile name (`[a-z0-9_-]{1,64}`).
+    pub name: String,
+    /// Allowed capability kinds (empty means pure: no fs, net, clock, env, or process).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub allow: BTreeSet<CapabilityKind>,
+    /// Repo-relative globs for source files governed by this profile.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    /// Optional virtual clock seed in milliseconds (`XQUA_VIRTUAL_CLOCK_MS`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub virtual_clock_ms: Option<u64>,
+    /// Deterministic environment overrides injected when running under this profile.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env_overrides: BTreeMap<String, String>,
+}
+
+/// `[capabilities]` policy declared in `xqua.toml`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct CapabilitiesPolicy {
+    /// Static capability check enforcement (`off`, `warn`, `deny`).
+    pub enforce: CapabilityEnforcement,
+    /// Optional default profile name applied to `xqua test` when `--capability-profile` is omitted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_profile: Option<String>,
+    /// Declared capability profiles.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub profiles: Vec<CapabilityProfile>,
+}
+
+impl CapabilitiesPolicy {
+    /// True when no `[capabilities]` configuration was declared.
+    pub fn is_empty(&self) -> bool {
+        self.enforce == CapabilityEnforcement::Off
+            && self.default_profile.is_none()
+            && self.profiles.is_empty()
+    }
+
+    /// Look up a declared capability profile by name.
+    pub fn profile(&self, name: &str) -> Option<&CapabilityProfile> {
+        self.profiles.iter().find(|p| p.name == name)
+    }
+
+    /// Resolve `default_profile` if set and present in `profiles`.
+    pub fn effective_default_profile(&self) -> Option<&CapabilityProfile> {
+        self.default_profile
+            .as_deref()
+            .and_then(|name| self.profile(name))
     }
 }
 
@@ -1199,6 +1332,9 @@ pub struct GateSpec {
     /// Allow this gate check to execute when quarantined suites exist. Default false.
     #[serde(skip_serializing_if = "is_false")]
     pub allow_quarantined: bool,
+    /// Optional capability profile name bound to this gate check.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capability_profile: Option<String>,
     /// Paths outside the workspace that the gate asks to read. They apply only if
     /// the user allows them in the config of the xqua home.
     #[serde(

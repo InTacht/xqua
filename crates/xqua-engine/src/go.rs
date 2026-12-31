@@ -119,6 +119,7 @@ pub struct GoRunOptions {
     pub offline: bool,
     /// `xqua fmt --check`: `gofmt -l` lists files and does not rewrite them.
     pub check: bool,
+    pub capability_profile: Option<crate::RuntimeCapabilityProfile>,
 }
 
 impl GoRunOptions {
@@ -134,6 +135,7 @@ impl GoRunOptions {
             supervisor: None,
             offline: true,
             check: false,
+            capability_profile: None,
         }
     }
 }
@@ -978,7 +980,7 @@ fn prepare_go_with(
     {
         *flag = "-d".to_string();
     }
-    let env_vars = hermetic_env(
+    let mut env_vars = hermetic_env(
         &scratch_dir,
         &tmp_dir,
         &modcache_dir,
@@ -998,6 +1000,12 @@ fn prepare_go_with(
     )?;
     policy.rw_paths.push(tmp_dir.clone());
     policy.hold_path(&worktree)?;
+    crate::plan::apply_capability_profile_to_polyglot(
+        options.capability_profile.as_ref(),
+        &mut policy,
+        &worktree,
+        &mut env_vars,
+    );
     let mut allowed_external_ro = allowed_ro(&tool_path, &modcache_dir, home, &selected);
     allowed_external_ro.push(tmp_dir.clone());
     let read_patch = GoReadPatch {

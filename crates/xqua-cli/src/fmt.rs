@@ -279,6 +279,7 @@ fn run_go_fmt(home: &Home, host: &Host<'_>, args: &FmtArgs, cwd: &Path) -> Resul
         ceiling: args.ceiling,
         dev_codegen: None,
         link_splice: None,
+        capability_profile: None,
     };
     crate::build::run_bridge(home, host, &cli)
 }
@@ -316,6 +317,7 @@ fn run_py_fmt(home: &Home, host: &Host<'_>, args: &FmtArgs, cwd: &Path) -> Resul
         ceiling: args.ceiling,
         dev_codegen: None,
         link_splice: None,
+        capability_profile: None,
     };
     crate::build::run_bridge(home, host, &cli)
 }

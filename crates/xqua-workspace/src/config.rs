@@ -22,8 +22,10 @@ use xqua_home::{
 use xqua_os::{Error, GrantAccess, GrantSpec, MAX_GRANTS, ReadPatchMode, Result, SandboxMode};
 
 use crate::{
+    gate::GateKind,
     model::{
-        AutoresearchDirection, AutoresearchSpec, BuildConfig, GateSpec, GateTestCachePolicy,
+        AutoresearchDirection, AutoresearchSpec, BuildConfig, CapabilitiesPolicy,
+        CapabilityEnforcement, CapabilityKind, CapabilityProfile, GateSpec, GateTestCachePolicy,
         GoWorkspaceConfig, JsWorkspaceConfig, LawEnforcement, LawsPolicy, Member, MetricDecimal,
         ProveFormalSpec, ProveFuzzEngine, ProveFuzzSpec, ProveSimKind, ProveSimSpec, ProveSpec,
         ProveTargetKind, PythonWorkspaceConfig, QueueApprovals, RemoteWorkspaceConfig,
@@ -40,6 +42,7 @@ const DEFINED_TABLES: &[&str] = &[
     "gates",
     "scope",
     "laws",
+    "capabilities",
     "tasks",
     "build",
     "remote",
@@ -126,6 +129,8 @@ pub struct WorkspaceConfig {
     pub queue_approvals: QueueApprovals,
     /// `[laws]`, empty when absent.
     pub laws: LawsPolicy,
+    /// `[capabilities]`, empty when absent.
+    pub capabilities: CapabilitiesPolicy,
 }
 
 impl WorkspaceConfig {
@@ -285,6 +290,61 @@ pub fn parse_document(doc: &DocumentMut) -> Result<WorkspaceConfig> {
         ));
     }
     let laws = parse_laws(doc.get("laws"))?;
+    let capabilities = parse_capabilities(doc.get("capabilities"))?;
+    if let Some(default_name) = &capabilities.default_profile
+        && capabilities.profile(default_name).is_none()
+    {
+        return Err(Error::operational(
+            "workspace.unknown_capability_profile",
+            format!(
+                "[capabilities].default_profile {default_name:?} is not declared in [[capabilities.profiles]]"
+            ),
+        ));
+    }
+    for gate in &gates {
+        if let Some(profile_name) = &gate.capability_profile
+            && capabilities.profile(profile_name).is_none()
+        {
+            return Err(Error::operational(
+                "workspace.unknown_capability_profile",
+                format!(
+                    "gate {:?} references unknown capability_profile {profile_name:?}",
+                    gate.name
+                ),
+            ));
+        }
+        if gate.kind() == GateKind::Test {
+            let effective_profile = gate
+                .capability_profile
+                .as_deref()
+                .and_then(|name| capabilities.profile(name))
+                .or_else(|| capabilities.effective_default_profile());
+            if let Some(profile) = effective_profile {
+                if gate.network && !profile.allow.contains(&CapabilityKind::Net) {
+                    return Err(Error::operational(
+                        "workspace.capability_profile_conflict",
+                        format!(
+                            "gate {:?} enables network = true, which conflicts with capability profile {:?} (missing \"net\")",
+                            gate.name, profile.name
+                        ),
+                    ));
+                }
+                if gate.sandbox == SandboxMode::Off
+                    && (!profile.allow.contains(&CapabilityKind::Fs)
+                        || !profile.allow.contains(&CapabilityKind::Net)
+                        || !profile.allow.contains(&CapabilityKind::Process))
+                {
+                    return Err(Error::operational(
+                        "workspace.capability_profile_conflict",
+                        format!(
+                            "gate {:?} sets sandbox = \"off\", which conflicts with capability profile {:?} (requires \"fs\", \"net\", and \"process\")",
+                            gate.name, profile.name
+                        ),
+                    ));
+                }
+            }
+        }
+    }
     let tasks = parse_tasks(doc.get("tasks"))?;
     let build = parse_build(doc.get("build"))?;
     let remote = parse_remote(doc.get("remote"))?;
@@ -312,6 +372,7 @@ pub fn parse_document(doc: &DocumentMut) -> Result<WorkspaceConfig> {
         go,
         queue_approvals,
         laws,
+        capabilities,
     })
 }
 
@@ -1276,6 +1337,182 @@ fn parse_laws(item: Option<&Item>) -> Result<LawsPolicy> {
     })
 }
 
+const MAX_CAPABILITY_PATHS: usize = 256;
+const RESERVED_CAPABILITY_ENV_KEYS: &[&str] = &[
+    "HOME",
+    "USERPROFILE",
+    "XQUA_HOME",
+    "XQUA_GATE_COMMAND",
+    "XQUA_NATIVE_REMOTE",
+    "XQUA_VIRTUAL_CLOCK_MS",
+    "XQUA_CAPABILITY_PROFILE",
+    "LD_LIBRARY_PATH",
+    "DYLD_LIBRARY_PATH",
+    "RUSTC",
+    "RUSTC_WRAPPER",
+    "PATH",
+];
+
+fn parse_capabilities(item: Option<&Item>) -> Result<CapabilitiesPolicy> {
+    let Some(item) = item else {
+        return Ok(CapabilitiesPolicy::default());
+    };
+    let table = item
+        .as_table_like()
+        .ok_or_else(|| invalid_schema("[capabilities] must be a table"))?;
+    check_keys(
+        table,
+        &["enforce", "default_profile", "profiles"],
+        "capabilities",
+    )?;
+    let enforce = optional_enum(
+        table.get("enforce"),
+        CapabilityEnforcement::parse,
+        "[capabilities].enforce must be off, warn, or deny",
+    )?
+    .unwrap_or_default();
+    let default_profile = optional_no_ctrl_str(
+        table.get("default_profile"),
+        "[capabilities].default_profile",
+    )?;
+    let mut profiles = Vec::new();
+    if let Some(profiles_item) = table.get("profiles") {
+        match profiles_item {
+            Item::ArrayOfTables(tables) => {
+                for entry in tables.iter() {
+                    profiles.push(parse_capability_profile(entry)?);
+                }
+            }
+            Item::Value(Value::Array(array)) => {
+                for value in array.iter() {
+                    let entry = value.as_inline_table().ok_or_else(|| {
+                        invalid_schema("[[capabilities.profiles]] entries must be tables")
+                    })?;
+                    profiles.push(parse_capability_profile(entry)?);
+                }
+            }
+            _ => {
+                return Err(invalid_schema(
+                    "[[capabilities.profiles]] must be an array of tables",
+                ));
+            }
+        }
+    }
+    let mut seen = BTreeSet::new();
+    for profile in &profiles {
+        if !seen.insert(profile.name.clone()) {
+            return Err(Error::operational(
+                "workspace.duplicate_capability_profile",
+                format!(
+                    "capability profile {:?} is declared more than once",
+                    profile.name
+                ),
+            ));
+        }
+    }
+    Ok(CapabilitiesPolicy {
+        enforce,
+        default_profile,
+        profiles,
+    })
+}
+
+fn parse_capability_profile(table: &dyn TableLike) -> Result<CapabilityProfile> {
+    check_keys(
+        table,
+        &[
+            "name",
+            "allow",
+            "paths",
+            "virtual_clock_ms",
+            "env_overrides",
+        ],
+        "capabilities.profiles",
+    )?;
+    let name = required_str(table.get("name"), "[capabilities.profiles].name")?;
+    if name.is_empty()
+        || name.len() > 64
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+    {
+        return Err(invalid_schema(
+            "[capabilities.profiles].name must match ^[a-z0-9_-]{1,64}$",
+        ));
+    }
+    let allow_raw = optional_strings(table.get("allow"), "[capabilities.profiles].allow")?;
+    let mut allow = BTreeSet::new();
+    for entry in allow_raw {
+        let kind = CapabilityKind::parse(&entry).ok_or_else(|| {
+            invalid_schema(format!(
+                "[capabilities.profiles].allow entry {entry:?} must be fs, net, clock, env, or process"
+            ))
+        })?;
+        allow.insert(kind);
+    }
+    let paths = optional_strings(table.get("paths"), "[capabilities.profiles].paths")?;
+    if paths.len() > MAX_CAPABILITY_PATHS {
+        return Err(invalid_schema(format!(
+            "[capabilities.profiles].paths accepts at most {MAX_CAPABILITY_PATHS} entries"
+        )));
+    }
+    for pattern in &paths {
+        validate_glob(pattern)?;
+    }
+    let virtual_clock_ms = match table.get("virtual_clock_ms") {
+        None => None,
+        Some(item) => {
+            let raw = item.as_integer().ok_or_else(|| {
+                invalid_schema(
+                    "[capabilities.profiles].virtual_clock_ms must be a non-negative integer",
+                )
+            })?;
+            let ms = u64::try_from(raw).map_err(|_| {
+                invalid_schema(
+                    "[capabilities.profiles].virtual_clock_ms must be a non-negative integer",
+                )
+            })?;
+            Some(ms)
+        }
+    };
+    let mut env_overrides = BTreeMap::new();
+    if let Some(env_item) = table.get("env_overrides") {
+        let env_table = env_item.as_table_like().ok_or_else(|| {
+            invalid_schema("[capabilities.profiles].env_overrides must be a table")
+        })?;
+        for (key, value_item) in env_table.iter() {
+            if let Some(reason) = invalid_test_env_allowlist_reason(key) {
+                return Err(Error::operational(
+                    "workspace.invalid_capability_env",
+                    reason,
+                ));
+            }
+            if RESERVED_CAPABILITY_ENV_KEYS
+                .iter()
+                .any(|reserved| key.eq_ignore_ascii_case(reserved))
+            {
+                return Err(Error::operational(
+                    "workspace.invalid_capability_env",
+                    format!(
+                        "[capabilities.profiles].env_overrides key {key:?} is reserved and cannot be overridden"
+                    ),
+                ));
+            }
+            let val = value_item.as_str().ok_or_else(|| {
+                invalid_schema("[capabilities.profiles].env_overrides values must be strings")
+            })?;
+            env_overrides.insert(key.to_string(), val.to_string());
+        }
+    }
+    Ok(CapabilityProfile {
+        name,
+        allow,
+        paths,
+        virtual_clock_ms,
+        env_overrides,
+    })
+}
+
 fn parse_autoresearch(item: Option<&Item>) -> Result<Option<AutoresearchSpec>> {
     let Some(item) = item else {
         return Ok(None);
@@ -1623,6 +1860,8 @@ fn gate_from_table(table: &Table) -> Result<GateSpec> {
     let test_cache = optional_gate_test_cache_item(table.get("test_cache"), "gate test_cache")?;
     let allow_quarantined =
         optional_bool_item(table.get("allow_quarantined"), "gate allow_quarantined")?;
+    let capability_profile =
+        optional_str_item(table.get("capability_profile"), "gate capability_profile")?;
     let gate = gate(
         name,
         argv,
@@ -1631,6 +1870,7 @@ fn gate_from_table(table: &Table) -> Result<GateSpec> {
         read_patch,
         test_cache,
         allow_quarantined,
+        capability_profile,
     );
     with_gate_grants(gate, table.get("ro_paths"), table.contains_key("rw_paths"))
 }
@@ -1645,6 +1885,8 @@ fn gate_from_inline(table: &InlineTable) -> Result<GateSpec> {
     let test_cache = optional_gate_test_cache_value(table.get("test_cache"), "gate test_cache")?;
     let allow_quarantined =
         optional_bool_value(table.get("allow_quarantined"), "gate allow_quarantined")?;
+    let capability_profile =
+        optional_str_value(table.get("capability_profile"), "gate capability_profile")?;
     let gate = gate(
         name,
         argv,
@@ -1653,6 +1895,7 @@ fn gate_from_inline(table: &InlineTable) -> Result<GateSpec> {
         read_patch,
         test_cache,
         allow_quarantined,
+        capability_profile,
     );
     let ro_paths = table.get("ro_paths").cloned().map(Item::Value);
     with_gate_grants(gate, ro_paths.as_ref(), table.contains_key("rw_paths"))
@@ -1730,6 +1973,30 @@ fn optional_bool_value(item: Option<&Value>, what: &str) -> Result<bool> {
     }
 }
 
+fn optional_str_item(item: Option<&Item>, what: &str) -> Result<Option<String>> {
+    match item {
+        None => Ok(None),
+        Some(item) => item
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .map(Some)
+            .ok_or_else(|| invalid_schema(format!("{what} must be a non-empty string"))),
+    }
+}
+
+fn optional_str_value(value: Option<&Value>, what: &str) -> Result<Option<String>> {
+    match value {
+        None => Ok(None),
+        Some(value) => value
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .map(Some)
+            .ok_or_else(|| invalid_schema(format!("{what} must be a non-empty string"))),
+    }
+}
+
 fn optional_sandbox_item(item: Option<&Item>) -> Result<SandboxMode> {
     match item {
         None => Ok(SandboxMode::Auto),
@@ -1770,6 +2037,7 @@ fn check_gate_keys<'a>(keys: impl Iterator<Item = &'a str>, what: &str) -> Resul
                 | "read_patch"
                 | "test_cache"
                 | "allow_quarantined"
+                | "capability_profile"
                 | "ro_paths"
                 | "rw_paths"
         ) {
@@ -1782,6 +2050,7 @@ fn check_gate_keys<'a>(keys: impl Iterator<Item = &'a str>, what: &str) -> Resul
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn gate(
     name: String,
     argv: Vec<String>,
@@ -1790,6 +2059,7 @@ fn gate(
     read_patch: Option<ReadPatchMode>,
     test_cache: Option<GateTestCachePolicy>,
     allow_quarantined: bool,
+    capability_profile: Option<String>,
 ) -> GateSpec {
     GateSpec {
         argv_digest: argv_digest(&argv),
@@ -1800,6 +2070,7 @@ fn gate(
         read_patch,
         test_cache,
         allow_quarantined,
+        capability_profile,
         ro_paths: Vec::new(),
     }
 }
@@ -2996,6 +3267,7 @@ mod tests {
             go: cfg.go,
             queue_approvals: cfg.queue_approvals,
             laws: Default::default(),
+            capabilities: Default::default(),
         };
         assert_eq!(ws.task("build").map(|t| t.name.as_str()), Some("build"));
         assert_eq!(ws.task("missing"), None);
@@ -4273,6 +4545,7 @@ mod tests {
             go: parsed.go.clone(),
             queue_approvals: parsed.queue_approvals,
             laws: Default::default(),
+            capabilities: Default::default(),
         };
         assert_eq!(
             ws.effective_test_cache("unit"),
@@ -4531,5 +4804,144 @@ mod tests {
             assert_eq!(err.code, "workspace.invalid_schema", "case: {bad}");
             assert_eq!(err.exit, 2);
         }
+    }
+
+    #[test]
+    fn capabilities_policy_parsing_and_validation() {
+        use std::collections::BTreeSet;
+
+        use crate::model::{CapabilityEnforcement, CapabilityKind};
+        let omitted = parse(&with_scope("")).expect("omitted [capabilities]");
+        assert!(omitted.capabilities.is_empty());
+        assert_eq!(omitted.capabilities.enforce, CapabilityEnforcement::Off);
+        assert_eq!(omitted.capabilities.effective_default_profile(), None);
+
+        let valid = parse(&with_tasks(
+            "[capabilities]\n\
+             enforce = \"deny\"\n\
+             default_profile = \"pure_core\"\n\
+             [[capabilities.profiles]]\n\
+             name = \"pure_core\"\n\
+             allow = [\"clock\", \"clock\"]\n\
+             paths = [\"crates/core/**\"]\n\
+             virtual_clock_ms = 1700000000000\n\
+             env_overrides = { TZ = \"UTC\", APP_MODE = \"test\" }\n\
+             [[capabilities.profiles]]\n\
+             name = \"net_worker\"\n\
+             allow = [\"fs\", \"net\", \"process\"]\n\
+             paths = [\"crates/net/**\"]\n\
+             [[gates.checks]]\n\
+             name = \"unit\"\n\
+             argv = [\"xqua\", \"test\"]\n\
+             [[gates.checks]]\n\
+             name = \"integration\"\n\
+             argv = [\"xqua\", \"test\", \"--all\"]\n\
+             network = true\n\
+             sandbox = \"off\"\n\
+             capability_profile = \"net_worker\"\n",
+        ))
+        .expect("valid [capabilities]");
+        assert_eq!(valid.capabilities.enforce, CapabilityEnforcement::Deny);
+        assert_eq!(
+            valid.capabilities.default_profile.as_deref(),
+            Some("pure_core")
+        );
+        let pure = valid
+            .capabilities
+            .effective_default_profile()
+            .expect("default profile");
+        assert_eq!(pure.name, "pure_core");
+        assert_eq!(pure.allow, BTreeSet::from([CapabilityKind::Clock]));
+        assert_eq!(pure.virtual_clock_ms, Some(1_700_000_000_000));
+        assert_eq!(
+            pure.env_overrides.get("TZ").map(String::as_str),
+            Some("UTC")
+        );
+        assert_eq!(
+            valid.gates[1].capability_profile.as_deref(),
+            Some("net_worker")
+        );
+
+        let dup = parse(&with_tasks(
+            "[capabilities]\n\
+             [[capabilities.profiles]]\nname = \"p1\"\nallow = []\n\
+             [[capabilities.profiles]]\nname = \"p1\"\nallow = [\"fs\"]\n",
+        ))
+        .expect_err("duplicate profile");
+        assert_eq!(dup.code, "workspace.duplicate_capability_profile");
+
+        let unknown_default = parse(&with_tasks(
+            "[capabilities]\ndefault_profile = \"missing\"\n",
+        ))
+        .expect_err("unknown default_profile");
+        assert_eq!(unknown_default.code, "workspace.unknown_capability_profile");
+
+        let unknown_gate = parse(&with_tasks(
+            "[[gates.checks]]\nname = \"g\"\nargv = [\"xqua\", \"test\"]\ncapability_profile = \"missing\"\n",
+        ))
+        .expect_err("unknown gate capability_profile");
+        assert_eq!(unknown_gate.code, "workspace.unknown_capability_profile");
+
+        for reserved in [
+            "HOME",
+            "home",
+            "USERPROFILE",
+            "XQUA_HOME",
+            "XQUA_GATE_COMMAND",
+            "XQUA_NATIVE_REMOTE",
+            "XQUA_VIRTUAL_CLOCK_MS",
+            "XQUA_CAPABILITY_PROFILE",
+            "LD_LIBRARY_PATH",
+            "DYLD_LIBRARY_PATH",
+            "RUSTC",
+            "RUSTC_WRAPPER",
+            "PATH",
+        ] {
+            let err = parse(&with_tasks(&format!(
+                "[capabilities]\n\
+                 [[capabilities.profiles]]\n\
+                 name = \"p\"\n\
+                 env_overrides = {{ {reserved} = \"x\" }}\n"
+            )))
+            .expect_err("reserved env_overrides key");
+            assert_eq!(err.code, "workspace.invalid_capability_env", "{reserved}");
+        }
+
+        let net_conflict = parse(&with_tasks(
+            "[capabilities]\n\
+             default_profile = \"pure\"\n\
+             [[capabilities.profiles]]\nname = \"pure\"\nallow = [\"fs\"]\n\
+             [[gates.checks]]\nname = \"t\"\nargv = [\"xqua\", \"test\"]\nnetwork = true\n",
+        ))
+        .expect_err("network=true without net capability");
+        assert_eq!(net_conflict.code, "workspace.capability_profile_conflict");
+
+        let sandbox_conflict = parse(&with_tasks(
+            "[capabilities]\n\
+             [[capabilities.profiles]]\nname = \"no_proc\"\nallow = [\"fs\", \"net\"]\n\
+             [[gates.checks]]\nname = \"t\"\nargv = [\"xqua\", \"test\"]\nsandbox = \"off\"\ncapability_profile = \"no_proc\"\n",
+        ))
+        .expect_err("sandbox=off without process capability");
+        assert_eq!(
+            sandbox_conflict.code,
+            "workspace.capability_profile_conflict"
+        );
+
+        for bad in [
+            "[capabilities]\nenforce = \"strict\"\n",
+            "[capabilities]\n[[capabilities.profiles]]\nname = \"BadName\"\n",
+            "[capabilities]\n[[capabilities.profiles]]\nname = \"\"\n",
+            "[capabilities]\n[[capabilities.profiles]]\nname = \"p\"\nallow = [\"gpu\"]\n",
+            "[capabilities]\n[[capabilities.profiles]]\nname = \"p\"\nvirtual_clock_ms = -1\n",
+        ] {
+            let err = parse(&with_tasks(bad)).expect_err("invalid [capabilities] schema");
+            assert_eq!(err.code, "workspace.invalid_schema", "case: {bad}");
+        }
+
+        let bad_glob = parse(&with_tasks(
+            "[capabilities]\n[[capabilities.profiles]]\nname = \"p\"\npaths = [\"../escape\"]\n",
+        ))
+        .expect_err("invalid glob");
+        assert_eq!(bad_glob.code, "workspace.invalid_glob");
     }
 }

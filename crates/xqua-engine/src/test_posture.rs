@@ -12,7 +12,7 @@ use xqua_os::{
     TraceOutcome,
 };
 
-use crate::argv::NativeCeiling;
+use crate::{RuntimeCapabilityProfile, argv::NativeCeiling};
 
 /// Whether tests may use the network when nobody set it.
 pub const DEFAULT_TEST_NETWORK: bool = true;
@@ -118,6 +118,22 @@ impl TestPosture {
                 false => self.network_from,
             },
             task_denies_network: !ceiling.network,
+        }
+    }
+
+    /// Tighten this posture to satisfy `profile` so neither `GateSpec` nor
+    /// `--sandbox off|trace` can bypass capability restrictions.
+    pub fn within_capability_profile(&mut self, profile: &RuntimeCapabilityProfile) {
+        if !profile.allow_net {
+            self.network = false;
+            if self.mode.rank() < TestSandboxMode::Auto.rank() {
+                self.mode = TestSandboxMode::Auto;
+            }
+        }
+        if (!profile.allow_fs || !profile.allow_process)
+            && self.mode.rank() < TestSandboxMode::Auto.rank()
+        {
+            self.mode = TestSandboxMode::Auto;
         }
     }
 
@@ -1028,5 +1044,32 @@ mod tests {
         for status in [SandboxStatus::Unsupported, SandboxStatus::Off] {
             assert!(notes(&policy, status, None, &sandboxed(), false).is_empty());
         }
+    }
+
+    #[test]
+    fn within_capability_profile_tightens_gate_and_trace_postures() {
+        let profile = RuntimeCapabilityProfile {
+            name: "pure".to_string(),
+            allow_fs: false,
+            allow_net: false,
+            allow_clock: false,
+            allow_env: false,
+            allow_process: false,
+            virtual_clock_ms: None,
+            env_overrides: std::collections::BTreeMap::new(),
+        };
+        let mut posture = TestPosture::resolve(
+            &config(Some(TestSandboxMode::Trace), Some(true)),
+            None,
+            true,
+        );
+        posture.within_capability_profile(&profile);
+        assert_eq!(posture.mode, TestSandboxMode::Auto);
+        assert!(!posture.network);
+
+        let mut gate_require = TestPosture::of_gate(SandboxMode::Require, true, None).unwrap();
+        gate_require.within_capability_profile(&profile);
+        assert_eq!(gate_require.mode, TestSandboxMode::Require);
+        assert!(!gate_require.network);
     }
 }

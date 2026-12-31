@@ -260,6 +260,8 @@ pub struct EngineArgs {
     pub(crate) link_splice_explicit: bool,
     /// True when invoked from `xqua prove` (forbids LinkSplice).
     pub(crate) link_splice_forbid_prove: bool,
+    /// Optional runtime capability profile from `[capabilities]` / `--capability-profile`.
+    pub capability_profile: Option<crate::RuntimeCapabilityProfile>,
 }
 
 impl EngineArgs {
@@ -384,6 +386,7 @@ impl EngineArgs {
             link_splice: None,
             link_splice_explicit: false,
             link_splice_forbid_prove: false,
+            capability_profile: None,
         })
     }
 
@@ -530,6 +533,7 @@ impl EngineArgs {
             link_splice: None,
             link_splice_explicit: false,
             link_splice_forbid_prove: false,
+            capability_profile: None,
         })
     }
 
@@ -798,6 +802,11 @@ impl EngineArgs {
     /// Set whether `[[gates.checks]].allow_quarantined` permits quarantined suites in Gate.
     pub fn set_gate_allow_quarantined(&mut self, allow: bool) {
         self.gate_allow_quarantined = allow;
+    }
+
+    /// Set the active runtime capability profile for this engine run.
+    pub fn set_capability_profile(&mut self, profile: Option<crate::RuntimeCapabilityProfile>) {
+        self.capability_profile = profile;
     }
 
     /// Set per-target exact test filters for `--affected --granularity test`.
@@ -1074,6 +1083,7 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
         link_splice: None,
         link_splice_explicit: false,
         link_splice_forbid_prove: false,
+        capability_profile: None,
     };
     let mut progress_set = false;
     let mut index = 0;

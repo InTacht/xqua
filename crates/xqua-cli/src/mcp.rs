@@ -32,6 +32,7 @@ use xqua_workspace::Workspaces;
 
 use crate::{
     build::{self, BridgeCli},
+    capabilities::{self, CapabilitiesArgs, CapabilitiesCmd},
     doctor::{self, DoctorArgs},
     evidence::{self, EvidenceArgs, EvidenceCmd},
     failure_output::shorten_failed_test,
@@ -413,6 +414,27 @@ impl CliMcpHandler {
                             input: session,
                             base,
                             all: false,
+                            json: true,
+                        },
+                    },
+                    &call_cwd,
+                )?;
+                Ok(ToolOutcome::Ok { data: res.data })
+            })());
+        }
+        if op == "capabilities_check" {
+            let profile = opt_str(args, "profile");
+            return Ok((|| {
+                let home = self.open_home(host)?;
+                let call_cwd =
+                    self.admitted_cwd(&home, host, explicit_cwd.as_deref(), session.as_deref())?;
+                let res = capabilities::run_in(
+                    &home,
+                    host,
+                    &CapabilitiesArgs {
+                        cmd: CapabilitiesCmd::Check {
+                            input: session,
+                            profile,
                             json: true,
                         },
                     },
@@ -837,6 +859,7 @@ impl CliMcpHandler {
                 ceiling: None,
                 dev_codegen: None,
                 link_splice: None,
+                capability_profile: None,
             };
             let (raw_data, exit) = build::run_bridge(&home, host, &cli)?;
             let home = home.renew_lock_deadline(host.clock.mono_ns());

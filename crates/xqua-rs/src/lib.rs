@@ -43,7 +43,7 @@ pub use campaign::{
 };
 pub use clock::{
     Clock, Deadline, ElapsedError, InvalidPeriodError, MissedTickPolicy, MonoNanos, OsClock,
-    SimClock, SimClusterClock, SimInterval, TimeHandle, WallMillis,
+    SimClock, SimClusterClock, SimInterval, TimeHandle, VIRTUAL_CLOCK_ENV, WallMillis,
 };
 pub use driver::{DriveOutcome, DriverError, NodeEvent, RuntimeDriver, StdRuntimeDriver};
 pub use entropy::{

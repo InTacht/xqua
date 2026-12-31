@@ -38,7 +38,7 @@ use xqua_os::{
 };
 
 use crate::{
-    GateTestCacheMode,
+    CapabilityRuntimeSummary, GateTestCacheMode,
     exec::WhyRerunEntry,
     graph::{Target, UnitGraph},
     incremental::{Barrier, Marks},
@@ -143,6 +143,8 @@ pub struct TestSummary {
     pub cache_withheld: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub suite_reports: Vec<TestSuiteReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities_runtime: Option<CapabilityRuntimeSummary>,
     #[serde(skip)]
     pub test_cache_roots: Option<TestCacheRoots>,
     #[serde(skip)]
@@ -2320,6 +2322,9 @@ pub(crate) fn run(
     if let Some(ceiling) = plan.args.ceiling() {
         posture = posture.within(ceiling);
     }
+    if let Some(profile) = &plan.test_policy.capability_profile {
+        posture.within_capability_profile(profile);
+    }
     let (test_sandbox_mode, test_network) = (posture.mode, posture.network);
     let effective_rp_mode = if test_sandbox_mode == TestSandboxMode::Off {
         ReadPatchMode::Off
@@ -2399,6 +2404,16 @@ pub(crate) fn run(
         });
     }
     if test_units.is_empty() && graph.doctests.is_empty() {
+        if let Some(profile) = &plan.test_policy.capability_profile {
+            summary.capabilities_runtime = Some(CapabilityRuntimeSummary {
+                profile: profile.name.clone(),
+                enforced_fs_ro: false,
+                enforced_net_closed: false,
+                enforced_env_strict: test_cfg.env_isolation == xqua_home::TestEnvIsolation::Strict,
+                virtual_clock_ms: profile.virtual_clock_ms,
+                enforcement: "off".to_string(),
+            });
+        }
         return Ok(TestRunOutcome {
             exit: 0,
             state: "exited",
@@ -2421,6 +2436,24 @@ pub(crate) fn run(
     })
     .map(|status| status.label())
     .unwrap_or_default();
+    if let Some(profile) = &plan.test_policy.capability_profile {
+        let enforced = xqua_os::is_enforced_sandbox_label(&summary.sandbox);
+        let enforcement = if test_sandbox_mode == TestSandboxMode::Off {
+            "off"
+        } else if enforced {
+            "enforced"
+        } else {
+            "degraded"
+        };
+        summary.capabilities_runtime = Some(CapabilityRuntimeSummary {
+            profile: profile.name.clone(),
+            enforced_fs_ro: test_cfg.strict_ro_workspace && posture.confines() && enforced,
+            enforced_net_closed: !test_network && posture.confines() && enforced,
+            enforced_env_strict: test_cfg.env_isolation == xqua_home::TestEnvIsolation::Strict,
+            virtual_clock_ms: profile.virtual_clock_ms,
+            enforcement: enforcement.to_string(),
+        });
+    }
 
     let open_network_label = (!is_gate && test_network).then(|| summary.sandbox.clone());
     let open_network_label = open_network_label.as_deref();
@@ -4800,6 +4833,7 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
             doctests_replayed: 1,
             doctests_replayed_confined: 0,
             cache_withheld: 1,
+            capabilities_runtime: None,
             suite_reports: vec![
                 TestSuiteReport {
                     suite: "app::lib".into(),
@@ -4926,6 +4960,7 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
             doctests_replayed: 0,
             doctests_replayed_confined: 1,
             cache_withheld: 0,
+            capabilities_runtime: None,
             suite_reports: vec![
                 TestSuiteReport {
                     suite: "app::lib".into(),

@@ -1810,4 +1810,70 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code, "remote.corrupt");
     }
+
+    #[test]
+    fn test_capability_env_changes_test_cache_key() {
+        let dir = xqua_test_support::scratch("test-cache-cap-env");
+        let pkg_dir = dir.join("pkg");
+        let scratch = dir.join("scratch");
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        std::fs::create_dir_all(&scratch).unwrap();
+        let exe = dir.join("app-test");
+        std::fs::write(&exe, b"bin").unwrap();
+        let tokens = keys::Tokens::new(&[(&dir, "WS")]);
+        let bin_exes = BTreeMap::new();
+        let mut stat = StatCache::load(&dir.join("statcache"), Vec::new(), true);
+
+        let key_for = |env_exec: &BTreeMap<String, String>, stat: &mut StatCache| {
+            compute_bin_test_key(
+                &BinTestKeyInputs {
+                    target: "x86_64-unknown-linux-gnu",
+                    package_name: "app",
+                    target_label: "lib",
+                    exe: &exe,
+                    bin_exes: &bin_exes,
+                    plugin_search_dirs: &[],
+                    out_dir: None,
+                    own_directive_envs: &[],
+                    test_name: None,
+                    test_args: &[],
+                    workers: 4,
+                    env_exec,
+                    tokens: &tokens,
+                    pkg_dir: &pkg_dir,
+                    scratch_dir: &scratch,
+                    cargo_exe: None,
+                    isolation_mode: TestEnvIsolation::Strict,
+                    env_allowlist: &[],
+                    sandbox_posture: ("auto", false, true),
+                    replay_scope: "portable",
+                    confinement_tag: None,
+                },
+                stat,
+            )
+            .unwrap()
+            .key
+        };
+
+        let base_env = BTreeMap::from([
+            ("XQUA_CAPABILITY_PROFILE".to_string(), "pure".to_string()),
+            (
+                "XQUA_VIRTUAL_CLOCK_MS".to_string(),
+                "1700000000000".to_string(),
+            ),
+            ("TZ".to_string(), "UTC".to_string()),
+        ]);
+        let base_key = key_for(&base_env, &mut stat);
+
+        let mut clock_changed = base_env.clone();
+        clock_changed.insert(
+            "XQUA_VIRTUAL_CLOCK_MS".to_string(),
+            "1700000001000".to_string(),
+        );
+        assert_ne!(key_for(&clock_changed, &mut stat), base_key);
+
+        let mut override_changed = base_env;
+        override_changed.insert("TZ".to_string(), "America/New_York".to_string());
+        assert_ne!(key_for(&override_changed, &mut stat), base_key);
+    }
 }

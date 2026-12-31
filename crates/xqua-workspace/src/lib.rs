@@ -20,7 +20,8 @@ pub use config::{
 };
 pub use gate::GateKind;
 pub use model::{
-    AutoresearchDirection, AutoresearchSpec, BuildConfig, CheckoutKind, CheckoutRecord,
+    AutoresearchDirection, AutoresearchSpec, BuildConfig, CapabilitiesPolicy,
+    CapabilityEnforcement, CapabilityKind, CapabilityProfile, CheckoutKind, CheckoutRecord,
     DEFAULT_PROVE_ALLOWED_AXIOMS, GateSpec, GateTestCachePolicy, LawEnforcement, LawsPolicy,
     Member, MemberStatus, MetricDecimal, ProveFormalSpec, ProveFuzzEngine, ProveFuzzSpec,
     ProveSimKind, ProveSimSpec, ProveSpec, ProveTargetKind, QueueApprovals, REPO_MAY,

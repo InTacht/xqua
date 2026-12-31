@@ -70,6 +70,9 @@ pub struct BridgeCliArgs {
     /// Differential binary splicer mode (`off`, `auto`, or `require`).
     #[arg(long = "link-splice", value_name = "MODE")]
     pub link_splice: Option<String>,
+    /// Capability profile declared under `[[capabilities.profiles]]` (`xqua test` only).
+    #[arg(long = "capability-profile", value_name = "NAME")]
+    pub capability_profile: Option<String>,
     /// OS sandbox of this run in place of `[build] sandbox`: auto, require, or
     /// off. For `test` it names the sandbox of the test binaries, which is off
     /// (trace) unless you turn it on; there it can strengthen the build but never
@@ -139,6 +142,8 @@ pub struct BridgeCli {
     pub dev_codegen: Option<DevCodegen>,
     /// `--link-splice <off|auto|require>` override.
     pub link_splice: Option<xqua_home::LinkSplice>,
+    /// `--capability-profile <NAME>` (`xqua test` only).
+    pub capability_profile: Option<String>,
 }
 
 impl BridgeCli {
@@ -234,6 +239,7 @@ fn split_argv_inner(raw: &[OsString], allow_run: bool) -> Option<BridgeCli> {
     let mut incremental = None;
     let mut dev_codegen = None;
     let mut link_splice = None;
+    let mut capability_profile = None;
     let mut no_remote = false;
     let mut remote_require = false;
     let mut eco = EcosystemFilter::Auto;
@@ -468,6 +474,33 @@ fn split_argv_inner(raw: &[OsString], allow_run: bool) -> Option<BridgeCli> {
                 }
                 None => {}
             }
+        } else if token == "--capability-profile" || token.starts_with("--capability-profile=") {
+            let value = match token.strip_prefix("--capability-profile=") {
+                Some(value) => {
+                    index += 1;
+                    Some(value)
+                }
+                None => match raw.get(index + 1) {
+                    Some(next) if next != "--" => {
+                        index += 2;
+                        Some(next.as_str())
+                    }
+                    _ => {
+                        index += 1;
+                        None
+                    }
+                },
+            };
+            match value.filter(|v| !v.is_empty()) {
+                Some(v) => capability_profile = Some(v.to_string()),
+                None if parse_error.is_none() => {
+                    parse_error = Some((
+                        "workspace.unknown_capability_profile",
+                        "--capability-profile requires a profile name".to_string(),
+                    ));
+                }
+                None => {}
+            }
         } else if token == "--no-remote" {
             no_remote = true;
             index += 1;
@@ -576,6 +609,7 @@ fn split_argv_inner(raw: &[OsString], allow_run: bool) -> Option<BridgeCli> {
         granularity,
         dev_codegen,
         link_splice,
+        capability_profile,
     })
 }
 
@@ -1057,6 +1091,12 @@ pub fn run_bridge(home: &Home, host: &Host<'_>, cli: &BridgeCli) -> Result<(Valu
             "--no-failure-context and --context-budget-bytes are only supported on native `xqua test`",
         ));
     }
+    if cli.capability_profile.is_some() && (sub != "test" || argv_has_via_cargo(&cli.argv)) {
+        return Err(Error::usage(
+            "test.unsupported_capability_profile_flag",
+            "--capability-profile is only supported on native `xqua test`",
+        ));
+    }
     if cli.affected && !matches!(sub, "check" | "lint" | "clippy" | "test") {
         return Err(Error::usage(
             "intel.unsupported_affected_subcommand",
@@ -1132,6 +1172,24 @@ fn run_rust_bridge(
         }
         if let Some(mode) = cli.link_splice {
             engine.set_link_splice(mode, true);
+        }
+        if engine.mode() == xqua_engine::Mode::Test {
+            let cwd = effective_cwd(cli)?;
+            let policy_dir_buf = engine
+                .manifest_path()
+                .and_then(|p| p.parent())
+                .map(Path::to_path_buf);
+            let policy_dir = policy_dir_buf.as_deref().unwrap_or(&cwd);
+            let context = resolve_context(home, host, cli.input.as_deref(), &cwd)?;
+            if let Some(profile) = crate::capabilities::resolve_runtime_capability_profile(
+                home,
+                host,
+                Some(&context),
+                policy_dir,
+                cli.capability_profile.as_deref(),
+            )? {
+                engine.set_capability_profile(Some(profile));
+            }
         }
         if engine.quarantine_list() || engine.quarantine_clear().is_some() {
             return run_quarantine_cmd(home, host, cli, &engine);
@@ -1897,6 +1955,15 @@ fn run_js_bridge_inner(
     options.manifest_path = manifest.clone();
     options.sandbox = sandbox;
     options.read_patch = read_patch;
+    if mode == xqua_engine::js::JsMode::Test {
+        options.capability_profile = crate::capabilities::resolve_runtime_capability_profile(
+            home,
+            host,
+            Some(&context),
+            &cwd,
+            cli.capability_profile.as_deref(),
+        )?;
+    }
     if !gran_js_args.is_empty() && trailing_argv(&cli.argv).is_empty() {
         options.extra_args = gran_js_args;
     }
@@ -2251,6 +2318,15 @@ fn run_py_bridge_inner(
     let mut options = xqua_engine::PyRunOptions::new(mode, &cwd);
     options.manifest_path = manifest.clone().or(detected.py_manifest.clone());
     options.sandbox = sandbox;
+    if mode == xqua_engine::PyMode::Test {
+        options.capability_profile = crate::capabilities::resolve_runtime_capability_profile(
+            home,
+            host,
+            Some(&context),
+            &cwd,
+            cli.capability_profile.as_deref(),
+        )?;
+    }
     if !gran_py_args.is_empty() && trailing_argv(&cli.argv).is_empty() {
         options.extra_args = gran_py_args;
     }
@@ -2579,6 +2655,15 @@ fn run_go_bridge_inner(
     options.manifest_path = manifest.clone().or(detected.go_mod.clone());
     options.sandbox = sandbox;
     options.read_patch = read_patch;
+    if mode == xqua_engine::GoMode::Test {
+        options.capability_profile = crate::capabilities::resolve_runtime_capability_profile(
+            home,
+            host,
+            Some(&context),
+            &cwd,
+            cli.capability_profile.as_deref(),
+        )?;
+    }
     options.extra_args = if !gran_go_args.is_empty() && trailing_argv(&cli.argv).is_empty() {
         gran_go_args
     } else {
@@ -5365,6 +5450,7 @@ mod tests {
                 granularity: None,
                 dev_codegen: None,
                 link_splice: None,
+                capability_profile: None,
             })
         );
 
@@ -5415,6 +5501,7 @@ mod tests {
                 granularity: None,
                 dev_codegen: None,
                 link_splice: None,
+                capability_profile: None,
             })
         );
 
@@ -5448,6 +5535,7 @@ mod tests {
                 granularity: None,
                 dev_codegen: None,
                 link_splice: None,
+                capability_profile: None,
             })
         );
 
@@ -5482,6 +5570,7 @@ mod tests {
                 granularity: None,
                 dev_codegen: None,
                 link_splice: None,
+                capability_profile: None,
             })
         );
 
@@ -5517,6 +5606,7 @@ mod tests {
                 granularity: None,
                 dev_codegen: None,
                 link_splice: None,
+                capability_profile: None,
             })
         );
 
@@ -5561,6 +5651,7 @@ mod tests {
                 granularity: None,
                 dev_codegen: None,
                 link_splice: None,
+                capability_profile: None,
             })
         );
 
