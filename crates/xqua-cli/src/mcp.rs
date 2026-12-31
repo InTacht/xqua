@@ -670,9 +670,10 @@ impl CliMcpHandler {
                 Some("fuzz") => argv.push("fuzz".to_string()),
                 Some("sim") => argv.push("sim".to_string()),
                 Some("formal") => argv.push("formal".to_string()),
+                Some("model") => argv.push("model".to_string()),
                 Some(other) => {
                     return Err(ToolCallError::InvalidParams(format!(
-                        "invalid `prove_lane` value `{other}`; expected all, fuzz, sim, or formal"
+                        "invalid `prove_lane` value `{other}`; expected all, fuzz, sim, formal, or model"
                     )));
                 }
             }
@@ -1970,6 +1971,56 @@ fn project_prove_data(raw: Value, detail: DetailLevel) -> Value {
         out.insert("formal".to_string(), Value::Object(fobj));
     }
 
+    if let Some(model_arr) = raw.get("model").and_then(Value::as_array) {
+        let projected: Vec<Value> = model_arr
+            .iter()
+            .take(16)
+            .map(|entry| {
+                let mut obj = Map::new();
+                for k in [
+                    "target",
+                    "kind",
+                    "search",
+                    "status",
+                    "passed",
+                    "replayed",
+                    "states_explored",
+                    "transitions_taken",
+                    "max_depth_reached",
+                    "max_states_bound",
+                    "max_depth_bound",
+                    "check_deadlock",
+                    "cert_record",
+                    "trace_blob",
+                    "sandbox",
+                    "net_enforced",
+                    "read_patch_status",
+                    "impurities",
+                    "duration_ms",
+                ] {
+                    if let Some(v) = entry.get(k) {
+                        obj.insert(k.to_string(), v.clone());
+                    }
+                }
+                if let Some(cx) = entry.get("counterexample").and_then(Value::as_object) {
+                    let mut cxo = Map::new();
+                    for ck in ["kind", "invariant", "depth"] {
+                        if let Some(cv) = cx.get(ck) {
+                            cxo.insert(ck.to_string(), cv.clone());
+                        }
+                    }
+                    if let Some(trace) = cx.get("trace").and_then(Value::as_array) {
+                        let proj_trace: Vec<Value> = trace.iter().take(16).cloned().collect();
+                        cxo.insert("trace".to_string(), Value::Array(proj_trace));
+                    }
+                    obj.insert("counterexample".to_string(), Value::Object(cxo));
+                }
+                Value::Object(obj)
+            })
+            .collect();
+        out.insert("model".to_string(), Value::Array(projected));
+    }
+
     if let Some(proof) = raw.get("proof") {
         out.insert("proof".to_string(), proof.clone());
     }
@@ -1995,6 +2046,9 @@ fn project_prove_data(raw: Value, detail: DetailLevel) -> Value {
                 arr.truncate(4);
             }
             if let Some(arr) = obj.get_mut("sim").and_then(Value::as_array_mut) {
+                arr.truncate(4);
+            }
+            if let Some(arr) = obj.get_mut("model").and_then(Value::as_array_mut) {
                 arr.truncate(4);
             }
             obj.insert("truncated".to_string(), json!(true));

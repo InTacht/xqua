@@ -18,14 +18,15 @@ use xqua_os::{Error, Host, ReadPatchMode, Result, SandboxMode};
 use xqua_prove::{
     BuiltinSimOutcome, BuiltinSimQuery, ProveCommand, ProveEnv, ProveLane, ProveProofSummary,
     ProveReport, ProveRequest, ProveRoots, ProveSummary, corpus, formal_is_configured,
-    fuzz_target_key, parse_prove_argv, promote, run_prove, sim_target_key,
+    fuzz_target_key, model_target_key, parse_prove_argv, promote, run_prove, sim_target_key,
 };
 use xqua_record::{
     Actor, CommandSpec, EventLog, EvidenceBody, EvidenceLog, Subject, VerificationSummary,
 };
 use xqua_workspace::{
-    ProveFuzzSpec, ProveSimKind, ProveSimSpec, ProveSpec, ProveTargetKind, REPO_MAY,
-    RustFormalBackend, ScopePolicy, Workspace, glob_match, merge_sandbox, parse_toml,
+    ProveFuzzSpec, ProveModelKind, ProveModelSpec, ProveSimKind, ProveSimSpec, ProveSpec,
+    ProveTargetKind, REPO_MAY, RustFormalBackend, ScopePolicy, Workspace, glob_match,
+    merge_sandbox, parse_toml,
 };
 
 use crate::{build, run};
@@ -33,7 +34,7 @@ use crate::{build, run};
 /// `xqua prove` CLI arguments.
 #[derive(Args, Debug)]
 pub struct ProveArgs {
-    /// Subcommand (`fuzz`, `sim`, `formal`, `promote`, `corpus`).
+    /// Subcommand (`fuzz`, `sim`, `formal`, `model`, `promote`, `corpus`).
     #[command(subcommand)]
     pub cmd: Option<ProveSubcmd>,
     /// Run inside a named session (`sessions/<id>`).
@@ -72,6 +73,9 @@ pub struct ProveArgs {
     /// Run formal lane (alias for `--lean` on umbrella `xqua prove`).
     #[arg(long)]
     pub formal: bool,
+    /// Run bounded model checking lane (umbrella `xqua prove` only).
+    #[arg(long)]
+    pub model: bool,
     /// Restrict execution to a single named target (umbrella `xqua prove`).
     #[arg(long, value_name = "NAME")]
     pub target: Option<String>,
@@ -154,6 +158,24 @@ pub enum ProveSubcmd {
         #[arg(long)]
         materialize_olean: bool,
     },
+    /// Run bounded finite-state model checks from `[[prove.model]]`.
+    Model {
+        /// Restrict to one named model target.
+        #[arg(long, value_name = "NAME")]
+        target: Option<String>,
+        /// Override max states (`1..=1_000_000`).
+        #[arg(long, value_name = "N")]
+        max_states: Option<usize>,
+        /// Override max BFS/DFS depth (`1..=4_096`).
+        #[arg(long, value_name = "N")]
+        max_depth: Option<usize>,
+        /// Override search strategy (`bfs` or `dfs`).
+        #[arg(long, value_name = "SEARCH")]
+        search: Option<String>,
+        /// Disable deadlock checking (`check_deadlock = false`).
+        #[arg(long = "no-check-deadlock")]
+        no_check_deadlock: bool,
+    },
     /// Promote a CAS fuzz crash artifact into a deterministic `#[test]` file.
     Promote {
         /// Crash ID prefix or 64-hex minimized blob hash.
@@ -226,12 +248,13 @@ impl ProveArgs {
                 || self.sim
                 || self.lean
                 || self.formal
+                || self.model
                 || self.target.is_some()
                 || self.seed.is_some())
         {
             return Err(Error::usage(
                 "prove.invalid_arg",
-                "umbrella flags (`--fuzz`, `--sim`, `--lean`, `--formal`, root `--target`/`--seed`) cannot be combined with a subcommand",
+                "umbrella flags (`--fuzz`, `--sim`, `--lean`, `--formal`, `--model`, root `--target`/`--seed`) cannot be combined with a subcommand",
             ));
         }
 
@@ -249,6 +272,9 @@ impl ProveArgs {
                 }
                 if self.formal {
                     argv.push("--formal".to_string());
+                }
+                if self.model {
+                    argv.push("--model".to_string());
                 }
                 if let Some(target) = &self.target {
                     argv.push("--target".to_string());
@@ -353,6 +379,34 @@ impl ProveArgs {
                 }
                 if *materialize_olean {
                     argv.push("--materialize-olean".to_string());
+                }
+            }
+            Some(ProveSubcmd::Model {
+                target,
+                max_states,
+                max_depth,
+                search,
+                no_check_deadlock,
+            }) => {
+                argv.push("model".to_string());
+                if let Some(target) = target {
+                    argv.push("--target".to_string());
+                    argv.push(target.clone());
+                }
+                if let Some(n) = max_states {
+                    argv.push("--max-states".to_string());
+                    argv.push(n.to_string());
+                }
+                if let Some(n) = max_depth {
+                    argv.push("--max-depth".to_string());
+                    argv.push(n.to_string());
+                }
+                if let Some(s) = search {
+                    argv.push("--search".to_string());
+                    argv.push(s.clone());
+                }
+                if *no_check_deadlock {
+                    argv.push("--no-check-deadlock".to_string());
                 }
             }
             Some(ProveSubcmd::Promote {
@@ -810,9 +864,25 @@ fn collect_compile_targets(command: &ProveCommand, spec: &ProveSpec) -> Vec<Comp
                 }
             }
         }
+        ProveCommand::Model { target, .. } => {
+            for m in &spec.model {
+                if m.kind == ProveModelKind::Harness
+                    && target.as_ref().is_none_or(|t| t == &m.name)
+                    && let (Some(pkg), Some(tgt)) = (&m.package, &m.target)
+                {
+                    out.push(CompileTarget {
+                        key: model_target_key(&m.name),
+                        package: pkg.clone(),
+                        target_kind: m.target_kind,
+                        target: tgt.clone(),
+                    });
+                }
+            }
+        }
         ProveCommand::Run { lanes, target, .. } => {
             let fuzz_active = lanes.is_empty() || lanes.contains(&ProveLane::Fuzz);
             let sim_active = lanes.is_empty() || lanes.contains(&ProveLane::Sim);
+            let model_active = lanes.is_empty() || lanes.contains(&ProveLane::Model);
             if fuzz_active {
                 for f in &spec.fuzz {
                     if target.as_ref().is_none_or(|t| t == &f.name) {
@@ -835,6 +905,21 @@ fn collect_compile_targets(command: &ProveCommand, spec: &ProveSpec) -> Vec<Comp
                             key: sim_target_key(&s.name),
                             package: pkg.clone(),
                             target_kind: s.target_kind,
+                            target: tgt.clone(),
+                        });
+                    }
+                }
+            }
+            if model_active {
+                for m in &spec.model {
+                    if m.kind == ProveModelKind::Harness
+                        && target.as_ref().is_none_or(|t| t == &m.name)
+                        && let (Some(pkg), Some(tgt)) = (&m.package, &m.target)
+                    {
+                        out.push(CompileTarget {
+                            key: model_target_key(&m.name),
+                            package: pkg.clone(),
+                            target_kind: m.target_kind,
                             target: tgt.clone(),
                         });
                     }
@@ -870,12 +955,23 @@ fn validate_requested_target(command: &ProveCommand, spec: &ProveSpec) -> Result
                 ));
             }
         }
+        ProveCommand::Model {
+            target: Some(name), ..
+        } => {
+            if !spec.model.iter().any(|s| &s.name == name) {
+                return Err(Error::usage(
+                    "prove.unknown_target",
+                    format!("unknown model target {name:?}"),
+                ));
+            }
+        }
         ProveCommand::Run {
             target: Some(name), ..
         } => {
             let in_fuzz = spec.fuzz.iter().any(|s| &s.name == name);
             let in_sim = spec.sim.iter().any(|s| &s.name == name);
-            if !in_fuzz && !in_sim {
+            let in_model = spec.model.iter().any(|s| &s.name == name);
+            if !in_fuzz && !in_sim && !in_model {
                 return Err(Error::usage(
                     "prove.unknown_target",
                     format!("unknown prove target {name:?}"),
@@ -1049,6 +1145,30 @@ fn filter_prove_spec_by_impact(
         }
     };
 
+    let model_selected = |m: &ProveModelSpec| -> bool {
+        if global_widened {
+            return true;
+        }
+        let input_hit = m
+            .inputs
+            .iter()
+            .any(|glob| changed.iter().any(|p| glob_match(glob, p)));
+        match m.kind {
+            ProveModelKind::Harness => {
+                input_hit
+                    || m.package
+                        .as_deref()
+                        .is_some_and(|pkg| affected_pkgs.contains(pkg))
+            }
+            ProveModelKind::Spec => {
+                input_hit
+                    || m.spec
+                        .as_deref()
+                        .is_some_and(|spec_path| changed.contains(&spec_path))
+            }
+        }
+    };
+
     let mut filtered = raw.clone();
     filtered.fuzz = raw
         .fuzz
@@ -1060,6 +1180,12 @@ fn filter_prove_spec_by_impact(
         .sim
         .iter()
         .filter(|s| sim_selected(s))
+        .cloned()
+        .collect();
+    filtered.model = raw
+        .model
+        .iter()
+        .filter(|m| model_selected(m))
         .cloned()
         .collect();
 
@@ -1171,11 +1297,20 @@ fn filter_prove_spec_by_impact(
             let active = lean_selected || rust_formal_selected || explicit_lake || explicit_backend;
             (usize::from(active), !active)
         }
+        ProveCommand::Model { target, .. } => {
+            let count = filtered
+                .model
+                .iter()
+                .filter(|m| target.as_ref().is_none_or(|t| t == &m.name))
+                .count();
+            (count, count == 0)
+        }
         ProveCommand::Run { lanes, target, .. } => {
             let fuzz_active = lanes.is_empty() || lanes.contains(&ProveLane::Fuzz);
             let sim_active = lanes.is_empty() || lanes.contains(&ProveLane::Sim);
             let formal_active =
                 target.is_none() && (lanes.is_empty() || lanes.contains(&ProveLane::Formal));
+            let model_active = lanes.is_empty() || lanes.contains(&ProveLane::Model);
             let fuzz_count = if fuzz_active {
                 filtered
                     .fuzz
@@ -1195,7 +1330,16 @@ fn filter_prove_spec_by_impact(
                 0
             };
             let formal_count = usize::from(formal_active && formal_is_configured(&filtered.formal));
-            let count = fuzz_count + sim_count + formal_count;
+            let model_count = if model_active {
+                filtered
+                    .model
+                    .iter()
+                    .filter(|m| target.as_ref().is_none_or(|t| t == &m.name))
+                    .count()
+            } else {
+                0
+            };
+            let count = fuzz_count + sim_count + formal_count + model_count;
             (count, count == 0)
         }
         ProveCommand::Promote { .. } | ProveCommand::Corpus { .. } => (0, false),
@@ -1713,6 +1857,8 @@ fn seal_prove_action_evidence(
             "sim_failures": report.summary.sim_failures,
             "formal_theorems_verified": report.summary.formal_theorems_verified,
             "formal_replayed": report.summary.formal_replayed,
+            "model_targets": report.summary.model_targets,
+            "model_counterexamples": report.summary.model_counterexamples,
             "unverified_count": report.summary.unverified_count,
         }),
         exit: report.exit_code,
@@ -1736,12 +1882,13 @@ fn format_prove_human(report: &ProveReport, evidence_id: &str) -> String {
         .collect();
     if report.exit_code == 0 {
         format!(
-            "prove: PASS lanes=[{}] fuzz={} sim={} theorems={} replayed={} unverified={} evidence={}",
+            "prove: PASS lanes=[{}] fuzz={} sim={} theorems={} replayed={} model={} unverified={} evidence={}",
             lanes.join(","),
             report.summary.fuzz_targets,
             report.summary.sim_targets,
             report.summary.formal_theorems_verified,
             report.summary.formal_replayed,
+            report.summary.model_targets,
             report.summary.unverified_count,
             evidence_id
         )
@@ -1976,6 +2123,7 @@ fn execute_resolved(
                 fuzz: Vec::new(),
                 sim: Vec::new(),
                 formal: None,
+                model: Vec::new(),
                 roots: ProveRoots::default(),
                 proof,
                 skipped_all: true,

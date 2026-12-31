@@ -306,6 +306,19 @@ mod tests {
     }
 
     #[test]
+    fn prove_model_changes_gate_digest() {
+        let base = digest(PROVE, "", PROVE_TABLE);
+        let with_model = format!(
+            "{PROVE_TABLE}[[prove.model]]\nname = \"m\"\nkind = \"spec\"\nspec = \"specs/m.json\"\n"
+        );
+        let d1 = digest(PROVE, "", &with_model);
+        assert_ne!(d1, base);
+        let with_bigger_bound = format!("{with_model}max_states = 20000\n");
+        let d2 = digest(PROVE, "", &with_bigger_bound);
+        assert_ne!(d2, d1);
+    }
+
+    #[test]
     fn path_grants_are_bound_in_order() {
         const PLAIN: &str = "[\"make\"]";
         let lists = [

@@ -730,6 +730,7 @@ fn finalize_prove_summary_gates_and_rust_formal_missing() {
         &[fuzz_report],
         &[sim_report],
         Some(&formal_report),
+        &[],
         42,
     )
     .expect("finalize summary");
@@ -771,9 +772,17 @@ fn finalize_prove_summary_gates_and_rust_formal_missing() {
             .read_patch_blobs
             .push(hex_encode(&hash("test/cap", &[&(i as u64).to_le_bytes()])));
     }
-    let (_, cap_roots, cap_proof) =
-        finalize_prove_summary(&env, &req, &[ProveLane::Sim], &[], &[big_sim], None, 10)
-            .expect("cap summary");
+    let (_, cap_roots, cap_proof) = finalize_prove_summary(
+        &env,
+        &req,
+        &[ProveLane::Sim],
+        &[],
+        &[big_sim],
+        None,
+        &[],
+        10,
+    )
+    .expect("cap summary");
     assert!(cap_roots.witness_cap_exceeded);
     assert_eq!(
         cap_roots.records.len() + cap_roots.trees.len() + cap_roots.blobs.len(),

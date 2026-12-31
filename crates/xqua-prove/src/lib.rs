@@ -6,14 +6,16 @@ pub mod dst;
 pub mod formal;
 pub mod fuzz;
 pub mod model;
+pub mod model_check;
 pub mod promote;
 pub mod proof_summary;
 pub mod rust_formal;
 pub mod shrink;
+pub mod tape;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 pub use model::{
@@ -22,16 +24,19 @@ pub use model::{
     FuzzTargetReport, LeanGoalExcerpt, MAX_CORPUS_ENTRIES_PER_TARGET,
     MAX_CRASH_ARTIFACTS_PER_TARGET, MAX_CRASH_PREVIEW_BYTES, MAX_EVIDENCE_PROVE_KEYS,
     MAX_FORMAL_CERT_ENTRIES_PER_WORKSPACE, MAX_GOAL_EXCERPT_BYTES, MAX_GOAL_EXCERPTS,
-    MAX_INLINE_PROMOTE_BYTES, MAX_PROVE_FUZZ_RUNS, MAX_PROVE_SIM_NODES, MAX_PROVE_SIM_SEEDS,
-    MAX_PROVE_SIM_TICKS, MAX_PROVE_TIMEOUT_MS, MAX_SHRINK_STEPS, MIN_PROVE_TIMEOUT_MS,
-    PromoteReport, ProveCommand, ProveCorpusIndex, ProveEnv, ProveLane, ProveProofSummary,
-    ProveReport, ProveRequest, ProveRoots, ProveSummary, RustFormalReport, SimSeedFailure,
-    SimTargetReport, formal_is_configured, fuzz_target_key, lean_is_configured, parse_seed_u64,
-    sim_target_key,
+    MAX_INLINE_PROMOTE_BYTES, MAX_MODEL_BATCH_STATES, MAX_MODEL_CERT_ENTRIES_PER_WORKSPACE,
+    MAX_MODEL_DEPTH, MAX_MODEL_STATES, MAX_PROVE_FUZZ_RUNS, MAX_PROVE_SIM_NODES,
+    MAX_PROVE_SIM_SEEDS, MAX_PROVE_SIM_TICKS, MAX_PROVE_TIMEOUT_MS,
+    MAX_REGRESSION_TAPES_PER_TARGET, MAX_SHRINK_STEPS, MIN_PROVE_TIMEOUT_MS,
+    ModelCertificateRecord, ModelCounterexample, ModelIndex, ModelIndexEntry, ModelOutcomeStatus,
+    ModelTargetReport, ModelTraceStep, PromoteReport, ProveCommand, ProveCorpusIndex, ProveEnv,
+    ProveLane, ProveProofSummary, ProveReport, ProveRequest, ProveRoots, ProveSummary,
+    RegressionTape, RustFormalReport, SimSeedFailure, SimTargetReport, formal_is_configured,
+    fuzz_target_key, lean_is_configured, model_target_key, parse_seed_u64, sim_target_key,
 };
 use xqua_home::Home;
 use xqua_os::{Error, Host, ReadPatchMode, Result, SandboxMode};
-use xqua_workspace::{ProveSimKind, RustFormalBackend};
+use xqua_workspace::{ProveModelKind, ProveModelSearch, ProveSimKind, RustFormalBackend};
 
 /// Reject forbidden `xqua prove` flags and subcommands inside declared `[[gates.checks]]`.
 pub fn reject_gate_prove_overrides(argv: &[String]) -> Result<()> {
@@ -61,11 +66,18 @@ pub fn reject_gate_prove_overrides(argv: &[String]) -> Result<()> {
                 | "--runs"
                 | "--seeds"
                 | "--ticks"
+                | "--max-states"
+                | "--max-depth"
+                | "--search"
+                | "--no-check-deadlock"
         ) || token.starts_with("--sandbox=")
             || token.starts_with("--read-patch=")
             || token.starts_with("--runs=")
             || token.starts_with("--seeds=")
-            || token.starts_with("--ticks=");
+            || token.starts_with("--ticks=")
+            || token.starts_with("--max-states=")
+            || token.starts_with("--max-depth=")
+            || token.starts_with("--search=");
         if is_forbidden_subcommand || is_forbidden_flag {
             return Err(Error::usage(
                 "gate.override_forbidden",
@@ -148,6 +160,7 @@ pub fn parse_prove_argv(argv: &[String], in_gate: bool) -> Result<ProveRequest> 
         Some("fuzz") => (Some("fuzz"), &slice[1..]),
         Some("sim") => (Some("sim"), &slice[1..]),
         Some("formal") => (Some("formal"), &slice[1..]),
+        Some("model") => (Some("model"), &slice[1..]),
         Some("promote") => (Some("promote"), &slice[1..]),
         Some("corpus") => (Some("corpus"), &slice[1..]),
         _ => (None, slice.as_slice()),
@@ -178,6 +191,10 @@ pub fn parse_prove_argv(argv: &[String], in_gate: bool) -> Result<ProveRequest> 
     let mut allow_unpinned = false;
     let mut allow_missing = false;
     let mut materialize_olean = false;
+    let mut max_states: Option<usize> = None;
+    let mut max_depth: Option<usize> = None;
+    let mut search: Option<ProveModelSearch> = None;
+    let mut check_deadlock: Option<bool> = None;
     let mut out: Option<String> = None;
     let mut force = false;
     let mut positionals: Vec<String> = Vec::new();
@@ -225,6 +242,28 @@ pub fn parse_prove_argv(argv: &[String], in_gate: bool) -> Result<ProveRequest> 
             lanes.insert(ProveLane::Sim);
         } else if (tok == "--lean" || tok == "--formal") && subcmd.is_none() {
             lanes.insert(ProveLane::Formal);
+        } else if tok == "--model" && subcmd.is_none() {
+            lanes.insert(ProveLane::Model);
+        } else if (tok == "--max-states" || tok.starts_with("--max-states="))
+            && subcmd == Some("model")
+        {
+            let raw = take_flag_value(rest, &mut i, "--max-states")?;
+            max_states = Some(parse_usize_range(raw, "--max-states", 1, MAX_MODEL_STATES)?);
+        } else if (tok == "--max-depth" || tok.starts_with("--max-depth="))
+            && subcmd == Some("model")
+        {
+            let raw = take_flag_value(rest, &mut i, "--max-depth")?;
+            max_depth = Some(parse_usize_range(raw, "--max-depth", 1, MAX_MODEL_DEPTH)?);
+        } else if (tok == "--search" || tok.starts_with("--search=")) && subcmd == Some("model") {
+            let val = take_flag_value(rest, &mut i, "--search")?;
+            search = Some(ProveModelSearch::parse(val).ok_or_else(|| {
+                Error::usage(
+                    "prove.invalid_arg",
+                    format!("invalid --search {val:?}; expected bfs or dfs"),
+                )
+            })?);
+        } else if tok == "--no-check-deadlock" && subcmd == Some("model") {
+            check_deadlock = Some(false);
         } else if (tok == "--runs" || tok.starts_with("--runs=")) && subcmd == Some("fuzz") {
             let raw = take_flag_value(rest, &mut i, "--runs")?;
             runs = Some(parse_u64_range(raw, "--runs", 1, MAX_PROVE_FUZZ_RUNS)?);
@@ -357,6 +396,21 @@ pub fn parse_prove_argv(argv: &[String], in_gate: bool) -> Result<ProveRequest> 
                 materialize_olean,
             }
         }
+        Some("model") => {
+            if !positionals.is_empty() {
+                return Err(Error::usage(
+                    "prove.invalid_arg",
+                    format!("unexpected positional argument {:?}", positionals[0]),
+                ));
+            }
+            ProveCommand::Model {
+                target,
+                max_states,
+                max_depth,
+                search,
+                check_deadlock,
+            }
+        }
         Some("promote") => {
             if positionals.len() != 1 {
                 return Err(Error::usage(
@@ -452,6 +506,7 @@ where
     let mut fuzz_reports: Vec<FuzzTargetReport> = Vec::new();
     let mut sim_reports: Vec<SimTargetReport> = Vec::new();
     let mut formal_report: Option<FormalReport> = None;
+    let mut model_reports: Vec<ModelTargetReport> = Vec::new();
     let mut lanes_executed: Vec<ProveLane> = Vec::new();
 
     match &request.command {
@@ -693,6 +748,66 @@ where
             )?;
             formal_report = Some(report);
         }
+        ProveCommand::Model {
+            target,
+            max_states,
+            max_depth,
+            search,
+            check_deadlock,
+        } => {
+            let selected: Vec<_> = match target {
+                Some(name) => {
+                    let found = env
+                        .prove_spec
+                        .model
+                        .iter()
+                        .find(|s| &s.name == name)
+                        .ok_or_else(|| {
+                            Error::usage(
+                                "prove.unknown_target",
+                                format!("unknown model target {name:?}"),
+                            )
+                        })?;
+                    vec![found]
+                }
+                None => env.prove_spec.model.iter().collect(),
+            };
+            if selected.is_empty() {
+                if !request.affected {
+                    return Err(Error::operational(
+                        "prove.no_targets",
+                        "no [[prove.model]] targets declared in xqua.toml",
+                    ));
+                }
+            } else {
+                lanes_executed.push(ProveLane::Model);
+                for spec in selected {
+                    let bin: Option<&Path> = match spec.kind {
+                        ProveModelKind::Spec => None,
+                        ProveModelKind::Harness => Some(
+                            compiled_binary(
+                                compiled_targets,
+                                model_target_key(&spec.name),
+                                &spec.name,
+                            )?
+                            .as_path(),
+                        ),
+                    };
+                    model_reports.push(model_check::run_model_target(
+                        home,
+                        host,
+                        env,
+                        spec,
+                        bin,
+                        *max_states,
+                        *max_depth,
+                        *search,
+                        *check_deadlock,
+                        request.no_cache,
+                    )?);
+                }
+            }
+        }
         ProveCommand::Run {
             lanes,
             target,
@@ -701,7 +816,8 @@ where
             if let Some(name) = target {
                 let in_fuzz = env.prove_spec.fuzz.iter().any(|s| &s.name == name);
                 let in_sim = env.prove_spec.sim.iter().any(|s| &s.name == name);
-                if !in_fuzz && !in_sim {
+                let in_model = env.prove_spec.model.iter().any(|s| &s.name == name);
+                if !in_fuzz && !in_sim && !in_model {
                     return Err(Error::usage(
                         "prove.unknown_target",
                         format!("unknown prove target {name:?}"),
@@ -718,6 +834,9 @@ where
                 }
                 if target.is_none() && formal_is_configured(&env.prove_spec.formal) {
                     auto.insert(ProveLane::Formal);
+                }
+                if !env.prove_spec.model.is_empty() {
+                    auto.insert(ProveLane::Model);
                 }
                 auto
             } else {
@@ -853,9 +972,47 @@ where
                 formal_report = Some(report);
             }
 
+            if active_lanes.contains(&ProveLane::Model) {
+                let selected: Vec<_> = env
+                    .prove_spec
+                    .model
+                    .iter()
+                    .filter(|s| target.as_ref().is_none_or(|t| &s.name == t))
+                    .collect();
+                if !selected.is_empty() {
+                    lanes_executed.push(ProveLane::Model);
+                    for spec in selected {
+                        let bin: Option<&Path> = match spec.kind {
+                            ProveModelKind::Spec => None,
+                            ProveModelKind::Harness => Some(
+                                compiled_binary(
+                                    compiled_targets,
+                                    model_target_key(&spec.name),
+                                    &spec.name,
+                                )?
+                                .as_path(),
+                            ),
+                        };
+                        model_reports.push(model_check::run_model_target(
+                            home,
+                            host,
+                            env,
+                            spec,
+                            bin,
+                            None,
+                            None,
+                            None,
+                            None,
+                            request.no_cache,
+                        )?);
+                    }
+                }
+            }
+
             if fuzz_reports.is_empty()
                 && sim_reports.is_empty()
                 && formal_report.is_none()
+                && model_reports.is_empty()
                 && !request.affected
             {
                 return Err(Error::operational(
@@ -869,7 +1026,8 @@ where
     let skipped_all = request.affected
         && fuzz_reports.is_empty()
         && sim_reports.is_empty()
-        && formal_report.is_none();
+        && formal_report.is_none()
+        && model_reports.is_empty();
     let duration_ms = host.clock.mono_ns().saturating_sub(start_ns) / 1_000_000;
     let (mut summary, roots, proof) = proof_summary::finalize_prove_summary(
         env,
@@ -878,6 +1036,7 @@ where
         &fuzz_reports,
         &sim_reports,
         formal_report.as_ref(),
+        &model_reports,
         duration_ms,
     )?;
 
@@ -895,6 +1054,9 @@ where
     {
         failure_code = Some("prove.formal_failed".to_string());
         failure_message = Some("formal verification check failed".to_string());
+    } else if model_reports.iter().any(|r| !r.passed) {
+        failure_code = Some("prove.model_counterexample".to_string());
+        failure_message = Some("model checker discovered a counterexample".to_string());
     }
 
     if failure_code.is_none()
@@ -927,6 +1089,7 @@ where
         fuzz: fuzz_reports,
         sim: sim_reports,
         formal: formal_report,
+        model: model_reports,
         roots,
         proof,
         skipped_all,

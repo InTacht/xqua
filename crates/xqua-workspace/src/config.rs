@@ -27,10 +27,10 @@ use crate::{
         AutoresearchDirection, AutoresearchSpec, BuildConfig, CapabilitiesPolicy,
         CapabilityEnforcement, CapabilityKind, CapabilityProfile, GateSpec, GateTestCachePolicy,
         GoWorkspaceConfig, JsWorkspaceConfig, LawEnforcement, LawsPolicy, Member, MetricDecimal,
-        ProveFormalSpec, ProveFuzzEngine, ProveFuzzSpec, ProveSimKind, ProveSimSpec, ProveSpec,
-        ProveTargetKind, PythonWorkspaceConfig, QueueApprovals, RemoteWorkspaceConfig,
-        RustFormalBackend, SigningPolicy, TaskParamSpec, TaskParamType, TaskSpec, TrustedKey,
-        WorkspaceTestSpec,
+        ProveFormalSpec, ProveFuzzEngine, ProveFuzzSpec, ProveModelKind, ProveModelSearch,
+        ProveModelSpec, ProveSimKind, ProveSimSpec, ProveSpec, ProveTargetKind,
+        PythonWorkspaceConfig, QueueApprovals, RemoteWorkspaceConfig, RustFormalBackend,
+        SigningPolicy, TaskParamSpec, TaskParamType, TaskSpec, TrustedKey, WorkspaceTestSpec,
     },
     scope::{ScopePolicy, validate_glob},
 };
@@ -392,6 +392,7 @@ fn parse_prove(item: Option<&Item>) -> Result<ProveSpec> {
             "fuzz",
             "sim",
             "formal",
+            "model",
         ],
         "prove",
     )?;
@@ -408,6 +409,7 @@ fn parse_prove(item: Option<&Item>) -> Result<ProveSpec> {
     let fuzz = parse_prove_fuzz(table.get("fuzz"))?;
     let sim = parse_prove_sim(table.get("sim"))?;
     let formal = parse_prove_formal(table.get("formal"))?;
+    let model = parse_prove_model(table.get("model"))?;
     Ok(ProveSpec {
         sandbox,
         read_patch,
@@ -415,6 +417,7 @@ fn parse_prove(item: Option<&Item>) -> Result<ProveSpec> {
         fuzz,
         sim,
         formal,
+        model,
     })
 }
 
@@ -675,6 +678,147 @@ fn parse_prove_formal(item: Option<&Item>) -> Result<ProveFormalSpec> {
         rust_packages,
         require_verified,
     })
+}
+
+fn parse_prove_model(item: Option<&Item>) -> Result<Vec<ProveModelSpec>> {
+    let tables = table_array(item, "[[prove.model]]")?;
+    let mut seen_names = BTreeSet::new();
+    let mut out = Vec::with_capacity(tables.len());
+    for table in tables {
+        check_keys(
+            table,
+            &[
+                "name",
+                "kind",
+                "spec",
+                "package",
+                "target_kind",
+                "target",
+                "entry",
+                "search",
+                "max_states",
+                "max_depth",
+                "check_deadlock",
+                "timeout_ms",
+                "inputs",
+            ],
+            "prove.model",
+        )?;
+        let name = required_prove_target_name(table.get("name"), "prove.model.name")?;
+        if !seen_names.insert(name.clone()) {
+            return Err(Error::operational(
+                "workspace.prove_duplicate_target",
+                format!("prove.model target {name} is declared more than once"),
+            ));
+        }
+        let kind = optional_enum(
+            table.get("kind"),
+            ProveModelKind::parse,
+            "prove.model.kind must be spec or harness",
+        )?
+        .ok_or_else(|| {
+            invalid_schema(format!(
+                "prove.model target {name} requires kind (spec or harness)"
+            ))
+        })?;
+        let spec = optional_no_ctrl_str(table.get("spec"), "prove.model.spec")?;
+        if let Some(ref spec_path) = spec
+            && (!is_rel_path_safe(spec_path)
+                || spec_path.ends_with('/')
+                || spec_path.contains('*')
+                || spec_path.contains('?'))
+        {
+            return Err(invalid_schema(format!(
+                "prove.model.spec {spec_path:?} must be a safe repo-relative path"
+            )));
+        }
+        let package = optional_no_ctrl_str(table.get("package"), "prove.model.package")?;
+        let target_kind = optional_enum(
+            table.get("target_kind"),
+            ProveTargetKind::parse,
+            "prove.model.target_kind must be test, bin, or lib",
+        )?
+        .unwrap_or(ProveTargetKind::Test);
+        let target = optional_no_ctrl_str(table.get("target"), "prove.model.target")?;
+        let entry = optional_no_ctrl_str(table.get("entry"), "prove.model.entry")?;
+        match kind {
+            ProveModelKind::Spec => {
+                if spec.is_none() {
+                    return Err(invalid_schema(format!(
+                        "prove.model target {name} with kind = \"spec\" requires spec"
+                    )));
+                }
+                if package.is_some() || target.is_some() || entry.is_some() {
+                    return Err(invalid_schema(format!(
+                        "prove.model target {name} with kind = \"spec\" must not set package, target, or entry"
+                    )));
+                }
+            }
+            ProveModelKind::Harness => {
+                if spec.is_some() {
+                    return Err(invalid_schema(format!(
+                        "prove.model target {name} with kind = \"harness\" must not set spec"
+                    )));
+                }
+                if package.is_none() || target.is_none() {
+                    return Err(invalid_schema(format!(
+                        "prove.model target {name} with kind = \"harness\" requires package and target"
+                    )));
+                }
+                if target_kind == ProveTargetKind::Lib && entry.is_none() {
+                    return Err(invalid_schema(format!(
+                        "prove.model target {name} with target_kind = \"lib\" requires entry"
+                    )));
+                }
+            }
+        }
+        let search = optional_enum(
+            table.get("search"),
+            ProveModelSearch::parse,
+            "prove.model.search must be bfs or dfs",
+        )?
+        .unwrap_or(ProveModelSearch::Bfs);
+        let max_states = optional_usize_range(
+            table.get("max_states"),
+            1,
+            1_000_000,
+            "prove.model.max_states",
+        )?
+        .unwrap_or(10_000);
+        let max_depth =
+            optional_usize_range(table.get("max_depth"), 1, 4_096, "prove.model.max_depth")?
+                .unwrap_or(64);
+        let check_deadlock =
+            optional_opt_bool(table.get("check_deadlock"), "prove.model.check_deadlock")?
+                .unwrap_or(true);
+        let timeout_ms = optional_u64_range(
+            table.get("timeout_ms"),
+            100,
+            3_600_000,
+            "prove.model.timeout_ms",
+        )?
+        .unwrap_or(30_000);
+        let inputs = optional_strings(table.get("inputs"), "prove.model.inputs")?;
+        for pattern in &inputs {
+            validate_glob(pattern)?;
+        }
+        out.push(ProveModelSpec {
+            name,
+            kind,
+            spec,
+            package,
+            target_kind,
+            target,
+            entry,
+            search,
+            max_states,
+            max_depth,
+            check_deadlock,
+            timeout_ms,
+            inputs,
+        });
+    }
+    Ok(out)
 }
 
 fn parse_test(item: Option<&Item>) -> Result<WorkspaceTestSpec> {
@@ -3086,9 +3230,9 @@ mod tests {
     };
     use crate::{
         model::{
-            BuildConfig, GoWorkspaceConfig, JsWorkspaceConfig, PythonWorkspaceConfig,
-            QueueApprovals, RemoteWorkspaceConfig, TaskParamSpec, TaskParamType, TaskSpec,
-            Workspace,
+            BuildConfig, GoWorkspaceConfig, JsWorkspaceConfig, ProveModelKind, ProveModelSearch,
+            ProveTargetKind, PythonWorkspaceConfig, QueueApprovals, RemoteWorkspaceConfig,
+            TaskParamSpec, TaskParamType, TaskSpec, Workspace,
         },
         scope::ScopePolicy,
     };
@@ -4943,5 +5087,88 @@ mod tests {
         ))
         .expect_err("invalid glob");
         assert_eq!(bad_glob.code, "workspace.invalid_glob");
+    }
+
+    #[test]
+    fn parses_and_validates_prove_model() {
+        let valid = parse(&with_tasks(
+            "[[prove.model]]\n\
+             name = \"lock_spec\"\n\
+             kind = \"spec\"\n\
+             spec = \"specs/lock.json\"\n\
+             inputs = [\"specs/**\"]\n\
+             [[prove.model]]\n\
+             name = \"raft_harness\"\n\
+             kind = \"harness\"\n\
+             package = \"raft\"\n\
+             target_kind = \"lib\"\n\
+             target = \"raft\"\n\
+             entry = \"model_harness\"\n\
+             search = \"dfs\"\n\
+             max_states = 500\n\
+             max_depth = 32\n\
+             check_deadlock = false\n\
+             timeout_ms = 5000\n",
+        ))
+        .expect("valid [[prove.model]]");
+
+        assert_eq!(valid.prove.model.len(), 2);
+        let spec_m = &valid.prove.model[0];
+        assert_eq!(spec_m.name, "lock_spec");
+        assert_eq!(spec_m.kind, ProveModelKind::Spec);
+        assert_eq!(spec_m.spec.as_deref(), Some("specs/lock.json"));
+        assert_eq!(spec_m.search, ProveModelSearch::Bfs);
+        assert_eq!(spec_m.max_states, 10_000);
+        assert_eq!(spec_m.max_depth, 64);
+        assert!(spec_m.check_deadlock);
+        assert_eq!(spec_m.timeout_ms, 30_000);
+        assert_eq!(spec_m.inputs, vec!["specs/**"]);
+
+        let harness_m = &valid.prove.model[1];
+        assert_eq!(harness_m.name, "raft_harness");
+        assert_eq!(harness_m.kind, ProveModelKind::Harness);
+        assert_eq!(harness_m.package.as_deref(), Some("raft"));
+        assert_eq!(harness_m.target_kind, ProveTargetKind::Lib);
+        assert_eq!(harness_m.target.as_deref(), Some("raft"));
+        assert_eq!(harness_m.entry.as_deref(), Some("model_harness"));
+        assert_eq!(harness_m.search, ProveModelSearch::Dfs);
+        assert_eq!(harness_m.max_states, 500);
+        assert_eq!(harness_m.max_depth, 32);
+        assert!(!harness_m.check_deadlock);
+        assert_eq!(harness_m.timeout_ms, 5_000);
+
+        let dup = parse(&with_tasks(
+            "[[prove.model]]\nname = \"m\"\nkind = \"spec\"\nspec = \"a.json\"\n\
+             [[prove.model]]\nname = \"m\"\nkind = \"spec\"\nspec = \"b.json\"\n",
+        ))
+        .expect_err("duplicate target");
+        assert_eq!(dup.code, "workspace.prove_duplicate_target");
+
+        let bad_glob = parse(&with_tasks(
+            "[[prove.model]]\nname = \"m\"\nkind = \"spec\"\nspec = \"a.json\"\ninputs = [\"../x\"]\n",
+        ))
+        .expect_err("bad glob");
+        assert_eq!(bad_glob.code, "workspace.invalid_glob");
+
+        for bad in [
+            "[[prove.model]]\nname = \"m\"\nkind = \"spec\"\nspec = \"../a.json\"\n",
+            "[[prove.model]]\nname = \"m\"\nkind = \"spec\"\nspec = \"/abs/a.json\"\n",
+            "[[prove.model]]\nname = \"m\"\nkind = \"spec\"\n",
+            "[[prove.model]]\nname = \"m\"\nkind = \"spec\"\nspec = \"a.json\"\npackage = \"p\"\n",
+            "[[prove.model]]\nname = \"m\"\nkind = \"harness\"\nspec = \"a.json\"\npackage = \"p\"\ntarget = \"t\"\n",
+            "[[prove.model]]\nname = \"m\"\nkind = \"harness\"\npackage = \"p\"\n",
+            "[[prove.model]]\nname = \"m\"\nkind = \"harness\"\npackage = \"p\"\ntarget_kind = \"lib\"\ntarget = \"t\"\n",
+            "[[prove.model]]\nname = \"m\"\nkind = \"spec\"\nspec = \"a.json\"\nmax_states = 0\n",
+            "[[prove.model]]\nname = \"m\"\nkind = \"spec\"\nspec = \"a.json\"\nmax_depth = 5000\n",
+            "[[prove.model]]\nname = \"m\"\nkind = \"spec\"\nspec = \"a.json\"\ntimeout_ms = 50\n",
+        ] {
+            let err = parse(&with_tasks(bad)).expect_err("invalid [[prove.model]]");
+            assert_eq!(err.code, "workspace.invalid_schema", "case: {bad}");
+        }
+        let extra = parse(&with_tasks(
+            "[[prove.model]]\nname = \"m\"\nkind = \"spec\"\nspec = \"a.json\"\nextra = 1\n",
+        ))
+        .expect_err("unknown key");
+        assert_eq!(extra.code, "workspace.unknown_key");
     }
 }

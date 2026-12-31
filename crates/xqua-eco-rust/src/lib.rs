@@ -224,6 +224,11 @@ pub fn xqua_toml_weakening_reasons(base_bytes: &[u8], head_bytes: &[u8]) -> Vec<
     {
         reasons.push("removed [[prove.sim]] target".to_string());
     }
+    if aot_len(head_prove.and_then(|p| p.get("model")))
+        < aot_len(base_prove.and_then(|p| p.get("model")))
+    {
+        reasons.push("removed [[prove.model]] target".to_string());
+    }
 
     fn capability_profiles(
         caps: Option<&Item>,
@@ -440,6 +445,34 @@ argv = ["xqua", "test"]
             reasons
                 .iter()
                 .any(|r| r.contains("capability_profile on [[gates.checks]] `unit`")),
+            "{reasons:?}"
+        );
+    }
+
+    #[test]
+    fn detects_removed_prove_model_target() {
+        let base = br#"
+[workspace]
+schema = 1
+name = "w"
+members = []
+
+[[prove.model]]
+name = "lock_spec"
+kind = "spec"
+spec = "specs/lock.json"
+"#;
+        assert!(xqua_toml_weakening_reasons(base, base).is_empty());
+
+        let weakened = br#"
+[workspace]
+schema = 1
+name = "w"
+members = []
+"#;
+        let reasons = xqua_toml_weakening_reasons(base, weakened);
+        assert!(
+            reasons.iter().any(|r| r.contains("[[prove.model]]")),
             "{reasons:?}"
         );
     }

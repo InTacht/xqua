@@ -1116,6 +1116,96 @@ impl Default for ProveFormalSpec {
     }
 }
 
+/// Model-checking backend kind for a `[[prove.model]]` target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProveModelKind {
+    /// Declarative JSON state-machine spec (`xqua.model_spec.v1`).
+    Spec,
+    /// Compiled workspace harness binary driven via `XQUA_PROVE_MODEL_REQ`/`XQUA_PROVE_MODEL_RESP`.
+    Harness,
+}
+
+impl ProveModelKind {
+    /// Canonical lowercase spelling (`"spec"` or `"harness"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Spec => "spec",
+            Self::Harness => "harness",
+        }
+    }
+
+    /// Parse `"spec"` or `"harness"`.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "spec" => Some(Self::Spec),
+            "harness" => Some(Self::Harness),
+            _ => None,
+        }
+    }
+}
+
+/// Graph search order for bounded model checking.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProveModelSearch {
+    /// Breadth-first search (shortest counterexample guaranteed).
+    #[default]
+    Bfs,
+    /// Depth-first search.
+    Dfs,
+}
+
+impl ProveModelSearch {
+    /// Canonical lowercase spelling (`"bfs"` or `"dfs"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bfs => "bfs",
+            Self::Dfs => "dfs",
+        }
+    }
+
+    /// Parse `"bfs"` or `"dfs"`.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "bfs" => Some(Self::Bfs),
+            "dfs" => Some(Self::Dfs),
+            _ => None,
+        }
+    }
+}
+
+/// One `[[prove.model]]` target specification.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ProveModelSpec {
+    /// Unique target name matching `^[A-Za-z0-9_-]{1,64}$`.
+    pub name: String,
+    /// Model backend kind (`spec` or `harness`).
+    pub kind: ProveModelKind,
+    /// Safe repo-relative spec path (required iff `kind == Spec`).
+    pub spec: Option<String>,
+    /// Workspace package (required iff `kind == Harness`).
+    pub package: Option<String>,
+    /// Target kind (`test`, `bin`, or `lib`, default `test`).
+    pub target_kind: ProveTargetKind,
+    /// Target name within `package` (required iff `kind == Harness`).
+    pub target: Option<String>,
+    /// Optional test/entry selector (required when `kind == Harness` and `target_kind == Lib`).
+    pub entry: Option<String>,
+    /// Exploration search order (`bfs` or `dfs`, default `bfs`).
+    pub search: ProveModelSearch,
+    /// Maximum distinct states to explore (`1..=1_000_000`, default `10_000`).
+    pub max_states: usize,
+    /// Maximum exploration depth (`1..=4_096`, default `64`).
+    pub max_depth: usize,
+    /// Fail on non-terminal states with zero outgoing transitions (default `true`).
+    pub check_deadlock: bool,
+    /// Per-step wall-clock timeout in milliseconds (`100..=3_600_000`, default `30_000`).
+    pub timeout_ms: u64,
+    /// Validated repo-relative input globs for `--affected`.
+    pub inputs: Vec<String>,
+}
+
 /// Workspace-wide `[prove]` configuration declared in `xqua.toml`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct ProveSpec {
@@ -1139,6 +1229,9 @@ pub struct ProveSpec {
     pub sim: Vec<ProveSimSpec>,
     /// Declared `[prove.formal]` configuration.
     pub formal: ProveFormalSpec,
+    /// Declared `[[prove.model]]` targets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model: Vec<ProveModelSpec>,
 }
 
 /// One trusted Ed25519 public key declared under `[[gates.signing.trusted_keys]]`.

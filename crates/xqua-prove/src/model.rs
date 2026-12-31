@@ -17,7 +17,9 @@ use xqua_os::{
     Error, Host, ReadPatchMode, Result, SandboxMode, SandboxPolicy, TraceRequest, dev_null,
     system_optional_ro, touch_mtime,
 };
-use xqua_workspace::{ProveFormalSpec, ProveSpec, RustFormalBackend, ScopePolicy};
+use xqua_workspace::{
+    ProveFormalSpec, ProveModelSearch, ProveSpec, RustFormalBackend, ScopePolicy,
+};
 
 /// Maximum CAS corpus entries retained per fuzz target.
 pub const MAX_CORPUS_ENTRIES_PER_TARGET: usize = 4_096;
@@ -49,6 +51,16 @@ pub const MAX_PROVE_SIM_SEEDS: usize = 100_000;
 pub const MAX_PROVE_SIM_TICKS: u64 = 1_000_000;
 /// Maximum allowed `--nodes` for `xqua prove sim`.
 pub const MAX_PROVE_SIM_NODES: usize = 64;
+/// Maximum explored states allowed for `xqua prove model`.
+pub const MAX_MODEL_STATES: usize = 1_000_000;
+/// Maximum search depth allowed for `xqua prove model`.
+pub const MAX_MODEL_DEPTH: usize = 4_096;
+/// Maximum model certificate entries retained per workspace.
+pub const MAX_MODEL_CERT_ENTRIES_PER_WORKSPACE: usize = 256;
+/// Maximum frontier states sent per harness invocation.
+pub const MAX_MODEL_BATCH_STATES: usize = 512;
+/// Maximum regression tapes retained per fuzz target.
+pub const MAX_REGRESSION_TAPES_PER_TARGET: usize = 64;
 
 /// Verification lanes supported by `xqua prove`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -57,24 +69,27 @@ pub enum ProveLane {
     Fuzz,
     Sim,
     Formal,
+    Model,
 }
 
 impl ProveLane {
-    /// Canonical lowercase spelling (`"fuzz"`, `"sim"`, or `"formal"`).
+    /// Canonical lowercase spelling (`"fuzz"`, `"sim"`, `"formal"`, or `"model"`).
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Fuzz => "fuzz",
             Self::Sim => "sim",
             Self::Formal => "formal",
+            Self::Model => "model",
         }
     }
 
-    /// Parse `"fuzz"`, `"sim"`, `"formal"`, or `"lean"`.
+    /// Parse `"fuzz"`, `"sim"`, `"formal"`, `"lean"`, or `"model"`.
     pub fn parse(text: &str) -> Option<Self> {
         match text {
             "fuzz" => Some(Self::Fuzz),
             "sim" => Some(Self::Sim),
             "formal" | "lean" => Some(Self::Formal),
+            "model" => Some(Self::Model),
             _ => None,
         }
     }
@@ -118,6 +133,13 @@ pub enum ProveCommand {
         allow_unpinned: bool,
         allow_missing: bool,
         materialize_olean: bool,
+    },
+    Model {
+        target: Option<String>,
+        max_states: Option<usize>,
+        max_depth: Option<usize>,
+        search: Option<ProveModelSearch>,
+        check_deadlock: Option<bool>,
     },
     Promote {
         crash_id: String,
@@ -231,6 +253,10 @@ pub struct ProveSummary {
     pub sim_failures: usize,
     pub formal_theorems_verified: usize,
     pub formal_replayed: bool,
+    #[serde(default)]
+    pub model_targets: usize,
+    #[serde(default)]
+    pub model_counterexamples: usize,
     pub unverified_count: usize,
     pub duration_ms: u64,
 }
@@ -263,6 +289,8 @@ pub struct ProveReport {
     pub sim: Vec<SimTargetReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub formal: Option<FormalReport>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model: Vec<ModelTargetReport>,
     pub roots: ProveRoots,
     pub proof: ProveProofSummary,
     #[serde(default)]
@@ -310,6 +338,17 @@ pub struct CorpusEntry {
     pub added_at_ms: u64,
 }
 
+/// One regression tape entry retained in the 64-entry per-target ring.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegressionTape {
+    pub tape_id: String,
+    pub blob_key: String,
+    pub size_bytes: u64,
+    pub original_failure_sig: String,
+    pub added_at_ms: u64,
+    pub last_verified_ms: u64,
+}
+
 /// Persistent per-target fuzz corpus and crash index under `<home>/prove/corpus/<ws_key>/<target>.json`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProveCorpusIndex {
@@ -323,6 +362,8 @@ pub struct ProveCorpusIndex {
     pub entries: Vec<CorpusEntry>,
     #[serde(default)]
     pub crashes: Vec<CrashArtifact>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub regression_tapes: Vec<RegressionTape>,
     pub updated_at_ms: u64,
 }
 
@@ -337,6 +378,7 @@ impl ProveCorpusIndex {
             tree_hash: None,
             entries: Vec::new(),
             crashes: Vec::new(),
+            regression_tapes: Vec::new(),
             updated_at_ms: now_ms,
         }
     }
@@ -366,6 +408,14 @@ pub struct FuzzTargetReport {
     pub read_patch_blob: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub impurities: Vec<String>,
+    #[serde(default)]
+    pub regression_tapes_replayed: usize,
+    #[serde(default)]
+    pub regression_tapes_retained: usize,
+    #[serde(default)]
+    pub graduated_regression_tapes: usize,
+    #[serde(default)]
+    pub tape_recovered_crashes: usize,
 }
 
 /// One failed or nondeterministic seed observed during a DST campaign.
@@ -572,6 +622,152 @@ pub struct FormalReport {
     pub duration_ms: u64,
 }
 
+/// Outcome status for one `[[prove.model]]` target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelOutcomeStatus {
+    Exhaustive,
+    Bounded,
+    Counterexample,
+}
+
+impl ModelOutcomeStatus {
+    /// Canonical lowercase status string.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Exhaustive => "exhaustive",
+            Self::Bounded => "bounded",
+            Self::Counterexample => "counterexample",
+        }
+    }
+}
+
+/// One step in a [`ModelCounterexample`] trace.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelTraceStep {
+    pub depth: usize,
+    pub action: String,
+    pub state_hash: String,
+    pub state: serde_json::Value,
+}
+
+/// Counterexample trace produced when a model target violates an invariant or deadlocks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelCounterexample {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invariant: Option<String>,
+    pub depth: usize,
+    #[serde(default)]
+    pub trace: Vec<ModelTraceStep>,
+}
+
+/// Execution report for one `[[prove.model]]` target.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelTargetReport {
+    pub target: String,
+    pub kind: String,
+    pub search: String,
+    pub status: ModelOutcomeStatus,
+    pub passed: bool,
+    pub replayed: bool,
+    pub states_explored: usize,
+    pub transitions_taken: usize,
+    pub max_depth_reached: usize,
+    pub max_states_bound: usize,
+    pub max_depth_bound: usize,
+    pub check_deadlock: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counterexample: Option<ModelCounterexample>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_record: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_blob: Option<String>,
+    pub sandbox: String,
+    pub net_enforced: bool,
+    pub read_patch_status: String,
+    pub read_patch_backend: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_patch_blob: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub impurities: Vec<String>,
+    pub duration_ms: u64,
+}
+
+/// Cached bounded model checking certificate stored in a CAS record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelCertificateRecord {
+    pub schema: String,
+    pub v: u32,
+    pub kind: String,
+    pub key: String,
+    pub target: String,
+    pub target_kind: String,
+    pub search: String,
+    pub status: ModelOutcomeStatus,
+    pub passed: bool,
+    pub states_explored: usize,
+    pub transitions_taken: usize,
+    pub max_depth_reached: usize,
+    pub max_states_bound: usize,
+    pub max_depth_bound: usize,
+    pub check_deadlock: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counterexample: Option<ModelCounterexample>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_blob: Option<String>,
+    pub sandbox: String,
+    pub net_enforced: bool,
+    pub read_patch_status: String,
+    pub read_patch_backend: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_patch_blob: Option<String>,
+    pub created_at_ms: u64,
+}
+
+/// One tracked entry in `<home>/prove/model/<ws_key>.json` for CAS GC pinning.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelIndexEntry {
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_blob: Option<String>,
+    #[serde(default)]
+    pub trace_size: u64,
+    #[serde(default)]
+    pub read_patch_blob: String,
+    #[serde(default)]
+    pub read_patch_size: u64,
+    pub created_at_ms: u64,
+}
+
+/// Per-workspace model certificate index under `<home>/prove/model/<ws_key>.json`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelIndex {
+    pub schema: String,
+    pub v: u32,
+    pub ws_key: String,
+    #[serde(default)]
+    pub entries: Vec<ModelIndexEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree_hash: Option<String>,
+    pub updated_at_ms: u64,
+}
+
+impl ModelIndex {
+    /// Construct an empty model index for `ws_key`.
+    pub fn empty(ws_key: impl Into<String>, now_ms: u64) -> Self {
+        Self {
+            schema: "xqua.prove_model_index.v1".to_string(),
+            v: 1,
+            ws_key: ws_key.into(),
+            entries: Vec::new(),
+            tree_hash: None,
+            updated_at_ms: now_ms,
+        }
+    }
+}
+
 /// Result of `xqua prove promote`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PromoteReport {
@@ -603,6 +799,11 @@ pub fn fuzz_target_key(name: &str) -> String {
 /// Canonical `compiled_targets` map key for a `[[prove.sim]]` target.
 pub fn sim_target_key(name: &str) -> String {
     format!("sim:{name}")
+}
+
+/// Canonical `compiled_targets` map key for a `[[prove.model]]` target.
+pub fn model_target_key(name: &str) -> String {
+    format!("model:{name}")
 }
 
 /// True when `[prove.formal]` declares any Lean 4 target, directory, or toolchain.
