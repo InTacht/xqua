@@ -17,11 +17,13 @@ use xqua_os::{Error, FileMode, Fs, Host, LockHandle, LockMode, Result, atomic_wr
 use crate::model::{
     CorpusEntry, CorpusReport, CrashArtifact, FormalIndex, FormalIndexEntry,
     MAX_CORPUS_ENTRIES_PER_TARGET, MAX_CRASH_ARTIFACTS_PER_TARGET,
-    MAX_FORMAL_CERT_ENTRIES_PER_WORKSPACE, ProveCorpusIndex,
+    MAX_FORMAL_CERT_ENTRIES_PER_WORKSPACE, MAX_MODEL_CERT_ENTRIES_PER_WORKSPACE,
+    MAX_REGRESSION_TAPES_PER_TARGET, ModelIndex, ModelIndexEntry, ProveCorpusIndex, RegressionTape,
 };
 
 const CORPUS_SCHEMA: &str = "xqua.prove_corpus.v1";
 const FORMAL_INDEX_SCHEMA: &str = "xqua.prove_formal_index.v1";
+const MODEL_INDEX_SCHEMA: &str = "xqua.prove_model_index.v1";
 
 /// Compute the 64-hex workspace key for `<home>/prove/{corpus,formal,locks}`.
 pub fn workspace_key(fs: &dyn Fs, ws_root: &Path) -> Result<String> {
@@ -37,9 +39,9 @@ pub fn workspace_key(fs: &dyn Fs, ws_root: &Path) -> Result<String> {
     )))
 }
 
-/// Ensure `<home>/prove/{corpus,formal,locks}` exist lazily on existing v2 homes.
+/// Ensure `<home>/prove/{corpus,formal,model,locks}` exist lazily on existing v2 homes.
 pub fn ensure_prove_dirs(home: &Home, host: &Host<'_>) -> Result<()> {
-    for rel in ["prove/corpus", "prove/formal", "prove/locks"] {
+    for rel in ["prove/corpus", "prove/formal", "prove/model", "prove/locks"] {
         host.fs
             .create_dir_all(&home.path(rel))
             .map_err(|e| Error::from_io("prove.dir_create", e))?;
@@ -87,6 +89,11 @@ fn corpus_target_path(home: &Home, ws_key: &str, target: &str) -> Result<PathBuf
 fn formal_index_path(home: &Home, ws_key: &str) -> Result<PathBuf> {
     validate_ws_key(ws_key)?;
     Ok(home.path("prove/formal").join(format!("{ws_key}.json")))
+}
+
+fn model_index_path(home: &Home, ws_key: &str) -> Result<PathBuf> {
+    validate_ws_key(ws_key)?;
+    Ok(home.path("prove/model").join(format!("{ws_key}.json")))
 }
 
 fn lock_path(home: &Home, ws_key: &str) -> Result<PathBuf> {
@@ -166,6 +173,17 @@ fn validate_corpus_index(index: &ProveCorpusIndex) -> Result<()> {
             Error::invariant(
                 "prove.corpus_corrupt",
                 format!("crash {:?} has invalid minimized_blob", crash.crash_id),
+            )
+        })?;
+    }
+    for tape in &index.regression_tapes {
+        BlobKey::parse(&tape.blob_key).map_err(|_| {
+            Error::invariant(
+                "prove.corpus_corrupt",
+                format!(
+                    "regression tape {:?} has invalid blob key {:?}",
+                    tape.tape_id, tape.blob_key
+                ),
             )
         })?;
     }
@@ -271,6 +289,35 @@ pub fn enforce_crash_cap(crashes: &mut Vec<CrashArtifact>) {
     *crashes = list;
 }
 
+/// Apply deterministic cap eviction on `tapes` (`MAX_REGRESSION_TAPES_PER_TARGET`).
+/// Deduplicates by `blob_key` (keeping newest `last_verified_ms`) and evicts oldest
+/// `added_at_ms` (tie-break `blob_key`).
+pub fn enforce_regression_tape_cap(tapes: &mut Vec<RegressionTape>) {
+    let mut dedup: BTreeMap<String, RegressionTape> = BTreeMap::new();
+    for tape in tapes.drain(..) {
+        dedup
+            .entry(tape.blob_key.clone())
+            .and_modify(|existing| {
+                if tape.last_verified_ms >= existing.last_verified_ms {
+                    let earliest_added = existing.added_at_ms.min(tape.added_at_ms);
+                    *existing = tape.clone();
+                    existing.added_at_ms = earliest_added;
+                } else {
+                    existing.added_at_ms = existing.added_at_ms.min(tape.added_at_ms);
+                }
+            })
+            .or_insert(tape);
+    }
+    let mut list: Vec<RegressionTape> = dedup.into_values().collect();
+    if list.len() > MAX_REGRESSION_TAPES_PER_TARGET {
+        list.sort_by(|a, b| (&a.added_at_ms, &a.blob_key).cmp(&(&b.added_at_ms, &b.blob_key)));
+        let drop_count = list.len() - MAX_REGRESSION_TAPES_PER_TARGET;
+        list.drain(0..drop_count);
+    }
+    list.sort_by(|a, b| (&a.added_at_ms, &a.blob_key).cmp(&(&b.added_at_ms, &b.blob_key)));
+    *tapes = list;
+}
+
 fn build_blob_tree(cas: &Cas<'_>, blobs: &BTreeMap<String, u64>) -> Result<Option<TreeHash>> {
     if blobs.is_empty() {
         return Ok(None);
@@ -306,6 +353,11 @@ fn collect_all_corpus_blobs(indexes: &[ProveCorpusIndex]) -> BTreeMap<String, u6
             blobs
                 .entry(crash.minimized_blob.clone())
                 .or_insert(crash.minimized_size);
+        }
+        for tape in &index.regression_tapes {
+            blobs
+                .entry(tape.blob_key.clone())
+                .or_insert(tape.size_bytes);
         }
     }
     blobs
@@ -364,12 +416,47 @@ pub fn commit_fuzz_target(
     new_entries: Vec<CorpusEntry>,
     new_crashes: Vec<CrashArtifact>,
 ) -> Result<ProveCorpusIndex> {
+    commit_fuzz_target_with_tapes(
+        home,
+        host,
+        ws_key,
+        target,
+        new_entries,
+        new_crashes,
+        None,
+        Vec::new(),
+        None,
+    )
+}
+
+/// Commit corpus seeds, open crash artifacts, and 64-entry regression tapes for `target`
+/// atomically under the rank-18 workspace lock.
+#[allow(clippy::too_many_arguments)]
+pub fn commit_fuzz_target_with_tapes(
+    home: &Home,
+    host: &Host<'_>,
+    ws_key: &str,
+    target: &str,
+    new_entries: Vec<CorpusEntry>,
+    new_crashes: Vec<CrashArtifact>,
+    replace_crashes: Option<Vec<CrashArtifact>>,
+    new_tapes: Vec<RegressionTape>,
+    replace_tapes: Option<Vec<RegressionTape>>,
+) -> Result<ProveCorpusIndex> {
     let lock = acquire_prove_lock(home, host, ws_key)?;
     let mut index = load_corpus_index(home, host, ws_key, target)?;
     index.entries.extend(new_entries);
+    if let Some(crashes) = replace_crashes {
+        index.crashes = crashes;
+    }
     index.crashes.extend(new_crashes);
+    if let Some(tapes) = replace_tapes {
+        index.regression_tapes = tapes;
+    }
+    index.regression_tapes.extend(new_tapes);
     enforce_corpus_cap(&mut index.entries);
     enforce_crash_cap(&mut index.crashes);
+    enforce_regression_tape_cap(&mut index.regression_tapes);
     index.updated_at_ms = host.clock.wall_ms();
     let _tree = pin_corpus_indexes(home, host, ws_key, Some(&mut index))?;
     drop(lock);
@@ -506,6 +593,115 @@ pub fn record_formal_certificate(
     Ok(index)
 }
 
+/// Load the workspace model certificate index (`<home>/prove/model/<ws_key>.json`).
+pub fn load_model_index(home: &Home, host: &Host<'_>, ws_key: &str) -> Result<ModelIndex> {
+    let path = model_index_path(home, ws_key)?;
+    let bytes = match host.fs.read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return Ok(ModelIndex::empty(ws_key, host.clock.wall_ms()));
+        }
+        Err(e) => return Err(Error::from_io("prove.model_index_read", e)),
+    };
+    let index: ModelIndex = serde_json::from_slice(&bytes).map_err(|e| {
+        Error::invariant(
+            "prove.corpus_corrupt",
+            format!("corrupt model index {}: {e}", path.display()),
+        )
+    })?;
+    if index.schema != MODEL_INDEX_SCHEMA || index.v != 1 || index.ws_key != ws_key {
+        return Err(Error::invariant(
+            "prove.corpus_corrupt",
+            format!(
+                "model index {} has invalid schema or workspace mismatch",
+                path.display()
+            ),
+        ));
+    }
+    for entry in &index.entries {
+        if let Some(trace) = &entry.trace_blob {
+            BlobKey::parse(trace).map_err(|_| {
+                Error::invariant(
+                    "prove.corpus_corrupt",
+                    format!("model index entry {:?} has invalid trace_blob", entry.key),
+                )
+            })?;
+        }
+        if !entry.read_patch_blob.is_empty() {
+            BlobKey::parse(&entry.read_patch_blob).map_err(|_| {
+                Error::invariant(
+                    "prove.corpus_corrupt",
+                    format!(
+                        "model index entry {:?} has invalid read_patch_blob",
+                        entry.key
+                    ),
+                )
+            })?;
+        }
+    }
+    Ok(index)
+}
+
+/// Record a bounded model certificate's blobs under the rank-18 workspace lock and pin
+/// them via `Cas::retain_trees` (`state/roots/prove-model-<ws_key>`).
+pub fn record_model_certificate(
+    home: &Home,
+    host: &Host<'_>,
+    ws_key: &str,
+    entry: ModelIndexEntry,
+) -> Result<ModelIndex> {
+    let lock = acquire_prove_lock(home, host, ws_key)?;
+    let mut index = load_model_index(home, host, ws_key)?;
+
+    let mut dedup: BTreeMap<String, ModelIndexEntry> = BTreeMap::new();
+    for existing in index.entries.drain(..) {
+        dedup.insert(existing.key.clone(), existing);
+    }
+    dedup.insert(entry.key.clone(), entry);
+    let mut entries: Vec<ModelIndexEntry> = dedup.into_values().collect();
+    if entries.len() > MAX_MODEL_CERT_ENTRIES_PER_WORKSPACE {
+        entries.sort_by(|a, b| (&a.created_at_ms, &a.key).cmp(&(&b.created_at_ms, &b.key)));
+        let drop_count = entries.len() - MAX_MODEL_CERT_ENTRIES_PER_WORKSPACE;
+        entries.drain(0..drop_count);
+    }
+    entries.sort_by(|a, b| (&a.created_at_ms, &a.key).cmp(&(&b.created_at_ms, &b.key)));
+    index.entries = entries;
+    index.updated_at_ms = host.clock.wall_ms();
+
+    let cas = Cas::new(home, host);
+    let mut blobs: BTreeMap<String, u64> = BTreeMap::new();
+    for item in &index.entries {
+        if let Some(trace) = &item.trace_blob
+            && !trace.is_empty()
+        {
+            BlobKey::parse(trace)?;
+            blobs.entry(trace.clone()).or_insert(item.trace_size);
+        }
+        if !item.read_patch_blob.is_empty() {
+            BlobKey::parse(&item.read_patch_blob)?;
+            blobs
+                .entry(item.read_patch_blob.clone())
+                .or_insert(item.read_patch_size);
+        }
+    }
+    let meta_tree = build_blob_tree(&cas, &blobs)?;
+    index.tree_hash = meta_tree.as_ref().map(|t| t.as_str().to_string());
+
+    let path = model_index_path(home, ws_key)?;
+    let encoded = serde_json::to_vec_pretty(&index)
+        .map_err(|e| Error::operational("prove.model_index_encode", e.to_string()))?;
+    atomic_write(host.fs, &home.cas_tmp(), &path, &encoded, FileMode::Private)
+        .map_err(|e| Error::from_io("prove.model_index_write", e))?;
+
+    let root_id = RootId::parse(format!("prove-model-{ws_key}"))?;
+    match meta_tree {
+        Some(t) => cas.retain_trees(&root_id, &[t])?,
+        None => cas.retain_trees(&root_id, &[])?,
+    }
+    drop(lock);
+    Ok(index)
+}
+
 /// Execute `xqua prove corpus <ls|clean> [--target <NAME>]`.
 pub fn run_corpus_command(
     home: &Home,
@@ -582,5 +778,56 @@ pub fn run_corpus_command(
                 cleaned_targets,
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{collect_all_corpus_blobs, enforce_regression_tape_cap};
+    use crate::model::{MAX_REGRESSION_TAPES_PER_TARGET, ProveCorpusIndex, RegressionTape};
+
+    #[test]
+    fn regression_tape_cap_dedups_and_evicts_oldest() {
+        let mut tapes = Vec::new();
+        for i in 0..70u64 {
+            tapes.push(RegressionTape {
+                tape_id: format!("t{i:02}"),
+                blob_key: format!("{i:064x}"),
+                size_bytes: 10 + i,
+                original_failure_sig: "panic".to_string(),
+                added_at_ms: 1_000 + i,
+                last_verified_ms: 2_000 + i,
+            });
+        }
+        // Duplicate blob_key for i=5 with newer last_verified_ms.
+        tapes.push(RegressionTape {
+            tape_id: "t05-new".to_string(),
+            blob_key: format!("{:064x}", 5u64),
+            size_bytes: 15,
+            original_failure_sig: "panic-new".to_string(),
+            added_at_ms: 9_999,
+            last_verified_ms: 8_888,
+        });
+
+        enforce_regression_tape_cap(&mut tapes);
+        assert_eq!(tapes.len(), MAX_REGRESSION_TAPES_PER_TARGET);
+        // Oldest 6 (0..=5) evicted; 6..=69 retained.
+        assert_eq!(tapes[0].blob_key, format!("{:064x}", 6u64));
+        assert_eq!(tapes.last().unwrap().blob_key, format!("{:064x}", 69u64));
+    }
+
+    #[test]
+    fn collect_all_corpus_blobs_includes_regression_tapes() {
+        let mut idx = ProveCorpusIndex::empty("a".repeat(64), "fuzz_one", 1);
+        idx.regression_tapes.push(RegressionTape {
+            tape_id: "t1".to_string(),
+            blob_key: "b".repeat(64),
+            size_bytes: 42,
+            original_failure_sig: "sig".to_string(),
+            added_at_ms: 1,
+            last_verified_ms: 2,
+        });
+        let blobs = collect_all_corpus_blobs(&[idx]);
+        assert_eq!(blobs.get(&"b".repeat(64)), Some(&42));
     }
 }

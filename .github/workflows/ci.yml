@@ -311,7 +311,7 @@ jobs:
               python_ecosystem init loops
             untraced: >-
               sandbox untrusted_repo external_path_deps remote_cas
-              remote_exec edit_once incremental link_splice
+              remote_exec edit_once incremental link_splice prove_model_tapes
             hooks: >-
               scheduler journal_wal capacity_bench native_test incremental
     runs-on: ubuntu-24.04
@@ -573,7 +573,7 @@ jobs:
       - name: Test portable native engine CLI
         if: needs.changes.outputs.rust == 'true'
         shell: bash
-        run: xqua test -p xqua-cli --no-fail-fast --read-patch off --test init --test engine_portable --test exec --test sandbox --test readpatch --test daemon_autostart --test warm_intel_daemon --test remote_cas --test remote_exec --test test_cache --test prove --test lock_update --test shim --test js_ecosystem --test js_tsgo_flow --test python_ecosystem --test go_ecosystem --test untrusted_repo --test laws_sentinel --test capabilities
+        run: xqua test -p xqua-cli --no-fail-fast --read-patch off --test init --test engine_portable --test exec --test sandbox --test readpatch --test daemon_autostart --test warm_intel_daemon --test remote_cas --test remote_exec --test test_cache --test prove --test prove_model_tapes --test lock_update --test shim --test js_ecosystem --test js_tsgo_flow --test python_ecosystem --test go_ecosystem --test untrusted_repo --test laws_sentinel --test capabilities
       - name: Simulation smoke
         if: needs.changes.outputs.rust == 'true'
         shell: bash

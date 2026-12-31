@@ -24,10 +24,10 @@ pub use model::{
     CapabilityEnforcement, CapabilityKind, CapabilityProfile, CheckoutKind, CheckoutRecord,
     DEFAULT_PROVE_ALLOWED_AXIOMS, GateSpec, GateTestCachePolicy, LawEnforcement, LawsPolicy,
     Member, MemberStatus, MetricDecimal, ProveFormalSpec, ProveFuzzEngine, ProveFuzzSpec,
-    ProveSimKind, ProveSimSpec, ProveSpec, ProveTargetKind, QueueApprovals, REPO_MAY,
-    RemoteWorkspaceConfig, RepoMay, RustFormalBackend, SigningPolicy, TaskParamSpec, TaskParamType,
-    TaskSpec, TrustedKey, Workspace, WorkspaceStatus, WorkspaceTestSpec, merge_posture,
-    merge_sandbox,
+    ProveModelKind, ProveModelSearch, ProveModelSpec, ProveSimKind, ProveSimSpec, ProveSpec,
+    ProveTargetKind, QueueApprovals, REPO_MAY, RemoteWorkspaceConfig, RepoMay, RustFormalBackend,
+    SigningPolicy, TaskParamSpec, TaskParamType, TaskSpec, TrustedKey, Workspace, WorkspaceStatus,
+    WorkspaceTestSpec, merge_posture, merge_sandbox,
 };
 pub use registry::{CheckoutStore, Registration, Registry, validate_name};
 pub use scope::{ScopeClassification, ScopePolicy, classify_paths, glob_match, validate_glob};

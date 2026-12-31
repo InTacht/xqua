@@ -128,6 +128,7 @@ pub const HOME_DIRS: &[&str] = &[
     "loops/locks",
     "prove/corpus",
     "prove/formal",
+    "prove/model",
     "prove/locks",
     "bridge-workspaces",
     "bridge-workspaces/locks",
@@ -756,7 +757,7 @@ mod tests {
     #[test]
     fn test_home_prove_dirs_and_v2_adoption() {
         assert_eq!(HOME_VERSION, 2);
-        for dir in ["prove/corpus", "prove/formal", "prove/locks"] {
+        for dir in ["prove/corpus", "prove/formal", "prove/model", "prove/locks"] {
             assert!(HOME_DIRS.contains(&dir), "{dir} missing from HOME_DIRS");
         }
 
@@ -800,7 +801,7 @@ mod tests {
         let env2 = MapEnv::new().with_var("XQUA_HOME", fresh_root);
         let fresh = Home::resolve(&env2, &host).expect("resolve fresh");
         fresh.ensure(&host).expect("ensure fresh");
-        for dir in ["prove/corpus", "prove/formal", "prove/locks"] {
+        for dir in ["prove/corpus", "prove/formal", "prove/model", "prove/locks"] {
             assert!(
                 fs.metadata(&fresh.path(dir)).is_ok_and(|m| m.is_dir),
                 "{dir} must exist"

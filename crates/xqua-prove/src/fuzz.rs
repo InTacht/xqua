@@ -17,13 +17,15 @@ use xqua_os::{Error, FileMode, Host, ReadPatchStatus, Result};
 use xqua_workspace::{ProveFuzzEngine, ProveFuzzSpec, ProveTargetKind};
 
 use crate::{
-    corpus::{commit_fuzz_target, load_corpus_index, target_slug},
+    corpus::{commit_fuzz_target_with_tapes, load_corpus_index, target_slug},
     model::{
         CorpusEntry, CrashArtifact, FuzzTargetReport, MAX_PROVE_FUZZ_RUNS, MAX_PROVE_TIMEOUT_MS,
-        MAX_SHRINK_STEPS, MIN_PROVE_TIMEOUT_MS, ProveEnv, SplitMix64, binary_ro_paths,
-        format_seed_hex, materialize_prove_read_patch, parse_seed_u64, run_traced_with_timeout,
+        MAX_SHRINK_STEPS, MIN_PROVE_TIMEOUT_MS, ProveEnv, RegressionTape, SplitMix64,
+        binary_ro_paths, format_seed_hex, materialize_prove_read_patch, parse_seed_u64,
+        run_traced_with_timeout,
     },
     shrink::{FailureSignature, compute_failure_signature, format_crash_previews, shrink_input},
+    tape::{TAPE_MAGIC, recover_inflight_tape},
 };
 
 #[derive(Debug, Deserialize)]
@@ -452,6 +454,12 @@ pub fn run_fuzz_target(
     let mut new_entries = Vec::new();
     let mut new_crashes = Vec::new();
     let mut runs_executed = 0u64;
+    let mut regression_tapes_replayed = 0usize;
+    let mut graduated_regression_tapes = 0usize;
+    let mut tape_recovered_crashes = 0usize;
+    let mut graduated_tapes: Vec<RegressionTape> = Vec::new();
+    let mut replace_crashes: Option<Vec<CrashArtifact>> = None;
+    let mut replace_tapes: Option<Vec<RegressionTape>> = None;
 
     match spec.engine {
         ProveFuzzEngine::Libfuzzer => {
@@ -590,10 +598,182 @@ pub fn run_fuzz_target(
             let mut rng = SplitMix64::new(root_seed);
             let argv = target_argv(spec, binary);
             let input_path = scratch_dir.join("input.bin");
+            let tape_in_path = scratch_dir.join("tape.in");
+            let active_tape_path = scratch_dir.join("active.tape");
             let batch_in_path = scratch_dir.join("batch.in");
             let batch_out_path = scratch_dir.join("batch.out");
             let _ = host.fs.remove_file(&batch_in_path);
             let _ = host.fs.remove_file(&batch_out_path);
+
+            // Phase 0: Crash-first replay of open crashes & auto-graduation on fix.
+            let mut remaining_open_crashes = Vec::new();
+            for crash in &initial_index.crashes {
+                if let Ok(key) = BlobKey::parse(&crash.minimized_blob)
+                    && let Ok(min_bytes) = cas.get_blob(&key)
+                {
+                    let (traced, t0) = run_replay_with_tape_in(
+                        home,
+                        host,
+                        env,
+                        binary,
+                        &argv,
+                        &scratch_dir,
+                        &ro_paths,
+                        &spec.name,
+                        &crash.seed_hex,
+                        &input_path,
+                        &tape_in_path,
+                        &min_bytes,
+                        timeout_ms,
+                        true,
+                    )?;
+                    record_trace_summary(
+                        home,
+                        &cas,
+                        env,
+                        &scratch_dir,
+                        &ro_paths,
+                        t0,
+                        &traced,
+                        &mut trace_summary,
+                    )?;
+                    if failure_sig_from_outcome(&traced).is_some() {
+                        let duration_ms = host.clock.mono_ns().saturating_sub(start_ns) / 1_000_000;
+                        return Ok(FuzzTargetReport {
+                            target: spec.name.clone(),
+                            package: spec.package.clone(),
+                            engine: spec.engine.as_str().to_string(),
+                            runs_executed: 0,
+                            corpus_size: initial_index.entries.len(),
+                            new_corpus_entries: 0,
+                            unique_cov_digests: known_cov.len(),
+                            crashes: vec![crash.clone()],
+                            passed: false,
+                            duration_ms,
+                            corpus_tree: initial_index.tree_hash.clone(),
+                            sandbox: trace_summary.sandbox,
+                            net_enforced: trace_summary.net_enforced,
+                            read_patch_status: trace_summary.read_patch_status,
+                            read_patch_backend: trace_summary.read_patch_backend,
+                            read_patch_blob: trace_summary.read_patch_blob,
+                            impurities: trace_summary.impurities,
+                            regression_tapes_replayed,
+                            regression_tapes_retained: initial_index.regression_tapes.len(),
+                            graduated_regression_tapes,
+                            tape_recovered_crashes,
+                        });
+                    }
+                    let now_ms = host.clock.wall_ms();
+                    let tape_id = hex_trunc(
+                        &hash(
+                            "xqua/prove-tape/v1",
+                            &[spec.name.as_bytes(), crash.minimized_blob.as_bytes()],
+                        ),
+                        8,
+                    );
+                    graduated_tapes.push(RegressionTape {
+                        tape_id,
+                        blob_key: crash.minimized_blob.clone(),
+                        size_bytes: crash.minimized_size,
+                        original_failure_sig: crash.failure_sig.clone(),
+                        added_at_ms: now_ms,
+                        last_verified_ms: now_ms,
+                    });
+                    graduated_regression_tapes += 1;
+                } else {
+                    remaining_open_crashes.push(crash.clone());
+                }
+            }
+
+            // Phase 1: Replay 64-entry regression tape ring before new exploration.
+            let mut updated_tapes = initial_index.regression_tapes.clone();
+            let root_seed_hex = format_seed_hex(root_seed);
+            for tape in &mut updated_tapes {
+                if let Ok(key) = BlobKey::parse(&tape.blob_key)
+                    && let Ok(tape_bytes) = cas.get_blob(&key)
+                {
+                    let (traced, t0) = run_replay_with_tape_in(
+                        home,
+                        host,
+                        env,
+                        binary,
+                        &argv,
+                        &scratch_dir,
+                        &ro_paths,
+                        &spec.name,
+                        &root_seed_hex,
+                        &input_path,
+                        &tape_in_path,
+                        &tape_bytes,
+                        timeout_ms,
+                        true,
+                    )?;
+                    regression_tapes_replayed += 1;
+                    record_trace_summary(
+                        home,
+                        &cas,
+                        env,
+                        &scratch_dir,
+                        &ro_paths,
+                        t0,
+                        &traced,
+                        &mut trace_summary,
+                    )?;
+                    if let Some(sig) = failure_sig_from_outcome(&traced) {
+                        let crash = build_crash_artifact(
+                            &cas,
+                            &spec.name,
+                            &tape_bytes,
+                            &tape_bytes,
+                            &sig,
+                            &root_seed_hex,
+                            host.clock.wall_ms(),
+                        )?;
+                        new_crashes.push(crash);
+                        let committed = commit_fuzz_target_with_tapes(
+                            home,
+                            host,
+                            &env.ws_key,
+                            &spec.name,
+                            Vec::new(),
+                            new_crashes.clone(),
+                            Some(remaining_open_crashes),
+                            graduated_tapes,
+                            Some(updated_tapes),
+                        )?;
+                        let duration_ms = host.clock.mono_ns().saturating_sub(start_ns) / 1_000_000;
+                        return Ok(FuzzTargetReport {
+                            target: spec.name.clone(),
+                            package: spec.package.clone(),
+                            engine: spec.engine.as_str().to_string(),
+                            runs_executed,
+                            corpus_size: committed.entries.len(),
+                            new_corpus_entries: 0,
+                            unique_cov_digests: known_cov.len(),
+                            crashes: new_crashes,
+                            passed: false,
+                            duration_ms,
+                            corpus_tree: committed.tree_hash,
+                            sandbox: trace_summary.sandbox,
+                            net_enforced: trace_summary.net_enforced,
+                            read_patch_status: trace_summary.read_patch_status,
+                            read_patch_backend: trace_summary.read_patch_backend,
+                            read_patch_blob: trace_summary.read_patch_blob,
+                            impurities: trace_summary.impurities,
+                            regression_tapes_replayed,
+                            regression_tapes_retained: committed.regression_tapes.len(),
+                            graduated_regression_tapes,
+                            tape_recovered_crashes,
+                        });
+                    }
+                    tape.last_verified_ms = host.clock.wall_ms();
+                }
+            }
+
+            replace_crashes = Some(remaining_open_crashes);
+            replace_tapes = Some(updated_tapes);
+
+            // Phase 2: Streaming tape capture & fresh-child shrink verification.
 
             let gen_next_input =
                 |rng: &mut SplitMix64, seed_pool: &[Vec<u8>], iter_idx: u64| -> (u64, Vec<u8>) {
@@ -622,6 +802,7 @@ pub fn run_fuzz_target(
             let iter0_bytes = batch_items[0].1.clone();
             write_scratch_file(host, &input_path, &iter0_bytes)?;
             write_scratch_file(host, &batch_in_path, &encode_batch_in(&batch_items))?;
+            write_scratch_file(host, &active_tape_path, TAPE_MAGIC)?;
 
             let mut probe_env = default_env(&env.extra_env);
             xqua_os::env_upsert(&mut probe_env, "XQUA_PROVE_BATCH", "1".to_string());
@@ -639,6 +820,16 @@ pub fn run_fuzz_target(
                 &mut probe_env,
                 "XQUA_PROVE_INPUT",
                 input_path.to_string_lossy().into_owned(),
+            );
+            xqua_os::env_upsert(
+                &mut probe_env,
+                "XQUA_PROVE_TAPE_OUT",
+                active_tape_path.to_string_lossy().into_owned(),
+            );
+            xqua_os::env_upsert(
+                &mut probe_env,
+                "XQUA_PROVE_TAPE_MAX_BYTES",
+                spec.max_input_bytes.to_string(),
             );
             xqua_os::env_upsert(
                 &mut probe_env,
@@ -741,11 +932,27 @@ pub fn run_fuzz_target(
                                     )
                                 },
                             )?;
+                            let verified = verify_shrunk_in_fresh_child(
+                                home,
+                                host,
+                                env,
+                                binary,
+                                &argv,
+                                &scratch_dir,
+                                &ro_paths,
+                                &spec.name,
+                                &format_seed_hex(iter_seed),
+                                &input_path,
+                                &tape_in_path,
+                                &raw_bytes,
+                                &shrunk,
+                                timeout_ms,
+                            )?;
                             let crash = build_crash_artifact(
                                 &cas,
                                 &spec.name,
                                 &raw_bytes,
-                                &shrunk,
+                                &verified,
                                 &sig,
                                 &format_seed_hex(iter_seed),
                                 host.clock.wall_ms(),
@@ -771,17 +978,69 @@ pub fn run_fuzz_target(
                     }
 
                     if !parsed_any && let Some(sig) = failure_sig_from_outcome(&current_traced) {
-                        let raw_bytes = current_items
-                            .first()
-                            .map(|(_, b)| b.clone())
-                            .unwrap_or_default();
+                        let (raw_bytes, iter_seed) = if let Ok(tape_bytes) =
+                            host.fs.read(&active_tape_path)
+                            && let Some((rec_iter, rec_bytes)) =
+                                recover_inflight_tape(&tape_bytes, spec.max_input_bytes)
+                        {
+                            tape_recovered_crashes += 1;
+                            let seed = current_items
+                                .get(rec_iter as usize)
+                                .map(|(s, _)| *s)
+                                .unwrap_or(root_seed.wrapping_add(batch_offset + rec_iter));
+                            (rec_bytes, seed)
+                        } else {
+                            let bytes = current_items
+                                .first()
+                                .map(|(_, b)| b.clone())
+                                .unwrap_or_default();
+                            (bytes, root_seed)
+                        };
+                        let shrunk = shrink_input(
+                            &raw_bytes,
+                            &sig,
+                            MAX_SHRINK_STEPS,
+                            timeout_ms,
+                            host.clock,
+                            |candidate| {
+                                run_single_for_shrink(
+                                    home,
+                                    host,
+                                    env,
+                                    binary,
+                                    &argv,
+                                    &scratch_dir,
+                                    &ro_paths,
+                                    &spec.name,
+                                    iter_seed,
+                                    candidate,
+                                    timeout_ms,
+                                )
+                            },
+                        )?;
+                        let verified = verify_shrunk_in_fresh_child(
+                            home,
+                            host,
+                            env,
+                            binary,
+                            &argv,
+                            &scratch_dir,
+                            &ro_paths,
+                            &spec.name,
+                            &format_seed_hex(iter_seed),
+                            &input_path,
+                            &tape_in_path,
+                            &raw_bytes,
+                            &shrunk,
+                            timeout_ms,
+                        )?;
                         let crash = build_crash_artifact(
                             &cas,
                             &spec.name,
                             &raw_bytes,
-                            &raw_bytes,
+                            &verified,
                             &sig,
-                            &format_seed_hex(root_seed),
+                            &format_seed_hex(iter_seed),
                             host.clock.wall_ms(),
                         )?;
                         new_crashes.push(crash);
@@ -799,6 +1058,7 @@ pub fn run_fuzz_target(
                     }
                     write_scratch_file(host, &batch_in_path, &encode_batch_in(&current_items))?;
                     let _ = host.fs.remove_file(&batch_out_path);
+                    write_scratch_file(host, &active_tape_path, TAPE_MAGIC)?;
                     xqua_os::env_upsert(
                         &mut probe_env,
                         "XQUA_PROVE_SEED",
@@ -835,8 +1095,18 @@ pub fn run_fuzz_target(
                 // Universal single-input protocol: iteration 0 already ran inside `first_traced`.
                 runs_executed = 1;
                 if let Some(sig) = failure_sig_from_outcome(&first_traced) {
+                    let raw_bytes = if let Ok(tape_bytes) = host.fs.read(&active_tape_path)
+                        && let Some((_, rec_bytes)) =
+                            recover_inflight_tape(&tape_bytes, spec.max_input_bytes)
+                        && !rec_bytes.is_empty()
+                    {
+                        tape_recovered_crashes += 1;
+                        rec_bytes
+                    } else {
+                        iter0_bytes
+                    };
                     let shrunk = shrink_input(
-                        &iter0_bytes,
+                        &raw_bytes,
                         &sig,
                         MAX_SHRINK_STEPS,
                         timeout_ms,
@@ -857,11 +1127,27 @@ pub fn run_fuzz_target(
                             )
                         },
                     )?;
+                    let verified = verify_shrunk_in_fresh_child(
+                        home,
+                        host,
+                        env,
+                        binary,
+                        &argv,
+                        &scratch_dir,
+                        &ro_paths,
+                        &spec.name,
+                        &format_seed_hex(iter0_seed),
+                        &input_path,
+                        &tape_in_path,
+                        &raw_bytes,
+                        &shrunk,
+                        timeout_ms,
+                    )?;
                     let crash = build_crash_artifact(
                         &cas,
                         &spec.name,
-                        &iter0_bytes,
-                        &shrunk,
+                        &raw_bytes,
+                        &verified,
                         &sig,
                         &format_seed_hex(iter0_seed),
                         host.clock.wall_ms(),
@@ -889,6 +1175,16 @@ pub fn run_fuzz_target(
                         "XQUA_PROVE_INPUT",
                         input_path.to_string_lossy().into_owned(),
                     );
+                    xqua_os::env_upsert(
+                        &mut single_env,
+                        "XQUA_PROVE_TAPE_OUT",
+                        active_tape_path.to_string_lossy().into_owned(),
+                    );
+                    xqua_os::env_upsert(
+                        &mut single_env,
+                        "XQUA_PROVE_TAPE_MAX_BYTES",
+                        spec.max_input_bytes.to_string(),
+                    );
                     xqua_os::env_upsert(&mut single_env, "XQUA_PROVE_TARGET", spec.name.clone());
 
                     for iter in 1..max_runs {
@@ -897,6 +1193,7 @@ pub fn run_fuzz_target(
                         }
                         let (iter_seed, cand_bytes) = gen_next_input(&mut rng, &seed_pool, iter);
                         write_scratch_file(host, &input_path, &cand_bytes)?;
+                        write_scratch_file(host, &active_tape_path, TAPE_MAGIC)?;
                         xqua_os::env_upsert(
                             &mut single_env,
                             "XQUA_PROVE_SEED",
@@ -930,8 +1227,18 @@ pub fn run_fuzz_target(
                         )?;
 
                         if let Some(sig) = failure_sig_from_outcome(&traced) {
+                            let raw_bytes = if let Ok(tape_bytes) = host.fs.read(&active_tape_path)
+                                && let Some((_, rec_bytes)) =
+                                    recover_inflight_tape(&tape_bytes, spec.max_input_bytes)
+                                && !rec_bytes.is_empty()
+                            {
+                                tape_recovered_crashes += 1;
+                                rec_bytes
+                            } else {
+                                cand_bytes
+                            };
                             let shrunk = shrink_input(
-                                &cand_bytes,
+                                &raw_bytes,
                                 &sig,
                                 MAX_SHRINK_STEPS,
                                 timeout_ms,
@@ -952,11 +1259,27 @@ pub fn run_fuzz_target(
                                     )
                                 },
                             )?;
+                            let verified = verify_shrunk_in_fresh_child(
+                                home,
+                                host,
+                                env,
+                                binary,
+                                &argv,
+                                &scratch_dir,
+                                &ro_paths,
+                                &spec.name,
+                                &format_seed_hex(iter_seed),
+                                &input_path,
+                                &tape_in_path,
+                                &raw_bytes,
+                                &shrunk,
+                                timeout_ms,
+                            )?;
                             let crash = build_crash_artifact(
                                 &cas,
                                 &spec.name,
-                                &cand_bytes,
-                                &shrunk,
+                                &raw_bytes,
+                                &verified,
                                 &sig,
                                 &format_seed_hex(iter_seed),
                                 host.clock.wall_ms(),
@@ -986,13 +1309,16 @@ pub fn run_fuzz_target(
 
     let new_corpus_entries = new_entries.len();
     let passed = new_crashes.is_empty();
-    let committed = commit_fuzz_target(
+    let committed = commit_fuzz_target_with_tapes(
         home,
         host,
         &env.ws_key,
         &spec.name,
         new_entries,
         new_crashes.clone(),
+        replace_crashes,
+        graduated_tapes,
+        replace_tapes,
     )?;
 
     let duration_ms = host.clock.mono_ns().saturating_sub(start_ns) / 1_000_000;
@@ -1014,7 +1340,103 @@ pub fn run_fuzz_target(
         read_patch_backend: trace_summary.read_patch_backend,
         read_patch_blob: trace_summary.read_patch_blob,
         impurities: trace_summary.impurities,
+        regression_tapes_replayed,
+        regression_tapes_retained: committed.regression_tapes.len(),
+        graduated_regression_tapes,
+        tape_recovered_crashes,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_replay_with_tape_in(
+    home: &Home,
+    host: &Host<'_>,
+    env: &ProveEnv,
+    binary: &Path,
+    argv: &[String],
+    scratch_dir: &Path,
+    ro_paths: &[PathBuf],
+    target_name: &str,
+    seed_hex: &str,
+    input_path: &Path,
+    tape_in_path: &Path,
+    bytes: &[u8],
+    timeout_ms: u64,
+    sense_impurities: bool,
+) -> Result<(TracedEphemeralOutcome, xqua_build::CaptureClock)> {
+    write_scratch_file(host, input_path, bytes)?;
+    write_scratch_file(host, tape_in_path, bytes)?;
+    let mut child_env = default_env(&env.extra_env);
+    xqua_os::env_upsert(
+        &mut child_env,
+        "XQUA_PROVE_INPUT",
+        input_path.to_string_lossy().into_owned(),
+    );
+    xqua_os::env_upsert(
+        &mut child_env,
+        "XQUA_PROVE_TAPE_IN",
+        tape_in_path.to_string_lossy().into_owned(),
+    );
+    xqua_os::env_upsert(&mut child_env, "XQUA_PROVE_SEED", seed_hex.to_string());
+    xqua_os::env_upsert(&mut child_env, "XQUA_PROVE_TARGET", target_name.to_string());
+
+    run_traced_with_timeout(
+        home,
+        host,
+        env,
+        binary,
+        argv,
+        &env.ws_root,
+        &child_env,
+        scratch_dir,
+        ro_paths,
+        &[scratch_dir.to_path_buf()],
+        timeout_ms,
+        sense_impurities,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_shrunk_in_fresh_child(
+    home: &Home,
+    host: &Host<'_>,
+    env: &ProveEnv,
+    binary: &Path,
+    argv: &[String],
+    scratch_dir: &Path,
+    ro_paths: &[PathBuf],
+    target_name: &str,
+    seed_hex: &str,
+    input_path: &Path,
+    tape_in_path: &Path,
+    raw_bytes: &[u8],
+    shrunk_bytes: &[u8],
+    timeout_ms: u64,
+) -> Result<Vec<u8>> {
+    if shrunk_bytes == raw_bytes {
+        return Ok(shrunk_bytes.to_vec());
+    }
+    let (traced, _) = run_replay_with_tape_in(
+        home,
+        host,
+        env,
+        binary,
+        argv,
+        scratch_dir,
+        ro_paths,
+        target_name,
+        seed_hex,
+        input_path,
+        tape_in_path,
+        shrunk_bytes,
+        timeout_ms,
+        false,
+    )?;
+    if failure_sig_from_outcome(&traced).is_some() {
+        Ok(shrunk_bytes.to_vec())
+    } else {
+        Ok(raw_bytes.to_vec())
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

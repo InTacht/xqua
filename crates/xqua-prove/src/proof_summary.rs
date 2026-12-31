@@ -10,8 +10,9 @@ use xqua_cas::{
 use xqua_os::Result;
 
 use crate::model::{
-    FormalReport, FuzzTargetReport, MAX_EVIDENCE_PROVE_KEYS, ProveEnv, ProveLane,
-    ProveProofSummary, ProveRequest, ProveRoots, ProveSummary, SimTargetReport,
+    FormalReport, FuzzTargetReport, MAX_EVIDENCE_PROVE_KEYS, ModelOutcomeStatus, ModelTargetReport,
+    ProveEnv, ProveLane, ProveProofSummary, ProveRequest, ProveRoots, ProveSummary,
+    SimTargetReport,
 };
 
 const DISALLOWED_FORMAL_PROVEN_ASSUMPTIONS: &[&str] = &[
@@ -85,6 +86,7 @@ fn record_traced_posture(
 
 /// Aggregate lane reports into unified [`ProveSummary`], [`ProveRoots`] (capped at
 /// [`MAX_EVIDENCE_PROVE_KEYS`]), and Anneal-style [`ProveProofSummary`].
+#[allow(clippy::too_many_arguments)]
 pub fn finalize_prove_summary(
     env: &ProveEnv,
     request: &ProveRequest,
@@ -92,6 +94,7 @@ pub fn finalize_prove_summary(
     fuzz_reports: &[FuzzTargetReport],
     sim_reports: &[SimTargetReport],
     formal_report: Option<&FormalReport>,
+    model_reports: &[ModelTargetReport],
     duration_ms: u64,
 ) -> Result<(ProveSummary, ProveRoots, ProveProofSummary)> {
     let mut record_keys: BTreeSet<String> = BTreeSet::new();
@@ -297,6 +300,64 @@ pub fn finalize_prove_summary(
         }
     }
 
+    for model in model_reports {
+        if model.replayed && model.passed {
+            push_unique(
+                &mut replayed_verified,
+                format!("prove:model:{}:replayed_verified", model.target),
+            );
+        } else {
+            push_unique(&mut executed, format!("prove:model:{}", model.target));
+        }
+        insert_hex64(&mut record_keys, model.cert_record.as_deref());
+        insert_hex64(&mut blob_keys, model.trace_blob.as_deref());
+        insert_hex64(&mut blob_keys, model.read_patch_blob.as_deref());
+        if let Some(cert) = &model.cert_record
+            && is_hex64(cert)
+        {
+            witnesses.insert(format!("model_cert_{}", model.target), cert.clone());
+        }
+        record_traced_posture(
+            &model.sandbox,
+            model.net_enforced,
+            &model.read_patch_status,
+            &model.read_patch_backend,
+            &model.impurities,
+            &mut assumptions,
+            &mut unverified,
+        );
+        match model.status {
+            ModelOutcomeStatus::Exhaustive => {
+                push_unique(
+                    &mut assumed,
+                    format!(
+                        "model:{}:max_states={}:max_depth={}:deadlock={}",
+                        model.target,
+                        model.max_states_bound,
+                        model.max_depth_bound,
+                        model.check_deadlock
+                    ),
+                );
+                if model.passed {
+                    push_unique(&mut proven, format!("model:{}:exhaustive", model.target));
+                }
+            }
+            ModelOutcomeStatus::Bounded => {
+                push_unique(
+                    &mut assumed,
+                    format!(
+                        "model:{}:bounded:states={}:depth={}",
+                        model.target, model.max_states_bound, model.max_depth_bound
+                    ),
+                );
+                if model.passed {
+                    push_unique(&mut proven, format!("model:{}:bounded", model.target));
+                }
+            }
+            ModelOutcomeStatus::Counterexample => {}
+        }
+    }
+
     let mut records: Vec<String> = record_keys.into_iter().collect();
     let mut trees: Vec<String> = tree_keys.into_iter().collect();
     let mut blobs: Vec<String> = blob_keys.into_iter().collect();
@@ -353,6 +414,7 @@ pub fn finalize_prove_summary(
 
     let passed = fuzz_reports.iter().all(|r| r.passed)
         && sim_reports.iter().all(|r| r.passed)
+        && model_reports.iter().all(|r| r.passed)
         && formal_report
             .is_none_or(|f| f.lean_passed && f.rust_formal.as_ref().is_none_or(|rf| rf.passed));
 
@@ -365,6 +427,11 @@ pub fn finalize_prove_summary(
         sim_failures: sim_reports.iter().filter(|r| !r.passed).count(),
         formal_theorems_verified: formal_report.map_or(0, |f| f.theorems_verified_count),
         formal_replayed: formal_report.is_some_and(|f| f.replayed),
+        model_targets: model_reports.len(),
+        model_counterexamples: model_reports
+            .iter()
+            .filter(|r| r.status == ModelOutcomeStatus::Counterexample)
+            .count(),
         unverified_count: unverified.len(),
         duration_ms,
     };

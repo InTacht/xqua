@@ -2325,6 +2325,12 @@ fn test_mcp_build_prove_and_prove_promote_compact_budget() {
         }
         return;
     }
+    if let Ok(path) = std::env::var("XQUA_PROVE_INPUT") {
+        let payload = std::fs::read(path).unwrap();
+        if payload.starts_with(b"BUG!") {
+            panic!("BUG prefix");
+        }
+    }
 }
 "#,
     );
