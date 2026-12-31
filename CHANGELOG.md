@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-31
+
+### Added
+
+- `xqua-workspace`, `xqua-session`, `xqua-eco-rust`, `xqua-intel`, `xqua-mcp`, and `xqua-cli`: add `[laws]` read-only session path enforcement, polyglot Check-Mutation (reward-hacking) and `unsafe`/FFI taint sentinels across Rust, TypeScript/JavaScript, Python, and Go, and `[laws.autoresearch]` sandboxed metric-gated evaluation (`xqua laws check|eval|history` + MCP `laws_check`/`laws_eval`) (#268).
+- `xqua-workspace`, `xqua-eco-rust`, `xqua-intel`, `xqua-rs`, `xqua-engine`, `xqua-session`, `xqua-mcp`, and `xqua-cli`: add universal `[capabilities]` profiles (`pure`, `fs`, `net`, `clock`, `env`, `process`), polyglot static capability scanning (`xqua capabilities check|list` + MCP `capabilities_check`), `XQUA_VIRTUAL_CLOCK_MS` / `SimClock::from_virtual_clock_env`, and tighten-only runtime enforcement (`xqua test --capability-profile` and `[[gates.checks]].capability_profile`) across Rust and JS/Python/Go runners (#269).
+- `xqua-workspace`, `xqua-eco-rust`, `xqua-home`, `xqua-prove`, `xqua-mcp`, and `xqua-cli`: add bounded finite-state model checking (`[[prove.model]]` declarative `xqua.model_spec.v1` specs & frontier-batched harnesses, `xqua prove model`, canonical BLAKE3 state hashing, shortest BFS counterexamples, deadlock checks, and GC-pinned CAS certificates) and `XQT1` streaming fuzz choice tapes with crash-first replay, auto-graduation into a 64-entry regression tape ring, and fresh-child shrink verification (#270).
+
 ## [0.19.0] - 2026-12-30
 
 ### Added
