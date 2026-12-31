@@ -60,7 +60,7 @@ pub(crate) fn legacy_gate<'a>(
     repo_id: &str,
     commit: &str,
 ) -> Result<Option<LegacyGate<'a>>> {
-    if workspace.laws != Default::default() {
+    if workspace.laws != Default::default() || workspace.capabilities != Default::default() {
         return Ok(None);
     }
     let test = &workspace.test;
@@ -93,13 +93,13 @@ pub(crate) fn legacy_gate<'a>(
     }))
 }
 
-/// `--via cargo`, `xqua prove`, and `xqua laws` gates never applied `read_patch`.
+/// `--via cargo`, `xqua prove`, `xqua laws`, and `xqua capabilities` gates never applied `read_patch`.
 fn runs_without_tracing(argv: &[String]) -> bool {
     let mut words = argv.iter().map(String::as_str);
     words.next() == Some("xqua")
         && (argv
             .get(1)
-            .is_some_and(|verb| verb == "prove" || verb == "laws")
+            .is_some_and(|verb| matches!(verb.as_str(), "prove" | "laws" | "capabilities"))
             || words
                 .take_while(|word| *word != "--")
                 .any(|word| word == "--via" || word.starts_with("--via=")))

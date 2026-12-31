@@ -88,8 +88,8 @@ pub use js::{
 pub use lockfile_readers::{record_workspace_lockfile_readers, workspace_lockfile_readers};
 pub use metadata::{MetadataMode, MetadataOptions, run_metadata};
 pub use plan::{
-    EnginePlan, RootBin, TestPolicyConfig, UpliftedArtifact, enginekey, enginekey_for_workspace,
-    plan, plan_with_cwd,
+    CapabilityRuntimeSummary, EnginePlan, RootBin, RuntimeCapabilityProfile, TestPolicyConfig,
+    UpliftedArtifact, enginekey, enginekey_for_workspace, plan, plan_with_cwd,
 };
 pub use progress::{
     ProgressLevel, ProgressMode, ProgressReporter, SyncProgressReporter, resolve_progress_level,

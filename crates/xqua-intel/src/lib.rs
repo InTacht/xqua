@@ -12,6 +12,7 @@
 //! - Python modules (`.py`, `.pyi`) are indexed at schema epoch [`PY_INDEX_SCHEMA`].
 //! - Go packages (`.go`) are indexed at schema epoch [`GO_INDEX_SCHEMA`].
 
+mod capabilities;
 mod context;
 mod go_index;
 mod graph;
@@ -31,6 +32,10 @@ mod warm;
 
 use std::{collections::BTreeSet, path::Path};
 
+pub use capabilities::{
+    CapabilityFinding, CapabilityKind, CapabilityReport, CapabilityRule,
+    MAX_CAPABILITY_SNIPPET_BYTES, compute_capabilities, scan_capabilities_bytes,
+};
 pub use context::{build_context, build_failure_context};
 pub use graph::resolve_js_specifier;
 pub use index::{

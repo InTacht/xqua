@@ -12,6 +12,7 @@ use xqua_os::Host;
 mod affected_guard;
 mod agents;
 mod build;
+mod capabilities;
 mod clean;
 mod daemon;
 mod doctor;
@@ -163,6 +164,8 @@ enum Cmd {
     Prove(prove::ProveArgs),
     /// Read-only law verification, check-mutation/taint sentinels, and autoresearch metric loops.
     Laws(laws::LawsArgs),
+    /// Static polyglot capability checking and runtime capability profile inspection.
+    Capabilities(capabilities::CapabilitiesArgs),
     /// Deterministic campaign runner (`xqua sim --suite qa|integration|security|all`).
     ///
     /// Compiled in by the default `sim` feature. Flags override `xqua.config.json`
@@ -792,6 +795,35 @@ fn main() -> anyhow::Result<()> {
             let host = Host::real();
             let result =
                 open_home(&host, timeout_ns).and_then(|home| laws::run(&home, &host, &args));
+            match result {
+                Ok(out) => {
+                    if json {
+                        output::print_data(command, out.exit == 0, out.data);
+                    } else if !out.human.is_empty() {
+                        if out.exit == 0 {
+                            println!("{}", out.human);
+                        } else {
+                            eprintln!("{}", out.human);
+                        }
+                    }
+                    if out.exit == 0 {
+                        Ok(())
+                    } else {
+                        std::process::exit(out.exit);
+                    }
+                }
+                Err(error) => {
+                    output::finish(command, json, Err(error));
+                    Ok(())
+                }
+            }
+        }
+        Cmd::Capabilities(args) => {
+            let json = args.json();
+            let command = args.command();
+            let host = Host::real();
+            let result = open_home(&host, timeout_ns)
+                .and_then(|home| capabilities::run(&home, &host, &args));
             match result {
                 Ok(out) => {
                     if json {

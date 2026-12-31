@@ -127,6 +127,7 @@ pub struct JsRunOptions {
     /// via `spawn_direct` (no death-pipe supervisor).
     pub supervisor: Option<PathBuf>,
     pub extra_args: Vec<String>,
+    pub capability_profile: Option<crate::RuntimeCapabilityProfile>,
 }
 
 impl JsRunOptions {
@@ -145,6 +146,7 @@ impl JsRunOptions {
             read_patch: ReadPatchMode::Off,
             supervisor: None,
             extra_args: Vec::new(),
+            capability_profile: None,
         }
     }
 }
@@ -674,7 +676,13 @@ pub fn prepare_js(
         &out_dir,
         emit_into_worktree,
     );
-    let env = hermetic_env(&scratch_dir);
+    let mut env = hermetic_env(&scratch_dir);
+    crate::plan::apply_capability_profile_to_polyglot(
+        options.capability_profile.as_ref(),
+        &mut policy,
+        &worktree,
+        &mut env,
+    );
     let version_hash = hex_encode(&hash("xqua/tool-version/v1", &[kind.as_str().as_bytes()]));
     let file_hash = hex_encode(&hash(
         xqua_cas::hash::DOMAIN_TOOL,

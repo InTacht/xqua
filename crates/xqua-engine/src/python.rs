@@ -96,6 +96,7 @@ pub struct PyRunOptions {
     pub offline: bool,
     /// `xqua fmt --check`: pass `ruff format --check` and do not rewrite files.
     pub check: bool,
+    pub capability_profile: Option<crate::RuntimeCapabilityProfile>,
 }
 
 impl PyRunOptions {
@@ -113,6 +114,7 @@ impl PyRunOptions {
             supervisor: None,
             offline: true,
             check: false,
+            capability_profile: None,
         }
     }
 }
@@ -607,7 +609,7 @@ pub fn prepare_py(
     } else {
         build_argv(options, tool_kind, &tool_path, &scratch_dir, &worktree)
     };
-    let env_vars = hermetic_env(
+    let mut env_vars = hermetic_env(
         &scratch_dir,
         &tmp_dir,
         &site,
@@ -626,6 +628,12 @@ pub fn prepare_py(
     )?;
     policy.rw_paths.push(tmp_dir.clone());
     policy.hold_path(&worktree)?;
+    crate::plan::apply_capability_profile_to_polyglot(
+        options.capability_profile.as_ref(),
+        &mut policy,
+        &worktree,
+        &mut env_vars,
+    );
     let mut allowed_external_ro = allowed_ro(&tool_path, &env_dir, home, &selected);
     allowed_external_ro.push(tmp_dir.clone());
     let read_patch = PyReadPatch {

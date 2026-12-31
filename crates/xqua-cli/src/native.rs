@@ -282,6 +282,7 @@ const TEST_FLAGS: &[Flag] = &[
     switch("--no-test-prune"),
     switch("--no-failure-context"),
     value("--context-budget-bytes"),
+    value("--capability-profile"),
 ];
 
 const EXEC_FLAGS: &[Flag] = &[

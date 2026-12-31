@@ -124,9 +124,12 @@ pub const HOST_TRIPLE: &str = {
 /// Compare base and head `xqua.toml` bytes and return human-readable reasons if
 /// any verification gate, law policy, quarantine, or prove constraint was weakened.
 pub fn xqua_toml_weakening_reasons(base_bytes: &[u8], head_bytes: &[u8]) -> Vec<String> {
-    use std::{collections::BTreeSet, str::FromStr};
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        str::FromStr,
+    };
 
-    use toml_edit::{DocumentMut, Item};
+    use toml_edit::{DocumentMut, Item, TableLike, Value};
 
     let (Ok(base_str), Ok(head_str)) = (
         std::str::from_utf8(base_bytes),
@@ -221,6 +224,116 @@ pub fn xqua_toml_weakening_reasons(base_bytes: &[u8], head_bytes: &[u8]) -> Vec<
     {
         reasons.push("removed [[prove.sim]] target".to_string());
     }
+
+    fn capability_profiles(
+        caps: Option<&Item>,
+    ) -> BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)> {
+        let mut out = BTreeMap::new();
+        let Some(profiles_item) = caps.and_then(|c| c.get("profiles")) else {
+            return out;
+        };
+        let mut record = |table: &dyn TableLike| {
+            let Some(name) = table.get("name").and_then(Item::as_str) else {
+                return;
+            };
+            let allow = str_set(table.get("allow"));
+            let paths = str_set(table.get("paths"));
+            out.insert(name.to_string(), (allow, paths));
+        };
+        match profiles_item {
+            Item::ArrayOfTables(tables) => {
+                for table in tables.iter() {
+                    record(table);
+                }
+            }
+            Item::Value(Value::Array(arr)) => {
+                for value in arr.iter() {
+                    if let Some(table) = value.as_inline_table() {
+                        record(table);
+                    }
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+
+    fn gate_capability_profiles(doc: &DocumentMut) -> (BTreeSet<String>, BTreeMap<String, String>) {
+        let mut names = BTreeSet::new();
+        let mut profiles = BTreeMap::new();
+        let Some(checks) = doc.get("gates").and_then(|g| g.get("checks")) else {
+            return (names, profiles);
+        };
+        let mut record = |table: &dyn TableLike| {
+            let Some(name) = table.get("name").and_then(Item::as_str) else {
+                return;
+            };
+            names.insert(name.to_string());
+            if let Some(profile) = table.get("capability_profile").and_then(Item::as_str) {
+                profiles.insert(name.to_string(), profile.to_string());
+            }
+        };
+        match checks {
+            Item::ArrayOfTables(tables) => {
+                for table in tables.iter() {
+                    record(table);
+                }
+            }
+            Item::Value(Value::Array(arr)) => {
+                for value in arr.iter() {
+                    if let Some(table) = value.as_inline_table() {
+                        record(table);
+                    }
+                }
+            }
+            _ => {}
+        }
+        (names, profiles)
+    }
+
+    let base_caps = base_doc.get("capabilities");
+    let head_caps = head_doc.get("capabilities");
+    if enforcement_rank(head_caps.and_then(|c| c.get("enforce")))
+        < enforcement_rank(base_caps.and_then(|c| c.get("enforce")))
+    {
+        reasons.push("weakened [capabilities].enforce enforcement".to_string());
+    }
+    let base_default_profile = base_caps
+        .and_then(|c| c.get("default_profile"))
+        .and_then(Item::as_str);
+    let head_default_profile = head_caps
+        .and_then(|c| c.get("default_profile"))
+        .and_then(Item::as_str);
+    if base_default_profile.is_some() && head_default_profile.is_none() {
+        reasons.push("cleared [capabilities].default_profile".to_string());
+    }
+    let base_profiles = capability_profiles(base_caps);
+    let head_profiles = capability_profiles(head_caps);
+    for (name, (base_allow, base_paths)) in &base_profiles {
+        if let Some((head_allow, head_paths)) = head_profiles.get(name) {
+            for added in head_allow.difference(base_allow) {
+                reasons.push(format!(
+                    "expanded [[capabilities.profiles]] `{name}` allow with `{added}`"
+                ));
+            }
+            for removed in base_paths.difference(head_paths) {
+                reasons.push(format!(
+                    "removed [[capabilities.profiles]] `{name}` path `{removed}`"
+                ));
+            }
+        } else {
+            reasons.push(format!("removed [[capabilities.profiles]] `{name}`"));
+        }
+    }
+    let (_, base_gate_profiles) = gate_capability_profiles(&base_doc);
+    let (head_gate_names, head_gate_profiles) = gate_capability_profiles(&head_doc);
+    for gate_name in base_gate_profiles.keys() {
+        if head_gate_names.contains(gate_name) && !head_gate_profiles.contains_key(gate_name) {
+            reasons.push(format!(
+                "cleared capability_profile on [[gates.checks]] `{gate_name}`"
+            ));
+        }
+    }
     reasons
 }
 
@@ -243,5 +356,91 @@ mod host_triple_tests {
         };
         assert!(HOST_TRIPLE.starts_with(arch), "{HOST_TRIPLE} vs {arch}");
         assert!(HOST_TRIPLE.contains(os), "{HOST_TRIPLE} vs {os}");
+    }
+}
+
+#[cfg(test)]
+mod capabilities_weakening_tests {
+    use super::xqua_toml_weakening_reasons;
+
+    #[test]
+    fn detects_capabilities_weakening_cases() {
+        let base = br#"
+[workspace]
+schema = 1
+name = "w"
+members = []
+
+[capabilities]
+enforce = "deny"
+default_profile = "pure"
+
+[[capabilities.profiles]]
+name = "pure"
+allow = ["clock"]
+paths = ["crates/core/**", "crates/pure/**"]
+
+[[capabilities.profiles]]
+name = "worker"
+allow = ["fs"]
+paths = ["crates/worker/**"]
+
+[[gates.checks]]
+name = "unit"
+argv = ["xqua", "test"]
+capability_profile = "pure"
+"#;
+
+        assert!(xqua_toml_weakening_reasons(base, base).is_empty());
+
+        let weakened = br#"
+[workspace]
+schema = 1
+name = "w"
+members = []
+
+[capabilities]
+enforce = "warn"
+
+[[capabilities.profiles]]
+name = "pure"
+allow = ["clock", "net"]
+paths = ["crates/core/**"]
+
+[[gates.checks]]
+name = "unit"
+argv = ["xqua", "test"]
+"#;
+
+        let reasons = xqua_toml_weakening_reasons(base, weakened);
+        assert!(
+            reasons.iter().any(|r| r.contains("[capabilities].enforce")),
+            "{reasons:?}"
+        );
+        assert!(
+            reasons
+                .iter()
+                .any(|r| r.contains("[capabilities].default_profile")),
+            "{reasons:?}"
+        );
+        assert!(reasons.iter().any(|r| r.contains("worker")), "{reasons:?}");
+        assert!(
+            reasons
+                .iter()
+                .any(|r| r.contains("`pure` allow with `net`")),
+            "{reasons:?}"
+        );
+        assert!(
+            reasons
+                .iter()
+                .any(|r| r.contains("`pure` path `crates/pure/**`")),
+            "{reasons:?}"
+        );
+        assert!(
+            reasons
+                .iter()
+                .any(|r| r.contains("capability_profile on [[gates.checks]] `unit`")),
+            "{reasons:?}"
+        );
     }
 }

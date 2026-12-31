@@ -8,6 +8,8 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
+pub const VIRTUAL_CLOCK_ENV: &str = "XQUA_VIRTUAL_CLOCK_MS";
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MonoNanos(pub u64);
 
@@ -82,6 +84,24 @@ impl SimClock {
         let clock = Self::new();
         clock.wall_base_ms.store(wall_base_ms, Ordering::Release);
         clock
+    }
+
+    pub(crate) fn from_virtual_clock_str(raw: &str) -> Option<Self> {
+        let ms = raw.trim().parse::<u64>().ok()?;
+        Some(Self::with_wall_base_ms(ms))
+    }
+
+    /// Construct a `SimClock` seeded from `XQUA_VIRTUAL_CLOCK_MS` when set to
+    /// a valid `u64` millisecond timestamp.
+    pub fn from_virtual_clock_env() -> Option<Self> {
+        let raw = std::env::var(VIRTUAL_CLOCK_ENV).ok()?;
+        Self::from_virtual_clock_str(&raw)
+    }
+
+    /// Construct a `SimClock` seeded from `XQUA_VIRTUAL_CLOCK_MS`, or `0` if
+    /// unset or invalid.
+    pub fn from_virtual_clock_env_or_default() -> Self {
+        Self::from_virtual_clock_env().unwrap_or_default()
     }
 
     /// Strictly non-decreasing. `delta_ns == 0` leaves the clock unchanged.
@@ -458,5 +478,24 @@ mod tests {
             MonoNanos(10)
         );
         assert_eq!(handle.wall_now(), WallMillis(0));
+    }
+
+    #[test]
+    fn virtual_clock_env_parsing_and_default() {
+        assert_eq!(VIRTUAL_CLOCK_ENV, "XQUA_VIRTUAL_CLOCK_MS");
+        let parsed = SimClock::from_virtual_clock_str(" 1700000000123 ").expect("valid u64");
+        assert_eq!(parsed.wall_now(), WallMillis(1_700_000_000_123));
+        assert_eq!(parsed.mono_now(), MonoNanos(0));
+        assert!(SimClock::from_virtual_clock_str("-5").is_none());
+        assert!(SimClock::from_virtual_clock_str("not-a-number").is_none());
+        assert!(SimClock::from_virtual_clock_str("").is_none());
+
+        if std::env::var_os(VIRTUAL_CLOCK_ENV).is_none() {
+            assert!(SimClock::from_virtual_clock_env().is_none());
+            assert_eq!(
+                SimClock::from_virtual_clock_env_or_default().wall_now(),
+                WallMillis(0)
+            );
+        }
     }
 }

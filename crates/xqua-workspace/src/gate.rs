@@ -154,6 +154,12 @@ impl Workspace {
         if self.laws != Default::default() {
             settings.push(("laws", content_key(&self.laws)?));
         }
+        if self.capabilities != Default::default() {
+            settings.push(("capabilities", content_key(&self.capabilities)?));
+        }
+        if let Some(profile) = &gate.capability_profile {
+            settings.push(("capability_profile", profile.clone()));
+        }
         Ok(settings)
     }
 
@@ -250,6 +256,16 @@ mod tests {
                 TEST,
                 "",
                 "[laws]\npaths = [\"specs/**\"]\ntaint = \"deny\"\n",
+            ),
+            (
+                TEST,
+                "",
+                "[capabilities]\nenforce = \"warn\"\n[[capabilities.profiles]]\nname = \"pure\"\nallow = []\n",
+            ),
+            (
+                TEST,
+                "capability_profile = \"pure\"\n",
+                "[[capabilities.profiles]]\nname = \"pure\"\nallow = []\n",
             ),
         ] {
             assert_ne!(
@@ -366,6 +382,7 @@ mod tests {
                 read_patch: None,
                 test_cache: None,
                 allow_quarantined: false,
+                capability_profile: None,
                 ro_paths: Vec::new(),
             };
             assert_eq!(spec.kind(), kind, "{argv}");

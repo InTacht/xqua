@@ -520,6 +520,25 @@ pub fn run(home: &Home, host: &Host<'_>, args: &SessionArgs) -> Result<Output> {
                         crate::laws::enforce_laws_report(&report)?;
                     }
                 }
+                if ws.capabilities.enforce == xqua_workspace::CapabilityEnforcement::Deny {
+                    for repo in &pre_status.record.repos {
+                        let ctx = crate::run::Context {
+                            session: Some(pre_status.record.clone()),
+                            repo_id: repo.repo_id.clone(),
+                            worktree: PathBuf::from(&repo.worktree),
+                            checkout: repo.checkout_id.clone(),
+                            gate_workspace: Some(ws.clone()),
+                        };
+                        let (_, report) = crate::capabilities::evaluate_capabilities(
+                            home,
+                            host,
+                            &ctx,
+                            std::path::Path::new(&repo.worktree),
+                            None,
+                        )?;
+                        crate::capabilities::enforce_capabilities_report(&report)?;
+                    }
+                }
             }
             record_output(sessions.gate(id.as_str())?)
         }

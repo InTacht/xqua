@@ -41,6 +41,76 @@ use crate::{
     rustc_args,
 };
 
+/// Runtime capability profile passed from workspace/CLI `[capabilities]` into the engine.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RuntimeCapabilityProfile {
+    pub name: String,
+    pub allow_fs: bool,
+    pub allow_net: bool,
+    pub allow_clock: bool,
+    pub allow_env: bool,
+    pub allow_process: bool,
+    pub virtual_clock_ms: Option<u64>,
+    pub env_overrides: BTreeMap<String, String>,
+}
+
+/// Runtime capability enforcement summary recorded on [`crate::TestSummary`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CapabilityRuntimeSummary {
+    pub profile: String,
+    pub enforced_fs_ro: bool,
+    pub enforced_net_closed: bool,
+    pub enforced_env_strict: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub virtual_clock_ms: Option<u64>,
+    pub enforcement: String,
+}
+
+fn tighten_test_sandbox(sandbox: &mut Option<xqua_home::TestSandboxMode>) {
+    match sandbox {
+        None | Some(xqua_home::TestSandboxMode::Off) | Some(xqua_home::TestSandboxMode::Trace) => {
+            *sandbox = Some(xqua_home::TestSandboxMode::Auto);
+        }
+        Some(xqua_home::TestSandboxMode::Auto) | Some(xqua_home::TestSandboxMode::Require) => {}
+    }
+}
+
+pub(crate) fn apply_capability_profile_to_polyglot(
+    profile: Option<&RuntimeCapabilityProfile>,
+    policy: &mut xqua_os::SandboxPolicy,
+    worktree: &Path,
+    env: &mut BTreeMap<String, String>,
+) {
+    let Some(profile) = profile else {
+        return;
+    };
+    if !profile.allow_net {
+        policy.network = false;
+        if policy.mode == xqua_os::SandboxMode::Off {
+            policy.mode = xqua_os::SandboxMode::Auto;
+        }
+    }
+    if !profile.allow_fs {
+        policy.rw_paths.retain(|p| p != worktree);
+        if !policy.ro_paths.iter().any(|p| p == worktree) {
+            policy.ro_paths.push(worktree.to_path_buf());
+        }
+        if policy.mode == xqua_os::SandboxMode::Off {
+            policy.mode = xqua_os::SandboxMode::Auto;
+        }
+    }
+    if !profile.allow_process && policy.mode == xqua_os::SandboxMode::Off {
+        policy.mode = xqua_os::SandboxMode::Auto;
+    }
+    xqua_os::env_upsert(env, "XQUA_CAPABILITY_PROFILE", profile.name.clone());
+    if let Some(ms) = profile.virtual_clock_ms {
+        xqua_os::env_upsert(env, "XQUA_VIRTUAL_CLOCK_MS", ms.to_string());
+    }
+    for (k, v) in &profile.env_overrides {
+        xqua_os::env_upsert(env, k, v.clone());
+    }
+}
+
 /// Resolved `[test]` and gate test-cache/quarantine policy for an engine run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TestPolicyConfig {
@@ -49,6 +119,7 @@ pub struct TestPolicyConfig {
     pub test_inputs: Vec<String>,
     pub gate_test_cache: GateTestCacheMode,
     pub gate_allow_quarantined: bool,
+    pub capability_profile: Option<RuntimeCapabilityProfile>,
 }
 
 impl TestPolicyConfig {
@@ -78,12 +149,30 @@ impl TestPolicyConfig {
                 test_cfg.filter_prune = false;
             }
         }
+        if let Some(p) = &args.capability_profile {
+            if !p.allow_net {
+                test_cfg.network = Some(false);
+                tighten_test_sandbox(&mut test_cfg.sandbox);
+            }
+            if !p.allow_fs {
+                test_cfg.strict_ro_workspace = true;
+                tighten_test_sandbox(&mut test_cfg.sandbox);
+            }
+            if !p.allow_env {
+                test_cfg.env_isolation = xqua_home::TestEnvIsolation::Strict;
+                test_cfg.env_allowlist.clear();
+            }
+            if !p.allow_process {
+                tighten_test_sandbox(&mut test_cfg.sandbox);
+            }
+        }
         Self {
             config: test_cfg,
             pinned_quarantine: args.pinned_quarantine.clone(),
             test_inputs: args.test_inputs.clone(),
             gate_test_cache,
             gate_allow_quarantined: args.gate_allow_quarantined,
+            capability_profile: args.capability_profile.clone(),
         }
     }
 }
@@ -2657,5 +2746,47 @@ mod tests {
         assert!(ok.backend_digest.is_some());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_policy_config_tightens_with_capability_profile() {
+        let mut args = args("xqua test");
+        let mut cfg = Config::default();
+        cfg.test.network = Some(true);
+        cfg.test.sandbox = Some(xqua_home::TestSandboxMode::Off);
+        cfg.test.strict_ro_workspace = false;
+        cfg.test.env_isolation = xqua_home::TestEnvIsolation::Inherit;
+        cfg.test.env_allowlist = vec!["FOO".to_string()];
+
+        args.set_capability_profile(Some(RuntimeCapabilityProfile {
+            name: "pure".to_string(),
+            allow_fs: false,
+            allow_net: false,
+            allow_clock: false,
+            allow_env: false,
+            allow_process: false,
+            virtual_clock_ms: Some(1_700_000_000_000),
+            env_overrides: BTreeMap::from([("TZ".to_string(), "UTC".to_string())]),
+        }));
+        let policy = TestPolicyConfig::resolve(&args, &cfg, Purpose::Dev);
+        assert_eq!(policy.config.network, Some(false));
+        assert_eq!(
+            policy.config.sandbox,
+            Some(xqua_home::TestSandboxMode::Auto)
+        );
+        assert!(policy.config.strict_ro_workspace);
+        assert_eq!(
+            policy.config.env_isolation,
+            xqua_home::TestEnvIsolation::Strict
+        );
+        assert!(policy.config.env_allowlist.is_empty());
+
+        // Require stays Require (tighten-only).
+        cfg.test.sandbox = Some(xqua_home::TestSandboxMode::Require);
+        let policy_req = TestPolicyConfig::resolve(&args, &cfg, Purpose::Dev);
+        assert_eq!(
+            policy_req.config.sandbox,
+            Some(xqua_home::TestSandboxMode::Require)
+        );
     }
 }
