@@ -27,6 +27,7 @@ mod home;
 mod init;
 mod intel;
 mod key;
+mod laws;
 mod lock;
 mod lock_wait;
 mod loops;
@@ -160,6 +161,8 @@ enum Cmd {
     Shim(shim::ShimArgs),
     /// Unified fuzz, DST simulation, and Lean 4 / Rust formal verification (`xqua prove`).
     Prove(prove::ProveArgs),
+    /// Read-only law verification, check-mutation/taint sentinels, and autoresearch metric loops.
+    Laws(laws::LawsArgs),
     /// Deterministic campaign runner (`xqua sim --suite qa|integration|security|all`).
     ///
     /// Compiled in by the default `sim` feature. Flags override `xqua.config.json`
@@ -779,6 +782,35 @@ fn main() -> anyhow::Result<()> {
                 }
                 Err(error) => {
                     output::finish("prove", json, Err(error));
+                    Ok(())
+                }
+            }
+        }
+        Cmd::Laws(args) => {
+            let json = args.json();
+            let command = args.command();
+            let host = Host::real();
+            let result =
+                open_home(&host, timeout_ns).and_then(|home| laws::run(&home, &host, &args));
+            match result {
+                Ok(out) => {
+                    if json {
+                        output::print_data(command, out.exit == 0, out.data);
+                    } else if !out.human.is_empty() {
+                        if out.exit == 0 {
+                            println!("{}", out.human);
+                        } else {
+                            eprintln!("{}", out.human);
+                        }
+                    }
+                    if out.exit == 0 {
+                        Ok(())
+                    } else {
+                        std::process::exit(out.exit);
+                    }
+                }
+                Err(error) => {
+                    output::finish(command, json, Err(error));
                     Ok(())
                 }
             }

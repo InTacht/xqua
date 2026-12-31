@@ -2831,6 +2831,8 @@ pub struct EngineDone {
     pub affected_proof: Option<AffectedProofMeta>,
     /// One-shot failure context of a failing `xqua test`, sealed into evidence.
     pub failure_context: Option<xqua_intel::FailureContextReport>,
+    /// Non-fatal check-mutation sentinel report for `xqua test` when triggered.
+    pub check_mutated: Option<xqua_intel::CheckMutationReport>,
     /// The remote cache that was not used, because it is not approved.
     pub remote_unapproved: Option<crate::remote::UnapprovedRemote>,
 }
@@ -3475,6 +3477,7 @@ pub fn execute_engine_with_opts(
         network,
         affected_proof: None,
         failure_context: None,
+        check_mutated: None,
         remote_unapproved: remote_resolved.unapproved,
     })
 }
@@ -3944,6 +3947,12 @@ pub fn engine_value(done: &EngineDone, evidence: &str) -> Value {
     }
     crate::remote::insert_unapproved(&mut data, done.remote_unapproved.as_ref());
     insert_failure_context(&mut data, done.failure_context.as_ref());
+    if let Some(cm) = &done.check_mutated
+        && cm.triggered
+        && let Some(map) = data.as_object_mut()
+    {
+        map.insert("check_mutated".to_string(), json!(cm));
+    }
     data
 }
 
@@ -4141,6 +4150,39 @@ pub fn run_engine_exec_with_opts(
         };
         #[cfg(feature = "test-hooks")]
         maybe_dev_kill_after("f5");
+        if done.run.tests.is_some() {
+            let ws_opt = xqua_workspace::Workspaces::new(home, host)
+                .find_nearest(&done.workspace_root)
+                .ok()
+                .flatten();
+            let law_globs: Vec<String> = ws_opt
+                .as_ref()
+                .map(|ws| ws.laws.paths.clone())
+                .unwrap_or_default();
+            let session_base = context.session.as_ref().and_then(|rec| {
+                rec.repos
+                    .iter()
+                    .find(|r| r.repo_id == context.repo_id)
+                    .map(|r| r.base_commit.as_str())
+            });
+            if let Ok(cm) = xqua_intel::compute_check_mutation(
+                home,
+                host,
+                &done.workspace_root,
+                None,
+                session_base,
+                &law_globs,
+            ) && cm.triggered
+            {
+                if !json {
+                    eprintln!(
+                        "warning: check_mutated: {} finding(s); run `xqua laws check` for details",
+                        cm.findings.len()
+                    );
+                }
+                done.check_mutated = Some(cm);
+            }
+        }
         let data = engine_value(&done, &evidence);
         Ok(ExecBuild { done, data })
     })();

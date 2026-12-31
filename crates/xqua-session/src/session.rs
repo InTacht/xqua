@@ -1405,6 +1405,7 @@ impl<'a> Sessions<'a> {
             required_gates,
             protected_globs,
             high_risk_globs,
+            law_globs,
             signing_required,
             trusted_keys,
             queue_approvals,
@@ -1414,12 +1415,14 @@ impl<'a> Sessions<'a> {
                 loaded.required,
                 loaded.scope.protected.clone(),
                 loaded.scope.high_risk.clone(),
+                loaded.laws.paths.clone(),
                 loaded.signing.required,
                 loaded.signing.trusted_keys.clone(),
                 loaded.queue_approvals,
             )
         } else {
             (
+                Vec::new(),
                 Vec::new(),
                 Vec::new(),
                 Vec::new(),
@@ -1440,6 +1443,7 @@ impl<'a> Sessions<'a> {
             required_gates,
             protected_globs,
             high_risk_globs,
+            law_globs,
             signing_required,
             trusted_keys,
             repos: Vec::new(),
@@ -1820,6 +1824,8 @@ impl<'a> Sessions<'a> {
     ) -> Result<RepoDiffs> {
         if glob_set(&record.protected_globs) != glob_set(&workspace.scope.protected)
             || glob_set(&record.high_risk_globs) != glob_set(&workspace.scope.high_risk)
+            || (record.kind == SessionKind::Work
+                && glob_set(&record.law_globs) != glob_set(&workspace.laws.paths))
         {
             return Err(Error::usage(
                 "land.scope_changed",
@@ -1830,28 +1836,53 @@ impl<'a> Sessions<'a> {
             protected: record.protected_globs.clone(),
             high_risk: record.high_risk_globs.clone(),
         };
+        let law_policy = ScopePolicy {
+            protected: record.law_globs.clone(),
+            high_risk: Vec::new(),
+        };
         let git = self.git();
         let multi = record.repos.len() > 1;
+        let mut law_modified = Vec::new();
         let mut protected = Vec::new();
-        let mut computed = Vec::new();
+        let mut computed = Vec::with_capacity(record.repos.len());
         let mut changed_by_repo = Vec::with_capacity(record.repos.len());
         for repo in &record.repos {
             let repo_id = RepoId::parse(repo.repo_id.clone())?;
             let meta = git.open_meta(&repo_id)?;
             let changed = git.diff_paths(&meta, &repo.base_commit, &repo.commit)?;
+            let law_class = classify_paths(&law_policy, &changed);
             let class = classify_paths(&policy, &changed);
-            let protected_hits = if !class.protected_hits.is_empty()
+            let target_changed_opt = if (!law_class.protected_hits.is_empty()
+                || !class.protected_hits.is_empty())
                 && !repo.base_ref.starts_with("commit:")
                 && let Ok(target_tip) = git.resolve(&meta, &repo.base_ref)
                 && let Ok(compare_base) = git.merge_base(&meta, &target_tip, &repo.commit)
                 && compare_base != repo.base_commit
             {
-                let target_changed = git.diff_paths(&meta, &compare_base, &repo.commit)?;
-                classify_paths(&policy, &target_changed).protected_hits
+                Some(git.diff_paths(&meta, &compare_base, &repo.commit)?)
             } else {
-                class.protected_hits
+                None
+            };
+            let law_hits = match &target_changed_opt {
+                Some(target_changed) if !law_class.protected_hits.is_empty() => {
+                    classify_paths(&law_policy, target_changed).protected_hits
+                }
+                _ => law_class.protected_hits,
+            };
+            let protected_hits = match &target_changed_opt {
+                Some(target_changed) if !class.protected_hits.is_empty() => {
+                    classify_paths(&policy, target_changed).protected_hits
+                }
+                _ => class.protected_hits,
             };
             changed_by_repo.push((repo.repo_id.clone(), changed));
+            for path in law_hits {
+                if multi {
+                    law_modified.push(format!("{}:{path}", repo.repo_id));
+                } else {
+                    law_modified.push(path);
+                }
+            }
             for path in protected_hits {
                 if multi {
                     protected.push(format!("{}:{path}", repo.repo_id));
@@ -1860,6 +1891,18 @@ impl<'a> Sessions<'a> {
                 }
             }
             computed.push(class.high_risk_hits);
+        }
+        law_modified.sort();
+        law_modified.dedup();
+        if !law_modified.is_empty() {
+            return Err(Error::invariant(
+                "session.law_protected",
+                format!(
+                    "read-only law paths were modified: {}",
+                    law_modified.join(", ")
+                ),
+            )
+            .with_detail_list("paths", law_modified));
         }
         protected.sort();
         protected.dedup();
@@ -3036,6 +3079,7 @@ impl<'a> Sessions<'a> {
             required_gates: parent.required_gates.clone(),
             protected_globs: parent.protected_globs.clone(),
             high_risk_globs: parent.high_risk_globs.clone(),
+            law_globs: parent.law_globs.clone(),
             signing_required: parent.signing_required,
             trusted_keys: parent.trusted_keys.clone(),
             repos: Vec::new(),

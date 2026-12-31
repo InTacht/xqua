@@ -23,7 +23,8 @@ use xqua_os::{Error, GrantAccess, GrantSpec, MAX_GRANTS, ReadPatchMode, Result, 
 
 use crate::{
     model::{
-        BuildConfig, GateSpec, GateTestCachePolicy, GoWorkspaceConfig, JsWorkspaceConfig, Member,
+        AutoresearchDirection, AutoresearchSpec, BuildConfig, GateSpec, GateTestCachePolicy,
+        GoWorkspaceConfig, JsWorkspaceConfig, LawEnforcement, LawsPolicy, Member, MetricDecimal,
         ProveFormalSpec, ProveFuzzEngine, ProveFuzzSpec, ProveSimKind, ProveSimSpec, ProveSpec,
         ProveTargetKind, PythonWorkspaceConfig, QueueApprovals, RemoteWorkspaceConfig,
         RustFormalBackend, SigningPolicy, TaskParamSpec, TaskParamType, TaskSpec, TrustedKey,
@@ -38,6 +39,7 @@ const DEFINED_TABLES: &[&str] = &[
     "sessions",
     "gates",
     "scope",
+    "laws",
     "tasks",
     "build",
     "remote",
@@ -122,6 +124,8 @@ pub struct WorkspaceConfig {
     pub go: GoWorkspaceConfig,
     /// `[sessions].queue_approvals`, `Fresh` when absent.
     pub queue_approvals: QueueApprovals,
+    /// `[laws]`, empty when absent.
+    pub laws: LawsPolicy,
 }
 
 impl WorkspaceConfig {
@@ -280,6 +284,7 @@ pub fn parse_document(doc: &DocumentMut) -> Result<WorkspaceConfig> {
             "scope.high_risk needs at least one [gates].required entry",
         ));
     }
+    let laws = parse_laws(doc.get("laws"))?;
     let tasks = parse_tasks(doc.get("tasks"))?;
     let build = parse_build(doc.get("build"))?;
     let remote = parse_remote(doc.get("remote"))?;
@@ -306,6 +311,7 @@ pub fn parse_document(doc: &DocumentMut) -> Result<WorkspaceConfig> {
         python,
         go,
         queue_approvals,
+        laws,
     })
 }
 
@@ -1210,6 +1216,184 @@ fn parse_scope(item: Option<&Item>) -> Result<ScopePolicy> {
         protected,
         high_risk,
     })
+}
+
+const MAX_LAWS_GLOBS: usize = 256;
+
+fn parse_laws(item: Option<&Item>) -> Result<LawsPolicy> {
+    let Some(item) = item else {
+        return Ok(LawsPolicy::default());
+    };
+    let table = item
+        .as_table_like()
+        .ok_or_else(|| invalid_schema("[laws] must be a table"))?;
+    check_keys(
+        table,
+        &[
+            "paths",
+            "governed",
+            "taint",
+            "check_mutation",
+            "autoresearch",
+        ],
+        "laws",
+    )?;
+    let paths = optional_strings(table.get("paths"), "[laws].paths")?;
+    if paths.len() > MAX_LAWS_GLOBS {
+        return Err(invalid_schema(format!(
+            "[laws].paths accepts at most {MAX_LAWS_GLOBS} entries"
+        )));
+    }
+    for pattern in &paths {
+        validate_glob(pattern)?;
+    }
+    let governed = optional_strings(table.get("governed"), "[laws].governed")?;
+    if governed.len() > MAX_LAWS_GLOBS {
+        return Err(invalid_schema(format!(
+            "[laws].governed accepts at most {MAX_LAWS_GLOBS} entries"
+        )));
+    }
+    for pattern in &governed {
+        validate_glob(pattern)?;
+    }
+    let taint = optional_enum(
+        table.get("taint"),
+        LawEnforcement::parse,
+        "[laws].taint must be off, warn, or deny",
+    )?;
+    let check_mutation = optional_enum(
+        table.get("check_mutation"),
+        LawEnforcement::parse,
+        "[laws].check_mutation must be off, warn, or deny",
+    )?;
+    let autoresearch = parse_autoresearch(table.get("autoresearch"))?;
+    Ok(LawsPolicy {
+        paths,
+        governed,
+        taint,
+        check_mutation,
+        autoresearch,
+    })
+}
+
+fn parse_autoresearch(item: Option<&Item>) -> Result<Option<AutoresearchSpec>> {
+    let Some(item) = item else {
+        return Ok(None);
+    };
+    let table = item
+        .as_table_like()
+        .ok_or_else(|| invalid_schema("[laws.autoresearch] must be a table"))?;
+    check_keys(
+        table,
+        &[
+            "metric_cmd",
+            "metric_key",
+            "direction",
+            "baseline",
+            "min_delta",
+            "sandbox",
+            "network",
+            "timeout_secs",
+            "require_laws_intact",
+        ],
+        "laws.autoresearch",
+    )?;
+    let metric_cmd = optional_strings(table.get("metric_cmd"), "[laws.autoresearch].metric_cmd")?;
+    if metric_cmd.is_empty()
+        || metric_cmd
+            .iter()
+            .any(|arg| arg.is_empty() || arg.chars().any(|c| (c as u32) < 0x20 || c == '\u{7f}'))
+    {
+        return Err(invalid_schema(
+            "[laws.autoresearch].metric_cmd must be a non-empty array of non-empty strings without control characters",
+        ));
+    }
+    let metric_key = required_str(table.get("metric_key"), "[laws.autoresearch].metric_key")?;
+    if metric_key
+        .chars()
+        .any(|c| (c as u32) < 0x20 || c == '\u{7f}')
+    {
+        return Err(invalid_schema(
+            "[laws.autoresearch].metric_key must not contain control characters",
+        ));
+    }
+    let direction = optional_enum(
+        table.get("direction"),
+        AutoresearchDirection::parse,
+        "[laws.autoresearch].direction must be higher or lower",
+    )?
+    .ok_or_else(|| invalid_schema("[laws.autoresearch].direction is required"))?;
+    let baseline = match table.get("baseline") {
+        None => None,
+        Some(item) => Some(parse_metric_decimal_item(
+            item,
+            "[laws.autoresearch].baseline",
+        )?),
+    };
+    let min_delta = match table.get("min_delta") {
+        None => MetricDecimal::default(),
+        Some(item) => {
+            let val = parse_metric_decimal_item(item, "[laws.autoresearch].min_delta")?;
+            if val.is_negative() {
+                return Err(invalid_schema(
+                    "[laws.autoresearch].min_delta must be non-negative",
+                ));
+            }
+            val
+        }
+    };
+    let sandbox = optional_sandbox(table.get("sandbox"), "[laws.autoresearch].sandbox")?;
+    let network = optional_bool(table.get("network"), "[laws.autoresearch].network")?;
+    let timeout_secs = match table.get("timeout_secs") {
+        None => 300,
+        Some(item) => {
+            let raw = item.as_integer().ok_or_else(|| {
+                invalid_schema("[laws.autoresearch].timeout_secs must be an integer")
+            })?;
+            if !(1..=3600).contains(&raw) {
+                return Err(invalid_schema(
+                    "[laws.autoresearch].timeout_secs must be in 1..=3600",
+                ));
+            }
+            raw as u64
+        }
+    };
+    let require_laws_intact = optional_flag(
+        table.get("require_laws_intact"),
+        "[laws.autoresearch].require_laws_intact",
+    )?
+    .unwrap_or(true);
+    Ok(Some(AutoresearchSpec {
+        metric_cmd,
+        metric_key,
+        direction,
+        baseline,
+        min_delta,
+        sandbox,
+        network,
+        timeout_secs,
+        require_laws_intact,
+    }))
+}
+
+fn parse_metric_decimal_item(item: &Item, what: &str) -> Result<MetricDecimal> {
+    if let Some(i) = item.as_integer() {
+        return Ok(MetricDecimal::from_i64(i));
+    }
+    if let Some(f) = item.as_float() {
+        if !f.is_finite() {
+            return Err(invalid_schema(format!("{what} must be finite")));
+        }
+        return MetricDecimal::parse(&f.to_string())
+            .map_err(|err| invalid_schema(format!("{what}: {}", err.message)));
+    }
+    if let Some(s) = item.as_str() {
+        return MetricDecimal::parse(s)
+            .map_err(|err| invalid_schema(format!("{what}: {}", err.message)));
+    }
+    Err(invalid_schema(format!(
+        "{what} must be a number or decimal string"
+    )))
 }
 
 fn optional_strings(item: Option<&Item>, name: &str) -> Result<Vec<String>> {
@@ -2811,6 +2995,7 @@ mod tests {
             python: cfg.python,
             go: cfg.go,
             queue_approvals: cfg.queue_approvals,
+            laws: Default::default(),
         };
         assert_eq!(ws.task("build").map(|t| t.name.as_str()), Some("build"));
         assert_eq!(ws.task("missing"), None);
@@ -4087,6 +4272,7 @@ mod tests {
             python: parsed.python.clone(),
             go: parsed.go.clone(),
             queue_approvals: parsed.queue_approvals,
+            laws: Default::default(),
         };
         assert_eq!(
             ws.effective_test_cache("unit"),

@@ -580,11 +580,47 @@ pub(crate) fn run_in_with_daemon(
                 &start_dir,
                 &ImpactRequest {
                     base_ref: base.clone(),
-                    session_base_commit: session_base,
+                    session_base_commit: session_base.clone(),
                     files: files.clone(),
                 },
                 allow_auto_start,
             )?;
+            let ws_opt = xqua_workspace::Workspaces::new(home, host)
+                .find_nearest(&start_dir)
+                .ok()
+                .flatten();
+            let law_globs: Vec<String> = ws_opt
+                .as_ref()
+                .map(|ws| ws.laws.paths.clone())
+                .unwrap_or_default();
+            let check_mutated = xqua_intel::compute_check_mutation(
+                home,
+                host,
+                &start_dir,
+                base.as_deref(),
+                if base.is_none() {
+                    session_base.as_deref()
+                } else {
+                    None
+                },
+                &law_globs,
+            )
+            .unwrap_or_default();
+            let taint = ws_opt.as_ref().and_then(|ws| {
+                if ws.laws.governed.is_empty() {
+                    None
+                } else {
+                    xqua_intel::compute_taint(
+                        home,
+                        host,
+                        &start_dir,
+                        &ws.laws.governed,
+                        &law_globs,
+                        false,
+                    )
+                    .ok()
+                }
+            });
             let human = format!(
                 "base={} ({}) widened={} changed_files={} affected_packages={} affected_targets={}",
                 report.base_commit.as_deref().unwrap_or("none"),
@@ -594,7 +630,7 @@ pub(crate) fn run_in_with_daemon(
                 report.affected_packages.len(),
                 report.affected_targets.len(),
             );
-            let data = json!({
+            let mut data = json!({
                 "base_commit": report.base_commit,
                 "base_source": report.base_source,
                 "widened": report.widened,
@@ -605,7 +641,13 @@ pub(crate) fn run_in_with_daemon(
                 "affected_targets": report.affected_targets,
                 "affected_check_packages": report.affected_check_packages,
                 "affected_check_targets": report.affected_check_targets,
+                "check_mutated": check_mutated,
             });
+            if let Some(taint) = taint
+                && let Some(map) = data.as_object_mut()
+            {
+                map.insert("taint".to_string(), json!(taint));
+            }
             Ok(Output::new(data, human))
         }
         IntelCmd::Context {

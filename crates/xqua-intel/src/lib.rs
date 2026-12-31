@@ -22,6 +22,7 @@ mod overlay;
 mod parse;
 mod parse_js;
 mod py_index;
+mod sentinel;
 mod store;
 mod test_prune;
 mod test_reach;
@@ -65,6 +66,11 @@ pub use model::{
     TargetKind, TestGranularity, TestReachabilityPlan, Visibility, WideningScope,
     clamp_failure_budget, normalize_fs_path, normalize_posix_rel, to_workspace_rel,
     validate_rel_input,
+};
+pub use sentinel::{
+    CheckMutationFinding, CheckMutationKind, CheckMutationReport, TaintFinding, TaintKind,
+    TaintReport, analyze_check_mutation, glob_match as sentinel_glob_match, scan_taint_bytes,
+    scan_workspace_taint,
 };
 pub use store::base_index_key;
 pub use test_prune::{
@@ -520,4 +526,93 @@ fn collect_parse_errors(payload: &BaseIndexPayload) -> Vec<ParseErrorEntry> {
         }
     }
     out
+}
+
+/// Compute check-mutation (reward-hacking) findings for the workspace containing `start_dir`.
+pub fn compute_check_mutation(
+    home: &Home,
+    host: &Host<'_>,
+    start_dir: &Path,
+    base_ref: Option<&str>,
+    session_base_commit: Option<&str>,
+    law_globs: &[String],
+) -> Result<CheckMutationReport> {
+    let config = home.config(host)?;
+    let ws_git = overlay::resolve_workspace_git(home, host, start_dir)?;
+    let git = Git::new(home, host);
+    let Some(repo_root) = &ws_git.repo_root else {
+        return Ok(CheckMutationReport::default());
+    };
+    let base_commit = if let Some(spec) = base_ref {
+        let Some((commit, _)) = git
+            .rev_parse_commit(repo_root, spec)
+            .map_err(|_| Error::usage("intel.bad_base_ref", format!("invalid git ref {spec:?}")))?
+        else {
+            return Err(Error::usage(
+                "intel.bad_base_ref",
+                format!("--base {spec:?} does not resolve to a commit"),
+            ));
+        };
+        Some(commit)
+    } else if let Some(sc) = session_base_commit {
+        git.rev_parse_commit(repo_root, sc)
+            .ok()
+            .flatten()
+            .map(|(c, _)| c)
+    } else {
+        ws_git.head.as_ref().map(|(c, _)| c.clone())
+    };
+    let Some(base_commit) = base_commit else {
+        return Ok(CheckMutationReport::default());
+    };
+    let eff = overlay::load_effective_workspace(home, host, &config, &ws_git, false, false)?;
+    let raw_diff = git
+        .worktree_diff_status(repo_root, &base_commit)
+        .map_err(|e| Error::operational("intel.git_failed", e.message))?;
+    let mut symlinks = eff.worktree_symlinks.clone();
+    let diff_entries = overlay::relativize_diff_entries(
+        host,
+        repo_root,
+        &ws_git.ws_root,
+        &ws_git.workspace_rel,
+        &eff.payload.external_deps,
+        &eff.payload.external_deps,
+        &raw_diff,
+        &mut symlinks,
+    );
+    sentinel::analyze_check_mutation(
+        home,
+        host,
+        &ws_git.ws_root,
+        Some(repo_root.as_path()),
+        Some(&base_commit),
+        &diff_entries,
+        law_globs,
+    )
+}
+
+/// Scan governed workspace files (or all supported source files when `scan_all && governed_globs.is_empty()`)
+/// for `unsafe`, FFI, or type-escape taint constructs.
+pub fn compute_taint(
+    home: &Home,
+    host: &Host<'_>,
+    start_dir: &Path,
+    governed_globs: &[String],
+    law_globs: &[String],
+    scan_all: bool,
+) -> Result<TaintReport> {
+    if governed_globs.is_empty() && !scan_all {
+        return Ok(TaintReport::default());
+    }
+    let config = home.config(host)?;
+    let ws_git = overlay::resolve_workspace_git(home, host, start_dir)?;
+    let eff = overlay::load_effective_workspace(home, host, &config, &ws_git, false, false)?;
+    sentinel::scan_workspace_taint(
+        host,
+        &ws_git.ws_root,
+        &eff.payload.files,
+        governed_globs,
+        law_globs,
+        scan_all,
+    )
 }

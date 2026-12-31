@@ -317,6 +317,11 @@ pub fn run_in_with_daemon(
         && engine.is_none()
         && bridge.is_none()
         && matches!(command.as_slice(), [a, b, ..] if a == "xqua" && b == "prove");
+    let is_laws_gate = gate_info.is_some()
+        && engine.is_none()
+        && bridge.is_none()
+        && !is_prove_gate
+        && matches!(command.as_slice(), [a, b, ..] if a == "xqua" && b == "laws");
     let prove_needs_rust = if is_prove_gate {
         crate::prove::gate_needs_rust_build(home, host, &context, command)?
     } else {
@@ -456,7 +461,7 @@ pub fn run_in_with_daemon(
         Some(Lane::Native { verb, ceiling }) => Some((verb, ceiling)),
         Some(Lane::Sandboxed { .. }) | None => None,
     };
-    let runs_here = is_prove_gate || native_gate.is_some();
+    let runs_here = is_prove_gate || is_laws_gate || native_gate.is_some();
     let plain_spec = match (&bridge, &engine, runs_here) {
         (Some(_), _, _) | (_, Some(_), _) | (_, _, true) => None,
         (None, None, false) => {
@@ -528,7 +533,10 @@ pub fn run_in_with_daemon(
     }
 
     if let Some(gate) = &gate_info
-        && (exec_gate.is_some() || native_gate.is_some() || !gate.spec.ro_paths.is_empty())
+        && (exec_gate.is_some()
+            || native_gate.is_some()
+            || is_laws_gate
+            || !gate.spec.ro_paths.is_empty())
     {
         let read_patch = match gate.spec.read_patch.or(gate.ws_read_patch) {
             Some(mode) => mode,
@@ -539,6 +547,8 @@ pub fn run_in_with_daemon(
                 "readpatch.unsupported",
                 if exec_gate.is_some() {
                     "read_patch = \"require\" cannot cover an xqua exec gate: the run of the binary is not traced"
+                } else if is_laws_gate {
+                    "read_patch = \"require\" cannot cover an xqua laws gate: its run is not traced"
                 } else if native_gate.is_some() {
                     "read_patch = \"require\" cannot cover an xqua fmt or xqua sim gate: its run is not traced"
                 } else {
@@ -601,6 +611,19 @@ pub fn run_in_with_daemon(
     }
     if let (true, Some(gate)) = (is_prove_gate, &gate_info) {
         return run_prove_gate(
+            home,
+            host,
+            &context,
+            gate,
+            &actor,
+            &subject,
+            &events,
+            command,
+            args.no_cache,
+        );
+    }
+    if let (true, Some(gate)) = (is_laws_gate, &gate_info) {
+        return run_laws_gate(
             home,
             host,
             &context,
@@ -904,6 +927,7 @@ enum GateExtra<'a> {
     /// A command that ran past the action cache.
     Uncached(&'a UncachedRun),
     Prove(&'a crate::prove::ProveGateDone),
+    Laws,
 }
 
 fn push_unique_items(target: &mut Vec<String>, items: Vec<String>) {
@@ -999,6 +1023,16 @@ fn gate_proof_summary(
             assumed = p.assumed;
             witness_digest = p.witness_digest;
             toolchain = p.toolchain;
+        }
+        GateExtra::Laws => {
+            push_unique_items(&mut executed, vec!["laws".to_string()]);
+            push_unique_items(
+                &mut assumptions,
+                vec![
+                    "laws:in_process".to_string(),
+                    "readpatch:untraced".to_string(),
+                ],
+            );
         }
     }
     VerificationSummary {
@@ -1201,7 +1235,7 @@ fn seal_gate(
         };
         let mut body_val = body.to_value();
         match extra {
-            GateExtra::None | GateExtra::Exec(..) | GateExtra::Uncached(_) => {}
+            GateExtra::None | GateExtra::Exec(..) | GateExtra::Uncached(_) | GateExtra::Laws => {}
             GateExtra::Engine(done) => {
                 if let Some(roots) = done.run.test_cache_roots()
                     && (!roots.records.is_empty() || !roots.blobs.is_empty())
@@ -2208,6 +2242,132 @@ fn run_prove_gate(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn run_laws_gate(
+    home: &Home,
+    host: &Host<'_>,
+    context: &Context,
+    gate: &PreparedGate,
+    actor: &Actor,
+    subject: &Subject,
+    events: &EventLog<'_>,
+    argv: &[String],
+    no_cache: bool,
+) -> Result<RunResult> {
+    let started_at = host.clock.wall_ms();
+    let done = match crate::laws::run_gate_laws(
+        home,
+        host,
+        context,
+        argv,
+        gate.spec.sandbox,
+        gate.spec.network,
+    ) {
+        Ok(done) => done,
+        Err(error) => {
+            let _ = events.append(
+                "run.failed",
+                actor.clone(),
+                subject.clone(),
+                json!({"code": error.code}),
+            );
+            return Err(error);
+        }
+    };
+    let ended_at = host.clock.wall_ms();
+    let home = &home.renew_lock_deadline(host.clock.mono_ns());
+    let outcome = ProcessOutcome::Exited { exit: done.exit };
+    let command = GateCommand {
+        tool: "xqua".to_string(),
+        argv: argv.to_vec(),
+        cwd: ".".to_string(),
+        started_at,
+        ended_at,
+        outcome,
+    };
+    seal_gate(
+        home,
+        host,
+        context,
+        gate,
+        actor,
+        subject,
+        &command,
+        done.action_evidence_id.clone(),
+        no_cache,
+        GateExtra::Laws,
+    )?;
+    let record = xqua_build::ResultRecord {
+        key: format!("laws-{}", done.action_evidence_id),
+        platform_key: String::new(),
+        task_key: String::new(),
+        tool: ToolId {
+            invoked: "xqua".to_string(),
+            tool_path: std::env::current_exe().unwrap_or_default(),
+            file_hash: String::new(),
+            version_hash: String::new(),
+        },
+        argv: argv.to_vec(),
+        cwd: ".".to_string(),
+        env: BTreeMap::new(),
+        inputs: gate
+            .inputs
+            .iter()
+            .map(|(mount, tree)| (mount.as_str().to_string(), tree.as_str().to_string()))
+            .collect(),
+        outputs: Vec::new(),
+        output_tree: String::new(),
+        outcome,
+        stdout_blob: String::new(),
+        stderr_blob: String::new(),
+        stdout_truncated: false,
+        stderr_truncated: false,
+        started_at,
+        ended_at,
+        duration_ms: ended_at.saturating_sub(started_at),
+        setup_ms: 0,
+        trace_stops: 0,
+        session: context
+            .session
+            .as_ref()
+            .map(|s| s.id.clone())
+            .unwrap_or_default(),
+        checkout: context.checkout.clone(),
+        host: format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS),
+        sandbox: gate.spec.sandbox.as_str().to_string(),
+        network: gate.spec.network,
+        own_loopback: false,
+        read_patch_status: "untraced".to_string(),
+        read_patch_backend: String::new(),
+        read_patch_blob: String::new(),
+        read_patch_entries: 0,
+        write_patch_blob: None,
+        write_patch_entries: None,
+    };
+    events
+        .append(
+            "run.completed",
+            actor.clone(),
+            subject.clone(),
+            json!({
+                "key": record.key,
+                "exit": done.exit,
+                "state": record.outcome.as_str(),
+                "sandbox": record.sandbox,
+                "evidence": done.action_evidence_id,
+            }),
+        )
+        .map_err(crate::output::event_after_change)?;
+    Ok(RunResult {
+        record,
+        replayed: false,
+        remote_origin: None,
+        remote: None,
+        path_grants: None,
+        remote_unapproved: None,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn execute(
     home: &Home,
     host: &Host<'_>,
@@ -2541,6 +2701,13 @@ fn prepare_gate(
             "gate.dirty_worktree",
             "a gate run needs a clean worktree",
         ));
+    }
+    if !workspace.laws.is_empty()
+        && !matches!(gate.argv.as_slice(), [a, b, ..] if a == "xqua" && b == "laws")
+    {
+        let (_, laws_report) =
+            crate::laws::evaluate_laws(home, host, context, &context.worktree, None, false)?;
+        crate::laws::enforce_laws_report(&laws_report)?;
     }
     let (commit, commit_tree) = git.head(&context.worktree)?;
     if context.session.is_none()

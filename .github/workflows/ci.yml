@@ -143,13 +143,35 @@ jobs:
           tmp_json="$(mktemp -d)"
           trap 'rm -rf "$tmp_json"' EXIT
           xqua check --workspace --all-targets --json > "$tmp_json/cold.json"
+          if TMP_JSON="$tmp_json" PYTHONDONTWRITEBYTECODE=1 python3 - <<'PY'
+          import json, os, sys, time
+
+          with open(os.path.join(os.environ["TMP_JSON"], "cold.json"), encoding="utf-8") as fh:
+              doc = json.load(fh)
+          assert doc.get("ok") is True, f"cold check failed: {doc}"
+          units = doc.get("data", {}).get("receipt", {}).get("units", [])
+          racy_units = [u.get("unit") for u in units if u.get("shared") == "withheld:racy"]
+          if doc.get("data", {}).get("racy", 0) > 0 or racy_units:
+              print("settling cold withheld:racy units:", racy_units)
+              time.sleep(1.1)
+              sys.exit(0)
+          sys.exit(1)
+          PY
+          then
+            xqua check --workspace --all-targets --json > "$tmp_json/settle.json"
+          fi
           xqua check --workspace --all-targets --json > "$tmp_json/warm.json"
           cat "$tmp_json/warm.json"
           TMP_JSON="$tmp_json" PYTHONDONTWRITEBYTECODE=1 python3 - <<'PY'
           import json, os
 
           tmp_json = os.environ["TMP_JSON"]
-          for label in ("cold", "warm"):
+          labels = [
+              label
+              for label in ("cold", "settle", "warm")
+              if os.path.exists(os.path.join(tmp_json, f"{label}.json"))
+          ]
+          for label in labels:
               with open(os.path.join(tmp_json, f"{label}.json"), encoding="utf-8") as fh:
                   doc = json.load(fh)
               assert doc.get("ok") is True, f"{label} check failed: {doc}"
@@ -162,6 +184,10 @@ jobs:
                           f"[{label}] unit={u.get('unit')} scope={u.get('scope')} "
                           f"shared={shared} samples={samples}"
                       )
+              if label == "settle":
+                  racy = doc.get("data", {}).get("racy", 0)
+                  racy_units = [u for u in units if u.get("shared") == "withheld:racy"]
+                  assert racy == 0 and not racy_units, f"settle still had racy units: {racy_units}"
               bad_pkg = [u for u in units if u.get("shared") == "withheld:outside_pkg"]
               bad_root = [
                   u for u in units
@@ -268,7 +294,7 @@ jobs:
               progress target_dir signing_proof fmt cargoless_toolchain
               bridge_wsl lock_update cli session_leases events
             untraced: >-
-              readpatch shared_cache js_tsgo_flow
+              readpatch shared_cache js_tsgo_flow laws_sentinel
             hooks: ""
           - part: 2
             default: >-
@@ -547,7 +573,7 @@ jobs:
       - name: Test portable native engine CLI
         if: needs.changes.outputs.rust == 'true'
         shell: bash
-        run: xqua test -p xqua-cli --no-fail-fast --read-patch off --test init --test engine_portable --test exec --test sandbox --test readpatch --test daemon_autostart --test warm_intel_daemon --test remote_cas --test remote_exec --test test_cache --test prove --test lock_update --test shim --test js_ecosystem --test js_tsgo_flow --test python_ecosystem --test go_ecosystem --test untrusted_repo
+        run: xqua test -p xqua-cli --no-fail-fast --read-patch off --test init --test engine_portable --test exec --test sandbox --test readpatch --test daemon_autostart --test warm_intel_daemon --test remote_cas --test remote_exec --test test_cache --test prove --test lock_update --test shim --test js_ecosystem --test js_tsgo_flow --test python_ecosystem --test go_ecosystem --test untrusted_repo --test laws_sentinel
       - name: Simulation smoke
         if: needs.changes.outputs.rust == 'true'
         shell: bash

@@ -46,6 +46,367 @@ pub struct Workspace {
     /// Queue approval policy declared under `[sessions].queue_approvals`,
     /// frozen into work sessions at creation.
     pub queue_approvals: QueueApprovals,
+    /// Read-only laws, taint/check-mutation sentinels, and autoresearch policy under `[laws]`.
+    pub laws: LawsPolicy,
+}
+
+/// Enforcement level for `[laws].taint` and `[laws].check_mutation`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LawEnforcement {
+    /// Disabled.
+    #[default]
+    Off,
+    /// Surface findings in reports without failing gates.
+    Warn,
+    /// Fail closed when findings are present.
+    Deny,
+}
+
+impl LawEnforcement {
+    /// Canonical lowercase spelling (`"off"`, `"warn"`, or `"deny"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Warn => "warn",
+            Self::Deny => "deny",
+        }
+    }
+
+    /// Parse `"off"`, `"warn"`, or `"deny"`.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "off" => Some(Self::Off),
+            "warn" => Some(Self::Warn),
+            "deny" => Some(Self::Deny),
+            _ => None,
+        }
+    }
+}
+
+/// Optimization direction for `[laws.autoresearch].direction`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoresearchDirection {
+    /// Higher metric values are better.
+    Higher,
+    /// Lower metric values are better.
+    Lower,
+}
+
+impl AutoresearchDirection {
+    /// Canonical lowercase spelling (`"higher"` or `"lower"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Higher => "higher",
+            Self::Lower => "lower",
+        }
+    }
+
+    /// Parse `"higher"` or `"lower"`.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "higher" => Some(Self::Higher),
+            "lower" => Some(Self::Lower),
+            _ => None,
+        }
+    }
+}
+
+/// Fixed-point decimal with 9 fractional digits (scale `1_000_000_000`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct MetricDecimal {
+    /// Scaled integer value (`actual * 1_000_000_000`).
+    pub scaled: i128,
+}
+
+impl MetricDecimal {
+    /// Fixed-point scale (`10^9`).
+    pub const SCALE: i128 = 1_000_000_000;
+
+    /// Construct from a whole `i64`.
+    pub fn from_i64(value: i64) -> Self {
+        Self {
+            scaled: (value as i128) * Self::SCALE,
+        }
+    }
+
+    /// Parse an exact decimal string with at most 9 fractional digits (rejects rounding/truncation).
+    pub fn parse(text: &str) -> xqua_os::Result<Self> {
+        Self::parse_inner(text, false)
+    }
+
+    /// Parse a decimal string, rounding half-to-even at 9 fractional digits when needed.
+    pub fn parse_rounded_half_even(text: &str) -> xqua_os::Result<Self> {
+        Self::parse_inner(text, true)
+    }
+
+    fn parse_inner(text: &str, round_half_even: bool) -> xqua_os::Result<Self> {
+        let trimmed = text.trim();
+        let bad = |msg: &str| {
+            xqua_os::Error::operational("workspace.invalid_metric_decimal", msg.to_string())
+        };
+        if trimmed.is_empty() {
+            return Err(bad("metric decimal cannot be empty"));
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "nan" | "inf" | "+inf" | "-inf" | "infinity" | "+infinity" | "-infinity"
+        ) {
+            return Err(bad(&format!("invalid metric decimal {trimmed:?}")));
+        }
+        let (neg, rest) = if let Some(r) = trimmed.strip_prefix('-') {
+            (true, r)
+        } else if let Some(r) = trimmed.strip_prefix('+') {
+            (false, r)
+        } else {
+            (false, trimmed)
+        };
+        if rest.is_empty() {
+            return Err(bad(&format!("invalid metric decimal {trimmed:?}")));
+        }
+        let (mantissa, exp_opt) = match rest.find(['e', 'E']) {
+            Some(idx) => (&rest[..idx], Some(&rest[idx + 1..])),
+            None => (rest, None),
+        };
+        let explicit_exp: i64 = match exp_opt {
+            Some(exp_str) => {
+                if exp_str.is_empty() {
+                    return Err(bad(&format!("invalid exponent in {trimmed:?}")));
+                }
+                exp_str
+                    .parse::<i64>()
+                    .map_err(|_| bad(&format!("invalid exponent in {trimmed:?}")))?
+            }
+            None => 0,
+        };
+        let (int_part, frac_part) = match mantissa.split_once('.') {
+            Some((a, b)) => {
+                if b.contains('.') {
+                    return Err(bad(&format!("multiple decimal points in {trimmed:?}")));
+                }
+                (a, b)
+            }
+            None => (mantissa, ""),
+        };
+        if (int_part.is_empty() && frac_part.is_empty())
+            || !int_part.bytes().all(|b| b.is_ascii_digit())
+            || !frac_part.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(bad(&format!("invalid metric decimal {trimmed:?}")));
+        }
+        let mut digits: Vec<u8> = Vec::with_capacity(int_part.len() + frac_part.len());
+        digits.extend(int_part.bytes().map(|b| b - b'0'));
+        digits.extend(frac_part.bytes().map(|b| b - b'0'));
+        let first_nz = digits.iter().position(|&d| d != 0);
+        let Some(first_nz) = first_nz else {
+            return Ok(Self { scaled: 0 });
+        };
+        let mut digits = digits[first_nz..].to_vec();
+        let mut exp10 = explicit_exp
+            .checked_sub(frac_part.len() as i64)
+            .ok_or_else(|| bad(&format!("exponent underflow in {trimmed:?}")))?;
+        while digits.last() == Some(&0) {
+            digits.pop();
+            exp10 = exp10
+                .checked_add(1)
+                .ok_or_else(|| bad(&format!("exponent overflow in {trimmed:?}")))?;
+        }
+        let shift = exp10
+            .checked_add(9)
+            .ok_or_else(|| bad(&format!("exponent overflow in {trimmed:?}")))?;
+        let magnitude: u128 = if shift >= 0 {
+            let mut val: u128 = 0;
+            for &d in &digits {
+                val = val
+                    .checked_mul(10)
+                    .and_then(|v| v.checked_add(d as u128))
+                    .ok_or_else(|| bad(&format!("metric decimal overflow in {trimmed:?}")))?;
+            }
+            for _ in 0..shift {
+                val = val
+                    .checked_mul(10)
+                    .ok_or_else(|| bad(&format!("metric decimal overflow in {trimmed:?}")))?;
+            }
+            val
+        } else {
+            let drop_count = (-shift) as usize;
+            if !round_half_even {
+                return Err(bad(&format!(
+                    "metric decimal {trimmed:?} exceeds 9 fractional digits"
+                )));
+            }
+            if drop_count > digits.len() {
+                let extra = drop_count - digits.len();
+                if extra == 1
+                    && (digits[0] > 5 || (digits[0] == 5 && digits[1..].iter().any(|&d| d != 0)))
+                {
+                    1
+                } else {
+                    0
+                }
+            } else {
+                let split = digits.len() - drop_count;
+                let kept = &digits[..split];
+                let dropped = &digits[split..];
+                let mut val: u128 = 0;
+                for &d in kept {
+                    val = val
+                        .checked_mul(10)
+                        .and_then(|v| v.checked_add(d as u128))
+                        .ok_or_else(|| bad(&format!("metric decimal overflow in {trimmed:?}")))?;
+                }
+                let round_up = !dropped.is_empty()
+                    && (dropped[0] > 5
+                        || (dropped[0] == 5
+                            && (dropped[1..].iter().any(|&d| d != 0) || (val % 2 == 1))));
+                if round_up {
+                    val = val
+                        .checked_add(1)
+                        .ok_or_else(|| bad(&format!("metric decimal overflow in {trimmed:?}")))?;
+                }
+                val
+            }
+        };
+        let scaled = if !neg {
+            if magnitude > i128::MAX as u128 {
+                return Err(bad(&format!("metric decimal overflow in {trimmed:?}")));
+            }
+            magnitude as i128
+        } else {
+            let max_neg = (i128::MAX as u128) + 1;
+            if magnitude > max_neg {
+                return Err(bad(&format!("metric decimal underflow in {trimmed:?}")));
+            }
+            if magnitude == max_neg {
+                i128::MIN
+            } else {
+                -(magnitude as i128)
+            }
+        };
+        Ok(Self { scaled })
+    }
+
+    /// Checked addition.
+    pub fn checked_add(self, rhs: Self) -> Option<Self> {
+        self.scaled
+            .checked_add(rhs.scaled)
+            .map(|scaled| Self { scaled })
+    }
+
+    /// Checked subtraction.
+    pub fn checked_sub(self, rhs: Self) -> Option<Self> {
+        self.scaled
+            .checked_sub(rhs.scaled)
+            .map(|scaled| Self { scaled })
+    }
+
+    /// True when `< 0`.
+    pub fn is_negative(self) -> bool {
+        self.scaled < 0
+    }
+}
+
+impl std::fmt::Display for MetricDecimal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.scaled == 0 {
+            return f.write_str("0");
+        }
+        let abs = self.scaled.unsigned_abs();
+        let whole = abs / (Self::SCALE as u128);
+        let frac = abs % (Self::SCALE as u128);
+        if self.scaled < 0 {
+            f.write_str("-")?;
+        }
+        if frac == 0 {
+            write!(f, "{whole}")
+        } else {
+            let frac_str = format!("{frac:09}");
+            let trimmed = frac_str.trim_end_matches('0');
+            write!(f, "{whole}.{trimmed}")
+        }
+    }
+}
+
+impl Serialize for MetricDecimal {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+/// `[laws.autoresearch]` metric-gated loop configuration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AutoresearchSpec {
+    /// Command and arguments executed inside the OS sandbox.
+    pub metric_cmd: Vec<String>,
+    /// `"$stdout"` or a dot-separated JSON path in stdout.
+    pub metric_key: String,
+    /// Whether higher or lower metric values represent improvement.
+    pub direction: AutoresearchDirection,
+    /// Optional static baseline metric.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<MetricDecimal>,
+    /// Minimum improvement required to mark a run as `keep`.
+    pub min_delta: MetricDecimal,
+    /// OS sandbox mode for running `metric_cmd`.
+    #[serde(serialize_with = "serialize_sandbox_mode")]
+    pub sandbox: SandboxMode,
+    /// Whether `metric_cmd` may access the network.
+    pub network: bool,
+    /// Wall-clock timeout in seconds (`1..=3600`).
+    pub timeout_secs: u64,
+    /// Refuse to evaluate if laws/check-mutation/taint fail (`true` by default).
+    pub require_laws_intact: bool,
+}
+
+/// `[laws]` policy declared in `xqua.toml`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct LawsPolicy {
+    /// Repo-relative globs for read-only human law specs/oracles/golden tests.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    /// Repo-relative globs for implementation modules governed by laws.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub governed: Vec<String>,
+    /// Taint sentinel enforcement (`off`, `warn`, `deny`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub taint: Option<LawEnforcement>,
+    /// Check-mutation sentinel enforcement (`off`, `warn`, `deny`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check_mutation: Option<LawEnforcement>,
+    /// Optional autoresearch metric-gated configuration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub autoresearch: Option<AutoresearchSpec>,
+}
+
+impl LawsPolicy {
+    /// True when no `[laws]` configuration was declared.
+    pub fn is_empty(&self) -> bool {
+        self.paths.is_empty()
+            && self.governed.is_empty()
+            && self.taint.is_none()
+            && self.check_mutation.is_none()
+            && self.autoresearch.is_none()
+    }
+
+    /// Effective taint sentinel enforcement (`Warn` when `governed` is set and `taint` omitted).
+    pub fn effective_taint(&self) -> LawEnforcement {
+        match self.taint {
+            Some(mode) => mode,
+            None if !self.governed.is_empty() => LawEnforcement::Warn,
+            None => LawEnforcement::Off,
+        }
+    }
+
+    /// Effective check-mutation sentinel enforcement (`Warn` when `[laws]` is active and omitted).
+    pub fn effective_check_mutation(&self) -> LawEnforcement {
+        match self.check_mutation {
+            Some(mode) => mode,
+            None if !self.is_empty() => LawEnforcement::Warn,
+            None => LawEnforcement::Off,
+        }
+    }
 }
 
 /// Whether approvals of a session's pre-rebase subject count after a merge
@@ -1222,5 +1583,27 @@ mod tests {
         }
         assert_eq!(merge_sandbox(Require, None, RepoMay::Tighten), Require);
         assert_eq!(merge_sandbox(Off, None, RepoMay::Override), Off);
+    }
+
+    #[test]
+    fn metric_decimal_edge_cases() {
+        assert_eq!(
+            MetricDecimal::parse("10000000000000000000000000000000000000000e-40")
+                .expect("40-digit sci notation"),
+            MetricDecimal::from_i64(1)
+        );
+        assert_eq!(
+            MetricDecimal::parse("0.0000000000000000000000000000000000000000").expect("40 zeros"),
+            MetricDecimal::default()
+        );
+        assert!(MetricDecimal::parse("0.1234567891").is_err());
+        assert_eq!(
+            MetricDecimal::parse_rounded_half_even("0.30000000000000004")
+                .expect("rounded half even")
+                .to_string(),
+            "0.3"
+        );
+        let min_dec = MetricDecimal { scaled: i128::MIN };
+        assert!(min_dec.to_string().starts_with('-'));
     }
 }

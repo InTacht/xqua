@@ -638,8 +638,16 @@ pub(crate) fn load_prove_and_scope(
     let reg_ws = build::resolve_workspace_for_policy(home, host, context, ws_root)?;
     // Without an own `xqua.toml`, the registered one governs.
     let (prove_spec, declared_scope) = match (wt_cfg, reg_ws) {
-        (Some(cfg), _) => (cfg.prove, cfg.scope),
-        (None, Some(ws)) => (ws.prove, ws.scope),
+        (Some(cfg), _) => {
+            let mut scope = cfg.scope;
+            scope.protected.extend(cfg.laws.paths);
+            (cfg.prove, scope)
+        }
+        (None, Some(ws)) => {
+            let mut scope = ws.scope;
+            scope.protected.extend(ws.laws.paths);
+            (ws.prove, scope)
+        }
         (None, None) => Default::default(),
     };
     let scope = if let Some(ctx) = context
@@ -647,8 +655,10 @@ pub(crate) fn load_prove_and_scope(
     {
         // Freeze session scope policy inside work sessions so unapproved worktree
         // edits cannot weaken protected or high-risk rules.
+        let mut protected = rec.protected_globs.clone();
+        protected.extend(rec.law_globs.iter().cloned());
         ScopePolicy {
-            protected: rec.protected_globs.clone(),
+            protected,
             high_risk: rec.high_risk_globs.clone(),
         }
     } else {

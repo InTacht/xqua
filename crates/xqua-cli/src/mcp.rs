@@ -38,6 +38,7 @@ use crate::{
     fix::{self, FixArgs},
     fmt::{self, FmtArgs},
     intel::{self, IntelArgs, IntelCmd},
+    laws::{self, LawsArgs, LawsCmd},
     prove,
     run::{self, path_contains},
     session::{self, LeaseCmd, QueueCmd, SessionArgs, SessionCmd},
@@ -398,6 +399,28 @@ impl CliMcpHandler {
         let op = op.ok_or_else(|| ToolCallError::InvalidParams("missing `op`".to_string()))?;
         let session = self.session_arg(args, "session");
         let explicit_cwd = opt_str(args, "cwd");
+        if op == "laws_check" {
+            let base = opt_str(args, "base");
+            return Ok((|| {
+                let home = self.open_home(host)?;
+                let call_cwd =
+                    self.admitted_cwd(&home, host, explicit_cwd.as_deref(), session.as_deref())?;
+                let res = laws::run_in(
+                    &home,
+                    host,
+                    &LawsArgs {
+                        cmd: LawsCmd::Check {
+                            input: session,
+                            base,
+                            all: false,
+                            json: true,
+                        },
+                    },
+                    &call_cwd,
+                )?;
+                Ok(ToolOutcome::Ok { data: res.data })
+            })());
+        }
         let cmd = match op {
             "index" => IntelCmd::Index {
                 input: session.clone(),
@@ -1017,7 +1040,7 @@ impl CliMcpHandler {
         let op = op.ok_or_else(|| ToolCallError::InvalidParams("missing `op`".to_string()))?;
         if matches!(
             op,
-            "run" | "evidence_ls" | "evidence_show" | "evidence_verify"
+            "run" | "evidence_ls" | "evidence_show" | "evidence_verify" | "laws_eval"
         ) && args.contains_key("sign_key")
         {
             return Err(ToolCallError::InvalidParams(
@@ -1123,6 +1146,43 @@ impl CliMcpHandler {
                     Ok(ToolOutcome::Ok { data: output.data })
                 })())
             }
+            "laws_eval" => {
+                let session = self.session_arg(args, "session");
+                let explicit_cwd = opt_str(args, "cwd");
+                Ok((|| {
+                    let home = self.open_home(host)?;
+                    let call_cwd = self.admitted_cwd(
+                        &home,
+                        host,
+                        explicit_cwd.as_deref(),
+                        session.as_deref(),
+                    )?;
+                    let res = laws::run_in(
+                        &home,
+                        host,
+                        &LawsArgs {
+                            cmd: LawsCmd::Eval {
+                                input: session,
+                                base: None,
+                                baseline: None,
+                                compare_best: false,
+                                snapshot_on_keep: false,
+                                label: None,
+                                json: true,
+                            },
+                        },
+                        &call_cwd,
+                    )?;
+                    if res.exit == 0 {
+                        Ok(ToolOutcome::Ok { data: res.data })
+                    } else {
+                        Ok(ToolOutcome::NonZeroExit {
+                            exit: res.exit,
+                            data: res.data,
+                        })
+                    }
+                })())
+            }
             other => Err(ToolCallError::InvalidParams(format!(
                 "unknown xqua_gate op `{other}`"
             ))),
@@ -1139,7 +1199,7 @@ impl CliMcpHandler {
         let op = op.ok_or_else(|| ToolCallError::InvalidParams("missing `op`".to_string()))?;
         if matches!(
             op,
-            "run" | "evidence_ls" | "evidence_show" | "evidence_verify"
+            "run" | "evidence_ls" | "evidence_show" | "evidence_verify" | "laws_eval"
         ) && args.contains_key("sign_key")
         {
             return Err(ToolCallError::InvalidParams(

@@ -716,10 +716,9 @@ fn fix_scope(
     start: PathBuf,
 ) -> Result<(PathBuf, Vec<String>)> {
     if let Some(rec) = &context.session {
-        return Ok((
-            canon_simplified(host, &context.worktree),
-            rec.protected_globs.clone(),
-        ));
+        let mut globs = rec.protected_globs.clone();
+        globs.extend(rec.law_globs.iter().cloned());
+        return Ok((canon_simplified(host, &context.worktree), globs));
     }
     let mut cur = Some(start);
     while let Some(dir) = cur {
@@ -738,7 +737,9 @@ fn fix_scope(
             let text = std::str::from_utf8(&bytes).map_err(|_| {
                 Error::operational("workspace.invalid_schema", "xqua.toml is not valid UTF-8")
             })?;
-            let globs = xqua_workspace::parse_toml(text)?.scope.protected;
+            let cfg = xqua_workspace::parse_toml(text)?;
+            let mut globs = cfg.scope.protected;
+            globs.extend(cfg.laws.paths);
             return Ok((dir, globs));
         }
         if dir == root || !dir.starts_with(root) {
