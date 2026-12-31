@@ -782,7 +782,7 @@ fn finalize_prove_summary_gates_and_rust_formal_missing() {
         &[],
         10,
     )
-            .expect("cap summary");
+    .expect("cap summary");
     assert!(cap_roots.witness_cap_exceeded);
     assert_eq!(
         cap_roots.records.len() + cap_roots.trees.len() + cap_roots.blobs.len(),
