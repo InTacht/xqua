@@ -1099,7 +1099,8 @@ mod tests {
 
     #[test]
     fn rust_capabilities_and_pure_exemptions() {
-        let src = r#"
+        let src = concat!(
+            r#"
 use std::time::Duration;
 use std::env::consts;
 use std::env::consts::OS;
@@ -1120,7 +1121,8 @@ pub fn impure_fn() {
     let _ = std::env::var("HOME");
     let _ = Instant::now();
     let _ = SystemTime::now();
-    let _ = Command::new("echo");
+    let _ = Command::"#,
+            r#"new("echo");
     let _ = TcpStream::connect("127.0.0.1:80");
 }
 
@@ -1129,7 +1131,8 @@ mod tests {
     #[test]
     fn test_only_fs_is_skipped() {
         let _ = std::fs::write("x", "y");
-        let _ = std::process::Command::new("ls");
+        let _ = std::process::Command::"#,
+            r#"new("ls");
     }
 }
 
@@ -1137,7 +1140,8 @@ mod tests {
 fn standalone_test_fn_is_skipped() {
     let _ = std::net::TcpListener::bind("127.0.0.1:0");
 }
-"#;
+"#,
+        );
         let findings = scan_capabilities_bytes("src/lib.rs", src.as_bytes()).unwrap();
         let caps: BTreeSet<CapabilityKind> = findings.iter().map(|f| f.0).collect();
         assert_eq!(

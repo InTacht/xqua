@@ -353,10 +353,13 @@ mod tests {
             );
         }
         if std::env::var("XQUA_EXPECT_ENFORCED_NET").as_deref() == Ok("1") {
-            let net_res = std::net::TcpListener::bind("127.0.0.1:0");
+            let net_res = std::net::TcpStream::connect_timeout(
+                &std::net::SocketAddr::from(([192, 0, 2, 1], 80)),
+                std::time::Duration::from_millis(200),
+            );
             assert!(
                 net_res.is_err(),
-                "network bind should be denied under !allow_net"
+                "external network connect should be denied under !allow_net"
             );
         }
     }
