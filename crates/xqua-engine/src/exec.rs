@@ -6577,6 +6577,12 @@ impl Coordinator<'_> {
                 && slot.outline_pre == self.outline_pre[unit];
             if can_outline {
                 used_outline_cutoff = true;
+            } else if self.read_patch_mode != ReadPatchMode::Off && slot.read_patch_status == "off"
+            {
+                return Ok(Err(Freshness::Stale(RerunReason {
+                    code: "read_patch_off".to_string(),
+                    details: Vec::new(),
+                })));
             } else {
                 let details = if self.why_rerun {
                     slot.pre_parts
