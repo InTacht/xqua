@@ -4558,7 +4558,7 @@ impl Coordinator<'_> {
         }
         if matches!(found, Lookup::Miss) && self.stays_local_without_trace() {
             self.fall_back(unit, FallbackWhy::ReadPatchOff)?;
-            return self.job(unit).map(Some);
+            return self.start(unit).map(Some);
         }
         let now = self.host.clock.mono_ns();
         let claim_key = self.claim_key(unit)?;
@@ -6005,13 +6005,22 @@ impl Coordinator<'_> {
 
         #[cfg(target_os = "macos")]
         let real_ld = {
-            let dev_dir = xqua_os::env_get(own_env, "DEVELOPER_DIR").unwrap_or_default();
-            let sdkroot = xqua_os::env_get(own_env, "SDKROOT").unwrap_or_default();
-            let toolchains = xqua_os::env_get(own_env, "TOOLCHAINS").unwrap_or_default();
-            let cached = self.macos_sdk_cached(dev_dir, sdkroot, toolchains, own_path);
-            (!cached.real_clang.is_empty())
-                .then(|| PathBuf::from(&cached.real_clang))
-                .or_else(|| find_in_path(own_path, &["clang", "cc"]))
+            let path_cc = find_in_path(own_path, &["cc"]);
+            if path_cc
+                .as_deref()
+                .is_some_and(|p| p != Path::new("/usr/bin/cc"))
+            {
+                path_cc
+            } else {
+                let dev_dir = xqua_os::env_get(own_env, "DEVELOPER_DIR").unwrap_or_default();
+                let sdkroot = xqua_os::env_get(own_env, "SDKROOT").unwrap_or_default();
+                let toolchains = xqua_os::env_get(own_env, "TOOLCHAINS").unwrap_or_default();
+                let cached = self.macos_sdk_cached(dev_dir, sdkroot, toolchains, own_path);
+                (!cached.real_clang.is_empty())
+                    .then(|| PathBuf::from(&cached.real_clang))
+                    .or(path_cc)
+                    .or_else(|| find_in_path(own_path, &["clang"]))
+            }
         };
         #[cfg(all(unix, not(target_os = "macos")))]
         let real_ld = find_in_path(own_path, &["cc", "gcc", "clang"]);
