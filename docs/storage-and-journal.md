@@ -174,4 +174,4 @@ Opening any home (`Home::ensure_with(..., Some(&JournalUpgrade))`, skipped only 
 5. Creates `journal/s000001.jnl` with base `(es0, vs0, vid0)` (refusing `home.migrate_inconsistent` if a conflicting journal already exists).
 6. Durably writes `version` = `2` and releases locks `90`, `80`, `10`.
 
-Readers merge legacy files up to the first segment's effective base `(es, vs)` and ignore any legacy entries beyond the base (`xqua doctor` surfaces `journal.legacy_after_base` if any exist). After unsynced evidence index loss, duplicate identical evidence bodies collapse deterministically (lowest sequence wins).
+Readers merge legacy files up to the first segment's effective base `(es, vs)` and ignore any legacy entries beyond the base (`xqua doctor` surfaces `journal.legacy_after_base` if any exist; pass `xqua doctor --verify-cas` or `--deep` to run full CAS verification and receipt view rebuilding). After unsynced evidence index loss, duplicate identical evidence bodies collapse deterministically (lowest sequence wins).

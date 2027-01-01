@@ -34,6 +34,10 @@ pub struct CleanArgs {
     /// Report what would be removed without deleting anything.
     #[arg(long)]
     pub dry_run: bool,
+    /// Prune transient home state before saving a CI cache while keeping the
+    /// shared store, toolchains, vendor crates, and journal intact.
+    #[arg(long)]
+    pub for_cache: bool,
     /// Print the JSON envelope.
     #[arg(long)]
     pub json: bool,
@@ -163,8 +167,136 @@ fn clean_workspace_target(host: &Host<'_>, root: &Path, dry_run: bool) -> Result
     Ok(area)
 }
 
+fn prune_transient_tree(
+    host: &Host<'_>,
+    path: &Path,
+    dry_run: bool,
+    area: &mut CleanAreaReport,
+) -> Result<()> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let size = tree_bytes(path);
+    if !dry_run {
+        host.barrier()?;
+        remove_tree(path);
+    }
+    area.removed += 1;
+    area.bytes = area.bytes.saturating_add(size);
+    Ok(())
+}
+
+fn clean_for_cache(
+    home: &Home,
+    host: &Host<'_>,
+    cas: &Cas<'_>,
+    dry_run: bool,
+) -> Result<(
+    xqua_engine::CleanReport,
+    CleanAreaReport,
+    CleanAreaReport,
+    CleanAreaReport,
+)> {
+    let mut report = xqua_engine::CleanReport::default();
+    let actions_area = clean_actions(home, host, dry_run)?;
+    let mut scratch_area = clean_orphan_scratch(home, host, false, dry_run)?;
+    let mut trash_area = CleanAreaReport::default();
+
+    prune_transient_tree(
+        host,
+        &home.path("build/engine"),
+        dry_run,
+        &mut report.engine,
+    )?;
+    prune_transient_tree(host, &home.path("build/cargo"), dry_run, &mut report.cargo)?;
+    prune_transient_tree(
+        host,
+        &home.path("build/scratch/staged"),
+        dry_run,
+        &mut report.staged_scratch,
+    )?;
+    prune_transient_tree(
+        host,
+        &home.path("build/scratch/ephemeral"),
+        dry_run,
+        &mut scratch_area,
+    )?;
+    prune_transient_tree(
+        host,
+        &home.path("build/receipts"),
+        dry_run,
+        &mut scratch_area,
+    )?;
+
+    for sub in ["tmp", "scratch", "trash"] {
+        prune_transient_tree(
+            host,
+            &home.path(format!("build/shared/{sub}")),
+            dry_run,
+            &mut report.shared,
+        )?;
+    }
+
+    let claims_dir = home.path("build/shared/claims");
+    if let Ok(entries) = host.fs.read_dir(&claims_dir) {
+        for entry in entries {
+            if entry.is_dir {
+                continue;
+            }
+            let path = claims_dir.join(&entry.name);
+            let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            let Some(guard) = try_lock_with(host.fs, &path, LockMode::Exclusive)? else {
+                report.shared.skipped_busy += 1;
+                continue;
+            };
+            drop(guard);
+            if !dry_run {
+                let _ = std::fs::remove_file(&path);
+            }
+            report.shared.removed += 1;
+            report.shared.bytes = report.shared.bytes.saturating_add(bytes);
+        }
+    }
+
+    let run_dir = home.path("run");
+    if run_dir.exists() {
+        let daemon_lock = run_dir.join("daemon.lock");
+        let busy = if daemon_lock.exists() {
+            let guard = try_lock_with(host.fs, &daemon_lock, LockMode::Exclusive)?;
+            guard.is_none()
+        } else {
+            false
+        };
+        if busy {
+            scratch_area.skipped_busy += 1;
+        } else {
+            prune_transient_tree(host, &run_dir, dry_run, &mut scratch_area)?;
+        }
+    }
+
+    let cas_report = cas.gc(dry_run)?;
+    trash_area.removed = trash_area.removed.saturating_add(if dry_run {
+        cas_report.candidates.len()
+    } else {
+        cas_report.removed.len()
+    });
+    trash_area.bytes = trash_area.bytes.saturating_add(cas_report.bytes);
+
+    let (trash_removed, trash_bytes) = purge_trash(host, home, 0, dry_run)?;
+    trash_area.removed = trash_area.removed.saturating_add(trash_removed);
+    trash_area.bytes = trash_area.bytes.saturating_add(trash_bytes);
+
+    Ok((report, actions_area, scratch_area, trash_area))
+}
+
 /// Run `xqua clean`.
 pub fn run(home: &Home, host: &Host<'_>, args: &CleanArgs) -> Result<Output> {
+    if args.for_cache && (args.all || args.input.is_some() || args.keep_latest.is_some()) {
+        return Err(Error::usage(
+            "clean.conflicting_scope",
+            "--for-cache cannot be combined with --all, --in, or --keep-latest",
+        ));
+    }
     if args.all && args.input.is_some() {
         return Err(Error::usage(
             "clean.conflicting_scope",
@@ -173,7 +305,16 @@ pub fn run(home: &Home, host: &Host<'_>, args: &CleanArgs) -> Result<Output> {
     }
     let cwd = std::env::current_dir().map_err(|e| Error::from_io("clean.cwd", e))?;
 
-    let (scope, scope_name, checkout_id, root_path, actor, subject) = if args.all {
+    let (scope, scope_name, checkout_id, root_path, actor, subject) = if args.for_cache {
+        (
+            CleanScope::All,
+            "for_cache",
+            None,
+            None,
+            cli_actor(),
+            cli_subject(),
+        )
+    } else if args.all {
         (
             CleanScope::All,
             "all",
@@ -234,6 +375,13 @@ pub fn run(home: &Home, host: &Host<'_>, args: &CleanArgs) -> Result<Output> {
     let mut target_area = CleanAreaReport::default();
 
     let res = (|| -> Result<xqua_engine::CleanReport> {
+        if args.for_cache {
+            let (report, a_area, s_area, t_area) = clean_for_cache(home, host, &cas, args.dry_run)?;
+            actions_area = a_area;
+            scratch_area = s_area;
+            trash_area = t_area;
+            return Ok(report);
+        }
         let report = xqua_engine::clean(host, home, &cas, &options)?;
         if args.all {
             if args.keep_latest.is_none_or(|n| n == 0) {

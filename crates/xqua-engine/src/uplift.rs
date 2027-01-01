@@ -194,14 +194,24 @@ pub(crate) fn uplift_roots(
                 let name = &manifest.bins[index].name;
                 let filename =
                     rustc_args::target_artifact_name(naming, rustc_args::ArtifactKind::Bin, name);
-                if plan.args.mode == crate::Mode::Test
+                if matches!(plan.args.mode, crate::Mode::Build | crate::Mode::Test)
                     && let Some(engine_profile) = layout.target_deps.parent()
                     && built.parent() == Some(layout.target_deps.as_path())
                 {
                     let engine_dst = engine_profile.join(&filename);
-                    if !same_bytes(&built, &engine_dst)
+                    let built_digest = stat
+                        .file(&built)
                         .map_err(|e| Error::from_io("engine.uplift", e))?
+                        .map(|h| h.blob);
+                    let dst_digest = stat
+                        .file(&engine_dst)
+                        .map_err(|e| Error::from_io("engine.uplift", e))?
+                        .map(|h| h.blob);
+                    if !(built_digest.is_some() && built_digest == dst_digest)
+                        && !same_bytes(&built, &engine_dst)
+                            .map_err(|e| Error::from_io("engine.uplift", e))?
                     {
+                        host.barrier()?;
                         let held = HeldDir::create(engine_profile)
                             .map_err(|e| Error::from_io("engine.uplift", e))?;
                         copy_into_held(host, &held, &built, OsStr::new(&filename))

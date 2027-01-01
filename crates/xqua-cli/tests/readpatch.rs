@@ -3977,3 +3977,101 @@ fn test_undo_with_workspace_build_script() {
     }
     assert_eq!(remaining_kept, 0, "clean must remove kept/");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn worktree_build_script_commondir_refs_warm_noop() {
+    let dir = unique("rp-worktree-commondir");
+    let home = dir.join("home");
+    let main_repo = dir.join("main");
+    let wt_repo = dir.join("wt");
+    fs::create_dir_all(main_repo.join("src")).expect("src");
+    write_home_config(&home, "");
+
+    fs::write(
+        main_repo.join("Cargo.toml"),
+        "[package]\nname = \"wt-demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .expect("Cargo.toml");
+    fs::write(
+        main_repo.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"wt-demo\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("Cargo.lock");
+    fs::write(
+        main_repo.join("rust-toolchain.toml"),
+        "[toolchain]\nchannel = \"stable\"\n",
+    )
+    .expect("rust-toolchain.toml");
+    fs::write(
+        main_repo.join("build.rs"),
+        r#"
+use std::{fs, path::Path};
+
+fn main() {
+    let dot_git = Path::new(".git");
+    let text = fs::read_to_string(dot_git).expect(".git");
+    let gitdir = Path::new(text.trim().strip_prefix("gitdir:").unwrap().trim());
+    let commondir = fs::read_to_string(gitdir.join("commondir")).expect("commondir");
+    let common = gitdir.join(commondir.trim());
+    let head = fs::read_to_string(gitdir.join("HEAD")).expect("HEAD");
+    let ref_name = head.trim().strip_prefix("ref:").unwrap().trim();
+    let sha = fs::read_to_string(common.join(ref_name)).expect("ref");
+    println!("cargo:rustc-env=WT_GIT_SHA={}", sha.trim());
+}
+"#,
+    )
+    .expect("build.rs");
+    fs::write(
+        main_repo.join("src/main.rs"),
+        "fn main() { println!(\"{}\", env!(\"WT_GIT_SHA\")); }\n",
+    )
+    .expect("main.rs");
+
+    let git = |cwd: &Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&main_repo, &["init", "-b", "main"]);
+    git(&main_repo, &["config", "user.email", "test@example.com"]);
+    git(&main_repo, &["config", "user.name", "Test"]);
+    git(&main_repo, &["add", "-A"]);
+    git(&main_repo, &["commit", "-m", "init"]);
+    git(
+        &main_repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "chore/wt-test",
+            wt_repo.to_str().unwrap(),
+        ],
+    );
+
+    // Wait past the 1s mtime window so the first build's ReadPatch is not marked racy.
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+
+    let b1 = json_stdout(&xqua(&home, &wt_repo, &["build", "--why-rerun", "--json"]));
+    assert_eq!(b1["ok"], true, "{b1}");
+
+    let b2 = json_stdout(&xqua(&home, &wt_repo, &["build", "--why-rerun", "--json"]));
+    assert_eq!(b2["ok"], true, "{b2}");
+    assert_eq!(
+        b2["data"]["executed"], 0,
+        "expected warm no-op in linked worktree: {b2}"
+    );
+    assert!(
+        b2["data"]["why_rerun"]
+            .as_array()
+            .is_none_or(|arr| arr.is_empty()),
+        "expected empty why_rerun on warm build: {b2}"
+    );
+}

@@ -1718,7 +1718,7 @@ impl<'a> Cas<'a> {
         };
 
         for kind in ["blob", "tree"] {
-            for (key, path) in self.list_objects(kind)? {
+            for (key, path) in self.list_objects(kind, None)? {
                 if mark_state.marked.contains(&key) {
                     continue;
                 }
@@ -1798,7 +1798,7 @@ impl<'a> Cas<'a> {
     /// Every stored blob and its byte length.
     pub fn list_blobs(&self) -> Result<Vec<(String, u64)>> {
         Ok(self
-            .list_objects("blob")?
+            .list_objects("blob", None)?
             .into_iter()
             .map(|(key, path)| {
                 let len = self
@@ -1812,7 +1812,7 @@ impl<'a> Cas<'a> {
             .collect())
     }
 
-    fn list_objects(&self, kind: &str) -> Result<Vec<(String, PathBuf)>> {
+    fn list_objects(&self, kind: &str, limit: Option<usize>) -> Result<Vec<(String, PathBuf)>> {
         let fs = self.host.fs;
         let root = if kind == "blob" {
             self.blobs_root()
@@ -1848,6 +1848,9 @@ impl<'a> Cas<'a> {
                         continue;
                     }
                     out.push((file.name.clone(), path2.join(&file.name)));
+                    if limit.is_some_and(|cap| out.len() >= cap) {
+                        return Ok(out);
+                    }
                 }
             }
         }
@@ -1901,10 +1904,7 @@ impl<'a> Cas<'a> {
     pub fn verify(&self, all: bool) -> Result<VerifyReport> {
         let fs = self.host.fs;
         let mut report = VerifyReport::default();
-        let mut blobs = self.list_objects("blob")?;
-        if !all {
-            blobs.truncate(VERIFY_SAMPLE);
-        }
+        let blobs = self.list_objects("blob", (!all).then_some(VERIFY_SAMPLE))?;
         for (key, path) in blobs {
             report.checked += 1;
             let bytes = match fs.read(&path) {
@@ -1917,7 +1917,7 @@ impl<'a> Cas<'a> {
             }
         }
         if all {
-            for (key, path) in self.list_objects("tree")? {
+            for (key, path) in self.list_objects("tree", None)? {
                 report.checked += 1;
                 let bytes = match fs.read(&path) {
                     Ok(bytes) => bytes,

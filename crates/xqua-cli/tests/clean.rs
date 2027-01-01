@@ -773,3 +773,70 @@ fn clean_all_skips_locked_in_use_scratch_and_busy_staged() {
     );
     assert!(!active_scratch.exists());
 }
+
+#[test]
+fn test_clean_for_cache_prunes_transient_and_keeps_shared_store() {
+    let dir = xqua_test_support::scratch("clean-for-cache");
+    let home = dir.join("home");
+    write(
+        &home.join("config.toml"),
+        "[gc]\ngrace_secs = 0\n\n[daemon]\nenabled = false\n",
+    );
+    let ws = dir.join("ws");
+    let outside = dir.join("outside");
+    std::fs::create_dir_all(&outside).expect("outside");
+
+    let _server = init_reg_ws(&ws, &home);
+    ok_data(&xqua(&home, &ws, &["build", "--json"]), "build ws");
+
+    // Seed transient artifacts alongside persistent shared store / vendor / journal.
+    write(&home.join("vendor/keep.txt"), "v");
+    write(&home.join("state/journal/keep.txt"), "j");
+    write(&home.join("build/cargo/tmp.txt"), "cargo");
+    write(&home.join("build/receipts/r1.json"), "{}");
+    write(&home.join("build/scratch/ephemeral/e1"), "e");
+    write(&home.join("build/shared/tmp/t1"), "t");
+    write(&home.join("build/shared/claims/stale"), "");
+    write(&home.join("state/trash/old"), "trash");
+
+    let dry = ok_data(
+        &xqua(
+            &home,
+            &outside,
+            &["clean", "--for-cache", "--dry-run", "--json"],
+        ),
+        "clean for-cache dry-run",
+    );
+    assert_eq!(dry["scope"], "for_cache");
+    assert!(dry["removed"].as_u64().unwrap() >= 1, "{dry}");
+    assert!(home.join("build/engine").exists());
+
+    let live = ok_data(
+        &xqua(&home, &outside, &["clean", "--for-cache", "--json"]),
+        "clean for-cache",
+    );
+    assert_eq!(live["scope"], "for_cache");
+    assert!(live["removed"].as_u64().unwrap() >= 1, "{live}");
+
+    // Transient dirs are pruned.
+    assert!(!home.join("build/engine").exists());
+    assert!(!home.join("build/cargo").exists());
+    assert!(!home.join("build/receipts").exists());
+    assert!(!home.join("build/scratch/ephemeral").exists());
+    assert!(!home.join("build/shared/tmp").exists());
+    assert!(!home.join("build/shared/claims/stale").exists());
+
+    // Persistent shared store, vendor, journal, and config remain intact.
+    assert!(home.join("build/shared/u").exists() || home.join("build/shared/r").exists());
+    assert!(home.join("vendor/keep.txt").exists());
+    assert!(home.join("state/journal/keep.txt").exists());
+    assert!(home.join("config.toml").exists());
+
+    // Conflicting flags are rejected cleanly.
+    let conflict = xqua(
+        &home,
+        &outside,
+        &["clean", "--for-cache", "--all", "--json"],
+    );
+    assert!(!conflict.status.success());
+}

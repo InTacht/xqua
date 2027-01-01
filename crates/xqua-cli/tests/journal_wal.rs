@@ -896,8 +896,20 @@ fn test_receipt_view_fallback_to_journal() {
     std::fs::write(&receipt_path, b"{\"stale\":true}").expect("stale view");
     assert_eq!(receipts.read(&receipt_path).expect("read stale"), expected);
 
-    // 3. `xqua doctor` rebuilds stale/missing receipt views.
-    let doc = ok(&xqua(&fx.home, &fx.ws, &["doctor", "--json"]), "doctor");
+    // 3. Default `xqua doctor` skips receipt rebuild; `xqua doctor --verify-cas` rebuilds stale/missing views.
+    let fast_doc = ok(
+        &xqua(&fx.home, &fx.ws, &["doctor", "--json"]),
+        "doctor fast",
+    );
+    assert_eq!(fast_doc["ok"], true, "{fast_doc}");
+    assert_eq!(
+        std::fs::read(&receipt_path).expect("stale kept"),
+        b"{\"stale\":true}"
+    );
+    let doc = ok(
+        &xqua(&fx.home, &fx.ws, &["doctor", "--verify-cas", "--json"]),
+        "doctor verify-cas",
+    );
     assert_eq!(doc["ok"], true, "{doc}");
     let disk: Value =
         serde_json::from_slice(&std::fs::read(&receipt_path).expect("rebuilt")).expect("json");

@@ -2813,8 +2813,8 @@ impl Coordinator<'_> {
                             Lookup::OtherKey => self.fall_back(unit, FallbackWhy::OtherKey)?,
                             found => lookup = Some(found),
                         }
-                        let unpublishable =
-                            matches!(lookup, Some(Lookup::Miss)) && self.run_stays_here(unit);
+                        let unpublishable = matches!(lookup, Some(Lookup::Miss))
+                            && self.stays_local_without_trace();
                         if unpublishable {
                             self.fall_back(unit, FallbackWhy::ReadPatchOff)?;
                         }
@@ -4098,7 +4098,7 @@ impl Coordinator<'_> {
             Vec::new()
         };
         let worktree_git_dirs = if patch.v >= xqua_build::READ_PATCH_GIT_CONFIG_VERSION {
-            xqua_build::worktree_git_dirs(&self.plan.inputs.workspace_root)
+            xqua_build::worktree_git_dirs(root)
         } else {
             Vec::new()
         };
@@ -4421,12 +4421,12 @@ impl Coordinator<'_> {
         self.fall_back(unit, FallbackWhy::Corrupt)
     }
 
-    /// Whether `unit` is a build script whose result is not published, because
-    /// its reads are not traced (`--read-patch off`). It runs in its checkout,
-    /// which can use the result again: a run root in the shared store belongs
-    /// to no checkout until it is published.
-    fn run_stays_here(&self, unit: usize) -> bool {
-        self.read_patch_mode == ReadPatchMode::Off && self.kind(unit) == Kind::Run
+    /// Whether units are not published to the shared store because their reads
+    /// are not traced (`--read-patch off`). They run in the checkout, which can
+    /// reuse the local slot on subsequent `--read-patch off` runs without
+    /// polluting the shared store.
+    fn stays_local_without_trace(&self) -> bool {
+        self.read_patch_mode == ReadPatchMode::Off
     }
 
     fn claim_key(&mut self, unit: usize) -> Result<String> {
@@ -4556,7 +4556,7 @@ impl Coordinator<'_> {
         if let Lookup::Hit(entry) = found {
             return self.hit(unit, entry);
         }
-        if matches!(found, Lookup::Miss) && self.run_stays_here(unit) {
+        if matches!(found, Lookup::Miss) && self.stays_local_without_trace() {
             self.fall_back(unit, FallbackWhy::ReadPatchOff)?;
             return self.job(unit).map(Some);
         }
@@ -7397,7 +7397,13 @@ impl Coordinator<'_> {
                 optional.push(root);
             }
         }
-        for git_dir in xqua_build::worktree_git_dirs(ws_root) {
+        for git_dir in
+            xqua_build::worktree_git_dirs(ws_root)
+                .into_iter()
+                .chain(xqua_build::worktree_git_dirs(
+                    &self.unit_read_patch_root(unit),
+                ))
+        {
             if !optional.contains(&git_dir) {
                 optional.push(git_dir);
             }
