@@ -846,9 +846,9 @@ mod tests {
         }
     }
 
-    fn read_http_request(
-        stream: &mut TcpStream,
-    ) -> Option<(String, String, Vec<(String, String)>, Vec<u8>)> {
+    type ParsedHttpReq = (String, String, Vec<(String, String)>, Vec<u8>);
+
+    fn read_http_request(stream: &mut TcpStream) -> Option<ParsedHttpReq> {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
         let mut buf = Vec::new();
         let mut tmp = [0u8; 4096];
