@@ -58,6 +58,11 @@ Q_RATIO = Decimal("0.001")
 
 WIRE_REL = os.path.join("crates", "xqua-sim-packs", "src", "wire.rs")
 BUILD_RS_REL = os.path.join("crates", "xqua-eco-rust", "build.rs")
+SYNTHETIC_BUILD_RS = (
+    "fn main() {\n"
+    '    println!("cargo:rerun-if-changed=build.rs");\n'
+    "}\n"
+)
 
 SANITIZE_ENV_VARS = bc.SANITIZE_ENV_VARS
 NATIVE_INCREMENTAL_SUBCMDS = ("check", "build", "clippy", "test")
@@ -1918,10 +1923,13 @@ class PortableRunner:
             seed_dir = os.path.join(self.base_dir, "seed")
             extract_git_tree(REPO_ROOT, commit, seed_dir, self.toolchain_channel)
             shutil.copy2(os.path.join(seed_dir, WIRE_REL), os.path.join(self.originals_dir, "wire.rs"))
-            shutil.copy2(
-                os.path.join(seed_dir, BUILD_RS_REL),
-                os.path.join(self.originals_dir, "build.rs"),
-            )
+            seed_build_rs = os.path.join(seed_dir, BUILD_RS_REL)
+            orig_build_rs = os.path.join(self.originals_dir, "build.rs")
+            if os.path.isfile(seed_build_rs):
+                shutil.copy2(seed_build_rs, orig_build_rs)
+            else:
+                with open(orig_build_rs, "w", encoding="utf-8") as bf:
+                    bf.write(SYNTHETIC_BUILD_RS)
             fetched_marker = os.path.join(self.base_dir, "fetched")
             if not os.path.exists(fetched_marker):
                 log("fetching corpus lock (sole network step)")
@@ -2701,7 +2709,9 @@ class PortableRunner:
         runs = self.opts["runs"]
         try:
             for d in (s4b_xqua, s4b_cargo):
-                shutil.copy2(orig_build, os.path.join(d, BUILD_RS_REL))
+                dst_build = os.path.join(d, BUILD_RS_REL)
+                os.makedirs(os.path.dirname(dst_build), exist_ok=True)
+                shutil.copy2(orig_build, dst_build)
             time.sleep(1.2)
             rc_x, _ = self.run_xqua(
                 s4b_xqua, os.path.join(self.run_dir, "s4b-warm.json"), "check", ["-j", jobs]

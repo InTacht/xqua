@@ -275,9 +275,13 @@ restore_fixtures() {
     done
   fi
   if [ -f "$P/originals/build.rs" ]; then
-    for d in "$S4_XQUA" "$S4_CARGO"; do
-      [ -d "$d/crates/xqua-eco-rust" ] && cp "$P/originals/build.rs" "$d/$BUILD_RS_REL"
-    done
+    if [ -e "$P/originals/build_rs_in_corpus" ]; then
+      for d in "$S4_XQUA" "$S4_CARGO"; do
+        [ -d "$d/crates/xqua-eco-rust" ] && cp "$P/originals/build.rs" "$d/$BUILD_RS_REL"
+      done
+    else
+      rm -f "$S4_XQUA/$BUILD_RS_REL" "$S4_CARGO/$BUILD_RS_REL"
+    fi
   fi
 }
 cleanup_promote() {
@@ -382,7 +386,12 @@ setup() {
       extract_tree "$commit" "$d"
     done
     cp "$S0_XQUA/$WIRE_REL" "$P/originals/wire.rs"
-    cp "$S0_XQUA/$BUILD_RS_REL" "$P/originals/build.rs"
+    if [ -f "$S0_XQUA/$BUILD_RS_REL" ]; then
+      cp "$S0_XQUA/$BUILD_RS_REL" "$P/originals/build.rs"
+      touch "$P/originals/build_rs_in_corpus"
+    else
+      printf 'fn main() {\n    println!("cargo:rerun-if-changed=build.rs");\n}\n' >"$P/originals/build.rs"
+    fi
     for d in "$S2_XQUA" "$S2_CARGO"; do
       git -C "$d" init -q
       git -C "$d" add -A
@@ -945,8 +954,15 @@ EOF
 
 run_s4b() {
   local i s x_ms c_ms first out sem_out sem_ok sem_detail last_xqua_exec=0
-  # S4a and S4b share s4/; warm_s4 restores wire.rs and build.rs to clean HEAD before warmup.
-  warm_s4
+  # S4a and S4b share s4/; stage originals/build.rs explicitly when the corpus
+  # no longer checks in crates/xqua-eco-rust/build.rs (v0.13.0+).
+  restore_fixtures
+  cp "$P/originals/build.rs" "$S4_XQUA/$BUILD_RS_REL"
+  cp "$P/originals/build.rs" "$S4_CARGO/$BUILD_RS_REL"
+  sleep 1.2
+  engine "$S4_XQUA" "$RUN_DIR/s4b-warm-xqua.json" check -j "$JOBS" || die "S4b xqua warmup"
+  plain_cargo "$S4_CARGO" "$P/s4/cargo-target" check -j "$JOBS" || die "S4b cargo warmup"
+  sleep 1.2
   log "S4b: build-script output cutoff in $BUILD_RS_REL ($RUNS pairs)"
   for i in $(seq 1 "$RUNS"); do
     cp "$P/originals/build.rs" "$S4_XQUA/$BUILD_RS_REL"

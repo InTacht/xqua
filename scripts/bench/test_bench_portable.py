@@ -1640,6 +1640,79 @@ class TestHarnessV21Upgrades(unittest.TestCase):
             )
             self.assertEqual(proc_oss_bad.returncode, 1)
 
+    def test_s4b_synthetic_build_rs_fallback_when_corpus_omits_build_rs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = os.path.join(tmp, "xqua-home")
+            os.makedirs(home)
+            opts = bp.resolve_and_validate_options(
+                bp.build_arg_parser().parse_args(["--smoke", "--scenarios", "S0,S4b"]),
+                nproc=4,
+            )
+            runner = bp.PortableRunner(
+                opts,
+                "Linux",
+                "x86_64",
+                home,
+                "/fake/target/release/xqua",
+                "1.97.1-x86_64-unknown-linux-gnu",
+            )
+
+            # Extract tree WITHOUT crates/xqua-eco-rust/build.rs (matching v0.13.0+ after #235).
+            def fake_extract_no_build_rs(_repo, _commit, dest, _tc):
+                os.makedirs(os.path.join(dest, os.path.dirname(bp.WIRE_REL)), exist_ok=True)
+                os.makedirs(os.path.join(dest, os.path.dirname(bp.BUILD_RS_REL)), exist_ok=True)
+                with open(os.path.join(dest, "Cargo.toml"), "w", encoding="utf-8") as cf:
+                    cf.write("[workspace]\n")
+                with open(os.path.join(dest, bp.WIRE_REL), "w", encoding="utf-8") as wf:
+                    wf.write("pub fn w() {}\n")
+
+            def fake_run_xqua(cwd, out_json_path, _sub, _extra=()):
+                bname = os.path.basename(out_json_path)
+                if bname.startswith("s4b-"):
+                    self.assertTrue(os.path.isfile(os.path.join(cwd, bp.BUILD_RS_REL)))
+                with open(out_json_path, "w", encoding="utf-8") as jf:
+                    json.dump(
+                        {
+                            "data": {
+                                "executed": 2,
+                                "units": 27,
+                                "enginekey": "ek123",
+                                "io": {"fsyncs": 3},
+                                "receipt": {"vendor_id": "vid123"},
+                            }
+                        },
+                        jf,
+                    )
+                return 0, 90
+
+            orig_resolve = bp.resolve_corpus_commit
+            orig_extract = bp.extract_git_tree
+            orig_sleep = bp.time.sleep
+            bp.resolve_corpus_commit = lambda _r, _rev: "deadbeef0200"
+            bp.extract_git_tree = fake_extract_no_build_rs
+            bp.time.sleep = lambda _s: None
+            runner.run_xqua = fake_run_xqua
+            runner.run_plain_cargo = lambda *_a, **_k: (0, 200)
+            runner._quiet_sample = lambda: {"quiet": True, "idle": 98, "bo": 0}
+            os.makedirs(os.path.join(runner.base_dir), exist_ok=True)
+            with open(os.path.join(runner.base_dir, "fetched"), "w", encoding="utf-8") as fm:
+                fm.write("deadbeef0200\n")
+            try:
+                commit = runner.setup_promote_base()
+                self.assertEqual(commit, "deadbeef0200")
+                orig_b = os.path.join(runner.originals_dir, "build.rs")
+                self.assertTrue(os.path.isfile(orig_b))
+                with open(orig_b, "r", encoding="utf-8") as bf:
+                    self.assertIn("cargo:rerun-if-changed=build.rs", bf.read())
+                pairs = []
+                audit = runner.run_s4b(commit, pairs)
+                self.assertEqual(len(pairs), 2)
+                self.assertEqual(audit["xqua_executed"], 2)
+            finally:
+                bp.resolve_corpus_commit = orig_resolve
+                bp.extract_git_tree = orig_extract
+                bp.time.sleep = orig_sleep
+
 
 if __name__ == "__main__":
     unittest.main()
