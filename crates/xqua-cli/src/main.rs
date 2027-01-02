@@ -13,6 +13,7 @@ mod affected_guard;
 mod agents;
 mod build;
 mod capabilities;
+mod ci;
 mod clean;
 mod daemon;
 mod doctor;
@@ -166,6 +167,8 @@ enum Cmd {
     Laws(laws::LawsArgs),
     /// Static polyglot capability checking and runtime capability profile inspection.
     Capabilities(capabilities::CapabilitiesArgs),
+    /// Run the compound CI verification pipeline (lock, fmt, clippy, test, and laws).
+    Ci(ci::CiArgs),
     /// Deterministic campaign runner (`xqua sim --suite qa|integration|security|all`).
     ///
     /// Compiled in by the default `sim` feature. Flags override `xqua.config.json`
@@ -846,6 +849,35 @@ fn main() -> anyhow::Result<()> {
                     Ok(())
                 }
             }
+        }
+        Cmd::Ci(mut args) => {
+            args.ceiling = ceiling;
+            let json = args.json;
+            let exit = {
+                let host = Host::real();
+                let result =
+                    open_home(&host, timeout_ns).and_then(|home| ci::run(&home, &host, &args));
+                match result {
+                    Ok(out) => {
+                        if json {
+                            output::print_data("ci", out.exit == 0, out.data);
+                        } else if !out.human.is_empty() {
+                            if out.exit == 0 {
+                                println!("{}", out.human);
+                            } else {
+                                eprintln!("{}", out.human);
+                            }
+                        }
+                        out.exit
+                    }
+                    Err(error) => {
+                        output::finish("ci", json, Err(error));
+                        return Ok(());
+                    }
+                }
+            };
+            drop(args);
+            std::process::exit(exit);
         }
         #[cfg(feature = "sim")]
         Cmd::Sim(args) => {

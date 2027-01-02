@@ -52,7 +52,10 @@ fn command(home: &Path, cwd: &Path) -> Command {
         .env_remove("AWS_DEFAULT_REGION")
         .env_remove("AWS_ACCESS_KEY_ID")
         .env_remove("AWS_SECRET_ACCESS_KEY")
-        .env_remove("AWS_SESSION_TOKEN");
+        .env_remove("AWS_SESSION_TOKEN")
+        .env_remove("ACTIONS_RESULTS_URL")
+        .env_remove("ACTIONS_CACHE_URL")
+        .env_remove("ACTIONS_RUNTIME_TOKEN");
     cmd
 }
 
@@ -2434,5 +2437,459 @@ mod consent {
         );
         assert_eq!(code(&run, &[]), "remote.bad_url");
         assert!(requests(&fx.asked).is_empty());
+    }
+}
+
+mod gha_cache_v2 {
+    use serde_json::json;
+
+    use super::*;
+
+    struct MockGhaState {
+        token: String,
+        entries: BTreeMap<(String, String), Vec<u8>>,
+        staged: BTreeMap<usize, (String, String, Vec<u8>)>,
+        next_id: usize,
+        conflicts: usize,
+        saw_blob_type: bool,
+        saw_auth_on_signed: bool,
+    }
+
+    struct MockGhaCacheServer {
+        addr: SocketAddr,
+        state: Arc<Mutex<MockGhaState>>,
+        stop: Arc<AtomicBool>,
+        handle: Option<JoinHandle<()>>,
+    }
+
+    impl MockGhaCacheServer {
+        fn start(token: &str) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind gha mock");
+            let addr = listener.local_addr().expect("local addr");
+            let state = Arc::new(Mutex::new(MockGhaState {
+                token: token.to_string(),
+                entries: BTreeMap::new(),
+                staged: BTreeMap::new(),
+                next_id: 1,
+                conflicts: 0,
+                saw_blob_type: false,
+                saw_auth_on_signed: false,
+            }));
+            let stop = Arc::new(AtomicBool::new(false));
+            let st_bg = Arc::clone(&state);
+            let stop_bg = Arc::clone(&stop);
+            let handle = thread::spawn(move || {
+                for stream in listener.incoming() {
+                    if stop_bg.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if let Ok(stream) = stream {
+                        serve_conn(stream, addr, &st_bg);
+                    }
+                }
+            });
+            Self {
+                addr,
+                state,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn base_url(&self) -> String {
+            format!("http://{}", self.addr)
+        }
+    }
+
+    impl Drop for MockGhaCacheServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            let _ = TcpStream::connect(self.addr);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    type ParsedReq = (String, String, Vec<(String, String)>, Vec<u8>);
+
+    fn read_req(stream: &mut TcpStream) -> Option<ParsedReq> {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let header_end = loop {
+            let n = stream.read(&mut tmp).ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let head = std::str::from_utf8(&buf[..header_end]).ok()?;
+        let mut lines = head.split("\r\n");
+        let req_line = lines.next()?;
+        let mut parts = req_line.split_whitespace();
+        let method = parts.next()?.to_string();
+        let target = parts.next()?.to_string();
+        let mut headers = Vec::new();
+        let mut content_len = 0usize;
+        for line in lines {
+            if line.is_empty() {
+                continue;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                let k = k.trim().to_string();
+                let v = v.trim().to_string();
+                if k.eq_ignore_ascii_case("content-length") {
+                    content_len = v.parse::<usize>().unwrap_or(0);
+                }
+                headers.push((k, v));
+            }
+        }
+        let mut body = buf[header_end..].to_vec();
+        while body.len() < content_len {
+            let n = stream.read(&mut tmp).ok()?;
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&tmp[..n]);
+        }
+        body.truncate(content_len);
+        Some((method, target, headers, body))
+    }
+
+    fn write_resp(stream: &mut TcpStream, status: u16, ct: &str, body: &[u8]) {
+        let reason = match status {
+            200 => "OK",
+            201 => "Created",
+            400 => "Bad Request",
+            401 => "Unauthorized",
+            404 => "Not Found",
+            409 => "Conflict",
+            _ => "Error",
+        };
+        let head = format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(head.as_bytes());
+        if !body.is_empty() {
+            let _ = stream.write_all(body);
+        }
+        let _ = stream.flush();
+    }
+
+    fn hdr<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+        headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn serve_conn(mut stream: TcpStream, addr: SocketAddr, state: &Arc<Mutex<MockGhaState>>) {
+        let Some((method, target, headers, body)) = read_req(&mut stream) else {
+            return;
+        };
+        let path = target.split('?').next().unwrap_or(&target);
+        let mut st = state.lock().expect("lock");
+
+        if path.starts_with("/blob/") {
+            if hdr(&headers, "authorization").is_some() {
+                st.saw_auth_on_signed = true;
+            }
+            let key_param = target
+                .split_once("key=")
+                .map(|(_, rest)| rest.split('&').next().unwrap_or(""))
+                .unwrap_or("");
+            if let Some(data) = st
+                .entries
+                .get(&(
+                    key_param.to_string(),
+                    xqua_remote::GHA_CACHE_VERSION.to_string(),
+                ))
+                .cloned()
+            {
+                write_resp(&mut stream, 200, "application/octet-stream", &data);
+            } else {
+                write_resp(&mut stream, 404, "text/plain", b"not found");
+            }
+            return;
+        }
+
+        if let Some(id_str) = path.strip_prefix("/upload/") {
+            if hdr(&headers, "authorization").is_some() {
+                st.saw_auth_on_signed = true;
+            }
+            if hdr(&headers, "x-ms-blob-type") != Some("BlockBlob") {
+                write_resp(&mut stream, 400, "text/plain", b"missing x-ms-blob-type");
+                return;
+            }
+            st.saw_blob_type = true;
+            let Ok(id) = id_str.parse::<usize>() else {
+                write_resp(&mut stream, 400, "text/plain", b"bad id");
+                return;
+            };
+            if let Some(slot) = st.staged.get_mut(&id) {
+                slot.2 = body;
+                write_resp(&mut stream, 201, "text/plain", b"");
+            } else {
+                write_resp(&mut stream, 404, "text/plain", b"missing slot");
+            }
+            return;
+        }
+
+        let want_auth = format!("Bearer {}", st.token);
+        if hdr(&headers, "authorization") != Some(want_auth.as_str()) {
+            write_resp(
+                &mut stream,
+                401,
+                "application/json",
+                br#"{"code":"unauthenticated","msg":"bad token"}"#,
+            );
+            return;
+        }
+        if method != "POST" {
+            write_resp(
+                &mut stream,
+                400,
+                "application/json",
+                br#"{"msg":"bad method"}"#,
+            );
+            return;
+        }
+
+        let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        let key = parsed["key"].as_str().unwrap_or("").to_string();
+        let version = parsed["version"].as_str().unwrap_or("").to_string();
+
+        match path {
+            "/twirp/github.actions.results.api.v1.CacheService/GetCacheEntryDownloadURL" => {
+                if st.entries.contains_key(&(key.clone(), version)) {
+                    let resp = json!({
+                        "ok": true,
+                        "signed_download_url": format!("http://{addr}/blob/get?key={key}&sig=sas"),
+                    });
+                    write_resp(
+                        &mut stream,
+                        200,
+                        "application/json",
+                        &serde_json::to_vec(&resp).unwrap(),
+                    );
+                } else {
+                    write_resp(
+                        &mut stream,
+                        404,
+                        "application/json",
+                        br#"{"code":"not_found","msg":"miss"}"#,
+                    );
+                }
+            }
+            "/twirp/github.actions.results.api.v1.CacheService/CreateCacheEntry" => {
+                if st.entries.contains_key(&(key.clone(), version.clone())) {
+                    st.conflicts += 1;
+                    write_resp(
+                        &mut stream,
+                        409,
+                        "application/json",
+                        br#"{"code":"already_exists","msg":"exists"}"#,
+                    );
+                } else {
+                    let id = st.next_id;
+                    st.next_id += 1;
+                    st.staged.insert(id, (key, version, Vec::new()));
+                    let resp = json!({
+                        "ok": true,
+                        "signed_upload_url": format!("http://{addr}/upload/{id}?sig=sas"),
+                    });
+                    write_resp(
+                        &mut stream,
+                        200,
+                        "application/json",
+                        &serde_json::to_vec(&resp).unwrap(),
+                    );
+                }
+            }
+            "/twirp/github.actions.results.api.v1.CacheService/FinalizeCacheEntryUpload" => {
+                let size_bytes = parsed["size_bytes"].as_u64().unwrap_or(0);
+                let found_id = st
+                    .staged
+                    .iter()
+                    .find(|(_, (k, v, _))| k == &key && v == &version)
+                    .map(|(id, _)| *id);
+                if let Some(id) = found_id {
+                    let (_, _, data) = st.staged.remove(&id).unwrap();
+                    if data.len() as u64 != size_bytes {
+                        write_resp(
+                            &mut stream,
+                            400,
+                            "application/json",
+                            br#"{"code":"invalid_argument","msg":"size mismatch"}"#,
+                        );
+                        return;
+                    }
+                    st.entries.insert((key, version), data);
+                    write_resp(&mut stream, 200, "application/json", br#"{"ok":true}"#);
+                } else {
+                    write_resp(
+                        &mut stream,
+                        409,
+                        "application/json",
+                        br#"{"code":"already_exists","msg":"exists"}"#,
+                    );
+                }
+            }
+            _ => write_resp(
+                &mut stream,
+                404,
+                "application/json",
+                br#"{"msg":"unknown"}"#,
+            ),
+        }
+    }
+
+    #[test]
+    fn gha_remote_roundtrip_push_pull_409_and_cache_url_fallback() {
+        let dir = xqua_test_support::scratch("gha-cas-e2e");
+        let ws = dir.join("ws");
+        let home_a = dir.join("home-a");
+        let home_b = dir.join("home-b");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&home_a).unwrap();
+        std::fs::create_dir_all(&home_b).unwrap();
+
+        let action_key = plant_action_record(&home_a, "1a", b"action-read-patch");
+        let test_key = plant_portable_test_record(&home_a, "2b", b"test-read-patch");
+
+        let token = "gha-e2e-runtime-token-secret";
+        let srv = MockGhaCacheServer::start(token);
+        let base = srv.base_url();
+        let env_results = [
+            ("XQUA_REMOTE_URL", "gha://ci-e2e"),
+            ("XQUA_REMOTE_MODE", "read-write"),
+            ("ACTIONS_RESULTS_URL", base.as_str()),
+            ("ACTIONS_RUNTIME_TOKEN", token),
+        ];
+
+        let test_out = xqua_env(&home_a, &ws, &["remote", "test", "--json"], &env_results);
+        assert!(
+            !String::from_utf8_lossy(&test_out.stdout).contains(token)
+                && !String::from_utf8_lossy(&test_out.stderr).contains(token),
+            "runtime token must never appear in CLI output"
+        );
+        let test_json = ok_json(&test_out, "gha remote test");
+        assert_eq!(test_json["data"]["transport"], "gha");
+        assert_eq!(test_json["data"]["url"], "gha://ci-e2e");
+
+        let push1 = ok_json(
+            &xqua_env(
+                &home_a,
+                &ws,
+                &["remote", "push", "--all", "--json"],
+                &env_results,
+            ),
+            "gha push 1",
+        );
+        assert!(push1["data"]["records_pushed"].as_u64().unwrap() >= 2);
+
+        // Re-pushing the same objects must succeed idempotently (409 AlreadyExists handled).
+        let push2 = ok_json(
+            &xqua_env(
+                &home_a,
+                &ws,
+                &["remote", "push", "--all", "--json"],
+                &env_results,
+            ),
+            "gha push 2",
+        );
+        assert_eq!(push2["ok"], true);
+
+        // Pull into a fresh home using ACTIONS_CACHE_URL fallback.
+        let env_fallback = [
+            ("XQUA_REMOTE_URL", "gha://ci-e2e"),
+            ("XQUA_REMOTE_MODE", "read"),
+            ("ACTIONS_CACHE_URL", base.as_str()),
+            ("ACTIONS_RUNTIME_TOKEN", token),
+        ];
+        let pull_action = ok_json(
+            &xqua_env(
+                &home_b,
+                &ws,
+                &["remote", "pull", "--key", &action_key, "--json"],
+                &env_fallback,
+            ),
+            "gha pull action record",
+        );
+        assert_eq!(pull_action["data"]["kind"], "record");
+        assert_eq!(pull_action["data"]["key"], action_key);
+
+        let pull_test = ok_json(
+            &xqua_env(
+                &home_b,
+                &ws,
+                &["remote", "pull", "--key", &test_key, "--json"],
+                &env_fallback,
+            ),
+            "gha pull test record",
+        );
+        assert_eq!(pull_test["data"]["kind"], "record");
+        assert_eq!(pull_test["data"]["key"], test_key);
+
+        let st = srv.state.lock().unwrap();
+        assert!(st.saw_blob_type);
+        assert!(!st.saw_auth_on_signed);
+    }
+
+    #[test]
+    fn gha_remote_404_miss_and_missing_env_errors() {
+        let dir = xqua_test_support::scratch("gha-cas-errors");
+        let ws = dir.join("ws");
+        let home = dir.join("home");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        let token = "gha-err-token";
+        let srv = MockGhaCacheServer::start(token);
+        let base = srv.base_url();
+
+        // 404 miss on nonexistent key.
+        let missing_key = "f".repeat(64);
+        let miss = xqua_env(
+            &home,
+            &ws,
+            &["remote", "pull", "--key", &missing_key, "--json"],
+            &[
+                ("XQUA_REMOTE_URL", "gha://default"),
+                ("XQUA_REMOTE_MODE", "read"),
+                ("ACTIONS_RESULTS_URL", base.as_str()),
+                ("ACTIONS_RUNTIME_TOKEN", token),
+            ],
+        );
+        assert_eq!(err_code(&miss), "remote.not_found");
+
+        // Missing ACTIONS_RESULTS_URL and ACTIONS_CACHE_URL.
+        let no_url = xqua_env(
+            &home,
+            &ws,
+            &["remote", "test", "--json"],
+            &[
+                ("XQUA_REMOTE_URL", "gha://default"),
+                ("ACTIONS_RUNTIME_TOKEN", token),
+            ],
+        );
+        assert_eq!(err_code(&no_url), "remote.auth_missing");
+
+        // Missing ACTIONS_RUNTIME_TOKEN.
+        let no_token = xqua_env(
+            &home,
+            &ws,
+            &["remote", "test", "--json"],
+            &[
+                ("XQUA_REMOTE_URL", "gha://default"),
+                ("ACTIONS_RESULTS_URL", base.as_str()),
+            ],
+        );
+        assert_eq!(err_code(&no_token), "remote.auth_missing");
     }
 }

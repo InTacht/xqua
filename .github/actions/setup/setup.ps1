@@ -163,6 +163,25 @@ function Add-GitHubPath {
     [System.IO.File]::AppendAllText($env:GITHUB_PATH, "$Dir`n", $utf8NoBom)
 }
 
+function Assert-RemoteCache {
+    param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Mode)
+    if ($Mode -cne 'off' -and $Mode -cne 'gha') {
+        Fail-Setup "invalid remote-cache input '$Mode' (expected 'off' or 'gha')"
+    }
+}
+
+function Set-RemoteCacheEnv {
+    param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Mode)
+    Assert-RemoteCache -Mode $Mode
+    if ($Mode -ceq 'gha') {
+        if ([string]::IsNullOrEmpty($env:GITHUB_ENV)) {
+            Fail-Setup 'GITHUB_ENV is not set'
+        }
+        $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+        [System.IO.File]::AppendAllText($env:GITHUB_ENV, "XQUA_REMOTE_URL=gha://default`n", $utf8NoBom)
+    }
+}
+
 # Copies $Source to $Dir\$Name through a rename, so a reader sees the old file
 # or the new one, never a part of it.
 function Install-Binary {
@@ -363,6 +382,7 @@ function Invoke-BoundedHttpGet {
 function Invoke-ResolvePhase {
     $rawVersion = if ($null -ne $env:INPUT_VERSION) { $env:INPUT_VERSION } else { 'latest' }
     $rawCache = if ($null -ne $env:INPUT_CACHE) { $env:INPUT_CACHE } else { 'true' }
+    $rawRemoteCache = if ($null -ne $env:INPUT_REMOTE_CACHE) { $env:INPUT_REMOTE_CACHE } else { 'off' }
     $rawToken = if ($null -ne $env:INPUT_TOKEN) { $env:INPUT_TOKEN } else { '' }
     $runnerOs = if ($null -ne $env:RUNNER_OS) { $env:RUNNER_OS } else { '' }
     $runnerArch = if ($null -ne $env:RUNNER_ARCH) { $env:RUNNER_ARCH } else { '' }
@@ -370,6 +390,8 @@ function Invoke-ResolvePhase {
     if ($rawCache -cne 'true' -and $rawCache -cne 'false') {
         Fail-Setup "invalid cache input '$rawCache' (expected 'true' or 'false')"
     }
+
+    Assert-RemoteCache -Mode $rawRemoteCache
 
     Assert-NoNewlines -Label 'version' -Value $rawVersion
     if ([string]::IsNullOrEmpty($rawVersion)) {
@@ -450,7 +472,9 @@ function Invoke-InstallPhase {
     $binPath = if ($null -ne $env:BIN_PATH) { $env:BIN_PATH } else { '' }
     $localHit = if ($null -ne $env:LOCAL_HIT) { $env:LOCAL_HIT } else { 'false' }
     $cacheHit = if ($null -ne $env:CACHE_HIT) { $env:CACHE_HIT } else { 'false' }
+    $rawRemoteCache = if ($null -ne $env:INPUT_REMOTE_CACHE) { $env:INPUT_REMOTE_CACHE } else { 'off' }
 
+    Assert-RemoteCache -Mode $rawRemoteCache
     Assert-SemVer -Label 'RESOLVED_VERSION' -Value $version
     if ($triple -cne 'x86_64-pc-windows-msvc') {
         Fail-Setup "unsupported TARGET_TRIPLE '$triple'"
@@ -471,6 +495,7 @@ function Invoke-InstallPhase {
     if ($localHit -ceq 'true' -or $cacheHit -ceq 'true') {
         if (Test-ValidBinary -Path $binPath) {
             Add-BinaryToPath -BinPath $binPath -BinName $binName
+            Set-RemoteCacheEnv -Mode $rawRemoteCache
             Write-GitHubOutput -Key 'cache-hit' -Value 'true'
             return
         }
@@ -546,6 +571,7 @@ function Invoke-InstallPhase {
         Assert-NoReparsePointChain -TargetDir $installDir
         Install-Binary -Label 'install-dir' -Source $extracted -Dir $installDir -Name $binName
         Add-BinaryToPath -BinPath $binPath -BinName $binName
+        Set-RemoteCacheEnv -Mode $rawRemoteCache
         Write-GitHubOutput -Key 'cache-hit' -Value 'false'
     } finally {
         if (Test-Path -LiteralPath $tmpDir) {

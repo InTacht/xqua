@@ -127,7 +127,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.workspace }}/.xqua-ci
-          key: xqua-ci-v2-linux-${{ runner.arch }}-${{ env.RUST_STABLE }}-${{ env.RUST_ENGINE }}-${{ hashFiles('Cargo.lock') }}
+          key: xqua-ci-v2-linux-${{ runner.arch }}-${{ env.RUST_STABLE }}-${{ env.RUST_ENGINE }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
       - name: Dogfood released xqua (native check and warm no-op)
         if: needs.changes.outputs.rust == 'true'
         run: |
@@ -359,7 +359,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.workspace }}/.xqua-ci
-          key: xqua-ci-v2-linux-${{ runner.arch }}-${{ env.RUST_STABLE }}-${{ env.RUST_ENGINE }}-${{ hashFiles('Cargo.lock') }}
+          key: xqua-ci-v2-linux-${{ runner.arch }}-${{ env.RUST_STABLE }}-${{ env.RUST_ENGINE }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
       - name: Prepare isolated xqua home
         run: |
           set -euo pipefail
@@ -540,9 +540,10 @@ jobs:
           path: ${{ runner.workspace }}/.xqua-ci
           # A cache from another Cargo.lock has no registry unit this run can
           # reuse, because the vendored crate paths contain a hash of it. So
-          # there are no restore-keys, which would only restore dead units. The
-          # xqua version is in the key because a release can change a key format.
-          key: xqua-ci-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.setup-xqua.outputs.version }}-${{ env.RUST_STABLE }}-${{ env.RUST_ENGINE }}-${{ hashFiles('Cargo.lock') }}
+          # there are no restore-keys, which would only restore dead units.
+          # Key on home layout v2, OS/arch, toolchains, and Cargo.lock so new
+          # xqua releases reuse cached registry compile units across jobs.
+          key: xqua-ci-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_STABLE }}-${{ env.RUST_ENGINE }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
       - name: Prepare isolated xqua home
         if: needs.changes.outputs.rust == 'true'
         shell: bash

@@ -574,6 +574,7 @@ impl ResolvedRemote {
                 self.client_config.aws_access_key_id.is_some()
                     && self.client_config.aws_secret_access_key.is_some()
             }
+            Some(RemoteUrl::Gha { .. }) => env_nonempty("ACTIONS_RUNTIME_TOKEN").is_some(),
             _ => self.client_config.token.is_some(),
         }
     }
@@ -599,6 +600,7 @@ fn transport_label(url: &RemoteUrl) -> &'static str {
         RemoteUrl::Http { tls: false, .. } => "http",
         RemoteUrl::S3 { .. } => "s3",
         RemoteUrl::Ssh { .. } => "ssh",
+        RemoteUrl::Gha { .. } => "gha",
     }
 }
 

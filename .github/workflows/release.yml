@@ -130,9 +130,21 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.workspace }}/.xqua-rel
-          key: xqua-rel-v1-${{ matrix.triple }}-${{ env.RUST_STABLE }}-${{ hashFiles('Cargo.lock') }}
+          key: xqua-rel-v2-${{ runner.os }}-${{ runner.arch }}-${{ matrix.triple }}-${{ env.RUST_STABLE }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            xqua-rel-v1-${{ matrix.triple }}-${{ env.RUST_STABLE }}-
+            xqua-rel-v2-${{ runner.os }}-${{ runner.arch }}-${{ matrix.triple }}-${{ env.RUST_STABLE }}-${{ hashFiles('rust-toolchain.toml') }}-
+      - name: Exclude xqua and build paths from Windows Defender
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          foreach ($path in @("$env:USERPROFILE\.xqua", "$env:RUNNER_WORKSPACE\.xqua-rel", "$PWD", "$env:RUNNER_TEMP")) {
+            if ([string]::IsNullOrWhiteSpace($path)) { continue }
+            try {
+              Add-MpPreference -ExclusionPath $path -ErrorAction Stop
+            } catch {
+              Write-Host "Defender exclusion skipped for ${path}: $($_.Exception.Message)"
+            }
+          }
       - name: Build the CLI
         shell: bash
         run: |
