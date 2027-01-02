@@ -149,7 +149,7 @@ fn target_bytes_stamp_path(home: &Home, target_dir: &Path) -> PathBuf {
         "xqua/target-bytes/v1",
         &[target_dir.to_string_lossy().as_bytes()],
     );
-    home.path("build/engine/owners")
+    home.path("build/engine/cfg")
         .join(format!("target-{}.json", &key[..16]))
 }
 

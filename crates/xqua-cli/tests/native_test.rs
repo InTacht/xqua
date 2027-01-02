@@ -3117,12 +3117,13 @@ fn test_thin_lto_release_populates_thinlto_cache_while_keeping_incremental_off()
     settle();
 
     let run_rel = || {
-        xqua_env(
-            &home,
-            &ws,
-            &["build", "--release", "--sandbox", "off", "--json"],
-            &[("XQUA_THINLTO_CACHE", "1")],
-        )
+        command(&home, &ws)
+            .env_remove("CI")
+            .env_remove("GITHUB_ACTIONS")
+            .env("XQUA_THINLTO_CACHE", "1")
+            .args(["build", "--release", "--sandbox", "off", "--json"])
+            .output()
+            .expect("run xqua")
     };
 
     let first = run_rel();
