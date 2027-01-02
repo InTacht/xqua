@@ -22,6 +22,13 @@ import compare_os as co  # noqa: E402
 EM_DASH = chr(0x2014)
 
 
+def _non_tmp_tempdir():
+    """Return a TemporaryDirectory outside /tmp so validate_xqua_home accepts it on Linux."""
+    cache_root = os.path.join(os.path.expanduser("~"), ".cache")
+    os.makedirs(cache_root, exist_ok=True)
+    return tempfile.TemporaryDirectory(prefix="xqua-portable-test-", dir=cache_root)
+
+
 def _sample_v2_artifact(
     *,
     os_name="Linux",
@@ -670,7 +677,7 @@ class TestExtraScenariosDryRunAndCompareOs(unittest.TestCase):
         )
 
     def test_dry_run_subprocess_writes_schema_compatible_v2_json(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with _non_tmp_tempdir() as tmp:
             fake_home = os.path.join(tmp, "userhome")
             xqua_home = os.path.join(fake_home, ".cache", "xqua-dryrun-test")
             os.makedirs(fake_home)
@@ -1282,7 +1289,7 @@ class TestHarnessV21Upgrades(unittest.TestCase):
             )
 
     def test_incremental_flag_argv_and_s4a_warm_seed(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with _non_tmp_tempdir() as tmp:
             fake_home = os.path.join(tmp, "userhome")
             xqua_home = os.path.join(fake_home, ".cache", "xqua-incr-test")
             os.makedirs(fake_home)
