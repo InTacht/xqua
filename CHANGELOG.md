@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+## [0.21.0] - 2027-01-02
+
+### Added
+
+- `scripts/bench` and `docs/benchmarks.md`: add the external cross-OS benchmark evaluation and promotion harness covering `S0`..`S5` scenarios, publishability gates, and receipt comparison (#208, #283).
+- `xqua-eco-rust`, `xqua-engine`, and `xqua-cli`: add native `[[bench]]` and `autobenches` discovery, `xqua bench` (`--bench`, `--no-run`, `--affected`, `--save-baseline`, `--compare`, `--max-regression`), `cargo bench` multi-call shim routing, and the repo-agnostic `xqua bench loop` dev inner-loop profiler with RAII byte-exact source restoration (#286).
+- `xqua-remote`, `xqua-cli`, and `action.yml`: add a native GitHub Actions Cache API v2 (`gha://`) `RemoteCas` backend, `remote-cache: 'off' | 'gha'` action input, and compound `xqua ci` verification command (#285).
+- `xqua-cli`: add `xqua toolchain resolve tsgo [--version <ver>] [--fetch] [--json]` returning a deterministic, sandbox-readable top-level `binary_path` automatically readable inside `exec` and `task` sandboxes (#275, #287).
+- `xqua-cli` and `xqua-engine`: support offline CAS-verified `package-lock.json` installation, locked package `bin` execution on pinned Node inside `[[tasks]]`, and single-task scoped secrets via `secrets` and `--secret-env` (#276, #287).
+- `xqua-cli` and `xqua-session`: add `xqua session exec` to launch arbitrary interactive or batch programs confined to a session worktree inside `xqua`'s OS sandbox (#277, #287).
+- `docs/json-contract.md`, `xqua-session`, and `xqua-cli`: document backward-compatible `--json` envelope and field guarantees, and add `--label <name>` metadata on `xqua session new` and `xqua run` (#278, #287).
+- `xqua-session` and `xqua-cli`: add multi-repo session ergonomics including per-repo `--base <repo>=<ref>` on `session new`, sibling worktree read-only paths in sandboxed session gates, and `repo.provisional_conflict` disambiguation for local clones sharing an initial root commit (#279, #287).
+- `xqua-build` and `xqua-cli`: automatically propagate unkeyed child budget hints (`XQUA_EFFECTIVE_JOBS`, `XQUA_CPU_BUDGET`, `XQUA_MEMORY_BUDGET_BYTES`) to `xqua exec`, `xqua run` / `--gate`, `xqua task run`, and `xqua session exec` (#287).
+
+### Changed
+
+- `xqua-engine`: cache `target_dir` and `owner.bytes` accounting with unsynced dev-mode owner refresh, back macOS Seatbelt manifest capture with `StatCache`, cut off workspace `CARGO_PKG_VERSION` invalidations when unread, enable built-in ThinLTO module caching and `[profile.release] lto = "thin"`, pipeline root unit-test execution with historical suite duration LPT ordering, and auto-select Linux sysroot `rust-lld` (#231, #284).
+- `.github/workflows`: decouple CI and release cache keys from release versions and add Windows Defender exclusions in release builds (#285).
+
+### Fixed
+
+- `xqua-cli`: box large `Cmd` enum variants and spawn an 8 MiB main-thread stack on Windows to eliminate `STATUS_STACK_OVERFLOW` on debug builds (#287).
+
 ## [0.20.1] - 2027-01-02
 
 ### Added
