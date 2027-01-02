@@ -194,13 +194,13 @@ fn main() -> anyhow::Result<()> {
     #[cfg(windows)]
     {
         const WINDOWS_MAIN_STACK_BYTES: usize = 8 * 1024 * 1024;
-        return std::thread::Builder::new()
+        std::thread::Builder::new()
             .name("main".to_string())
             .stack_size(WINDOWS_MAIN_STACK_BYTES)
             .spawn(real_main)
             .expect("spawn Windows main stack thread")
             .join()
-            .unwrap_or_else(|payload| std::panic::resume_unwind(payload));
+            .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
     }
     #[cfg(not(windows))]
     {
