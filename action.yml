@@ -19,6 +19,10 @@ inputs:
     description: 'Cache the verified xqua binary directory with actions/cache ("true" or "false").'
     required: false
     default: 'true'
+  remote-cache:
+    description: 'Configure xqua remote cache transport ("off" or "gha"). When "gha", exports XQUA_REMOTE_URL=gha://default to GITHUB_ENV.'
+    required: false
+    default: 'off'
 
 outputs:
   version:
@@ -42,6 +46,7 @@ runs:
         INPUT_VERSION: ${{ inputs.version }}
         INPUT_CACHE: ${{ inputs.cache }}
         INPUT_TOKEN: ${{ inputs.token }}
+        INPUT_REMOTE_CACHE: ${{ inputs.remote-cache }}
       run: bash "$GITHUB_ACTION_PATH/.github/actions/setup/setup.sh" resolve
 
     - name: Resolve xqua release (Windows)
@@ -52,6 +57,7 @@ runs:
         INPUT_VERSION: ${{ inputs.version }}
         INPUT_CACHE: ${{ inputs.cache }}
         INPUT_TOKEN: ${{ inputs.token }}
+        INPUT_REMOTE_CACHE: ${{ inputs.remote-cache }}
       run: '& "$env:GITHUB_ACTION_PATH/.github/actions/setup/setup.ps1" -Phase resolve'
 
     - name: Cache xqua binary
@@ -74,6 +80,7 @@ runs:
         BIN_PATH: ${{ steps.resolve-unix.outputs.bin-path }}
         LOCAL_HIT: ${{ steps.resolve-unix.outputs.local-hit }}
         CACHE_HIT: ${{ steps.cache-bin.outputs.cache-hit }}
+        INPUT_REMOTE_CACHE: ${{ inputs.remote-cache }}
       run: bash "$GITHUB_ACTION_PATH/.github/actions/setup/setup.sh" install
 
     - name: Install xqua binary (Windows)
@@ -88,4 +95,5 @@ runs:
         BIN_PATH: ${{ steps.resolve-win.outputs.bin-path }}
         LOCAL_HIT: ${{ steps.resolve-win.outputs.local-hit }}
         CACHE_HIT: ${{ steps.cache-bin.outputs.cache-hit }}
+        INPUT_REMOTE_CACHE: ${{ inputs.remote-cache }}
       run: '& "$env:GITHUB_ACTION_PATH/.github/actions/setup/setup.ps1" -Phase install'

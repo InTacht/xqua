@@ -7,7 +7,7 @@ license.workspace = true
 homepage.workspace = true
 repository.workspace = true
 publish = false
-description = "Remote CAS transports (file, https, s3, ssh) and pure-Rust xqua server."
+description = "Remote CAS transports (file, https, s3, ssh, gha) and pure-Rust xqua server."
 
 [dependencies]
 blake3 = { workspace = true }

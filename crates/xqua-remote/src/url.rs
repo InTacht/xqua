@@ -8,7 +8,7 @@ use std::{
 
 use xqua_os::{Error, Result};
 
-/// Parsed and validated remote CAS URL across the four supported transports.
+/// Parsed and validated remote CAS URL across the supported transports.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RemoteUrl {
     /// Local or mounted filesystem mirror (`file:///abs/path`).
@@ -29,6 +29,8 @@ pub enum RemoteUrl {
         port: Option<u16>,
         path: String,
     },
+    /// GitHub Actions Cache API v2 (`gha://` or `gha://<prefix>`).
+    Gha { prefix: String },
 }
 
 impl RemoteUrl {
@@ -93,6 +95,14 @@ impl fmt::Display for RemoteUrl {
                     write!(f, ":{port}")?;
                 }
                 write!(f, "{path}")
+            }
+            RemoteUrl::Gha { prefix } => {
+                let trimmed = prefix.trim_matches('/');
+                if trimmed.is_empty() {
+                    write!(f, "gha://default")
+                } else {
+                    write!(f, "gha://{trimmed}")
+                }
             }
         }
     }
@@ -164,6 +174,7 @@ pub fn parse_url(raw: &str, allow_insecure_http: bool) -> Result<RemoteUrl> {
         "http" | "https" => parse_http_url(scheme_lower == "https", rest, allow_insecure_http),
         "s3" => parse_s3_url(rest),
         "ssh" => parse_ssh_url(rest),
+        "gha" => parse_gha_url(rest),
         _ => Err(Error::usage(
             "remote.bad_url",
             format!("unsupported remote scheme: {scheme}"),
@@ -509,4 +520,48 @@ fn validate_ssh_path(path_after_slash: &str) -> Result<String> {
         }
     }
     Ok(format!("/{trimmed}"))
+}
+
+fn parse_gha_url(rest: &str) -> Result<RemoteUrl> {
+    if rest.contains('@') {
+        return Err(Error::operational(
+            "workspace.remote_token_forbidden",
+            "embedded credentials are forbidden in gha:// URLs",
+        ));
+    }
+    if rest.contains(['\\', '%', '?', '#', ',']) {
+        return Err(Error::usage(
+            "remote.bad_url",
+            "gha:// prefix contains forbidden characters",
+        ));
+    }
+    let trimmed = rest.trim_matches('/');
+    if trimmed.is_empty() {
+        return Ok(RemoteUrl::Gha {
+            prefix: "default".to_string(),
+        });
+    }
+    if trimmed.len() > 128 {
+        return Err(Error::usage(
+            "remote.bad_url",
+            "gha:// prefix must be at most 128 characters",
+        ));
+    }
+    for seg in trimmed.split('/') {
+        if seg.is_empty()
+            || seg == "."
+            || seg == ".."
+            || !seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return Err(Error::usage(
+                "remote.bad_url",
+                format!("invalid gha:// prefix segment: {seg}"),
+            ));
+        }
+    }
+    Ok(RemoteUrl::Gha {
+        prefix: trimmed.to_string(),
+    })
 }

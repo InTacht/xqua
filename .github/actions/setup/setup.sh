@@ -160,6 +160,22 @@ append_github_path() {
   printf '%s\n' "$dir" >> "$GITHUB_PATH"
 }
 
+validate_remote_cache() {
+  local mode="$1"
+  if [ "$mode" != "off" ] && [ "$mode" != "gha" ]; then
+    die "invalid remote-cache input '${mode}' (expected 'off' or 'gha')"
+  fi
+}
+
+configure_remote_cache() {
+  local mode="$1"
+  validate_remote_cache "$mode"
+  if [ "$mode" = "gha" ]; then
+    [ -n "${GITHUB_ENV:-}" ] || die "GITHUB_ENV is not set"
+    printf 'XQUA_REMOTE_URL=gha://default\n' >> "$GITHUB_ENV"
+  fi
+}
+
 sha256_of() {
   local file="$1"
   if command -v sha256sum >/dev/null 2>&1; then
@@ -361,6 +377,7 @@ add_binary_to_path() {
 phase_resolve() {
   local raw_version="${INPUT_VERSION-latest}"
   local raw_cache="${INPUT_CACHE-true}"
+  local raw_remote_cache="${INPUT_REMOTE_CACHE-off}"
   local raw_token="${INPUT_TOKEN:-}"
   local runner_os="${RUNNER_OS:-}"
   local runner_arch="${RUNNER_ARCH:-}"
@@ -368,6 +385,8 @@ phase_resolve() {
   if [ "$raw_cache" != "true" ] && [ "$raw_cache" != "false" ]; then
     die "invalid cache input '${raw_cache}' (expected 'true' or 'false')"
   fi
+
+  validate_remote_cache "$raw_remote_cache"
 
   reject_newlines "version" "$raw_version"
   if [ -z "$raw_version" ]; then
@@ -455,7 +474,9 @@ phase_install() {
   local bin_path="${BIN_PATH:-}"
   local local_hit="${LOCAL_HIT:-false}"
   local cache_hit="${CACHE_HIT:-false}"
+  local raw_remote_cache="${INPUT_REMOTE_CACHE-off}"
 
+  validate_remote_cache "$raw_remote_cache"
   validate_semver "RESOLVED_VERSION" "$version"
   case "$triple" in
     x86_64-unknown-linux-gnu | aarch64-unknown-linux-gnu | aarch64-apple-darwin) ;;
@@ -479,6 +500,7 @@ phase_install() {
     if is_valid_binary "$bin_path"; then
       chmod +x "$bin_path"
       add_binary_to_path "$bin_path" "$bin_name"
+      configure_remote_cache "$raw_remote_cache"
       write_github_output "cache-hit" "true"
       return 0
     fi
@@ -548,6 +570,7 @@ phase_install() {
   check_no_symlink_chain "$install_dir"
   place_binary "install-dir" "$extracted" "$install_dir" "$bin_name"
   add_binary_to_path "$bin_path" "$bin_name"
+  configure_remote_cache "$raw_remote_cache"
   write_github_output "cache-hit" "false"
 }
 

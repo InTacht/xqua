@@ -1,11 +1,12 @@
 #![forbid(unsafe_code)]
-//! Four-transport zero-trust Remote CAS client (`file://`, `https://`, `s3://`, `ssh://`)
+//! Five-transport zero-trust Remote CAS client (`file://`, `https://`, `s3://`, `ssh://`, `gha://`)
 //! and pure-Rust self-hostable `xqua server` (HTTP/1.1 + `--stdio`).
 
 pub mod bridge;
 pub mod exec;
 pub mod file;
 pub mod frame;
+pub mod gha;
 pub mod http;
 pub mod s3;
 pub mod secret;
@@ -37,6 +38,7 @@ pub use frame::{
     validate_record_payload, verify_record_attestation, verify_shared_attestation,
     verify_shared_envelope,
 };
+pub use gha::{GHA_CACHE_VERSION, GhaTransport, gha_cache_key};
 pub use http::HttpTransport;
 pub use s3::{
     S3Transport, SignedV4, format_amz_timestamps, parse_s3_shared_listing, sign_v4_request,
@@ -218,6 +220,7 @@ pub fn open(url: &RemoteUrl, config: ClientConfig) -> Result<Arc<dyn RemoteCas>>
             path.clone(),
             config,
         ))),
+        RemoteUrl::Gha { prefix } => Ok(Arc::new(GhaTransport::new(prefix.clone(), config)?)),
     }
 }
 

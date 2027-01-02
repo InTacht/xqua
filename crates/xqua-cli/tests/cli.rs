@@ -600,3 +600,153 @@ fn test_cli_lock_timeout() {
         String::from_utf8_lossy(&free.stderr)
     );
 }
+
+#[test]
+fn test_cli_ci_help_and_arg_validation() {
+    let home = home("ci-help");
+    let help = run(&home, &["ci", "--help"]);
+    assert_eq!(
+        help.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&help.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&help.stdout);
+    for flag in [
+        "--no-lock",
+        "--no-fmt",
+        "--no-clippy",
+        "--no-test",
+        "--no-laws",
+        "--laws",
+        "--locked",
+        "--workspace",
+        "--affected",
+        "--base",
+        "--toolchain",
+        "--read-patch",
+        "--sandbox",
+        "--json",
+    ] {
+        assert!(stdout.contains(flag), "ci --help missing {flag}: {stdout}");
+    }
+
+    let conflict = run(&home, &["ci", "--laws", "--no-laws"]);
+    assert_eq!(conflict.status.code(), Some(1));
+
+    let bad_sandbox = run(
+        &home,
+        &[
+            "ci",
+            "--no-lock",
+            "--no-fmt",
+            "--no-clippy",
+            "--no-test",
+            "--no-laws",
+            "--sandbox",
+            "bogus",
+            "--json",
+        ],
+    );
+    assert_eq!(bad_sandbox.status.code(), Some(1));
+    let bad_sandbox_json = json(&bad_sandbox);
+    assert_eq!(bad_sandbox_json["ok"], false);
+    assert_eq!(bad_sandbox_json["error"]["code"], "ci.bad_sandbox");
+
+    let bad_rp = run(
+        &home,
+        &[
+            "ci",
+            "--no-lock",
+            "--no-fmt",
+            "--no-clippy",
+            "--no-test",
+            "--no-laws",
+            "--read-patch",
+            "bogus",
+            "--json",
+        ],
+    );
+    assert_eq!(bad_rp.status.code(), Some(1));
+    let bad_rp_json = json(&bad_rp);
+    assert_eq!(bad_rp_json["ok"], false);
+    assert_eq!(bad_rp_json["error"]["code"], "ci.bad_read_patch");
+}
+
+#[test]
+fn test_cli_ci_json_envelope_and_skip_laws() {
+    let dir = scratch("ci-smoke");
+    let home = dir.join(".xqua-home");
+    let work = dir.join("empty-ws");
+    fs::create_dir_all(&work).expect("work dir");
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_xqua"))
+        .current_dir(&work)
+        .env("XQUA_HOME", &home)
+        .env_remove("XQUA_IN_SUITE")
+        .args([
+            "ci",
+            "--no-lock",
+            "--no-fmt",
+            "--no-clippy",
+            "--no-test",
+            "--json",
+        ])
+        .output()
+        .expect("run xqua ci");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value = json(&out);
+    assert_eq!(value["v"], 1);
+    assert_eq!(value["ok"], true);
+    assert_eq!(value["command"], "ci");
+    assert_eq!(value["data"]["passed"], 0);
+    assert_eq!(value["data"]["failed"], 0);
+    assert_eq!(value["data"]["skipped"], 5);
+    assert!(value["data"]["total_ms"].is_u64());
+    let steps = value["data"]["steps"].as_array().expect("steps array");
+    assert_eq!(steps.len(), 5);
+    let names: Vec<&str> = steps
+        .iter()
+        .filter_map(|step| step["name"].as_str())
+        .collect();
+    assert_eq!(names, vec!["lock", "fmt", "clippy", "test", "laws"]);
+    for step in steps {
+        assert_eq!(step["status"], "skipped");
+        assert_eq!(step["ok"], true);
+        assert_eq!(step["exit"], 0);
+        assert_eq!(step["duration_ms"], 0);
+    }
+
+    // Running lock step in an empty directory reports failure in the unified envelope.
+    let fail = std::process::Command::new(env!("CARGO_BIN_EXE_xqua"))
+        .current_dir(&work)
+        .env("XQUA_HOME", &home)
+        .env_remove("XQUA_IN_SUITE")
+        .args([
+            "ci",
+            "--no-fmt",
+            "--no-clippy",
+            "--no-test",
+            "--no-laws",
+            "--json",
+        ])
+        .output()
+        .expect("run xqua ci fail");
+    assert_ne!(fail.status.code(), Some(0));
+    let fail_json = json(&fail);
+    assert_eq!(fail_json["v"], 1);
+    assert_eq!(fail_json["ok"], false);
+    assert_eq!(fail_json["command"], "ci");
+    assert_eq!(fail_json["data"]["passed"], 0);
+    assert_eq!(fail_json["data"]["failed"], 1);
+    let fail_steps = fail_json["data"]["steps"].as_array().expect("steps");
+    assert_eq!(fail_steps[0]["name"], "lock");
+    assert_eq!(fail_steps[0]["status"], "failed");
+    assert_eq!(fail_steps[0]["ok"], false);
+    assert_ne!(fail_steps[0]["exit"], 0);
+}
