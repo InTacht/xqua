@@ -44,7 +44,7 @@ impl IncrLane {
         match mode {
             Mode::Check => Self::Check,
             Mode::Clippy => Self::Clippy,
-            Mode::Build | Mode::Test | Mode::Rustc => Self::Build,
+            Mode::Build | Mode::Test | Mode::Bench | Mode::Rustc => Self::Build,
         }
     }
 

@@ -189,6 +189,8 @@ pub struct EngineArgs {
     pub(crate) example: Vec<String>,
     pub(crate) tests: bool,
     pub(crate) test: Vec<String>,
+    pub(crate) benches: bool,
+    pub(crate) bench: Vec<String>,
     pub(crate) doc: bool,
     pub(crate) all_targets: bool,
     pub(crate) no_run: bool,
@@ -341,6 +343,8 @@ impl EngineArgs {
             example: example.into_iter().collect(),
             tests: false,
             test: Vec::new(),
+            benches: false,
+            bench: Vec::new(),
             doc: false,
             all_targets: false,
             no_run: false,
@@ -488,6 +492,8 @@ impl EngineArgs {
             example: Vec::new(),
             tests,
             test: Vec::new(),
+            benches: false,
+            bench: Vec::new(),
             doc: false,
             all_targets,
             no_run: false,
@@ -510,6 +516,155 @@ impl EngineArgs {
             argv,
             single_bin: false,
             affected_filter,
+            read_patch: None,
+            crate_types: Vec::new(),
+            rustc_args: Vec::new(),
+            test_config_override: None,
+            pinned_quarantine: BTreeSet::new(),
+            per_target_tests: BTreeMap::new(),
+            test_inputs: Vec::new(),
+            gate_test_cache: None,
+            gate_allow_quarantined: false,
+            sandbox_override: None,
+            ceiling: None,
+            trace_tests: false,
+            incremental: None,
+            incremental_off: None,
+            pruned_targets: BTreeSet::new(),
+            pruned_doctests: BTreeSet::new(),
+            xqua_exe: None,
+            dev_codegen: None,
+            dev_codegen_explicit: false,
+            dev_codegen_forbid_prove: false,
+            link_splice: None,
+            link_splice_explicit: false,
+            link_splice_forbid_prove: false,
+            capability_profile: None,
+        })
+    }
+
+    /// Build engine arguments for `xqua bench`, compiling selected benchmark
+    /// targets in `Mode::Bench` (`ProfileName::Bench`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn for_bench(
+        packages: Vec<String>,
+        excludes: Vec<String>,
+        workspace: bool,
+        bench: Vec<String>,
+        features: impl IntoIterator<Item = impl AsRef<str>>,
+        no_default_features: bool,
+        all_features: bool,
+        jobs: Option<u32>,
+        no_run: bool,
+    ) -> Result<Self> {
+        if jobs == Some(0) {
+            return Err(Error::usage("bench.bad_jobs", "--jobs must be at least 1"));
+        }
+        for pkg in &packages {
+            if pkg.is_empty() || pkg.starts_with('-') {
+                return Err(Error::usage(
+                    "bench.bad_arg",
+                    "package name must not be empty or start with '-'",
+                ));
+            }
+        }
+        for spec in &excludes {
+            if spec.is_empty() || spec.starts_with('-') {
+                return Err(Error::usage(
+                    "bench.bad_arg",
+                    "excluded package name must not be empty or start with '-'",
+                ));
+            }
+            if has_glob_meta(spec) {
+                return Err(unsupported(&format!("--exclude {spec}")));
+            }
+        }
+        if !excludes.is_empty() && !workspace {
+            return Err(Error::usage(
+                "build.exclude_requires_workspace",
+                "--exclude can only be used together with --workspace",
+            ));
+        }
+        let mut normalized_features = Vec::new();
+        for item in features {
+            push_features(&mut normalized_features, item.as_ref());
+        }
+        let mut argv = vec!["xqua".to_string(), "bench".to_string()];
+        if workspace {
+            argv.push("--workspace".to_string());
+        }
+        for pkg in &packages {
+            argv.push("-p".to_string());
+            argv.push(pkg.clone());
+        }
+        for spec in &excludes {
+            argv.push("--exclude".to_string());
+            argv.push(spec.clone());
+        }
+        for name in &bench {
+            argv.push("--bench".to_string());
+            argv.push(name.clone());
+        }
+        if no_default_features {
+            argv.push("--no-default-features".to_string());
+        }
+        if all_features {
+            argv.push("--all-features".to_string());
+        }
+        if !normalized_features.is_empty() {
+            argv.push("--features".to_string());
+            argv.push(normalized_features.join(","));
+        }
+        if let Some(n) = jobs {
+            argv.push("-j".to_string());
+            argv.push(n.to_string());
+        }
+        if no_run {
+            argv.push("--no-run".to_string());
+        }
+        Ok(EngineArgs {
+            mode: Mode::Bench,
+            release: false,
+            profile: None,
+            target: None,
+            packages,
+            excludes,
+            workspace,
+            features: normalized_features,
+            no_default_features,
+            all_features,
+            jobs,
+            lib: false,
+            bins: false,
+            bin: Vec::new(),
+            examples: false,
+            example: Vec::new(),
+            tests: false,
+            test: Vec::new(),
+            benches: bench.is_empty(),
+            bench,
+            doc: false,
+            all_targets: false,
+            no_run,
+            no_fail_fast: false,
+            sequential: false,
+            no_test_cache: false,
+            rerun_flaky: false,
+            no_test_prune: false,
+            quarantine_list: false,
+            quarantine_clear: None,
+            test_name: None,
+            test_args: Vec::new(),
+            no_deps: false,
+            clippy_args: Vec::new(),
+            quiet: false,
+            progress: ProgressMode::Auto,
+            manifest_path: None,
+            target_dir: None,
+            why_rerun: false,
+            argv,
+            single_bin: false,
+            affected_filter: None,
             read_patch: None,
             crate_types: Vec::new(),
             rustc_args: Vec::new(),
@@ -973,6 +1128,7 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
         "build" => Mode::Build,
         "check" => Mode::Check,
         "test" => Mode::Test,
+        "bench" => Mode::Bench,
         "lint" | "clippy" => Mode::Clippy,
         "rustc" => Mode::Rustc,
         _ => return Ok(None),
@@ -1038,6 +1194,8 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
         example: Vec::new(),
         tests: false,
         test: Vec::new(),
+        benches: false,
+        bench: Vec::new(),
         doc: false,
         all_targets: false,
         no_run: false,
@@ -1097,7 +1255,7 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
         let token = rest[index].as_str();
         if token == "--" {
             match mode {
-                Mode::Test => args.test_args = rest[index + 1..].to_vec(),
+                Mode::Test | Mode::Bench => args.test_args = rest[index + 1..].to_vec(),
                 Mode::Clippy => parse_clippy_tail(&rest[index + 1..], &mut args)?,
                 Mode::Rustc => args.rustc_args = rest[index + 1..].to_vec(),
                 Mode::Build | Mode::Check => return Err(unsupported("--")),
@@ -1133,6 +1291,12 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
             "--bins" => args.bins = true,
             "--examples" => args.examples = true,
             "--tests" => args.tests = true,
+            "--benches" => {
+                if mode != Mode::Bench {
+                    return Err(unsupported(token));
+                }
+                args.benches = true;
+            }
             "--all-targets" => args.all_targets = true,
             "--no-deps" => {
                 if mode != Mode::Clippy {
@@ -1147,14 +1311,19 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
                 let raw = value(&mut index, token)?;
                 push_crate_types(&mut args.crate_types, &raw)?;
             }
-            "--doc" | "--no-run" | "--no-fail-fast" | "--sequential" | "--no-test-cache"
-            | "--rerun-flaky" | "--no-test-prune" | "--quarantine-list" => {
+            "--no-run" => {
+                if !matches!(mode, Mode::Test | Mode::Bench) {
+                    return Err(unsupported(token));
+                }
+                args.no_run = true;
+            }
+            "--doc" | "--no-fail-fast" | "--sequential" | "--no-test-cache" | "--rerun-flaky"
+            | "--no-test-prune" | "--quarantine-list" => {
                 if mode != Mode::Test {
                     return Err(unsupported(token));
                 }
                 match token {
                     "--doc" => args.doc = true,
-                    "--no-run" => args.no_run = true,
                     "--no-fail-fast" => args.no_fail_fast = true,
                     "--sequential" => args.sequential = true,
                     "--no-test-cache" => args.no_test_cache = true,
@@ -1205,6 +1374,13 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
                 let name = value(&mut index, token)?;
                 args.test.push(name);
             }
+            "--bench" => {
+                if mode != Mode::Bench {
+                    return Err(unsupported(token));
+                }
+                let name = value(&mut index, token)?;
+                args.bench.push(name);
+            }
             "--profile" => {
                 let name = value(&mut index, token)?;
                 set_profile(&mut args, &name)?;
@@ -1248,6 +1424,11 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
                     args.example.push(name.to_string());
                 } else if let Some(name) = token.strip_prefix("--test=") {
                     args.test.push(name.to_string());
+                } else if let Some(name) = token.strip_prefix("--bench=") {
+                    if mode != Mode::Bench {
+                        return Err(unsupported(token));
+                    }
+                    args.bench.push(name.to_string());
                 } else if let Some(name) = token.strip_prefix("--profile=") {
                     set_profile(&mut args, name)?;
                 } else if let Some(triple) = token.strip_prefix("--target=") {

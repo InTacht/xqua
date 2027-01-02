@@ -301,7 +301,7 @@ jobs:
               fmt cargoless_toolchain bridge_wsl lock_update cli
               session_leases events
             untraced: >-
-              js_tsgo_flow laws_sentinel capabilities
+              js_tsgo_flow laws_sentinel capabilities bench
             hooks: ""
           - part: 3
             default: >-

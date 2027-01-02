@@ -495,6 +495,7 @@ fn invokes_msvc_link_exe(graph: &UnitGraph, unit: usize) -> bool {
         | Target::BinTest(_)
         | Target::Test(_)
         | Target::ExampleTest(_)
+        | Target::Bench(_)
         | Target::LibTest
         | Target::BuildScript => true,
         Target::Lib => {
@@ -625,6 +626,7 @@ fn source_and_cwd(plan: &EnginePlan, unit: usize) -> (String, PathBuf) {
         Target::Bin(index) | Target::BinTest(index) => m.bins[index].path.clone(),
         Target::Example(index) | Target::ExampleTest(index) => m.examples[index].path.clone(),
         Target::Test(index) => m.tests[index].path.clone(),
+        Target::Bench(index) => m.benches[index].path.clone(),
         Target::BuildScript => match &m.build {
             xqua_eco_rust::build_manifest::BuildScript::Path(path) => path.clone(),
             xqua_eco_rust::build_manifest::BuildScript::None => PathBuf::from("build.rs"),
@@ -652,6 +654,7 @@ fn edition(graph: &UnitGraph, unit: usize) -> String {
         Target::Bin(index) | Target::BinTest(index) => m.bins[index].edition.clone(),
         Target::Example(index) | Target::ExampleTest(index) => m.examples[index].edition.clone(),
         Target::Test(index) => m.tests[index].edition.clone(),
+        Target::Bench(index) => m.benches[index].edition.clone(),
         _ => m.edition.clone(),
     }
 }
@@ -926,14 +929,19 @@ pub(crate) fn compile(
         u.key.target,
         Target::LibTest | Target::BinTest(_) | Target::Test(_) | Target::ExampleTest(_)
     );
+    let is_bench_harness = matches!(
+        u.key.target,
+        Target::Bench(index) if m.benches[index].harness
+    );
     let harness = match u.key.target {
         Target::LibTest => m.lib.as_ref().is_none_or(|lib| lib.harness),
         Target::BinTest(index) => m.bins[index].harness,
         Target::Test(index) => m.tests[index].harness,
         Target::ExampleTest(index) => m.examples[index].harness,
+        Target::Bench(index) => m.benches[index].harness,
         _ => false,
     };
-    if !is_test {
+    if !is_test && !is_bench_harness {
         for ty in &graph.effective_crate_types(unit) {
             push(&["--crate-type", ty]);
         }
@@ -998,6 +1006,8 @@ pub(crate) fn compile(
         } else {
             push(&["--cfg", "test"]);
         }
+    } else if is_bench_harness {
+        push(&["--test"]);
     }
     for feature in &u.key.features {
         push(&["--cfg", &format!("feature=\"{feature}\"")]);

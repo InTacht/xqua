@@ -88,8 +88,8 @@ pub use js::{
 pub use lockfile_readers::{record_workspace_lockfile_readers, workspace_lockfile_readers};
 pub use metadata::{MetadataMode, MetadataOptions, run_metadata};
 pub use plan::{
-    CapabilityRuntimeSummary, EnginePlan, RootBin, RuntimeCapabilityProfile, TestPolicyConfig,
-    UpliftedArtifact, enginekey, enginekey_for_workspace, plan, plan_with_cwd,
+    BenchBin, CapabilityRuntimeSummary, EnginePlan, RootBin, RuntimeCapabilityProfile,
+    TestPolicyConfig, UpliftedArtifact, enginekey, enginekey_for_workspace, plan, plan_with_cwd,
 };
 pub use progress::{
     ProgressLevel, ProgressMode, ProgressReporter, SyncProgressReporter, resolve_progress_level,
@@ -116,7 +116,7 @@ pub use test_cache::{
 pub use test_posture::{DEFAULT_TEST_NETWORK, PostureSource, TestPosture};
 pub use test_run::{TestCacheRoots, TestProofCounts, TestSuiteReport, TestSummary};
 
-/// Check, build, test, clippy, or rustc.
+/// Check, build, test, bench, clippy, or rustc.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Mode {
     /// `xqua check`: metadata only for target units.
@@ -125,6 +125,8 @@ pub enum Mode {
     Build,
     /// `xqua test`: linked artifacts, bins uplifted, test binaries and doctests executed.
     Test,
+    /// `xqua bench`: linked benchmark targets under `ProfileName::Bench`.
+    Bench,
     /// `xqua clippy`: metadata only via `clippy-driver`.
     Clippy,
     /// `xqua rustc`: single-target build with optional crate-type override and extra rustc args.
@@ -132,12 +134,13 @@ pub enum Mode {
 }
 
 impl Mode {
-    /// Check, build, test, lint (`clippy`), or `rustc`.
+    /// Check, build, test, bench, lint (`clippy`), or `rustc`.
     pub fn as_str(self) -> &'static str {
         match self {
             Mode::Check => "check",
             Mode::Build => "build",
             Mode::Test => "test",
+            Mode::Bench => "bench",
             Mode::Clippy => "clippy",
             Mode::Rustc => "rustc",
         }

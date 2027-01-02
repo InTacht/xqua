@@ -5,7 +5,7 @@
 //! `bench` profiles.
 //!
 //! Registry packages carry cargo-normalized manifests and parse with no
-//! workspace. Examples, benches, badges, and metadata are ignored.
+//! workspace. Badges and metadata are ignored.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -121,6 +121,9 @@ pub struct BuildManifest {
     /// Example targets: explicit ones in file order, then discovered ones by name.
     #[serde(default)]
     pub examples: Vec<ExampleTarget>,
+    /// Benchmark targets: explicit ones in file order, then discovered ones by name.
+    #[serde(default)]
+    pub benches: Vec<BenchTarget>,
     /// `[features]` plus cargo's implicit optional-dependency features.
     pub features: BTreeMap<String, Vec<FeatureValue>>,
     /// Every dependency edge from every table.
@@ -219,6 +222,25 @@ pub struct ExampleTarget {
     /// Declared `crate-type` (defaults to `["bin"]`).
     #[serde(default = "default_bin_crate_types")]
     pub crate_types: Vec<String>,
+}
+
+/// One `[[bench]]` target (explicit or auto-discovered under `benches/`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BenchTarget {
+    /// Bench target name as declared (may contain `-`).
+    pub name: String,
+    /// Source path relative to the package directory.
+    pub path: PathBuf,
+    /// `required-features`.
+    pub required_features: Vec<String>,
+    /// Target edition.
+    pub edition: String,
+    /// Whether the standard test harness is used (`[[bench]].harness`, default `true`).
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub harness: bool,
+    /// Whether it runs without being named by `--bench` (`[[bench]].bench`, default `true`).
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub bench: bool,
 }
 
 fn default_bin_crate_types() -> Vec<String> {
@@ -718,6 +740,7 @@ pub(crate) fn parse_build_manifest_from_docs(
     let bins = parse_bins(host, doc, package, &name, &edition, &dir, &manifest_path)?;
     let tests = parse_tests(host, doc, package, &edition, &dir, &manifest_path)?;
     let examples = parse_examples(host, doc, package, &edition, &dir, &manifest_path)?;
+    let benches = parse_benches(host, doc, package, &edition, &dir, &manifest_path)?;
 
     Ok(BuildManifest {
         name,
@@ -732,6 +755,7 @@ pub(crate) fn parse_build_manifest_from_docs(
         bins,
         tests,
         examples,
+        benches,
         features,
         deps,
         lints,
@@ -1243,6 +1267,106 @@ fn parse_examples(
             harness: true,
             test: false,
             crate_types: default_bin_crate_types(),
+        });
+    }
+    Ok(explicit)
+}
+
+/// Explicit `[[bench]]` entries and auto-discovered `benches/*.rs` /
+/// `benches/*/main.rs` targets.
+fn parse_benches(
+    host: &Host<'_>,
+    doc: &DocumentMut,
+    package: &dyn TableLike,
+    edition: &str,
+    dir: &Path,
+    path: &Path,
+) -> Result<Vec<BenchTarget>> {
+    let mut explicit = Vec::new();
+    let mut seen_names = BTreeSet::new();
+    for table in array_of_tables(doc, "bench", path)? {
+        let name = table
+            .get("name")
+            .and_then(Item::as_str)
+            .ok_or_else(|| parse_error(path, "a [[bench]] entry has no name"))?
+            .to_string();
+        check_name(path, "bench", &name)?;
+        if !seen_names.insert(name.clone()) {
+            return Err(parse_error(
+                path,
+                format!("duplicate [[bench]] target name `{name}`"),
+            ));
+        }
+        let source = match table.get("path").and_then(Item::as_str) {
+            Some(text) => PathBuf::from(text),
+            // A published crate may leave the source out: that fails only when the bench is built.
+            None => {
+                let file = PathBuf::from(format!("benches/{name}.rs"));
+                let main = PathBuf::from(format!("benches/{name}/main.rs"));
+                if exists_file(host, &dir.join(&file)) {
+                    file
+                } else if exists_file(host, &dir.join(&main)) {
+                    main
+                } else {
+                    file
+                }
+            }
+        };
+        explicit.push(BenchTarget {
+            name,
+            path: source,
+            required_features: match table.get("required-features") {
+                Some(item) => string_list(item, path, "bench.required-features")?,
+                None => Vec::new(),
+            },
+            edition: table
+                .get("edition")
+                .and_then(Item::as_str)
+                .unwrap_or(edition)
+                .to_string(),
+            harness: bool_or_true(Some(table), "harness", path, "bench.harness")?,
+            bench: bool_or_true(Some(table), "bench", path, "bench.bench")?,
+        });
+    }
+    let autobenches = package
+        .get("autobenches")
+        .and_then(Item::as_bool)
+        .unwrap_or(!(edition == "2015" && !explicit.is_empty()));
+    if !autobenches {
+        return Ok(explicit);
+    }
+    let mut discovered: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let benches_dir = dir.join("benches");
+    if exists_dir(host, &benches_dir)
+        && let Ok(entries) = host.fs.read_dir(&benches_dir)
+    {
+        for entry in entries.into_iter().filter(discoverable) {
+            if entry.is_dir {
+                let main = PathBuf::from(format!("benches/{}/main.rs", entry.name));
+                if exists_file(host, &dir.join(&main)) {
+                    discovered.entry(entry.name.clone()).or_insert(main);
+                }
+            } else if let Some(stem) = entry.name.strip_suffix(".rs") {
+                let rel = PathBuf::from(format!("benches/{}", entry.name));
+                if exists_file(host, &dir.join(&rel)) {
+                    discovered.insert(stem.to_string(), rel);
+                }
+            }
+        }
+    }
+    let names: BTreeSet<String> = explicit.iter().map(|t| t.name.clone()).collect();
+    let paths: BTreeSet<PathBuf> = explicit.iter().map(|t| t.path.clone()).collect();
+    for (bench_name, bench_path) in discovered {
+        if names.contains(&bench_name) || paths.contains(&bench_path) {
+            continue;
+        }
+        explicit.push(BenchTarget {
+            name: bench_name,
+            path: bench_path,
+            required_features: Vec::new(),
+            edition: edition.to_string(),
+            harness: true,
+            bench: true,
         });
     }
     Ok(explicit)
@@ -2043,6 +2167,11 @@ mod target_validation_tests {
                 "[package]\nname = \"p\"\nversion = \"0.1.0\"\n[[example]]\nname = \"e\"\npath = \"examples/e.rs\"\n[[example]]\nname = \"e\"\npath = \"examples/e.rs\"\n",
                 "duplicate [[example]]",
             ),
+            (
+                "duplicate bench",
+                "[package]\nname = \"p\"\nversion = \"0.1.0\"\n[[bench]]\nname = \"b\"\npath = \"benches/b.rs\"\n[[bench]]\nname = \"b\"\npath = \"benches/b.rs\"\n",
+                "duplicate [[bench]]",
+            ),
         ] {
             let manifest_path = dir.join("Cargo.toml");
             std::fs::write(&manifest_path, toml).expect("write Cargo.toml");
@@ -2053,5 +2182,56 @@ mod target_validation_tests {
                 err.message
             );
         }
+    }
+
+    #[test]
+    fn bench_targets_and_autobenches_discovery() {
+        let host = Host::real();
+        let dir = xqua_test_support::scratch("build-manifest-benches");
+        std::fs::create_dir_all(dir.join("src")).expect("src");
+        std::fs::create_dir_all(dir.join("benches/nested")).expect("benches/nested");
+        std::fs::write(dir.join("src/lib.rs"), "pub fn f() {}\n").expect("lib.rs");
+        std::fs::write(dir.join("benches/custom.rs"), "fn main() {}\n").expect("custom.rs");
+        std::fs::write(dir.join("benches/auto_file.rs"), "fn main() {}\n").expect("auto_file.rs");
+        std::fs::write(dir.join("benches/nested/main.rs"), "fn main() {}\n").expect("nested");
+
+        let manifest_path = dir.join("Cargo.toml");
+        std::fs::write(
+            &manifest_path,
+            "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[[bench]]\nname = \"custom\"\nharness = false\nbench = false\n",
+        )
+        .expect("write Cargo.toml");
+
+        let parsed = parse_build_manifest(&host, &manifest_path, None).expect("parse");
+        assert_eq!(parsed.benches.len(), 3);
+        assert_eq!(parsed.benches[0].name, "custom");
+        assert_eq!(parsed.benches[0].path, PathBuf::from("benches/custom.rs"));
+        assert!(!parsed.benches[0].harness);
+        assert!(!parsed.benches[0].bench);
+        assert_eq!(parsed.benches[1].name, "auto_file");
+        assert_eq!(
+            parsed.benches[1].path,
+            PathBuf::from("benches/auto_file.rs")
+        );
+        assert!(parsed.benches[1].harness);
+        assert!(parsed.benches[1].bench);
+        assert_eq!(parsed.benches[2].name, "nested");
+        assert_eq!(
+            parsed.benches[2].path,
+            PathBuf::from("benches/nested/main.rs")
+        );
+        assert!(parsed.benches[2].harness);
+        assert!(parsed.benches[2].bench);
+
+        std::fs::write(
+            &manifest_path,
+            "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\nautobenches = false\n\n[[bench]]\nname = \"custom\"\nharness = false\n",
+        )
+        .expect("write Cargo.toml");
+        let disabled = parse_build_manifest(&host, &manifest_path, None).expect("parse");
+        assert_eq!(disabled.benches.len(), 1);
+        assert_eq!(disabled.benches[0].name, "custom");
+        assert!(!disabled.benches[0].harness);
+        assert!(disabled.benches[0].bench);
     }
 }

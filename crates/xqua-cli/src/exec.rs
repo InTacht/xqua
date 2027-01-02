@@ -557,6 +557,7 @@ pub(crate) fn run_bin(
         let policy = exec_sandbox(
             &done.root,
             &done.workspace_root,
+            &bin.path,
             match done.withheld_target_dir {
                 Some(_) => TargetGrant::Program(&bin.path),
                 None => TargetGrant::Dir(&done.target_dir),
@@ -640,6 +641,7 @@ enum TargetGrant<'a> {
 fn exec_sandbox(
     root: &Path,
     workspace_root: &Path,
+    bin_path: &Path,
     target: TargetGrant<'_>,
     cwd: &Path,
     scratch_tmp: &Path,
@@ -667,6 +669,12 @@ fn exec_sandbox(
         TargetGrant::Dir(dir) if outside(dir) => rw_paths.push(dir.to_path_buf()),
         TargetGrant::Program(bin) if outside(bin) => ro_paths.push(bin.to_path_buf()),
         _ => {}
+    }
+    if outside(bin_path)
+        && !matches!(target, TargetGrant::Dir(dir) if bin_path.starts_with(dir))
+        && !ro_paths.iter().any(|p| p == bin_path)
+    {
+        ro_paths.push(bin_path.to_path_buf());
     }
     rw_paths.push(scratch_tmp.to_path_buf());
     SandboxPolicy {
@@ -735,6 +743,7 @@ mod tests {
         let pol = exec_sandbox(
             &ws,
             &ws,
+            &ws.join("target/debug/app"),
             TargetGrant::Dir(&ws.join("target")),
             &ws,
             &tmp,
@@ -755,6 +764,7 @@ mod tests {
         let sub_pol = exec_sandbox(
             &ws,
             &sub_ws,
+            &ext_target.join("debug/app"),
             TargetGrant::Dir(&ext_target),
             &outside_cwd,
             &tmp,
@@ -774,6 +784,7 @@ mod tests {
         let closed = exec_sandbox(
             &ws,
             &ws,
+            &bin,
             TargetGrant::Program(&bin),
             &ws,
             &tmp,

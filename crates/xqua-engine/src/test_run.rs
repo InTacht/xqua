@@ -721,6 +721,7 @@ fn lpt_class(target: Target) -> u8 {
         Target::Lib
         | Target::Bin(_)
         | Target::Example(_)
+        | Target::Bench(_)
         | Target::LibTest
         | Target::BinTest(_) => 1,
         Target::BuildScript | Target::Run => 2,
@@ -909,6 +910,7 @@ fn test_unit_tie_name(graph: &UnitGraph, unit: usize) -> String {
         Target::Bin(i) | Target::BinTest(i) => manifest.bins[i].name.clone(),
         Target::Example(i) | Target::ExampleTest(i) => manifest.examples[i].name.clone(),
         Target::Test(i) => manifest.tests[i].name.clone(),
+        Target::Bench(i) => manifest.benches[i].name.clone(),
         Target::BuildScript => "build-script".to_string(),
         Target::Run => "run".to_string(),
     };

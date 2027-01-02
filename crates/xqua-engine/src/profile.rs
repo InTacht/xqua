@@ -30,6 +30,7 @@ impl ProfileName {
         match profile {
             Some(name) => Self::from_name(name),
             None => match (mode, release) {
+                (Mode::Bench, _) => ProfileName::Bench,
                 (Mode::Test, false) => ProfileName::Test,
                 (Mode::Test, true) => ProfileName::Bench,
                 (_, false) => ProfileName::Dev,
