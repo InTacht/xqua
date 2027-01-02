@@ -27,7 +27,7 @@ pub use model::{
     EvidenceId, EvidenceStats, ForkOrigin, ForkRequest, Pending, ReconcileMode, RepoReconcile,
     RepoRecord, RepoSnapshot, SessionId, SessionKind, SessionNamespace, SessionRecord,
     SessionSnapshot, SessionState, SessionStats, SessionStatsSummary, SnapshotId, SnapshotStats,
-    TestStats, effects_for, validate_slug,
+    TestStats, effects_for, validate_session_label, validate_slug,
 };
 pub use queue::{
     GateFailure, HelpLand, MAX_EJECT_REASON_BYTES, MAX_INTENT_BYTES, MAX_QUEUE_GROUP_REPOS,

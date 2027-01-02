@@ -591,6 +591,7 @@ fn run_bench(home: &Home, host: &Host<'_>, args: &BenchArgs) -> Result<(Value, S
                 sink: Box::new(NullSink),
                 kill_leftovers: false,
                 grants: None,
+                jobs: args.jobs,
             },
         )?;
         let exit = outcome.outcome.exit_code();

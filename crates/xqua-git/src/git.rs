@@ -238,12 +238,34 @@ impl<'a> Git<'a> {
                 self.ensure_git_repo(&path)?;
                 let roots = self.root_commits(&path)?;
                 if let Some(oid) = roots.into_iter().min() {
-                    let repo_id = hash::repo_id("root", &oid);
+                    let root_id = hash::repo_id("root", &oid);
                     let value = path_string(&path);
+                    let collides = RepoId::parse(root_id.clone())
+                        .ok()
+                        .and_then(|id| self.load_meta(&id).ok().flatten())
+                        .is_some_and(|existing| {
+                            existing.provisional
+                                && existing.sources.iter().any(|source| source.value != value)
+                        });
+                    if !collides {
+                        return Ok(ResolvedSource {
+                            repo_id: root_id,
+                            kind: RepoKind::Root,
+                            value: oid,
+                            provisional: true,
+                            origin_key: None,
+                            source_value: value.clone(),
+                            fetch_target: value,
+                            local_path: Some(path),
+                        });
+                    }
+                    let common = self.git_common_dir(&path)?;
+                    let common_value = path_string(&common);
+                    let repo_id = hash::repo_id("path", &common_value);
                     Ok(ResolvedSource {
                         repo_id,
-                        kind: RepoKind::Root,
-                        value: oid,
+                        kind: RepoKind::Path,
+                        value: common_value,
                         provisional: true,
                         origin_key: None,
                         source_value: value.clone(),
@@ -296,8 +318,9 @@ impl<'a> Git<'a> {
             None => None,
         };
         let resolved = self.resolve_input(path_or_url)?;
-        self.apply_identity(meta, &resolved)?;
-        if resolved.provisional
+        if !meta.repo_id.is_empty()
+            && meta.provisional
+            && resolved.provisional
             && meta
                 .sources
                 .iter()
@@ -312,6 +335,7 @@ impl<'a> Git<'a> {
                 ),
             ));
         }
+        self.apply_identity(meta, &resolved)?;
         let id = Self::id_of(meta)?;
         let source_id = hash::source_id(id.as_str(), &resolved.source_value);
         self.ensure_bare(&id)?;

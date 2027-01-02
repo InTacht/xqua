@@ -689,3 +689,323 @@ fn test_prove_gate_seal_and_refusals() {
     assert_eq!(landed["data"]["state"], "landed");
     assert_eq!(bare_main(&world), head);
 }
+
+#[test]
+fn session_exec_runs_confined_program_and_forbids_home_grant() {
+    let world = init_world("session-exec-basic", &[("src/a.rs", "fn a() {}\n")], None);
+    let created = ok_json(
+        &world.home,
+        &world.workspace,
+        &[
+            "session",
+            "new",
+            "--workspace",
+            "w",
+            "--slug",
+            "exec-s",
+            "--json",
+        ],
+    );
+    let sid = created["data"]["id"].as_str().expect("id");
+    let wt = PathBuf::from(
+        created["data"]["repos"][0]["worktree"]
+            .as_str()
+            .expect("wt"),
+    );
+    ok_json(
+        &world.home,
+        &world.workspace,
+        &["session", "open", sid, "--json"],
+    );
+
+    let ran = ok_json(
+        &world.home,
+        &world.workspace,
+        &[
+            "session",
+            "exec",
+            "--session",
+            sid,
+            "--env",
+            "GREETING=hello",
+            "--json",
+            "--",
+            "git",
+            "--version",
+        ],
+    );
+    assert_eq!(ran["v"], 1);
+    assert_eq!(ran["ok"], true);
+    assert_eq!(ran["command"], "session.exec");
+    assert_eq!(ran["data"]["session"], sid);
+    assert_eq!(ran["data"]["exit"], 0);
+    assert!(
+        ran["data"]["stdout"]
+            .as_str()
+            .unwrap_or("")
+            .contains("git version"),
+        "{ran}"
+    );
+
+    // Granting ~/.xqua internals via --ro-path or --rw-path is refused.
+    let denied_home = xqua(
+        &world.home,
+        &world.workspace,
+        &[
+            "session",
+            "exec",
+            "--session",
+            sid,
+            "--ro-path",
+            world.home.to_str().expect("utf8"),
+            "--json",
+            "--",
+            "git",
+            "--version",
+        ],
+    );
+    assert_eq!(denied_home.status.code(), Some(1), "{denied_home:?}");
+    let denied_env = envelope(&denied_home);
+    assert_eq!(denied_env["ok"], false);
+    assert!(
+        denied_env["error"]["code"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("grant."),
+        "{denied_env}"
+    );
+
+    // Running inside the worktree without --session auto-detects the session.
+    let auto_ran = ok_json(
+        &world.home,
+        &wt,
+        &["session", "exec", "--json", "--", "git", "--version"],
+    );
+    assert_eq!(auto_ran["data"]["session"], sid);
+    assert_eq!(auto_ran["data"]["exit"], 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn session_exec_writes_worktree_and_tmpdir_and_honors_ro_path() {
+    let world = init_world("session-exec-unix", &[("src/a.rs", "fn a() {}\n")], None);
+    let extra_ro = world.workspace.parent().expect("root").join("extra-ro");
+    fs::create_dir_all(&extra_ro).expect("extra-ro");
+    fs::write(extra_ro.join("note.txt"), "external-ro-ok\n").expect("note");
+
+    let created = ok_json(
+        &world.home,
+        &world.workspace,
+        &[
+            "session",
+            "new",
+            "--workspace",
+            "w",
+            "--slug",
+            "exec-unix",
+            "--json",
+        ],
+    );
+    let sid = created["data"]["id"].as_str().expect("id");
+    let wt = PathBuf::from(
+        created["data"]["repos"][0]["worktree"]
+            .as_str()
+            .expect("wt"),
+    );
+    ok_json(
+        &world.home,
+        &world.workspace,
+        &["session", "open", sid, "--json"],
+    );
+
+    let script = format!(
+        "echo wrote > created.txt && echo tmp > \"$TMPDIR/t.txt\" && cat \"{}/note.txt\"",
+        extra_ro.display()
+    );
+    let ran = ok_json(
+        &world.home,
+        &world.workspace,
+        &[
+            "session",
+            "exec",
+            "--session",
+            sid,
+            "--ro-path",
+            extra_ro.to_str().expect("utf8"),
+            "--json",
+            "--",
+            "sh",
+            "-c",
+            &script,
+        ],
+    );
+    assert_eq!(ran["data"]["exit"], 0, "{ran}");
+    assert_eq!(
+        ran["data"]["stdout"].as_str().unwrap_or("").trim(),
+        "external-ro-ok"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("created.txt")).expect("created.txt"),
+        "wrote\n"
+    );
+
+    // Non-zero exit code is forwarded directly and ok is false in JSON.
+    let fail = xqua(
+        &world.home,
+        &world.workspace,
+        &[
+            "session",
+            "exec",
+            "--session",
+            sid,
+            "--json",
+            "--",
+            "sh",
+            "-c",
+            "exit 7",
+        ],
+    );
+    assert_eq!(fail.status.code(), Some(7), "{fail:?}");
+    let fail_env = envelope(&fail);
+    assert_eq!(fail_env["ok"], false);
+    assert_eq!(fail_env["data"]["exit"], 7);
+}
+
+#[cfg(unix)]
+#[test]
+fn multi_repo_sandboxed_gate_reads_sibling_worktree() {
+    let root = scratch("multi-repo-sibling-gate");
+    let home = root.join("home");
+    let repo_a = root.join("repo-a");
+    let repo_b = root.join("repo-b");
+    let ws = root.join("ws");
+    fs::create_dir_all(&home).expect("home");
+    fs::write(home.join("config.toml"), "[daemon]\nenabled = false\n").expect("config");
+    fs::create_dir_all(&repo_a).expect("repo-a");
+    fs::create_dir_all(&repo_b).expect("repo-b");
+    fs::create_dir_all(&ws).expect("ws");
+
+    fs::write(repo_a.join("a.txt"), "a\n").expect("a");
+    git(&repo_a, &["init", "-b", "main"]);
+    git(&repo_a, &["add", "-A"]);
+    git(&repo_a, &["commit", "-m", "init a"]);
+
+    fs::write(repo_b.join("sibling.txt"), "sibling-data\n").expect("sibling");
+    git(&repo_b, &["init", "-b", "main"]);
+    git(&repo_b, &["add", "-A"]);
+    git(&repo_b, &["commit", "-m", "init b"]);
+
+    ok_json(
+        &home,
+        &ws,
+        &[
+            "workspace",
+            "init",
+            ws.to_str().expect("utf8"),
+            "--name",
+            "w",
+            "--json",
+        ],
+    );
+    ok_json(
+        &home,
+        &ws,
+        &[
+            "workspace",
+            "add",
+            repo_a.to_str().expect("utf8"),
+            "--pin",
+            "main",
+            "--json",
+        ],
+    );
+    ok_json(
+        &home,
+        &ws,
+        &[
+            "workspace",
+            "add",
+            repo_b.to_str().expect("utf8"),
+            "--pin",
+            "main",
+            "--json",
+        ],
+    );
+
+    let mut toml = fs::read_to_string(ws.join("xqua.toml")).expect("xqua.toml");
+    if let Some(pos) = toml.find("[gates]") {
+        toml.truncate(pos);
+    }
+    toml.push_str(
+        "\n[gates]\nrequired = [\"cross\"]\n\
+         [[gates.checks]]\nname = \"cross\"\n\
+         argv = [\"sh\", \"-c\", \"test -f ../repo-b/sibling.txt && grep -q sibling-data ../repo-b/sibling.txt\"]\n",
+    );
+    fs::write(ws.join("xqua.toml"), toml).expect("write xqua.toml");
+
+    let created = ok_json(
+        &home,
+        &ws,
+        &[
+            "session",
+            "new",
+            "--workspace",
+            "w",
+            "--slug",
+            "sibling-ro",
+            "--json",
+        ],
+    );
+    let sid = created["data"]["id"].as_str().expect("id");
+    ok_json(&home, &ws, &["session", "open", sid, "--json"]);
+
+    let wt_a = created["data"]["repos"]
+        .as_array()
+        .expect("repos")
+        .iter()
+        .find_map(|entry| {
+            let wt = PathBuf::from(entry["worktree"].as_str()?);
+            (wt.file_name().and_then(|n| n.to_str()) == Some("repo-a")).then_some(wt)
+        })
+        .expect("repo-a worktree");
+
+    let gate = ok_json(
+        &home,
+        &wt_a,
+        &["run", "--in", sid, "--gate", "cross", "--json"],
+    );
+    assert_eq!(gate["data"]["exit"], 0, "{gate}");
+}
+
+#[cfg(unix)]
+#[test]
+fn run_gate_exports_unkeyed_budget_env_vars() {
+    let dir = xqua_test_support::scratch("gate-budget-env");
+    let home = common::fresh_home(&dir);
+    let ws = dir.join("ws");
+    fs::create_dir_all(&ws).expect("mkdir ws");
+    fs::write(
+        ws.join("xqua.toml"),
+        "[workspace]\nschema = 1\nname = \"g\"\nmembers = []\n\n\
+         [gates]\nrequired = [\"budget\"]\n\
+         [[gates.checks]]\nname = \"budget\"\n\
+         argv = [\"sh\", \"-c\", \"test -n \\\"$XQUA_EFFECTIVE_JOBS\\\" && test -n \\\"$XQUA_CPU_BUDGET\\\" && test -n \\\"$XQUA_MEMORY_BUDGET_BYTES\\\"\"]\n",
+    )
+    .expect("write xqua.toml");
+    git(&ws, &["init", "-b", "main"]);
+    git(&ws, &["add", "-A"]);
+    git(&ws, &["commit", "-m", "init"]);
+
+    let mut cmd = common::command(&home, &ws);
+    let out = cmd
+        .env("XQUA_JOBS", "2")
+        .args(["run", "--gate", "budget", "--json"])
+        .output()
+        .expect("run gate");
+    assert!(
+        out.status.success(),
+        "gate should see budget env vars:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

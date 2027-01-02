@@ -81,6 +81,9 @@ pub struct RunArgs {
     /// Fail closed on any remote CAS error or unavailability.
     #[arg(long = "remote-require")]
     pub remote_require: bool,
+    /// Optional human-readable label persisted on run events and surfaced in JSON output.
+    #[arg(long)]
+    pub label: Option<String>,
     /// Print the JSON envelope.
     #[arg(long)]
     pub json: bool,
@@ -104,6 +107,8 @@ pub struct RunResult {
     pub path_grants: Option<Value>,
     /// The remote cache that was not used, because it is not approved.
     pub remote_unapproved: Option<crate::remote::UnapprovedRemote>,
+    /// Optional human-readable label attached to this run.
+    pub label: Option<String>,
 }
 
 impl RunResult {
@@ -204,6 +209,7 @@ pub(crate) fn gate_run_args(session: &str, gate: &GateSpec, no_cache: bool) -> R
         network: false,
         no_remote: false,
         remote_require: false,
+        label: None,
         json: true,
         command: gate.argv.clone(),
     }
@@ -222,6 +228,9 @@ pub fn run_in_with_daemon(
             "run.empty_command",
             "xqua run needs a command after --",
         ));
+    }
+    if let Some(label) = &args.label {
+        validate_run_label(label)?;
     }
     if args.gate.is_some()
         && (args.cwd.is_some()
@@ -571,6 +580,9 @@ pub fn run_in_with_daemon(
     let subject = subject_for(&context);
     let events = EventLog::new(home, host);
     let mut request = json!({"argv": command, "gate": args.gate});
+    if let Some(label) = &args.label {
+        request["label"] = json!(label);
+    }
     if let Some(gate) = gate_info
         .as_ref()
         .filter(|gate| !gate.spec.ro_paths.is_empty())
@@ -721,12 +733,17 @@ pub fn run_in_with_daemon(
         )
         .map(|done| (done.spec, Outcome::Executed(done.record))),
         (None, Some(spec)) => {
-            let policy = action_sandbox(&context.worktree, &spec.tool.tool_path, mode, network)
+            let mut policy = action_sandbox(&context.worktree, &spec.tool.tool_path, mode, network)
                 .unwrap_or(SandboxPolicy {
                     mode: SandboxMode::Off,
                     network,
                     ..SandboxPolicy::default()
                 });
+            if gate_info.is_some() && policy.mode != SandboxMode::Off {
+                policy
+                    .ro_paths
+                    .extend(sibling_worktrees(host, &context, &context.worktree));
+            }
             loop {
                 let outcome = execute(
                     home,
@@ -766,7 +783,7 @@ pub fn run_in_with_daemon(
                 "run.failed",
                 actor.clone(),
                 subject.clone(),
-                json!({"code": error.code}),
+                with_label(json!({"code": error.code}), args.label.as_deref()),
             );
             return Err(error);
         }
@@ -794,7 +811,7 @@ pub fn run_in_with_daemon(
         }
     }
 
-    let action_evidence = seal_action_with_remote(
+    let action_evidence = seal_action_with_remote_and_label(
         home,
         host,
         &actor,
@@ -803,6 +820,7 @@ pub fn run_in_with_daemon(
         &record,
         replayed,
         remote_origin.as_deref(),
+        args.label.as_deref(),
     )?;
 
     if let Some(gate) = gate_info {
@@ -833,14 +851,17 @@ pub fn run_in_with_daemon(
             "run.completed",
             actor,
             subject,
-            json!({
-                "key": record.key,
-                "exit": record.outcome.exit_code(),
-                "state": record.outcome.as_str(),
-                "sandbox": record.sandbox,
-                "replayed": replayed,
-                "remote_origin": remote_origin,
-            }),
+            with_label(
+                json!({
+                    "key": record.key,
+                    "exit": record.outcome.exit_code(),
+                    "state": record.outcome.as_str(),
+                    "sandbox": record.sandbox,
+                    "replayed": replayed,
+                    "remote_origin": remote_origin,
+                }),
+                args.label.as_deref(),
+            ),
         )
         .map_err(crate::output::event_after_change)?;
 
@@ -851,6 +872,7 @@ pub fn run_in_with_daemon(
         remote: remote_adapter.as_deref().map(|a| a.stats_snapshot()),
         path_grants: None,
         remote_unapproved: remote_resolved.unapproved,
+        label: args.label.clone(),
     })
 }
 
@@ -1107,6 +1129,31 @@ pub(crate) fn seal_action_with_remote(
     replayed: bool,
     remote_origin: Option<&str>,
 ) -> Result<String> {
+    seal_action_with_remote_and_label(
+        home,
+        host,
+        actor,
+        subject,
+        spec,
+        record,
+        replayed,
+        remote_origin,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn seal_action_with_remote_and_label(
+    home: &Home,
+    host: &Host<'_>,
+    actor: &Actor,
+    subject: &Subject,
+    spec: &ActionSpec,
+    record: &xqua_build::ResultRecord,
+    replayed: bool,
+    remote_origin: Option<&str>,
+    label: Option<&str>,
+) -> Result<String> {
     let proof = action_proof_summary(spec, record, replayed, remote_origin);
     seal_action_with_proof(
         home,
@@ -1117,6 +1164,7 @@ pub(crate) fn seal_action_with_remote(
         record,
         remote_origin,
         proof,
+        label,
     )
 }
 
@@ -1131,6 +1179,7 @@ fn seal_action_with_proof(
     record: &xqua_build::ResultRecord,
     remote_origin: Option<&str>,
     proof: VerificationSummary,
+    label: Option<&str>,
 ) -> Result<String> {
     let evidence = EvidenceLog::new(home, host);
     let mut body = json!({
@@ -1155,6 +1204,11 @@ fn seal_action_with_proof(
         && let Some(map) = body.as_object_mut()
     {
         map.insert("remote_origin".to_string(), json!(origin));
+    }
+    if let Some(label) = label
+        && let Some(map) = body.as_object_mut()
+    {
+        map.insert("label".to_string(), json!(label));
     }
     let action_body = EvidenceBody {
         v: 1,
@@ -1532,6 +1586,7 @@ fn run_gate_binary(
             },
             kill_leftovers: true,
             grants: path_grants.as_ref(),
+            jobs: exec.jobs,
         },
     )?;
     let ended_at = host.clock.wall_ms();
@@ -1631,9 +1686,13 @@ fn execute_granted(
     );
     if let Some(policy) = &mut sandbox {
         policy.rw_paths.push(scratch.path().to_path_buf());
+        policy
+            .ro_paths
+            .extend(sibling_worktrees(host, context, &context.worktree));
     }
-    let mut scheduler = Scheduler::new(home, host, Budget::from_config(&home.config(host)?))
-        .with_leftovers_killed();
+    let budget = Budget::for_jobs(&home.config(host)?, None);
+    budget.export_unkeyed_env(&mut env, None);
+    let mut scheduler = Scheduler::new(home, host, budget).with_leftovers_killed();
     if let Ok(exe) = std::env::current_exe() {
         scheduler = scheduler.with_supervisor(exe);
     }
@@ -1850,6 +1909,7 @@ fn finish_uncached_gate(
         &run.record,
         None,
         run.proof.clone(),
+        gate.label.as_deref(),
     )?;
     seal_gate(
         home,
@@ -1869,13 +1929,16 @@ fn finish_uncached_gate(
             "run.completed",
             actor.clone(),
             subject.clone(),
-            json!({
-                "key": record.key,
-                "exit": record.outcome.exit_code(),
-                "state": record.outcome.as_str(),
-                "sandbox": record.sandbox,
-                "evidence": action_evidence,
-            }),
+            with_label(
+                json!({
+                    "key": record.key,
+                    "exit": record.outcome.exit_code(),
+                    "state": record.outcome.as_str(),
+                    "sandbox": record.sandbox,
+                    "evidence": action_evidence,
+                }),
+                gate.label.as_deref(),
+            ),
         )
         .map_err(crate::output::event_after_change)?;
     Ok(RunResult {
@@ -1885,6 +1948,7 @@ fn finish_uncached_gate(
         remote,
         path_grants: run.path_grants.clone(),
         remote_unapproved: run.remote_unapproved.clone(),
+        label: gate.label.clone(),
     })
 }
 
@@ -1950,7 +2014,7 @@ fn run_engine_gate(
                 "run.failed",
                 actor.clone(),
                 subject.clone(),
-                json!({"code": error.code}),
+                with_label(json!({"code": error.code}), gate.label.as_deref()),
             );
             return Err(error);
         }
@@ -2068,13 +2132,16 @@ fn run_engine_gate(
             "run.completed",
             actor.clone(),
             subject.clone(),
-            json!({
-                "key": record.key,
-                "exit": done.run.exit,
-                "state": record.outcome.as_str(),
-                "sandbox": record.sandbox,
-                "evidence": action_evidence,
-            }),
+            with_label(
+                json!({
+                    "key": record.key,
+                    "exit": done.run.exit,
+                    "state": record.outcome.as_str(),
+                    "sandbox": record.sandbox,
+                    "evidence": action_evidence,
+                }),
+                gate.label.as_deref(),
+            ),
         )
         .map_err(crate::output::event_after_change)?;
     Ok(RunResult {
@@ -2084,6 +2151,7 @@ fn run_engine_gate(
         remote: done.run.remote,
         path_grants: None,
         remote_unapproved: done.remote_unapproved,
+        label: gate.label.clone(),
     })
 }
 
@@ -2182,7 +2250,7 @@ fn run_prove_gate(
                 "run.failed",
                 actor.clone(),
                 subject.clone(),
-                json!({"code": error.code}),
+                with_label(json!({"code": error.code}), gate.label.as_deref()),
             );
             return Err(error);
         }
@@ -2262,13 +2330,16 @@ fn run_prove_gate(
             "run.completed",
             actor.clone(),
             subject.clone(),
-            json!({
-                "key": record.key,
-                "exit": done.exit,
-                "state": record.outcome.as_str(),
-                "sandbox": record.sandbox,
-                "evidence": done.action_evidence_id,
-            }),
+            with_label(
+                json!({
+                    "key": record.key,
+                    "exit": done.exit,
+                    "state": record.outcome.as_str(),
+                    "sandbox": record.sandbox,
+                    "evidence": done.action_evidence_id,
+                }),
+                gate.label.as_deref(),
+            ),
         )
         .map_err(crate::output::event_after_change)?;
     Ok(RunResult {
@@ -2278,6 +2349,7 @@ fn run_prove_gate(
         remote: None,
         path_grants: None,
         remote_unapproved: done.remote_unapproved,
+        label: gate.label.clone(),
     })
 }
 
@@ -2308,7 +2380,7 @@ fn run_laws_gate(
                 "run.failed",
                 actor.clone(),
                 subject.clone(),
-                json!({"code": error.code}),
+                with_label(json!({"code": error.code}), gate.label.as_deref()),
             );
             return Err(error);
         }
@@ -2388,13 +2460,16 @@ fn run_laws_gate(
             "run.completed",
             actor.clone(),
             subject.clone(),
-            json!({
-                "key": record.key,
-                "exit": done.exit,
-                "state": record.outcome.as_str(),
-                "sandbox": record.sandbox,
-                "evidence": done.action_evidence_id,
-            }),
+            with_label(
+                json!({
+                    "key": record.key,
+                    "exit": done.exit,
+                    "state": record.outcome.as_str(),
+                    "sandbox": record.sandbox,
+                    "evidence": done.action_evidence_id,
+                }),
+                gate.label.as_deref(),
+            ),
         )
         .map_err(crate::output::event_after_change)?;
     Ok(RunResult {
@@ -2404,6 +2479,7 @@ fn run_laws_gate(
         remote: None,
         path_grants: None,
         remote_unapproved: None,
+        label: gate.label.clone(),
     })
 }
 
@@ -2434,7 +2510,7 @@ fn run_capabilities_gate(
                 "run.failed",
                 actor.clone(),
                 subject.clone(),
-                json!({"code": error.code}),
+                with_label(json!({"code": error.code}), gate.label.as_deref()),
             );
             return Err(error);
         }
@@ -2514,13 +2590,16 @@ fn run_capabilities_gate(
             "run.completed",
             actor.clone(),
             subject.clone(),
-            json!({
-                "key": record.key,
-                "exit": done.exit,
-                "state": record.outcome.as_str(),
-                "sandbox": record.sandbox,
-                "evidence": done.action_evidence_id,
-            }),
+            with_label(
+                json!({
+                    "key": record.key,
+                    "exit": done.exit,
+                    "state": record.outcome.as_str(),
+                    "sandbox": record.sandbox,
+                    "evidence": done.action_evidence_id,
+                }),
+                gate.label.as_deref(),
+            ),
         )
         .map_err(crate::output::event_after_change)?;
     Ok(RunResult {
@@ -2530,6 +2609,7 @@ fn run_capabilities_gate(
         remote: None,
         path_grants: None,
         remote_unapproved: None,
+        label: gate.label.clone(),
     })
 }
 
@@ -2600,7 +2680,7 @@ fn execute(
             Err(error) => return Err(error),
         }
     }
-    let budget = Budget::from_config(config);
+    let budget = Budget::for_jobs(config, None);
     let mut scheduler = Scheduler::new(home, host, budget);
     // Re-execute this binary as the action supervisor so a killed requester
     // takes its whole process tree with it.
@@ -2610,6 +2690,8 @@ fn execute(
     if let Some(remote) = remote_adapter {
         scheduler = scheduler.with_remote(remote);
     }
+    let mut base_env = BTreeMap::new();
+    budget.export_unkeyed_env(&mut base_env, Some(&spec.env));
     scheduler.execute(RunRequest {
         spec: spec.clone(),
         workdir: context.worktree.clone(),
@@ -2618,7 +2700,7 @@ fn execute(
         no_cache,
         cancel: cancel.cloned(),
         slot_wait: xqua_build::SlotWait::Deadline,
-        base_env: Default::default(),
+        base_env,
         scratch: None,
         inherit: Vec::new(),
         sandbox: Some(sandbox.clone()),
@@ -2672,6 +2754,8 @@ struct PreparedGate {
     rels: Vec<RelPath>,
     /// The content tree of HEAD, the content form of `commit_tree`.
     head_tree: xqua_cas::TreeHash,
+    /// Optional human-readable run label.
+    label: Option<String>,
 }
 
 impl PreparedGate {
@@ -2987,6 +3071,7 @@ fn prepare_gate(
         commit_tree,
         rels,
         head_tree,
+        label: args.label.clone(),
     };
     context.gate_workspace = Some(workspace);
     Ok(prepared)
@@ -3190,6 +3275,11 @@ pub fn result_value(result: &RunResult) -> Value {
     if let Some(path_grants) = &result.path_grants {
         value["path_grants"] = path_grants.clone();
     }
+    if let Some(ref label) = result.label
+        && let Some(map) = value.as_object_mut()
+    {
+        map.insert("label".to_string(), json!(label));
+    }
     crate::remote::insert_unapproved(&mut value, result.remote_unapproved.as_ref());
     value
 }
@@ -3202,7 +3292,7 @@ pub fn human_summary(result: &RunResult) -> String {
     } else {
         result.record.sandbox.as_str()
     };
-    match &result.remote_origin {
+    let mut line = match &result.remote_origin {
         Some(origin) => format!(
             "exit={} state={} sandbox={} key={} remote={origin}",
             result.exit_code(),
@@ -3217,7 +3307,56 @@ pub fn human_summary(result: &RunResult) -> String {
             sandbox,
             result.record.key
         ),
+    };
+    if let Some(ref label) = result.label {
+        line.push_str(&format!(" label={label}"));
     }
+    line
+}
+
+fn validate_run_label(label: &str) -> Result<()> {
+    if label.is_empty() || label.len() > 256 || label.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(Error::usage(
+            "run.bad_label",
+            "a run label must be 1..=256 bytes without control characters",
+        ));
+    }
+    Ok(())
+}
+
+fn with_label(mut payload: Value, label: Option<&str>) -> Value {
+    if let Some(label) = label
+        && let Some(map) = payload.as_object_mut()
+    {
+        map.insert("label".to_string(), json!(label));
+    }
+    payload
+}
+
+/// Canonical worktree paths of sibling repositories in the same multi-repo
+/// session, excluding `current_worktree`.
+pub(crate) fn sibling_worktrees(
+    host: &Host<'_>,
+    context: &Context,
+    current_worktree: &Path,
+) -> Vec<PathBuf> {
+    let Some(session) = &context.session else {
+        return Vec::new();
+    };
+    if session.repos.len() <= 1 {
+        return Vec::new();
+    }
+    let current = crate::build::canon_simplified(host, current_worktree);
+    let mut siblings = Vec::new();
+    for repo in &session.repos {
+        let path = crate::build::canon_simplified(host, Path::new(&repo.worktree));
+        if path != current && host.fs.metadata(&path).is_ok() {
+            siblings.push(path);
+        }
+    }
+    siblings.sort();
+    siblings.dedup();
+    siblings
 }
 
 pub(crate) fn resolve_action_tool(
@@ -3445,6 +3584,7 @@ mod tests {
             commit_tree: String::new(),
             rels: Vec::new(),
             head_tree: tree,
+            label: None,
         };
         let context = Context {
             session: None,

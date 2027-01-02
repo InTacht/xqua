@@ -98,86 +98,86 @@ enum Cmd {
     /// Clean workspace or home build caches.
     Clean(clean::CleanArgs),
     /// Manage bare repository stores.
-    Repo(repo::RepoArgs),
+    Repo(Box<repo::RepoArgs>),
     /// Manage workspaces.
-    Workspace(workspace::WorkspaceArgs),
+    Workspace(Box<workspace::WorkspaceArgs>),
     /// Initialize xqua workspace config, agentic MCP/rules setup, and offline index.
-    Init(init::InitArgs),
+    Init(Box<init::InitArgs>),
     /// Manage sessions.
-    Session(session::SessionArgs),
+    Session(Box<session::SessionArgs>),
     /// Run an action through the scheduler and seal evidence.
-    Run(run::RunArgs),
+    Run(Box<run::RunArgs>),
     /// List and run typed tasks declared in xqua.toml.
-    Task(task::TaskArgs),
+    Task(Box<task::TaskArgs>),
     /// Inspect and approve sealed evidence.
-    Evidence(evidence::EvidenceArgs),
+    Evidence(Box<evidence::EvidenceArgs>),
     /// Manage local Ed25519 approval signing keys.
     Key(key::KeyArgs),
     /// Replay the durable event log.
-    Events(events::EventsArgs),
+    Events(Box<events::EventsArgs>),
     /// Control the optional scheduler daemon.
     Daemon(daemon::DaemonArgs),
     /// Validate locks and fetch locked Rust, JS, Python, and Go packages.
-    Fetch(fetch::FetchArgs),
+    Fetch(Box<fetch::FetchArgs>),
     /// Serialize, check, or update Cargo.lock, and check JS, Python, and Go lockfiles.
-    Lock(lock::LockArgs),
+    Lock(Box<lock::LockArgs>),
     /// Adopt an installed Rust toolchain and pin it in xqua.lock.
-    Toolchain(toolchain::ToolchainArgs),
+    Toolchain(Box<toolchain::ToolchainArgs>),
     /// Build Rust, JS, Python, or Go (`--eco <auto|rust|js|python|go|all>`), or `cargo build` (`--via cargo`).
-    Build(build::BridgeCliArgs),
+    Build(Box<build::BridgeCliArgs>),
     /// Check Rust, JS, Python, or Go (`--eco <auto|rust|js|python|go|all>`), or `cargo check` (`--via cargo`).
-    Check(build::BridgeCliArgs),
+    Check(Box<build::BridgeCliArgs>),
     /// Test Rust, JS, Python, or Go (`--eco <auto|rust|js|python|go|all>`), or `cargo test` (`--via cargo`).
     #[command(
         after_help = "Common forwarded test flags:\n  -p, --package <SPEC>     Test only the specified package\n  --workspace              Test all packages in the workspace\n  --exclude <SPEC>         Exclude packages from workspace testing\n  --no-fail-fast           Run all tests regardless of failure\n  --lib / --bins / --doc   Test only library, binary, or doc targets\n  --test <NAME>            Test only the specified integration test target\n  --bin <NAME>             Test only the specified binary target\n  -- <TEST_ARGS>...        Arguments passed to the test binary (e.g. --exact)"
     )]
-    Test(build::BridgeCliArgs),
+    Test(Box<build::BridgeCliArgs>),
     /// Lint Rust, JS, Python, or Go (`--eco <auto|rust|js|python|go|all>`), or `cargo clippy` (`--via cargo`).
-    Lint(build::BridgeCliArgs),
+    Lint(Box<build::BridgeCliArgs>),
     /// Backward-compatible alias for `lint`.
-    Clippy(build::BridgeCliArgs),
+    Clippy(Box<build::BridgeCliArgs>),
     /// Build one target on the native engine with crate-type or extra rustc flags, or run `cargo rustc` (`--via cargo`).
-    Rustc(build::BridgeCliArgs),
+    Rustc(Box<build::BridgeCliArgs>),
     /// Apply safe machine-applicable compiler or clippy fixes transactionally.
-    Fix(fix::FixArgs),
+    Fix(Box<fix::FixArgs>),
     /// Format Rust, JS, Python, or Go sources (`--eco <auto|rust|js|python|go|all>`) with toolchain and sandbox isolation.
-    Fmt(fmt::FmtArgs),
+    Fmt(Box<fmt::FmtArgs>),
     /// Build one workspace binary on the native engine and execute it.
-    Exec(exec::ExecArgs),
+    Exec(Box<exec::ExecArgs>),
     /// Build and run Rust benchmarks (`[[bench]]`) or profile the dev inner loop (`xqua bench loop`).
-    Bench(bench::BenchArgs),
+    Bench(Box<bench::BenchArgs>),
     /// Build and run the workspace `xtask` binary (`xqua exec -p xtask --bin xtask`).
-    Xtask(exec::XtaskArgs),
+    Xtask(Box<exec::XtaskArgs>),
     /// Deterministic offline Rust, JS, Python, and Go code intelligence and impact analysis.
-    Intel(intel::IntelArgs),
+    Intel(Box<intel::IntelArgs>),
     /// Run the synchronous stdio MCP server (JSON-RPC 2.0 over stdin/stdout).
     Mcp(mcp::McpArgs),
     /// Manage content-addressed loop packs under `<home>/loops/`.
-    Loops(loops::LoopsArgs),
+    Loops(Box<loops::LoopsArgs>),
     /// Emit Cargo-compatible metadata JSON natively without invoking `cargo`.
-    Metadata(metadata::MetadataArgs),
+    Metadata(Box<metadata::MetadataArgs>),
     /// Project canonical loop skills, agents, and rules into a workspace.
-    Agents(agents::AgentsArgs),
+    Agents(Box<agents::AgentsArgs>),
     /// Manage remote CAS status, probes, pushes, and pulls.
-    Remote(remote::RemoteArgs),
+    Remote(Box<remote::RemoteArgs>),
     /// Run the self-hostable HTTP/1.1 or `--stdio` remote CAS server.
-    Server(server::ServerArgs),
+    Server(Box<server::ServerArgs>),
     /// Install, uninstall, or inspect the transparent `cargo` multi-call shim.
-    Shim(shim::ShimArgs),
+    Shim(Box<shim::ShimArgs>),
     /// Unified fuzz, DST simulation, and Lean 4 / Rust formal verification (`xqua prove`).
-    Prove(prove::ProveArgs),
+    Prove(Box<prove::ProveArgs>),
     /// Read-only law verification, check-mutation/taint sentinels, and autoresearch metric loops.
-    Laws(laws::LawsArgs),
+    Laws(Box<laws::LawsArgs>),
     /// Static polyglot capability checking and runtime capability profile inspection.
-    Capabilities(capabilities::CapabilitiesArgs),
+    Capabilities(Box<capabilities::CapabilitiesArgs>),
     /// Run the compound CI verification pipeline (lock, fmt, clippy, test, and laws).
-    Ci(ci::CiArgs),
+    Ci(Box<ci::CiArgs>),
     /// Deterministic campaign runner (`xqua sim --suite qa|integration|security|all`).
     ///
     /// Compiled in by the default `sim` feature. Flags override `xqua.config.json`
     /// `sim` defaults. Exit 0 pass, 1 campaign or determinism failure, 2 preflight.
     #[cfg(feature = "sim")]
-    Sim(xqua_sim::cli::SimArgs),
+    Sim(Box<xqua_sim::cli::SimArgs>),
 }
 
 const XQUA_SHIM_BINARY_MARKER: &[u8] = b"XQUA_MULTICALL_SHIM_V1_SENTINEL";
@@ -185,12 +185,30 @@ const XQUA_SHIM_BINARY_MARKER: &[u8] = b"XQUA_MULTICALL_SHIM_V1_SENTINEL";
 /// The arguments of `argv` if it is an `xqua exec` command line.
 fn exec_args(argv: &[String]) -> std::result::Result<Option<exec::ExecArgs>, clap::Error> {
     Ok(match Cli::try_parse_from(argv)?.cmd {
-        Cmd::Exec(args) => Some(args),
+        Cmd::Exec(args) => Some(*args),
         _ => None,
     })
 }
 
 fn main() -> anyhow::Result<()> {
+    #[cfg(windows)]
+    {
+        const WINDOWS_MAIN_STACK_BYTES: usize = 8 * 1024 * 1024;
+        std::thread::Builder::new()
+            .name("main".to_string())
+            .stack_size(WINDOWS_MAIN_STACK_BYTES)
+            .spawn(real_main)
+            .expect("spawn Windows main stack thread")
+            .join()
+            .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+    }
+    #[cfg(not(windows))]
+    {
+        real_main()
+    }
+}
+
+fn real_main() -> anyhow::Result<()> {
     std::hint::black_box(XQUA_SHIM_BINARY_MARKER);
     // Hidden mode: this process was re-executed as an action supervisor.
     xqua_os::run_supervisor_if_requested();
@@ -916,7 +934,7 @@ fn main() -> anyhow::Result<()> {
                 .collect();
             let host = Host::real();
             let started_at = host.clock.wall_ms();
-            let outcome = xqua_sim::cli::execute_with_report(args);
+            let outcome = xqua_sim::cli::execute_with_report(*args);
             let ended_at = host.clock.wall_ms();
             if outcome.check_determinism
                 && !outcome.suites.is_empty()
@@ -1304,4 +1322,18 @@ fn seal_sim_evidence(
         let _ = xqua_record::EvidenceLog::new(&home, host).append(body);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Cmd;
+
+    #[test]
+    fn cmd_enum_stays_compact_for_windows_stack() {
+        let size = std::mem::size_of::<Cmd>();
+        assert!(
+            size <= 256,
+            "Cmd enum grew to {size} bytes; box large variants to stay within Windows main stack"
+        );
+    }
 }

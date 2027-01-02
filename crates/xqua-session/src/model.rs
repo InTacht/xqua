@@ -419,6 +419,8 @@ pub struct SessionRecord {
     pub forked_from: Option<ForkOrigin>,
     /// Swarm label; omitted from `session.toml` when default.
     pub namespace: SessionNamespace,
+    /// Optional human-readable label; omitted from `session.toml` when `None`.
+    pub label: Option<String>,
     /// Queue approval carry policy frozen at creation; omitted when `Fresh`.
     pub queue_approvals: QueueApprovals,
 }
@@ -600,6 +602,23 @@ impl fmt::Display for SnapshotId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
+}
+
+/// Maximum UTF-8 byte length for a session label.
+pub const MAX_SESSION_LABEL_LEN: usize = 256;
+
+/// Validate an optional session label (1..=256 UTF-8 bytes, no NUL or ASCII control chars).
+pub fn validate_session_label(label: &str) -> Result<()> {
+    if label.is_empty()
+        || label.len() > MAX_SESSION_LABEL_LEN
+        || label.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err(Error::usage(
+            "session.bad_label",
+            "a session label must be 1..=256 bytes without control characters",
+        ));
+    }
+    Ok(())
 }
 
 /// Validate an optional snapshot label (<= 256 UTF-8 bytes, no NUL or ASCII control chars).

@@ -1,6 +1,10 @@
 //! Read and write `session.toml`, `pending.json`, and `alloc.json`.
 
-use std::{collections::BTreeSet, path::PathBuf, str::FromStr};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+    str::FromStr,
+};
 
 use serde_json::{Value as JsonValue, json};
 use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, TableLike, Value, value};
@@ -19,7 +23,7 @@ use xqua_workspace::{QueueApprovals, TrustedKey, validate_glob};
 use crate::model::{
     Alloc, AllocEntry, ApprovalOrigin, Effect, ForkOrigin, Pending, RepoRecord, RepoSnapshot,
     SessionId, SessionKind, SessionNamespace, SessionRecord, SessionSnapshot, SessionState,
-    SnapshotId, validate_snapshot_label,
+    SnapshotId, validate_session_label, validate_snapshot_label,
 };
 
 const QUEUE_FRESH: &str = "fresh";
@@ -375,10 +379,13 @@ impl<'a> SessionFiles<'a> {
 
     /// Write the pre-alloc creation request.
     pub fn write_request(&self, id: &SessionId, request: &CreationRequest) -> Result<()> {
-        let body = canonical_json(&json!({
-            "repos": request.repos,
-            "base": request.base,
-        }))?;
+        let mut obj = serde_json::Map::new();
+        obj.insert("repos".into(), json!(request.repos));
+        obj.insert("base".into(), json!(request.base));
+        if !request.repo_bases.is_empty() {
+            obj.insert("repo_bases".into(), json!(request.repo_bases));
+        }
+        let body = canonical_json(&JsonValue::Object(obj))?;
         atomic_write(
             self.host.fs,
             &self.home.cas_tmp(),
@@ -410,7 +417,19 @@ impl<'a> SessionFiles<'a> {
             .get("base")
             .and_then(JsonValue::as_str)
             .map(str::to_string);
-        Ok(Some(CreationRequest { repos, base }))
+        let mut repo_bases = BTreeMap::new();
+        if let Some(map) = value.get("repo_bases").and_then(JsonValue::as_object) {
+            for (k, v) in map {
+                if let Some(text) = v.as_str() {
+                    repo_bases.insert(k.clone(), text.to_string());
+                }
+            }
+        }
+        Ok(Some(CreationRequest {
+            repos,
+            base,
+            repo_bases,
+        }))
     }
 
     /// Remove the creation request.
@@ -483,8 +502,10 @@ impl<'a> SessionFiles<'a> {
 pub struct CreationRequest {
     /// Member labels to include; empty means every member.
     pub repos: Vec<String>,
-    /// Base branch or `commit:<hex>`; absent uses the workspace pin.
+    /// Uniform base branch or `commit:<hex>`; absent uses the workspace pin.
     pub base: Option<String>,
+    /// Per-repo base overrides (`<repo_label> -> <ref>`).
+    pub repo_bases: BTreeMap<String, String>,
 }
 
 fn remove_if_present(fs: &dyn xqua_os::Fs, path: &std::path::Path) -> Result<()> {
@@ -507,6 +528,9 @@ fn render_record(record: &SessionRecord) -> String {
     doc["workspace"] = value(&record.workspace);
     if !record.namespace.is_default() {
         doc["namespace"] = value(record.namespace.as_str());
+    }
+    if let Some(label) = &record.label {
+        doc["label"] = value(label.as_str());
     }
     doc["required_gates"] = Item::Value(Value::Array(string_array(&record.required_gates)));
     doc["protected_globs"] = Item::Value(Value::Array(string_array(&record.protected_globs)));
@@ -653,6 +677,17 @@ fn parse_record(bytes: &[u8]) -> Result<SessionRecord> {
                 .map_err(|error| Error::invariant("session.record_corrupt", error.message))?
         }
     };
+    let label = match doc.get("label") {
+        None => None,
+        Some(item) => {
+            let text = item.as_str().ok_or_else(|| {
+                Error::invariant("session.record_corrupt", "label must be a string")
+            })?;
+            validate_session_label(text)
+                .map_err(|error| Error::invariant("session.record_corrupt", error.message))?;
+            Some(text.to_string())
+        }
+    };
     let queue_approvals = match doc.get("queue_approvals") {
         None => QueueApprovals::Fresh,
         Some(item) => match item.as_str() {
@@ -688,6 +723,7 @@ fn parse_record(bytes: &[u8]) -> Result<SessionRecord> {
         reviewed,
         forked_from,
         namespace,
+        label,
         queue_approvals,
     })
 }
@@ -1340,6 +1376,7 @@ mod tests {
             reviewed: Vec::new(),
             forked_from: None,
             namespace: SessionNamespace::default_ns(),
+            label: None,
             queue_approvals: QueueApprovals::Fresh,
         };
         let rendered = render_record(&record);

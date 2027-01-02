@@ -1572,3 +1572,313 @@ fn toolchain_resolve_and_show_expose_binary_path_and_reuse_staged_tsgo() {
     );
     assert!(ws2.join("xqua.lock").is_file());
 }
+
+fn contains_bytes_in_tree(root: &Path, needle: &[u8]) -> bool {
+    if !root.exists() {
+        return false;
+    }
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file()
+                && let Ok(bytes) = fs::read(&path)
+                && bytes.windows(needle.len()).any(|w| w == needle)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn compile_node_bin_stub(dir: &Path) -> PathBuf {
+    let src = dir.join("node_bin_stub.rs");
+    fs::write(
+        &src,
+        r#"fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let script = args.get(1).expect("script path");
+    let script_body = std::fs::read_to_string(script).expect("read script");
+    assert!(
+        script_body.contains("WRANGLER_CAS_MARKER_300"),
+        "unexpected script body: {script_body}"
+    );
+    let node_path = std::env::var("NODE_PATH").expect("NODE_PATH");
+    let pkg_json = std::path::Path::new(&node_path)
+        .join("wrangler")
+        .join("package.json");
+    assert!(pkg_json.is_file(), "missing {}", pkg_json.display());
+    let token = std::env::var("CLOUDFLARE_API_TOKEN").unwrap_or_default();
+    let rest = args[2..].join(" ");
+    let proof = format!(
+        "args={rest}\ntoken_present={}\n",
+        !token.is_empty()
+    );
+    std::fs::write("deploy_proof.txt", proof).expect("write proof");
+    if !token.is_empty() {
+        println!("DEPLOY_STDOUT={token}");
+    }
+}
+"#,
+    )
+    .expect("node stub src");
+    let out = dir.join(format!("node_stub{}", std::env::consts::EXE_SUFFIX));
+    let status = Command::new("rustc")
+        .arg("--edition=2021")
+        .arg("-o")
+        .arg(&out)
+        .arg(&src)
+        .status()
+        .expect("rustc");
+    assert!(status.success(), "rustc node stub failed");
+    out
+}
+
+#[test]
+fn js_offline_cas_install_and_locked_bin_task_with_pinned_node_and_scoped_secret() {
+    let dir = unique("js-offline-bin-task");
+    let home = init_home(&dir);
+    let ws = dir.join("ws");
+
+    let wrangler_tgz = make_tgz(&[
+        (
+            "package/package.json",
+            0o644,
+            br#"{"name":"wrangler","version":"3.0.0","bin":{"wrangler":"bin/wrangler.js"}}"#,
+        ),
+        (
+            "package/bin/wrangler.js",
+            0o644,
+            b"#!/usr/bin/env node\n// WRANGLER_CAS_MARKER_300\n",
+        ),
+    ]);
+    let wrangler_sri = sri_sha512(&wrangler_tgz);
+
+    let server = xqua_test_support::registry::RegistryServer::start(vec![]).expect("server");
+    let base = server.url();
+    let tarball_url = format!("{base}wrangler/-/wrangler-3.0.0.tgz");
+    let packument = json!({
+        "name": "wrangler",
+        "dist-tags": { "latest": "3.0.0" },
+        "versions": {
+            "3.0.0": {
+                "dist": { "tarball": tarball_url, "integrity": wrangler_sri },
+                "bin": { "wrangler": "bin/wrangler.js" }
+            }
+        }
+    });
+    server.set_entry(xqua_test_support::registry::RegistryEntry::new(
+        "/wrangler",
+        serde_json::to_vec(&packument).expect("packument"),
+    ));
+    server.set_entry(xqua_test_support::registry::RegistryEntry::new(
+        "/wrangler/-/wrangler-3.0.0.tgz",
+        wrangler_tgz,
+    ));
+
+    write(
+        &ws.join("package.json"),
+        r#"{"name":"site","version":"1.0.0","devDependencies":{"wrangler":"3.0.0"}}"#,
+    );
+    write(
+        &ws.join("package-lock.json"),
+        &json!({
+            "name": "site",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "packages": {
+                "": {
+                    "name": "site",
+                    "version": "1.0.0",
+                    "devDependencies": { "wrangler": "3.0.0" }
+                },
+                "node_modules/wrangler": {
+                    "version": "3.0.0",
+                    "resolved": tarball_url,
+                    "integrity": wrangler_sri,
+                    "dev": true,
+                    "bin": { "wrangler": "bin/wrangler.js" }
+                }
+            }
+        })
+        .to_string(),
+    );
+
+    let node_stub = compile_node_bin_stub(&dir);
+    let adopted = xqua(
+        &home,
+        &ws,
+        &[
+            "toolchain",
+            "resolve",
+            "--tool",
+            "node",
+            "--version",
+            "22.11.0",
+            "--path",
+            node_stub.to_str().expect("utf8"),
+            "--json",
+        ],
+    );
+    assert!(
+        adopted.status.success(),
+        "adopt node: {}\n{}",
+        String::from_utf8_lossy(&adopted.stdout),
+        String::from_utf8_lossy(&adopted.stderr)
+    );
+
+    let sandbox = if cfg!(windows) { "auto" } else { "require" };
+    let dep_task_toml = if cfg!(windows) {
+        format!(
+            "[[tasks]]\nname = \"prep\"\n\
+             argv = [\"cmd\", \"/C\", \"if defined CLOUDFLARE_API_TOKEN (echo LEAKED>dep_env.txt) else (echo CLEAN>dep_env.txt)\"]\n\
+             outputs = [\"dep_env.txt\"]\nsandbox = \"{sandbox}\"\ncache = false\n"
+        )
+    } else {
+        format!(
+            "[[tasks]]\nname = \"prep\"\n\
+             argv = [\"sh\", \"-c\", \"if [ -n \\\"$CLOUDFLARE_API_TOKEN\\\" ]; then printf LEAKED > dep_env.txt; else printf CLEAN > dep_env.txt; fi\"]\n\
+             outputs = [\"dep_env.txt\"]\nsandbox = \"{sandbox}\"\ncache = false\n"
+        )
+    };
+    write(
+        &ws.join("xqua.toml"),
+        &format!(
+            "[workspace]\nschema = 1\nname = \"site-ws\"\nmembers = []\n\n\
+             {dep_task_toml}\n\
+             [[tasks]]\nname = \"deploy_dry_run\"\ndepends_on = [\"prep\"]\n\
+             argv = [\"wrangler\", \"deploy\", \"--dry-run\"]\n\
+             outputs = [\"deploy_proof.txt\"]\nsandbox = \"{sandbox}\"\n\n\
+             [[tasks]]\nname = \"deploy_via_node\"\n\
+             argv = [\"node\", \"node_modules/.bin/wrangler\", \"versions\", \"upload\"]\n\
+             sandbox = \"{sandbox}\"\ncache = false\n"
+        ),
+    );
+
+    // 1. Populate CAS from loopback registry, then stop the server completely.
+    let seeded = xqua(&home, &ws, &["fetch", "--registry", &base, "--json"]);
+    assert!(
+        seeded.status.success(),
+        "seed fetch: {}\n{}",
+        String::from_utf8_lossy(&seeded.stdout),
+        String::from_utf8_lossy(&seeded.stderr)
+    );
+    drop(server);
+
+    // 2. Offline CAS-verified fetch succeeds with zero network and zero worktree node_modules.
+    let offline_fetch = xqua(&home, &ws, &["fetch", "--offline", "--json"]);
+    assert!(
+        offline_fetch.status.success(),
+        "offline fetch: {}\n{}",
+        String::from_utf8_lossy(&offline_fetch.stdout),
+        String::from_utf8_lossy(&offline_fetch.stderr)
+    );
+    assert!(!ws.join("node_modules").exists());
+
+    // 3. Run locked package bin in a sandboxed task with a single-task scoped secret.
+    let secret = "cf_api_token_secret_000111222";
+    let ran = command(&home, &ws)
+        .env("CLOUDFLARE_API_TOKEN", secret)
+        .args([
+            "task",
+            "run",
+            "deploy_dry_run",
+            "--secret-env",
+            "CLOUDFLARE_API_TOKEN",
+            "--json",
+        ])
+        .output()
+        .expect("run deploy_dry_run");
+    assert!(
+        ran.status.success(),
+        "deploy_dry_run failed: {}\n{}",
+        String::from_utf8_lossy(&ran.stdout),
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    let ran_json = json_out(&ran);
+    assert_eq!(ran_json["data"]["exit"], 0);
+    assert_eq!(
+        ran_json["data"]["waves"][1]["tasks"][0]["mode"],
+        "ephemeral"
+    );
+    assert_eq!(
+        fs::read_to_string(ws.join("dep_env.txt"))
+            .expect("dep_env")
+            .trim(),
+        "CLEAN"
+    );
+    let proof = fs::read_to_string(ws.join("deploy_proof.txt")).expect("deploy_proof");
+    assert!(proof.contains("args=deploy --dry-run"), "{proof}");
+    assert!(proof.contains("token_present=true"), "{proof}");
+    assert!(!ws.join("node_modules").exists());
+    assert!(!String::from_utf8_lossy(&ran.stdout).contains(secret));
+    assert!(!String::from_utf8_lossy(&ran.stderr).contains(secret));
+    for sub in ["cas", "events", "evidence", "journal"] {
+        assert!(
+            !contains_bytes_in_tree(&home.join(sub), secret.as_bytes()),
+            "secret leaked into home/{sub}"
+        );
+    }
+
+    // 4. Also verify explicit `node node_modules/.bin/wrangler ...` runs on pinned Node offline.
+    let via_node = xqua(&home, &ws, &["task", "run", "deploy_via_node", "--json"]);
+    assert!(
+        via_node.status.success(),
+        "deploy_via_node failed: {}\n{}",
+        String::from_utf8_lossy(&via_node.stdout),
+        String::from_utf8_lossy(&via_node.stderr)
+    );
+    let proof2 = fs::read_to_string(ws.join("deploy_proof.txt")).expect("deploy_proof2");
+    assert!(proof2.contains("args=versions upload"), "{proof2}");
+    assert!(proof2.contains("token_present=false"), "{proof2}");
+    assert!(!ws.join("node_modules").exists());
+
+    // 5. Cold home without CAS blobs fails closed offline for both fetch and task run.
+    let cold_home = init_home(&dir.join("cold"));
+    let cold_adopt = xqua(
+        &cold_home,
+        &ws,
+        &[
+            "toolchain",
+            "resolve",
+            "--tool",
+            "node",
+            "--version",
+            "22.11.0",
+            "--path",
+            node_stub.to_str().expect("utf8"),
+            "--json",
+        ],
+    );
+    assert!(cold_adopt.status.success());
+
+    let cold_fetch = xqua(&cold_home, &ws, &["fetch", "--offline", "--json"]);
+    assert!(!cold_fetch.status.success());
+    assert_eq!(
+        json_out(&cold_fetch)["error"]["code"],
+        "registry.offline_miss"
+    );
+
+    let cold_task = xqua(
+        &cold_home,
+        &ws,
+        &["task", "run", "deploy_via_node", "--json"],
+    );
+    assert!(!cold_task.status.success());
+    assert_eq!(
+        json_out(&cold_task)["error"]["code"],
+        "registry.offline_miss"
+    );
+}

@@ -181,6 +181,57 @@ fn test_git_provisional_conflict() {
 }
 
 #[test]
+fn test_git_shared_root_distinct_local_repos_do_not_collide() {
+    let dir = scratch("shared-root-distinct");
+    let home = open_home(&dir);
+    let host = Host::real();
+    let git = Git::new(&home, &host);
+    let repo_a = dir.join("service-a");
+    let repo_b = dir.join("service-b");
+    init_repo(&repo_a, "template");
+    clone_repo(&repo_a, &repo_b);
+
+    let resolved_a = git
+        .resolve_input(repo_a.to_str().unwrap())
+        .expect("resolve a");
+    let mut meta_a = git
+        .load_meta(&RepoId::parse(resolved_a.repo_id.clone()).unwrap())
+        .unwrap()
+        .unwrap_or_else(RepoMeta::draft);
+    git.add_source(&mut meta_a, repo_a.to_str().unwrap(), false)
+        .expect("add a");
+
+    let resolved_b = git
+        .resolve_input(repo_b.to_str().unwrap())
+        .expect("resolve b");
+    assert_ne!(
+        resolved_a.repo_id, resolved_b.repo_id,
+        "distinct local template clones sharing a root commit must get distinct repo ids"
+    );
+    let mut meta_b = git
+        .load_meta(&RepoId::parse(resolved_b.repo_id.clone()).unwrap())
+        .unwrap()
+        .unwrap_or_else(RepoMeta::draft);
+    git.add_source(&mut meta_b, repo_b.to_str().unwrap(), false)
+        .expect("add b without provisional_conflict");
+
+    // Re-resolving and re-adding both repos is idempotent.
+    let resolved_a2 = git
+        .resolve_input(repo_a.to_str().unwrap())
+        .expect("re-resolve a");
+    assert_eq!(resolved_a2.repo_id, meta_a.repo_id);
+    git.add_source(&mut meta_a, repo_a.to_str().unwrap(), false)
+        .expect("re-add a");
+
+    let resolved_b2 = git
+        .resolve_input(repo_b.to_str().unwrap())
+        .expect("re-resolve b");
+    assert_eq!(resolved_b2.repo_id, meta_b.repo_id);
+    git.add_source(&mut meta_b, repo_b.to_str().unwrap(), false)
+        .expect("re-add b");
+}
+
+#[test]
 fn test_git_no_ref_clobber() {
     let dir = scratch("no-clobber");
     let home = open_home(&dir);
