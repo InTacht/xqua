@@ -1402,7 +1402,12 @@ fn test_test_oracle_cargo_1971() {
     settle();
 
     // 1. Compare `xqua test --no-run` against `cargo test --no-run --locked --offline -vv`.
-    let out = xqua(&fx.home, &fx.ws, &["test", "--no-run", "--json", "-j", "4"]);
+    let out = xqua_env(
+        &fx.home,
+        &fx.ws,
+        &["test", "--no-run", "--json", "-j", "4"],
+        &[("XQUA_AUTO_LLD", "0")],
+    );
     ok(&out, "oracle xqua test --no-run");
     let receipt = &json(&out)["data"]["receipt"];
     let engine_raw = PathBuf::from(receipt["engine_dir"].as_str().expect("engine_dir"));
@@ -3024,4 +3029,149 @@ fn test_affected_granularity_test_narrows_widens_and_refuses_bad_flags() {
     ok(&wide, "wide granularity test");
     let wide_data = json(&wide)["data"].clone();
     assert_eq!(wide_data["tests"]["passed"], 3, "{wide_data}");
+}
+
+#[test]
+fn test_streamed_mode_test_stages_bins_before_integration_tests() {
+    let dir = xqua_test_support::scratch("streamed-mode-test-bins");
+    let home = dir.join("home");
+    write(&home.join("config.toml"), "[daemon]\nenabled = false\n");
+    let ws = dir.join("ws");
+    write(
+        &ws.join("rust-toolchain.toml"),
+        &format!("[toolchain]\nchannel = \"{TOOLCHAIN}\"\n"),
+    );
+    write(
+        &ws.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"fast-lib\", \"slow-cli\"]\n",
+    );
+    write(
+        &ws.join("fast-lib/Cargo.toml"),
+        "[package]\nname = \"fast-lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        &ws.join("fast-lib/src/lib.rs"),
+        "pub fn val() -> u32 { 7 }\n\
+         #[cfg(test)]\nmod tests {\n    #[test]\n    fn fast_unit() { assert_eq!(super::val(), 7); }\n}\n",
+    );
+    write(
+        &ws.join("slow-cli/Cargo.toml"),
+        "[package]\nname = \"slow-cli\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+         [dependencies]\nfast-lib = { path = \"../fast-lib\" }\n",
+    );
+    write(
+        &ws.join("slow-cli/src/main.rs"),
+        "fn main() { println!(\"cli-{}\", fast_lib::val()); }\n",
+    );
+    write(
+        &ws.join("slow-cli/tests/it_bin.rs"),
+        "#[test]\nfn runs_uplifted_bin() {\n    \
+            let exe = env!(\"CARGO_BIN_EXE_slow-cli\");\n    \
+            let out = std::process::Command::new(exe).output().expect(\"run slow-cli\");\n    \
+            assert!(out.status.success());\n    \
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), \"cli-7\");\n\
+         }\n",
+    );
+    write(
+        &ws.join("Cargo.lock"),
+        "version = 4\n\n\
+         [[package]]\nname = \"fast-lib\"\nversion = \"0.1.0\"\n\n\
+         [[package]]\nname = \"slow-cli\"\nversion = \"0.1.0\"\ndependencies = [\n \"fast-lib\",\n]\n",
+    );
+    settle();
+
+    let out = xqua(
+        &home,
+        &ws,
+        &["test", "--workspace", "--sandbox", "auto", "--json"],
+    );
+    ok(&out, "streamed workspace test");
+    let data = json(&out)["data"].clone();
+    assert_eq!(data["tests"]["passed"], 2, "{data}");
+    assert_eq!(data["tests"]["failed"], 0, "{data}");
+}
+
+#[test]
+fn test_thin_lto_release_populates_thinlto_cache_while_keeping_incremental_off() {
+    let dir = xqua_test_support::scratch("thinlto-release-cache");
+    let home = dir.join("home");
+    write(
+        &home.join("config.toml"),
+        "[daemon]\nenabled = false\n\n[build]\nincremental = \"auto\"\n",
+    );
+    let ws = dir.join("ws");
+    write(
+        &ws.join("rust-toolchain.toml"),
+        &format!("[toolchain]\nchannel = \"{TOOLCHAIN}\"\n"),
+    );
+    write(
+        &ws.join("Cargo.toml"),
+        "[package]\nname = \"thin-app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [profile.release]\nlto = \"thin\"\n",
+    );
+    write(&ws.join("src/main.rs"), "fn main() { println!(\"v1\"); }\n");
+    write(
+        &ws.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"thin-app\"\nversion = \"0.1.0\"\n",
+    );
+    settle();
+
+    let run_rel = || {
+        command(&home, &ws)
+            .env_remove("CI")
+            .env_remove("GITHUB_ACTIONS")
+            .env("XQUA_THINLTO_CACHE", "1")
+            .args(["build", "--release", "--sandbox", "off", "--json"])
+            .output()
+            .expect("run xqua")
+    };
+
+    let first = run_rel();
+    ok(&first, "cold release thinlto build");
+    let first_data = json(&first)["data"].clone();
+    assert_eq!(
+        first_data["receipt"]["incremental"]["on"], false,
+        "{first_data}"
+    );
+    assert_eq!(
+        first_data["receipt"]["incremental"]["why"], "release",
+        "{first_data}"
+    );
+
+    let engine_dirs = home.join("build/engine/dirs");
+    let mut found_thinlto = false;
+    let mut stack = vec![engine_dirs];
+    while let Some(d) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                if p.file_name().is_some_and(|n| n == "thinlto")
+                    && std::fs::read_dir(&p)
+                        .ok()
+                        .is_some_and(|mut it| it.next().is_some())
+                {
+                    found_thinlto = true;
+                    break;
+                }
+                stack.push(p);
+            }
+        }
+    }
+    assert!(
+        found_thinlto,
+        "expected populated thinlto cache directory under build/engine/dirs"
+    );
+
+    settle();
+    write(&ws.join("src/main.rs"), "fn main() { println!(\"v2\"); }\n");
+    let second = run_rel();
+    ok(&second, "warm edit release thinlto build");
+    let bin_out = std::process::Command::new(ws.join("target/release/thin-app"))
+        .output()
+        .expect("run thin-app");
+    assert!(bin_out.status.success());
+    assert_eq!(String::from_utf8_lossy(&bin_out.stdout).trim(), "v2");
 }

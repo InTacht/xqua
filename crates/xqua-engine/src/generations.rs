@@ -122,11 +122,16 @@ fn slot_key(plan: &EnginePlan, layout: &Layout, unit: usize) -> String {
         Target::Test(index) => format!("test:{}", pkg.tests[index].name),
         Target::ExampleTest(index) => format!("example-test:{}", pkg.examples[index].name),
     };
+    let version = if graph.pkg(unit).registry.is_some() {
+        pkg.version.to_string()
+    } else {
+        "path".to_string()
+    };
     format!(
         "{profile_rel}|{}|{}|{}|{}|{}",
         u.key.kind.as_str(),
         pkg.name,
-        pkg.version,
+        version,
         target_label,
         u.key.mode.as_str()
     )
@@ -180,6 +185,15 @@ fn collect_unit_paths(plan: &EnginePlan, layout: &Layout, unit: usize) -> Vec<St
     let folder = incremental::unit_dir(&plan.graph, layout, unit);
     if folder.is_dir() {
         push(&folder);
+    }
+
+    let thinlto = layout.target_profile_dir.join("thinlto").join(format!(
+        "{}-{}",
+        plan.graph.crate_name(unit),
+        u.metadata
+    ));
+    if thinlto.is_dir() {
+        push(&thinlto);
     }
 
     let units_dir = layout.units_for(u.key.kind);
@@ -354,6 +368,7 @@ pub(crate) fn record_and_prune(
     // non-current tracked generations, then untracked legacy artifacts.
     let mut current_bytes = tree_bytes(engine_dir);
     let mut cache_folders = incremental_folders(engine_dir);
+    cache_folders.extend(thinlto_folders(engine_dir));
     cache_folders.extend(splice_folders(engine_dir));
     if current_bytes > budget_bytes && !cache_folders.is_empty() {
         if !barrier_called {
@@ -486,6 +501,7 @@ pub(crate) fn prune_engine_dir(
     }
 
     prune_candidates.extend(incremental_folders(engine_dir));
+    prune_candidates.extend(thinlto_folders(engine_dir));
     prune_candidates.extend(splice_folders(engine_dir));
 
     // Legacy / untracked artifact grouping across every `<profile_dir>`.
@@ -540,6 +556,16 @@ fn incremental_folders(engine_dir: &Path) -> Vec<String> {
     discover_profile_dirs(engine_dir)
         .iter()
         .map(|dir| dir.join(incremental::DIR))
+        .filter(|dir| dir.is_dir())
+        .filter_map(|dir| rel_forward(engine_dir, &dir))
+        .collect()
+}
+
+/// The folders of ThinLTO module caches in every profile directory.
+fn thinlto_folders(engine_dir: &Path) -> Vec<String> {
+    discover_profile_dirs(engine_dir)
+        .iter()
+        .map(|dir| dir.join("thinlto"))
         .filter(|dir| dir.is_dir())
         .filter_map(|dir| rel_forward(engine_dir, &dir))
         .collect()

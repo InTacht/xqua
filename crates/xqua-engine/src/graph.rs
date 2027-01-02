@@ -2591,7 +2591,11 @@ fn metadata(graph: &mut UnitGraph, toolchain_id: &str, target_triple: &str) -> R
         dep_meta.sort();
         let profile = format!("{:?}", key.profile.identity());
         let features = key.features.join(",");
-        let version = pkg.manifest.version.to_string();
+        let version = if pkg.registry.is_some() {
+            pkg.manifest.version.to_string()
+        } else {
+            "path".to_string()
+        };
         let deps = dep_meta.join(",");
         let narrowed = pkg.manifest.lib.as_ref().and_then(|lib| {
             let own = key.target == Target::Lib && !graph.units[id].root && !pkg.is_proc_macro();

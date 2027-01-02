@@ -53,8 +53,9 @@ pub use readpatch::{
     READ_PATCH_GIT_CONFIG_VERSION, READ_PATCH_PARENTS_VERSION, READ_PATCH_TRACKED_VERSION,
     READ_PATCH_VERSION, READPATCH_DIR_DOMAIN, ReadPatch, ReadPatchEntry, ReadPatchVerification,
     RegistryUnitReads, ReplayPolicy, StagedSnapshot, SysfsReads, UnitSandbox, WarmFileHasher,
-    capture_confined_manifest, hash_dir_listing, hash_regular_file_blob, is_immutable_system_tree,
-    materialize_read_patch, materialize_read_patch_tracked, materialize_read_patch_with_parents,
+    capture_confined_manifest, capture_confined_manifest_with, hash_dir_listing,
+    hash_regular_file_blob, is_immutable_system_tree, materialize_read_patch,
+    materialize_read_patch_tracked, materialize_read_patch_with_parents,
     read_patch_status_allows_replay, record_replay_policy, user_git_config_paths,
     verify_read_patch, verify_read_patch_sandboxed, worktree_git_dirs,
 };

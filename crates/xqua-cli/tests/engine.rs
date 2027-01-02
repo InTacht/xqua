@@ -976,7 +976,7 @@ fn oracle_case(case: &Case<'_>) -> Verdict {
     let mut args = vec![case.args[0], "--json", "-j", "4"];
     args.extend_from_slice(&case.args[1..]);
     let started = Instant::now();
-    let out = xqua(case.home, case.engine_ws, &args);
+    let out = xqua_env(case.home, case.engine_ws, &args, &[("XQUA_AUTO_LLD", "0")]);
     ok(&out, &format!("{label}: engine"));
     eprintln!("{label}: engine cold {:?}", started.elapsed());
     let data = &json(&out)["data"];
