@@ -2511,9 +2511,9 @@ mod gha_cache_v2 {
         }
     }
 
-    fn read_req(
-        stream: &mut TcpStream,
-    ) -> Option<(String, String, Vec<(String, String)>, Vec<u8>)> {
+    type ParsedReq = (String, String, Vec<(String, String)>, Vec<u8>);
+
+    fn read_req(stream: &mut TcpStream) -> Option<ParsedReq> {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
         let mut buf = Vec::new();
         let mut tmp = [0u8; 4096];
