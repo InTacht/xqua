@@ -149,14 +149,9 @@ fn highest_legacy_event_seq(fs: &dyn xqua_os::Fs, events_dir: &std::path::Path) 
 /// (`journal.legacy_after_base`). Returns `(extra_events, extra_evidence)`
 /// counts when nonzero.
 pub fn legacy_after_base(home: &Home, host: &Host<'_>) -> Result<Option<(usize, usize)>> {
-    let journal = Journal::new(home, host);
-    if journal.segments()?.is_empty() {
-        return Ok(None);
-    }
-    let log = journal.peek(None, &|_| false)?;
     let fs = host.raw_fs();
     let events_dir = home.path("events");
-    let mut extra_events = 0usize;
+    let mut legacy_event_files = Vec::new();
     if let Ok(entries) = fs.read_dir(&events_dir) {
         for entry in entries {
             if entry.is_dir {
@@ -165,22 +160,39 @@ pub fn legacy_after_base(home: &Home, host: &Host<'_>) -> Result<Option<(usize, 
             let Some(stem) = entry.name.strip_suffix(".ndjson") else {
                 continue;
             };
-            let Ok(seq) = stem.parse::<u64>() else {
-                continue;
-            };
-            if seq > log.base.es
-                && let Ok(bytes) = fs.read(&events_dir.join(&entry.name))
-                && bytes.last() == Some(&b'\n')
-            {
-                extra_events += 1;
+            if let Ok(seq) = stem.parse::<u64>() {
+                legacy_event_files.push((seq, entry.name));
             }
         }
     }
-    let extra_evidence = EvidenceLog::new(home, host)
-        .read_complete_log()?
-        .into_iter()
-        .filter(|line| line.seq > log.base.vs)
-        .count();
+    let has_legacy_evidence = fs.metadata(&home.path("evidence/log.ndjson")).is_ok();
+    if legacy_event_files.is_empty() && !has_legacy_evidence {
+        return Ok(None);
+    }
+
+    let journal = Journal::new(home, host);
+    if journal.segments()?.is_empty() {
+        return Ok(None);
+    }
+    let log = journal.peek(None, &|_| false)?;
+    let mut extra_events = 0usize;
+    for (seq, name) in legacy_event_files {
+        if seq > log.base.es
+            && let Ok(bytes) = fs.read(&events_dir.join(&name))
+            && bytes.last() == Some(&b'\n')
+        {
+            extra_events += 1;
+        }
+    }
+    let extra_evidence = if has_legacy_evidence {
+        EvidenceLog::new(home, host)
+            .read_complete_log()?
+            .into_iter()
+            .filter(|line| line.seq > log.base.vs)
+            .count()
+    } else {
+        0
+    };
     if extra_events > 0 || extra_evidence > 0 {
         Ok(Some((extra_events, extra_evidence)))
     } else {

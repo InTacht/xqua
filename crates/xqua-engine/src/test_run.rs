@@ -387,6 +387,7 @@ struct SuiteSpec {
     env: ResolvedTestEnv,
     suite_key: TestSuiteKey,
     allowed_external_ro: Vec<PathBuf>,
+    tracked_external_ro: Vec<PathBuf>,
     sandbox_policy: Option<SandboxPolicy>,
     confined: Option<ConfinedManifestConfig>,
     quarantined: bool,
@@ -407,6 +408,7 @@ struct DoctestSpec {
     env: ResolvedTestEnv,
     suite_key: TestSuiteKey,
     allowed_external_ro: Vec<PathBuf>,
+    tracked_external_ro: Vec<PathBuf>,
     sandbox_policy: Option<SandboxPolicy>,
     confined: Option<ConfinedManifestConfig>,
     quarantined: bool,
@@ -1189,6 +1191,36 @@ fn bin_exe_roots(plan: &EnginePlan, bin_exes: &BTreeMap<String, PathBuf>) -> Vec
         .collect()
 }
 
+/// Staged workspace `Target::Bin` executables in `<engine_profile>` excluding
+/// the current package's own `bin_exes` (which are already keyed via `bin_exes`).
+fn staged_sibling_bins(
+    plan: &EnginePlan,
+    layout: &Layout,
+    bin_exes: &BTreeMap<String, PathBuf>,
+) -> Vec<PathBuf> {
+    let Some(engine_profile) = layout.target_deps.parent() else {
+        return Vec::new();
+    };
+    let own_staged: BTreeSet<PathBuf> = bin_exes
+        .values()
+        .filter_map(|path| path.file_name().map(|name| engine_profile.join(name)))
+        .collect();
+    let mut out = Vec::new();
+    for pkg in &plan.graph.packages {
+        if pkg.registry.is_some() {
+            continue;
+        }
+        for bin in &pkg.manifest.bins {
+            let staged =
+                engine_profile.join(format!("{}{}", bin.name, std::env::consts::EXE_SUFFIX));
+            if !own_staged.contains(&staged) && staged.exists() && !out.contains(&staged) {
+                out.push(staged);
+            }
+        }
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_allowed_external_ro(
     plan: &EnginePlan,
@@ -1197,6 +1229,7 @@ fn build_allowed_external_ro(
     own_out_dir: Option<&Path>,
     outs: &[PathBuf],
     bin_exes: &BTreeMap<String, PathBuf>,
+    staged_siblings: &[PathBuf],
     plugin_search_dirs: &[PathBuf],
     tmp: &Path,
     test_network: bool,
@@ -1244,14 +1277,10 @@ fn build_allowed_external_ro(
                 }
             }
         }
-        for u in &plan.graph.units {
-            if let Target::Bin(index) = u.key.target {
-                let name = &plan.graph.packages[u.key.pkg].manifest.bins[index].name;
-                let staged = engine_profile.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
-                if staged.exists() && !allowed.contains(&staged) {
-                    allowed.push(staged);
-                }
-            }
+    }
+    for staged in staged_siblings {
+        if !allowed.contains(staged) {
+            allowed.push(staged.clone());
         }
     }
     for dir in plugin_search_dirs {
@@ -1762,6 +1791,7 @@ fn evaluate_executed_capture(
     unit_label: &str,
     suite_key: &TestSuiteKey,
     allowed_external_ro: &[PathBuf],
+    tracked_external_ro: &[PathBuf],
     tmp: &Path,
     confined: Option<&ConfinedManifestConfig>,
     env_isolated: bool,
@@ -1807,7 +1837,12 @@ fn evaluate_executed_capture(
         exclude.extend(own_home.clone());
         let mut allowed_rw = vec![scratch_dir, tmp];
         allowed_rw.extend(own_home.as_deref());
-        let tracked = external_pkg_dirs(plan);
+        let mut tracked = external_pkg_dirs(plan);
+        for path in tracked_external_ro {
+            if !tracked.contains(path) {
+                tracked.push(path.clone());
+            }
+        }
         // ceiling: toolchain, crate, and build output directories stay exempt
         // because the suite key covers the binaries and the toolchain, revisit:
         // if a test reads other mutable files there.
@@ -2653,6 +2688,7 @@ pub(crate) fn run(
         )?;
         separate_untracked_records(&mut suite_key, &external_pkgs);
         suite_key.accepts_local = local_files.is_some();
+        let tracked_external_ro = staged_sibling_bins(plan, layout, &bin_exes);
         let allowed_external_ro = build_allowed_external_ro(
             plan,
             layout,
@@ -2660,6 +2696,7 @@ pub(crate) fn run(
             out_dir,
             outs,
             &bin_exes,
+            &tracked_external_ro,
             &plugin_search_dirs,
             &tmp,
             test_network,
@@ -2677,7 +2714,20 @@ pub(crate) fn run(
                 engine_overrides.push(out.to_path_buf());
             }
             engine_overrides.extend(bin_exe_roots(plan, &bin_exes));
+            engine_overrides.extend(tracked_external_ro.iter().cloned());
             engine_overrides.extend(plugin_search_dirs.iter().cloned());
+            let mut manifest_roots = confined_manifest_roots(
+                mode,
+                &plan.inputs.workspace_root,
+                &pkg_manifest.dir,
+                &expanded_test_inputs,
+                &external_pkgs,
+            );
+            for path in &tracked_external_ro {
+                if !manifest_roots.contains(path) {
+                    manifest_roots.push(path.clone());
+                }
+            }
             let policy = build_confined_sandbox_policy(
                 &plan.inputs.workspace_root,
                 &pkg_manifest.dir,
@@ -2692,13 +2742,7 @@ pub(crate) fn run(
             (
                 Some(policy),
                 Some(ConfinedManifestConfig {
-                    manifest_roots: confined_manifest_roots(
-                        mode,
-                        &plan.inputs.workspace_root,
-                        &pkg_manifest.dir,
-                        &expanded_test_inputs,
-                        &external_pkgs,
-                    ),
+                    manifest_roots,
                     excludes: vec![tmp.clone(), plan.target_dir().to_path_buf()],
                 }),
             )
@@ -2746,6 +2790,7 @@ pub(crate) fn run(
             env: base_env,
             suite_key,
             allowed_external_ro,
+            tracked_external_ro,
             sandbox_policy,
             confined,
             quarantined,
@@ -2872,6 +2917,7 @@ pub(crate) fn run(
         )?;
         separate_untracked_records(&mut suite_key, &external_pkgs);
         suite_key.accepts_local = local_files.is_some();
+        let tracked_external_ro = staged_sibling_bins(plan, layout, &BTreeMap::new());
         let allowed_external_ro = build_allowed_external_ro(
             plan,
             layout,
@@ -2879,6 +2925,7 @@ pub(crate) fn run(
             out_dir,
             outs,
             &BTreeMap::new(),
+            &tracked_external_ro,
             &plugin_search_dirs,
             &tmp,
             test_network,
@@ -2888,7 +2935,20 @@ pub(crate) fn run(
             if let Some(out) = out_dir {
                 engine_overrides.push(out.to_path_buf());
             }
+            engine_overrides.extend(tracked_external_ro.iter().cloned());
             engine_overrides.extend(plugin_search_dirs.iter().cloned());
+            let mut manifest_roots = confined_manifest_roots(
+                mode,
+                &plan.inputs.workspace_root,
+                &pkg_manifest.dir,
+                &expanded_test_inputs,
+                &external_pkgs,
+            );
+            for path in &tracked_external_ro {
+                if !manifest_roots.contains(path) {
+                    manifest_roots.push(path.clone());
+                }
+            }
             let policy = build_confined_sandbox_policy(
                 &plan.inputs.workspace_root,
                 &pkg_manifest.dir,
@@ -2903,13 +2963,7 @@ pub(crate) fn run(
             (
                 Some(policy),
                 Some(ConfinedManifestConfig {
-                    manifest_roots: confined_manifest_roots(
-                        mode,
-                        &plan.inputs.workspace_root,
-                        &pkg_manifest.dir,
-                        &expanded_test_inputs,
-                        &external_pkgs,
-                    ),
+                    manifest_roots,
                     excludes: vec![tmp.clone(), plan.target_dir().to_path_buf()],
                 }),
             )
@@ -2952,6 +3006,7 @@ pub(crate) fn run(
             env: base_env,
             suite_key,
             allowed_external_ro,
+            tracked_external_ro,
             sandbox_policy,
             confined,
             quarantined,
@@ -3379,6 +3434,7 @@ pub(crate) fn run(
                         &spec.unit_label,
                         &spec.suite_key,
                         &spec.allowed_external_ro,
+                        &spec.tracked_external_ro,
                         &tmp,
                         spec.confined.as_ref(),
                         spec.env.env_isolated,
@@ -3817,6 +3873,7 @@ pub(crate) fn run(
                         &spec.unit_label,
                         &spec.suite_key,
                         &spec.allowed_external_ro,
+                        &spec.tracked_external_ro,
                         &tmp,
                         spec.confined.as_ref(),
                         spec.env.env_isolated,

@@ -2021,6 +2021,17 @@ pub(crate) fn gc_passes(
             }
         }
     }
+    if let Ok(read) = xqua_os::read_dir_counted(store.root.join("claims")) {
+        for item in read.flatten() {
+            let path = item.path();
+            if path.is_file()
+                && let Ok(Some(guard)) = xqua_os::try_lock_file(&path, xqua_os::LockMode::Exclusive)
+            {
+                drop(guard);
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
     for half in ["u", "r"] {
         for pre_dir in two_level(&store.root.join(half)) {
             if pre_dir.join("poisoned").exists() {
@@ -3819,5 +3830,30 @@ mod tests {
         std::fs::write(&shared_file, b"corrupt").unwrap();
         set_mode(&shared_file, 0o555).unwrap();
         assert!(store.fetch(host.fs, &entry, &dest).unwrap().is_some());
+    }
+
+    #[test]
+    fn test_gc_passes_sweeps_unlocked_stale_claims() {
+        let (_dir, store) = store("gc-stale-claims");
+        let host = Host::real();
+        let mut notes = Vec::new();
+        let claims = store.root().join("claims");
+        std::fs::create_dir_all(&claims).unwrap();
+        let stale = claims.join("stale-claim");
+        let active = claims.join("active-claim");
+        std::fs::write(&stale, b"").unwrap();
+        std::fs::write(&active, b"").unwrap();
+        let _active_guard = xqua_os::try_lock_file(&active, xqua_os::LockMode::Exclusive)
+            .unwrap()
+            .expect("lock active claim");
+
+        let hold = gc_enter(&host, &store, &config(u64::MAX, 3), &mut notes)
+            .unwrap()
+            .expect("gc enter");
+        gc_passes(&host, &store, &hold, u64::MAX, "over_budget", &mut notes).unwrap();
+        drop(hold);
+
+        assert!(!stale.exists(), "unlocked stale claim must be removed");
+        assert!(active.exists(), "actively locked claim must remain");
     }
 }

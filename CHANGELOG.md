@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+### Added
+
+- `xqua-cli`: add `xqua clean --for-cache` to prune transient engine/cargo/scratch/receipt/trash state and run unreferenced CAS GC while keeping the shared store, toolchains, vendor crates, and journal intact.
+
+### Fixed
+
+- `xqua-engine`: include all staged sibling workspace `Target::Bin` executables in `allowed_external_ro` (and track them for `TestResultRecord` invalidation) even when `-p` or `--affected --granularity test` omits the binary's crate from the active unit plan, and stage workspace binaries during `xqua build` as well as `xqua test` (#273).
+- `xqua-build` and `xqua-engine`: track reads and directory checks inside linked git worktree `gitdir` and `commondir` paths (including relative `..` `commondir` traversals such as `<gitdir>/../../refs/heads/<branch>`) when every traversed directory is a real non-symlink directory, keeping consecutive warm builds in linked worktrees at zero executed units (#280).
+- `xqua-engine`: keep all `--read-patch off` compile and run units in local checkout slots so consecutive `--read-patch off` runs reuse local slots (`0` executed) instead of recompiling every registry crate.
+
+### Changed
+
+- `xqua-cli`, `xqua-cas`, and `xqua-record`: keep `xqua doctor` fast by default by verifying CAS directory presence and short-circuiting v2 journal scans when no legacy files exist, moving full CAS object/pack/journal hashing and receipt view rebuilding behind `--verify-cas` (alias `--deep`) (#274).
+- `xqua-engine`: add 85% hysteresis to over-budget shared-store GC and sweep unlocked stale files from `build/shared/claims`.
+
 ## [0.20.0] - 2026-12-31
 
 ### Added

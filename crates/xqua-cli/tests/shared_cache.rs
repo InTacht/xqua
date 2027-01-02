@@ -227,18 +227,6 @@ impl RegCrate {
         Self::pmreg_with("")
     }
 
-    /// `pmreg` whose macro, while `<ctl>/hold` exists, starts a `setsid`
-    /// waiter (outside the supervisor group, so it outlives a group kill with
-    /// every inherited descriptor) and sleeps. The waiter itself touches
-    /// `<ctl>/started`, so the file appears only after `setsid` moved it out
-    /// of the group.
-    fn pmreg_waiting(ctl: &Path) -> Self {
-        Self::pmreg_with(&format!(
-            "    let ctl = std::path::Path::new({:?});\n    if ctl.join(\"hold\").exists() {{\n        let wait = format!(\": > {{}}; while [ -e {{}} ]; do sleep 0.05; done\", ctl.join(\"started\").display(), ctl.join(\"hold\").display());\n        std::process::Command::new(\"setsid\").args([\"sh\", \"-c\", &wait]).spawn().unwrap();\n        while ctl.join(\"hold\").exists() {{\n            std::thread::sleep(std::time::Duration::from_millis(50));\n        }}\n    }}\n",
-            ctl.display().to_string()
-        ))
-    }
-
     fn pmreg_with(first: &str) -> Self {
         let lib = format!(
             "use proc_macro::TokenStream;\n\n#[proc_macro]\npub fn answer(_input: TokenStream) -> TokenStream {{\n{first}    \"42\".parse().unwrap()\n}}\n"
@@ -1538,42 +1526,86 @@ fn test_shared_claim_bypass() {
 }
 
 /// The claim descriptor is inherited by the supervised tree: with the xqua
-/// process killed mid-run, the claim stays held by the macro's `setsid`
+/// process killed mid-run, the claim stays held by the linker's `setsid`
 /// waiter (which escapes the group kill, a known ceiling) until it exits.
 #[test]
 fn test_shared_claim_inherited_by_supervisor() {
+    use std::os::unix::fs::PermissionsExt;
+
     const APP: &str = "app 0.1.0 (bin app)";
     let dir = xqua_test_support::scratch("shared-claim-inherit");
     let ctl = dir.join("ctl");
-    std::fs::create_dir_all(&ctl).expect("ctl");
+    let bin_dir = ctl.join("bin");
+    std::fs::create_dir_all(&bin_dir).expect("ctl bin");
+    let orig_path = std::env::var_os("PATH").expect("PATH");
+    let real_cc = std::env::split_paths(&orig_path)
+        .map(|d| d.join("cc"))
+        .find(|p| p.is_file())
+        .expect("real cc on PATH");
+    let cc_wrapper = bin_dir.join("cc");
+    write(
+        &cc_wrapper,
+        &format!(
+            "#!/bin/sh\ncase \" $* \" in\n  *\" -o \"*)\n    if [ -e {hold:?} ]; then\n      setsid sh -c 'echo $$ > '\"{waiter}\"' && : > '\"{started}\"' && exec sleep 60' >/dev/null 2>&1 </dev/null &\n      while [ -e {hold:?} ]; do sleep 0.05; done\n    fi\n    ;;\nesac\nexec {real_cc:?} \"$@\"\n",
+            hold = ctl.join("hold").display().to_string(),
+            waiter = ctl.join("waiter.pid").display(),
+            started = ctl.join("started").display(),
+            real_cc = real_cc.display().to_string(),
+        ),
+    );
+    let mut perms = std::fs::metadata(&cc_wrapper).expect("meta").permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&cc_wrapper, perms).expect("chmod");
+    let wrapped_path =
+        std::env::join_paths(std::iter::once(bin_dir).chain(std::env::split_paths(&orig_path)))
+            .expect("join PATH");
+
     let fx = Fx::new(
         dir,
-        ctl.clone(),
-        vec![RegCrate::pmreg_waiting(&ctl)],
-        "fn main() {\n    println!(\"{}\", pmreg::answer!());\n}\n",
+        ctl,
+        vec![],
+        "fn main() {\n    println!(\"42\");\n}\n",
         None,
     );
-    // The macro writes `<ctl>/started` and spawns a `setsid` waiter outside the
-    // sandbox (which under `read_patch` would also be killed by `PTRACE_O_EXITKILL`).
-    fx.config("[build]\nsandbox = \"off\"\nread_patch = \"off\"\n");
+    fx.config("[build]\nsandbox = \"off\"\nread_patch = \"auto\"\n");
     let one = fx.checkout("one", "");
     let two = fx.checkout("two", "");
     settle();
-    let first = fx.engine_ok(&one, &["build"]);
+    let first_out = command(&fx.home, &one)
+        .args(["build", "--link-splice", "off", "--json"])
+        .env("PATH", &wrapped_path)
+        .output()
+        .expect("first build");
+    ok(&first_out, "first build");
+    let first = json(&first_out)["data"].clone();
     let pre = unit(&first, APP)["pre"].as_str().unwrap().to_string();
     clear_store(&fx.home);
     remove_tree(&fx.home.join("build/engine/dirs"));
     let hold = fx.ctl.join("hold");
     write(&hold, "");
-    // Removing `hold` ends the macro and its waiter, even on a failure.
-    struct Release(PathBuf);
+    // Removing `hold` and killing the `setsid` waiter ends the wrapper and its waiter, even on a failure.
+    struct Release(PathBuf, PathBuf);
     impl Drop for Release {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
+            if let Ok(pid) = std::fs::read_to_string(&self.1) {
+                let pid = pid.trim();
+                if !pid.is_empty() {
+                    let _ = std::process::Command::new("kill")
+                        .args(["-9", pid])
+                        .output();
+                }
+            }
         }
     }
-    let _release = Release(hold.clone());
-    let mut child = fx.spawn(&two, &["build"]);
+    let _release = Release(hold.clone(), fx.ctl.join("waiter.pid"));
+    let mut child = command(&fx.home, &two)
+        .args(["build", "--link-splice", "off", "--json"])
+        .env("PATH", &wrapped_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn xqua");
     wait_for(&fx.ctl.join("started"));
     child.kill().expect("kill xqua");
     let _ = child.wait();
@@ -1597,7 +1629,7 @@ fn test_shared_claim_inherited_by_supervisor() {
         matches!(probe.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
         "the claim was released while a holder of its descriptor still ran"
     );
-    std::fs::remove_file(&hold).expect("release the macro");
+    drop(_release);
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         match probe.try_lock() {
@@ -1609,11 +1641,49 @@ fn test_shared_claim_inherited_by_supervisor() {
         }
     }
     probe.unlock().expect("unlock");
-    let data = fx.engine_ok(&two, &["build"]);
+    let out = command(&fx.home, &two)
+        .args(["build", "--link-splice", "off", "--json"])
+        .env("PATH", &wrapped_path)
+        .output()
+        .expect("final build");
+    ok(&out, "final build");
+    let data = json(&out)["data"].clone();
     assert_eq!(run_bin(&two, "debug"), "42");
+    assert_eq!(unit(&data, APP)["shared"], "published");
+}
+
+#[test]
+fn test_read_patch_off_caches_registry_and_workspace_units_locally() {
+    let dir = xqua_test_support::scratch("read-patch-off-local-slot");
+    let ctl = dir.join("ctl");
+    std::fs::create_dir_all(&ctl).expect("ctl");
+    let fx = Fx::new(
+        dir,
+        ctl,
+        vec![RegCrate::pmreg()],
+        "fn main() {\n    println!(\"{}\", pmreg::answer!());\n}\n",
+        None,
+    );
+    fx.config("[build]\nread_patch = \"off\"\n");
+    let ws = fx.checkout("ws", "");
+    settle();
+
+    let first = fx.engine_ok(&ws, &["build", "--read-patch", "off"]);
+    assert!(
+        first["executed"].as_u64().unwrap_or(0) > 0,
+        "first build executes: {first}"
+    );
+    assert_eq!(run_bin(&ws, "debug"), "42");
+
+    let second = fx.engine_ok(&ws, &["build", "--read-patch", "off"]);
     assert_eq!(
-        unit(&data, APP)["shared"].as_str().unwrap_or(""),
-        "withheld:readpatch_off"
+        second["executed"].as_u64().unwrap_or(u64::MAX),
+        0,
+        "second --read-patch off build must reuse local slots: {second}"
+    );
+    assert!(
+        second["fresh"].as_u64().unwrap_or(0) > 0,
+        "second build reports fresh units: {second}"
     );
 }
 

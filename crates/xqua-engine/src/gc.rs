@@ -173,11 +173,17 @@ pub(crate) fn collect(
     // (1b) the shared store: entered by a 23x try, or forced.
     let store = Store::open(home)?;
     if let Some(hold) = shared::gc_enter(host, &store, config, &mut notes)? {
+        let shared_budget = config.effective_shared_budget_bytes();
+        let target_budget = if store.ledger_bytes().is_some_and(|b| b > shared_budget) {
+            shared_budget.saturating_mul(85) / 100
+        } else {
+            shared_budget
+        };
         shared::gc_passes(
             host,
             &store,
             &hold,
-            config.effective_shared_budget_bytes(),
+            target_budget,
             "over_budget",
             &mut notes,
         )?;

@@ -208,6 +208,11 @@ impl UnitSandbox<'_> {
             }
         })
     }
+
+    /// True if `path` is one of the linked worktree `gitdir` or `commondir` roots.
+    pub fn is_worktree_git_dir_root(&self, path: &Path) -> bool {
+        self.worktree_git_dirs.iter().any(|dir| path == dir)
+    }
 }
 
 /// If `start` (or an ancestor) has a `.git` file pointing to a linked worktree
@@ -881,6 +886,7 @@ impl ParentCapture<'_> {
             .iter()
             .any(|known| path == Path::new(known))
             || self.sandbox.is_worktree_git_path(path)
+            || self.sandbox.is_worktree_git_dir_root(path)
     }
 
     /// True for an absolute path that ties the capture to this machine.
@@ -1649,6 +1655,7 @@ fn process_raw_event(
     let mut direct = !raw_path
         .components()
         .any(|comp| comp == Component::ParentDir);
+    let mut worktree_path_clean = true;
 
     let mut queue: VecDeque<PathStep> = raw_path.components().map(step_from_component).collect();
     let mut cur = PathBuf::new();
@@ -1660,6 +1667,9 @@ fn process_raw_event(
             PathStep::Root => cur.push(std::path::MAIN_SEPARATOR.to_string()),
             PathStep::Cur => {}
             PathStep::Parent => {
+                if !std::fs::symlink_metadata(&cur).is_ok_and(|m| m.is_dir()) {
+                    worktree_path_clean = false;
+                }
                 cur.pop();
             }
             PathStep::Normal(name) => {
@@ -1701,6 +1711,7 @@ fn process_raw_event(
                 match std::fs::symlink_metadata(&cur) {
                     Ok(meta) if meta.file_type().is_symlink() => {
                         direct = false;
+                        worktree_path_clean = false;
                         if let Some(lookups) = lookups.as_deref_mut()
                             && !path_is_inside(&cur, canonical_root)
                             && (is_parent_lookup(&cur, canonical_root) || !is_exempt_external(&cur))
@@ -1926,9 +1937,55 @@ fn process_raw_event(
     };
 
     if let Some(lookups) = lookups.as_deref_mut()
+        && matches!(
+            event.kind,
+            RawTraceKind::Path | RawTraceKind::Content | RawTraceKind::Dir
+        )
+    {
+        if lookups.capture.sandbox.is_worktree_git_path(&cur) {
+            let sample = cur.to_string_lossy().into_owned();
+            if worktree_path_clean
+                && no_symlink_path(&cur)
+                && let Some(path) = cur.to_str()
+            {
+                let flags = observed_paths.entry(path.to_string()).or_default();
+                if event.kind == RawTraceKind::Dir {
+                    flags.dir = true;
+                } else {
+                    flags.path = true;
+                    flags.seen |= event.kind == RawTraceKind::Path;
+                }
+                return Ok(EventEffect::None);
+            }
+            return Ok(EventEffect::OutsideRoot(sample));
+        }
+        if lookups.capture.sandbox.is_worktree_git_dir_root(&cur)
+            && event.kind == RawTraceKind::Path
+        {
+            let sample = cur.to_string_lossy().into_owned();
+            if worktree_path_clean
+                && no_symlink_path(&cur)
+                && let Some(path) = cur.to_str()
+            {
+                let flags = observed_paths.entry(path.to_string()).or_default();
+                flags.path = true;
+                flags.seen = true;
+                return Ok(EventEffect::None);
+            }
+            return Ok(EventEffect::OutsideRoot(sample));
+        }
+    }
+
+    if let Some(lookups) = lookups.as_deref_mut()
         && matches!(event.kind, RawTraceKind::Path | RawTraceKind::Content)
     {
-        if lookups.capture.is_git_config(&cur) {
+        if lookups
+            .capture
+            .sandbox
+            .git_configs
+            .iter()
+            .any(|known| cur == Path::new(known))
+        {
             let sample = cur.to_string_lossy().into_owned();
             if direct
                 && no_symlink_path(&cur)
@@ -2294,6 +2351,8 @@ where
             && (!sandbox.is_some_and(|s| {
                 s.git_configs.iter().any(|g| g == entry.path())
                     || s.is_worktree_git_path(&candidate)
+                    || (matches!(entry, ReadPatchEntry::DirExists { .. })
+                        && s.is_worktree_git_dir_root(&candidate))
             }) || !no_symlink_path(&candidate))
         {
             return Ok(ReadPatchVerification::Stale {
@@ -5855,6 +5914,82 @@ mod tests {
 
         fs::write(main_git.join("refs/heads/main"), "2222222\n").unwrap();
         assert_eq!(check_in(&world.ws, &patch, Some(sb)), "file_changed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_worktree_git_dirs_relative_commondir_parent_traversal() {
+        let dir = xqua_test_support::scratch("rp-worktree-commondir-dotdot");
+        let main_git = dir.join("repo/.git");
+        let wt_git = main_git.join("worktrees/wt1");
+        let ws = dir.join("wt1");
+        fs::create_dir_all(main_git.join("refs/heads/chore")).unwrap();
+        fs::create_dir_all(&wt_git).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join(".git"), format!("gitdir: {}\n", wt_git.display())).unwrap();
+        fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+        fs::write(wt_git.join("HEAD"), "ref: refs/heads/chore/wt-test\n").unwrap();
+        fs::write(main_git.join("refs/heads/chore/wt-test"), "1111111\n").unwrap();
+
+        let git_dirs = worktree_git_dirs(&ws);
+        assert_eq!(git_dirs.len(), 2);
+
+        let sb = UnitSandbox {
+            label: "landlock-v4",
+            policy: None,
+            git_configs: &[],
+            worktree_git_dirs: &git_dirs,
+        };
+        let world = Parents::new("rp-worktree-dotdot-world");
+        let patch = world.capture_in(
+            &[
+                (RawTraceKind::Path, wt_git.clone()),
+                (RawTraceKind::Content, wt_git.join("HEAD")),
+                (RawTraceKind::Content, wt_git.join("commondir")),
+                (
+                    RawTraceKind::Content,
+                    wt_git.join("../..").join("refs/heads/chore/wt-test"),
+                ),
+                (
+                    RawTraceKind::Content,
+                    wt_git.join("../..").join("packed-refs"),
+                ),
+            ],
+            MARGIN_NS * 10,
+            sb,
+        );
+        assert!(!patch.outside_root, "{patch:?}");
+        assert!(patch.is_root_bound());
+        assert_eq!(check_in(&world.ws, &patch, Some(sb)), "fresh");
+
+        fs::write(main_git.join("refs/heads/chore/wt-test"), "2222222\n").unwrap();
+        assert_eq!(check_in(&world.ws, &patch, Some(sb)), "file_changed");
+
+        // Missing directory before `..` must fail closed as outside_root.
+        let bad_missing = world.capture_in(
+            &[(
+                RawTraceKind::Content,
+                wt_git.join("missing/../../refs/heads/chore/wt-test"),
+            )],
+            MARGIN_NS * 10,
+            sb,
+        );
+        assert!(bad_missing.outside_root, "{bad_missing:?}");
+
+        // Symlinked ref must fail closed as outside_root.
+        let target = dir.join("outside.ref");
+        fs::write(&target, "3333333\n").unwrap();
+        let sym_ref = main_git.join("refs/heads/chore/sym-ref");
+        std::os::unix::fs::symlink(&target, &sym_ref).unwrap();
+        let bad_sym = world.capture_in(
+            &[(
+                RawTraceKind::Content,
+                wt_git.join("../..").join("refs/heads/chore/sym-ref"),
+            )],
+            MARGIN_NS * 10,
+            sb,
+        );
+        assert!(bad_sym.outside_root, "{bad_sym:?}");
     }
 
     #[test]

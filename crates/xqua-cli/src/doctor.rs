@@ -20,6 +20,9 @@ pub struct DoctorArgs {
     /// Print the JSON envelope.
     #[arg(long)]
     pub json: bool,
+    /// Verify full CAS integrity (blobs, trees, packs, journal) and rebuild receipt views.
+    #[arg(long, visible_alias = "deep")]
+    pub verify_cas: bool,
 }
 
 struct Check {
@@ -45,7 +48,7 @@ pub fn run(host: &Host<'_>, args: &DoctorArgs, timeout_ns: u64) -> Result<Output
 /// Run `xqua doctor` with an explicit caller working directory.
 pub fn run_in(
     host: &Host<'_>,
-    _args: &DoctorArgs,
+    args: &DoctorArgs,
     timeout_ns: u64,
     cwd: Option<&std::path::Path>,
 ) -> Result<Output> {
@@ -135,29 +138,57 @@ pub fn run_in(
         git.unwrap_or_else(|| "git not found".to_string()),
     ));
 
-    let cas = Cas::new(&home, host);
-    let report = cas.verify(false)?;
-    let cas_detail = match report.journal_corrupt {
-        Some((seg, at)) => format!(
-            "checked={} corrupt={} journal.corrupt=s{seg:06}:{at}",
-            report.checked,
-            report.corrupt.len()
-        ),
-        None => format!(
-            "checked={} corrupt={}",
-            report.checked,
-            report.corrupt.len()
-        ),
-    };
-    checks.push(check("cas", report.ok(), cas_detail));
+    if args.verify_cas {
+        let cas = Cas::new(&home, host);
+        let report = cas.verify(true)?;
+        let cas_detail = match report.journal_corrupt {
+            Some((seg, at)) => format!(
+                "checked={} corrupt={} journal.corrupt=s{seg:06}:{at}",
+                report.checked,
+                report.corrupt.len()
+            ),
+            None => format!(
+                "checked={} corrupt={}",
+                report.checked,
+                report.corrupt.len()
+            ),
+        };
+        checks.push(check("cas", report.ok(), cas_detail));
 
-    match Receipts::new(&home, host).rebuild_views() {
-        Ok(rebuilt) => checks.push(check("receipts", true, format!("rebuilt={rebuilt}"))),
-        Err(error) => checks.push(check(
+        match Receipts::new(&home, host).rebuild_views() {
+            Ok(rebuilt) => checks.push(check("receipts", true, format!("rebuilt={rebuilt}"))),
+            Err(error) => checks.push(check(
+                "receipts",
+                false,
+                format!("{}: {}", error.code, error.message),
+            )),
+        }
+    } else {
+        let mut missing_cas = Vec::new();
+        for rel in ["cas/blobs", "cas/trees", "cas/packs", "cas/tmp"] {
+            match host.fs.metadata(&home.path(rel)) {
+                Ok(m) if m.is_dir => {}
+                _ => missing_cas.push(rel),
+            }
+        }
+        if missing_cas.is_empty() {
+            checks.push(check(
+                "cas",
+                true,
+                "skipped (pass --verify-cas to verify CAS integrity)",
+            ));
+        } else {
+            checks.push(check(
+                "cas",
+                false,
+                format!("missing: {}", missing_cas.join(", ")),
+            ));
+        }
+        checks.push(check(
             "receipts",
-            false,
-            format!("{}: {}", error.code, error.message),
-        )),
+            true,
+            "skipped (pass --verify-cas to rebuild receipt views)",
+        ));
     }
 
     match legacy_after_base(&home, host) {
@@ -376,33 +407,45 @@ fn is_readonly_dir(host: &Host<'_>, path: &std::path::Path) -> bool {
 }
 
 fn missing_lock_files(home: &Home, host: &Host<'_>) -> Vec<&'static str> {
-    let journal = Journal::new(home, host);
-    let has_segments = journal.segments().is_ok_and(|segs| !segs.is_empty());
-    let has_evidence_frames = journal
-        .peek(None, &|kind| kind == Kind::Evidence)
-        .is_ok_and(|log| log.frames.iter().any(|f| f.kind == Kind::Evidence));
-    let events_expected = has_segments
-        || dir_non_empty(host, &home.path("events"))
-        || is_readonly_dir(host, &home.path("events"));
-    let evidence_expected = has_evidence_frames
-        || host.fs.metadata(&home.path("evidence/log.ndjson")).is_ok()
-        || dir_non_empty(host, &home.path("evidence/records"))
-        || is_readonly_dir(host, &home.path("evidence/records"));
-    let roots_expected = dir_non_empty(host, &home.path("state/roots"));
-    let registry_expected = dir_non_empty(host, &home.path("workspaces"))
-        || dir_non_empty(host, &home.path("checkouts"));
-
     let mut missing = Vec::new();
-    for (expected, rel) in [
-        (events_expected, "events/log.lock"),
-        (evidence_expected, "evidence/log.lock"),
-        (roots_expected, "state/roots.lock"),
-        (registry_expected, "state/registry.lock"),
-    ] {
-        if expected && host.fs.metadata(&home.path(rel)).is_err() {
-            missing.push(rel);
+    let check_missing = |rel: &str| host.fs.metadata(&home.path(rel)).is_err();
+
+    if check_missing("events/log.lock") {
+        let has_segments = Journal::new(home, host)
+            .segments()
+            .is_ok_and(|segs| !segs.is_empty());
+        let events_expected = has_segments
+            || dir_non_empty(host, &home.path("events"))
+            || is_readonly_dir(host, &home.path("events"));
+        if events_expected {
+            missing.push("events/log.lock");
         }
     }
+
+    if check_missing("evidence/log.lock") {
+        let has_evidence_frames = Journal::new(home, host)
+            .peek(None, &|kind| kind == Kind::Evidence)
+            .is_ok_and(|log| log.frames.iter().any(|f| f.kind == Kind::Evidence));
+        let evidence_expected = has_evidence_frames
+            || host.fs.metadata(&home.path("evidence/log.ndjson")).is_ok()
+            || dir_non_empty(host, &home.path("evidence/records"))
+            || is_readonly_dir(host, &home.path("evidence/records"));
+        if evidence_expected {
+            missing.push("evidence/log.lock");
+        }
+    }
+
+    if check_missing("state/roots.lock") && dir_non_empty(host, &home.path("state/roots")) {
+        missing.push("state/roots.lock");
+    }
+
+    if check_missing("state/registry.lock")
+        && (dir_non_empty(host, &home.path("workspaces"))
+            || dir_non_empty(host, &home.path("checkouts")))
+    {
+        missing.push("state/registry.lock");
+    }
+
     missing
 }
 

@@ -128,8 +128,6 @@ jobs:
         with:
           path: ${{ runner.workspace }}/.xqua-ci
           key: xqua-ci-v2-linux-${{ runner.arch }}-${{ env.RUST_STABLE }}-${{ env.RUST_ENGINE }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            xqua-ci-v2-linux-${{ runner.arch }}-${{ env.RUST_STABLE }}-${{ env.RUST_ENGINE }}-
       - name: Dogfood released xqua (native check and warm no-op)
         if: needs.changes.outputs.rust == 'true'
         run: |
@@ -258,6 +256,9 @@ jobs:
       - name: Prune transient CI state before cache save
         if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.home-cache.outputs.cache-hit != 'true'
         run: |
+          if xqua clean --for-cache --json; then
+            exit 0
+          fi
           for sub in build/engine build/cargo build/actions build/scratch build/receipts state/trash run; do
             chmod -R u+w "$RUNNER_WORKSPACE/.xqua-ci/$sub" 2>/dev/null || true
             rm -rf "$RUNNER_WORKSPACE/.xqua-ci/$sub"
@@ -291,27 +292,44 @@ jobs:
           - part: 1
             default: >-
               exec scheduler engine_cross_flags intel session_snapshots
-              progress target_dir signing_proof fmt cargoless_toolchain
-              bridge_wsl lock_update cli session_leases events
+              progress target_dir signing_proof
             untraced: >-
-              readpatch shared_cache js_tsgo_flow laws_sentinel capabilities
+              readpatch shared_cache
             hooks: ""
           - part: 2
             default: >-
-              engine native_test session_queue mcp diag_and_fix clean
-              capacity_bench journal_wal engine_portable daemon_autostart
-              metadata ergonomics go_ecosystem fetch_lock
+              fmt cargoless_toolchain bridge_wsl lock_update cli
+              session_leases events
             untraced: >-
-              test_cache prove crate_keys
+              js_tsgo_flow laws_sentinel capabilities
             hooks: ""
           - part: 3
             default: >-
+              engine native_test session_queue mcp diag_and_fix clean
+              capacity_bench
+            untraced: >-
+              test_cache prove crate_keys
+            hooks: ""
+          - part: 4
+            default: >-
+              journal_wal engine_portable daemon_autostart metadata
+              ergonomics go_ecosystem fetch_lock
+            untraced: >-
+              sandbox untrusted_repo external_path_deps
+            hooks: ""
+          - part: 5
+            default: >-
               cargo_bridge gate_settings native_clippy perf_budget
-              task shim warm_intel_daemon scope_gate js_ecosystem
+              task shim
+            untraced: >-
+              remote_cas remote_exec edit_once
+            hooks: ""
+          - part: 6
+            default: >-
+              warm_intel_daemon scope_gate js_ecosystem
               python_ecosystem init loops
             untraced: >-
-              sandbox untrusted_repo external_path_deps remote_cas
-              remote_exec edit_once incremental link_splice prove_model_tapes
+              incremental link_splice prove_model_tapes
             hooks: >-
               scheduler journal_wal capacity_bench native_test incremental
     runs-on: ubuntu-24.04
@@ -337,14 +355,11 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --component clippy
           rustup toolchain install "$RUST_ENGINE" --profile minimal --component clippy --component rustfmt --target wasm32-unknown-unknown
-          rustup toolchain install "$RUST_NIGHTLY" --profile minimal --component rustfmt
       - name: Restore xqua home cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.workspace }}/.xqua-ci
           key: xqua-ci-v2-linux-${{ runner.arch }}-${{ env.RUST_STABLE }}-${{ env.RUST_ENGINE }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            xqua-ci-v2-linux-${{ runner.arch }}-${{ env.RUST_STABLE }}-${{ env.RUST_ENGINE }}-
       - name: Prepare isolated xqua home
         run: |
           set -euo pipefail

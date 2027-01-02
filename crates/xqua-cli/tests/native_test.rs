@@ -2462,6 +2462,222 @@ fn spawns_cross_crate_bin() {
 }
 
 #[test]
+fn integration_test_can_spawn_sibling_bin_under_filtered_p_run() {
+    let dir = xqua_test_support::scratch("native-test-sib-filtered-p");
+    let home = dir.join("home");
+    let ws = dir.join("ws");
+    std::fs::create_dir_all(ws.join("cli/src")).expect("cli src");
+    std::fs::create_dir_all(ws.join("app/src")).expect("app src");
+    std::fs::create_dir_all(ws.join("app/tests")).expect("app tests");
+    std::fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = [\"cli\", \"app\"]\n",
+    )
+    .expect("ws Cargo.toml");
+    std::fs::write(
+        ws.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"cli\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("Cargo.lock");
+    std::fs::write(
+        ws.join("rust-toolchain.toml"),
+        format!("[toolchain]\nchannel = \"{TOOLCHAIN}\"\n"),
+    )
+    .expect("rust-toolchain.toml");
+    std::fs::write(
+        ws.join("cli/Cargo.toml"),
+        "[package]\nname = \"cli\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .expect("cli Cargo.toml");
+    std::fs::write(
+        ws.join("cli/src/main.rs"),
+        "fn main() { println!(\"cross-crate-ok\"); }\n",
+    )
+    .expect("cli main.rs");
+    std::fs::write(
+        ws.join("app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .expect("app Cargo.toml");
+    std::fs::write(ws.join("app/src/lib.rs"), "pub fn ok() -> bool { true }\n").expect("app lib");
+    std::fs::write(
+        ws.join("app/tests/spawn_cli.rs"),
+        r#"
+#[test]
+fn spawns_cross_crate_bin() {
+    let exe = std::env::current_exe().expect("current_exe");
+    let bin_name = format!("cli{}", std::env::consts::EXE_SUFFIX);
+    let sib = exe.parent().expect("deps").join("..").join(bin_name);
+    let out = std::process::Command::new(&sib).output().expect("spawn cli");
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "cross-crate-ok");
+}
+"#,
+    )
+    .expect("app integration test");
+
+    ok(
+        &xqua(&home, &ws, &["build", "--workspace", "--json"]),
+        "build ws",
+    );
+    let tested = xqua(
+        &home,
+        &ws,
+        &[
+            "test",
+            "--sandbox",
+            "auto",
+            "-p",
+            "app",
+            "--test",
+            "spawn_cli",
+            "--json",
+        ],
+    );
+    ok(&tested, "filtered -p app test with sibling ../cli");
+    let data = json(&tested)["data"].clone();
+    assert_eq!(data["tests"]["failed"], 0, "{data}");
+    assert_eq!(data["tests"]["passed"], 1, "{data}");
+
+    // Rebuilding the sibling binary must invalidate the cached test result.
+    std::fs::write(
+        ws.join("cli/src/main.rs"),
+        "fn main() { println!(\"changed-output\"); }\n",
+    )
+    .expect("cli main.rs edit");
+    ok(
+        &xqua(&home, &ws, &["build", "-p", "cli", "--json"]),
+        "rebuild cli",
+    );
+    let retested = xqua(
+        &home,
+        &ws,
+        &[
+            "test",
+            "--sandbox",
+            "auto",
+            "-p",
+            "app",
+            "--test",
+            "spawn_cli",
+            "--json",
+        ],
+    );
+    assert_ne!(
+        retested.status.code(),
+        Some(0),
+        "expected failure after sibling change"
+    );
+    let redata = json(&retested)["data"].clone();
+    assert_eq!(redata["tests"]["failed"], 1, "{redata}");
+}
+
+#[test]
+fn integration_test_can_spawn_sibling_bin_under_affected_granularity_test() {
+    let dir = xqua_test_support::scratch("native-test-sib-affected-gran");
+    let home = dir.join("home");
+    let ws = dir.join("ws");
+    std::fs::create_dir_all(ws.join("cli/src")).expect("cli src");
+    std::fs::create_dir_all(ws.join("app/src")).expect("app src");
+    std::fs::create_dir_all(ws.join("app/tests")).expect("app tests");
+    std::fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = [\"cli\", \"app\"]\n",
+    )
+    .expect("ws Cargo.toml");
+    std::fs::write(
+        ws.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"cli\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("Cargo.lock");
+    std::fs::write(
+        ws.join("rust-toolchain.toml"),
+        format!("[toolchain]\nchannel = \"{TOOLCHAIN}\"\n"),
+    )
+    .expect("rust-toolchain.toml");
+    std::fs::write(
+        ws.join("cli/Cargo.toml"),
+        "[package]\nname = \"cli\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .expect("cli Cargo.toml");
+    std::fs::write(
+        ws.join("cli/src/main.rs"),
+        "fn main() { println!(\"cross-crate-ok\"); }\n",
+    )
+    .expect("cli main.rs");
+    std::fs::write(
+        ws.join("app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .expect("app Cargo.toml");
+    std::fs::write(ws.join("app/src/lib.rs"), "pub fn ok() -> bool { true }\n").expect("app lib");
+    std::fs::write(
+        ws.join("app/tests/spawn_cli.rs"),
+        r#"
+#[test]
+fn spawns_cross_crate_bin() {
+    assert!(app::ok());
+    let exe = std::env::current_exe().expect("current_exe");
+    let bin_name = format!("cli{}", std::env::consts::EXE_SUFFIX);
+    let sib = exe.parent().expect("deps").join("..").join(bin_name);
+    let out = std::process::Command::new(&sib).output().expect("spawn cli");
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "cross-crate-ok");
+}
+"#,
+    )
+    .expect("app integration test");
+
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(&ws)
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-m", "init"]);
+
+    ok(
+        &xqua(&home, &ws, &["build", "--workspace", "--json"]),
+        "build ws",
+    );
+    std::fs::write(
+        ws.join("app/src/lib.rs"),
+        "pub fn ok() -> bool { !false }\n",
+    )
+    .expect("edit app lib");
+
+    let tested = xqua(
+        &home,
+        &ws,
+        &[
+            "test",
+            "--sandbox",
+            "auto",
+            "--affected",
+            "--base",
+            "main",
+            "--granularity",
+            "test",
+            "--json",
+        ],
+    );
+    ok(&tested, "affected --granularity test with sibling ../cli");
+    let data = json(&tested)["data"].clone();
+    assert_eq!(data["tests"]["failed"], 0, "{data}");
+    assert!(data["tests"]["passed"].as_u64().unwrap_or(0) >= 1, "{data}");
+}
+
+#[test]
 fn traced_sandboxed_test_can_allocate_private_pty() {
     let dir = xqua_test_support::scratch("native-test-private-pty");
     let home = dir.join("home");

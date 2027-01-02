@@ -394,6 +394,96 @@ fn test_cli_doctor_honesty() {
 }
 
 #[test]
+fn test_cli_doctor_verify_cas_opt_in() {
+    let dir = scratch("doctor-verify-cas");
+    let home = dir.join(".xqua");
+    prepare_home(&home, 0);
+    let input = dir.join("payload.txt");
+    fs::write(&input, b"verify-cas-payload").expect("input");
+    let added = run(&home, &["store", "add", input.to_str().unwrap(), "--json"]);
+    assert_eq!(added.status.code(), Some(0));
+    let hash = json(&added)["data"]["hash"]
+        .as_str()
+        .expect("hash")
+        .to_string();
+
+    let blob_path = home
+        .join("cas/blobs")
+        .join(&hash[0..2])
+        .join(&hash[2..4])
+        .join(&hash);
+    assert!(blob_path.exists(), "missing blob {}", blob_path.display());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&blob_path).expect("meta").permissions();
+        perms.set_mode(0o600);
+        fs::set_permissions(&blob_path, perms).expect("chmod");
+    }
+    fs::write(&blob_path, b"corrupted").expect("corrupt blob");
+
+    // Default doctor stays fast and skips CAS rehashing.
+    let fast = json(&run(&home, &["doctor", "--json"]));
+    assert_eq!(fast["data"]["ok"], true, "{fast}");
+    let fast_cas = fast["data"]["checks"]
+        .as_array()
+        .expect("checks")
+        .iter()
+        .find(|c| c["name"] == "cas")
+        .expect("cas");
+    assert_eq!(fast_cas["ok"], true, "{fast_cas}");
+    assert!(
+        fast_cas["detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("--verify-cas"),
+        "{fast_cas}"
+    );
+
+    // Explicit --verify-cas catches the corrupt blob.
+    let deep = json(&run(&home, &["doctor", "--verify-cas", "--json"]));
+    assert_eq!(deep["data"]["ok"], false, "{deep}");
+    let deep_cas = deep["data"]["checks"]
+        .as_array()
+        .expect("checks")
+        .iter()
+        .find(|c| c["name"] == "cas")
+        .expect("cas");
+    assert_eq!(deep_cas["ok"], false, "{deep_cas}");
+    assert!(
+        deep_cas["detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("corrupt=1"),
+        "{deep_cas}"
+    );
+
+    // Alias --deep works identically.
+    let input2 = dir.join("payload2.txt");
+    fs::write(&input2, b"verify-cas-payload-2").expect("input2");
+    let added2 = run(&home, &["store", "add", input2.to_str().unwrap(), "--json"]);
+    let hash2 = json(&added2)["data"]["hash"]
+        .as_str()
+        .expect("hash2")
+        .to_string();
+    let blob_path2 = home
+        .join("cas/blobs")
+        .join(&hash2[0..2])
+        .join(&hash2[2..4])
+        .join(&hash2);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&blob_path2).expect("meta2").permissions();
+        perms.set_mode(0o600);
+        fs::set_permissions(&blob_path2, perms).expect("chmod2");
+    }
+    fs::write(&blob_path2, b"corrupted-2").expect("corrupt blob 2");
+    let alias = json(&run(&home, &["doctor", "--deep", "--json"]));
+    assert_eq!(alias["data"]["ok"], false, "{alias}");
+}
+
+#[test]
 fn test_cli_events_every_mutation() {
     let dir = scratch("events");
     let home = dir.join(".xqua");

@@ -1274,7 +1274,10 @@ impl CliMcpHandler {
                     "doctor" => Ok((|| {
                         let output = doctor::run_in(
                             host,
-                            &DoctorArgs { json: true },
+                            &DoctorArgs {
+                                json: true,
+                                verify_cas: false,
+                            },
                             self.timeout_ns(),
                             Some(&self.base_cwd),
                         )?;
