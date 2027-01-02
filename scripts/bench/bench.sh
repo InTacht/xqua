@@ -2,8 +2,9 @@
 # Benchmark harness: warm no-op and cold engine runs against plain
 # cargo over the same vendor dir, interleaved and quiet-gated.
 #
-#   XQUA_HOME=$HOME/.xqua-e2e/bench-<run> XQUA_BIN=<release xqua> \
-#     scripts/bench/bench.sh [--runs N] [--workload a,b,...] [--corpus-rev REV] [--setup-only]
+#   XQUA_HOME=$HOME/.cache/xqua-bench-<run> XQUA_BIN=<release xqua> \
+#     scripts/bench/bench.sh [--runs N] [--workload a,b,...] [--corpus-rev REV] \
+#       [--toolchain CHANNEL] [--daemon off|auto] [--archive-dir DIR] [--setup-only]
 #
 # Workloads and bars (medians over quiet pairs only):
 #   noop-check, noop-build    corpus warm no-op            engine <= 1.25 x cargo
@@ -27,28 +28,41 @@ set -euo pipefail
 RUNS=10
 WORKLOADS="noop-tiny,noop-tiny-check,noop-check,noop-build,copy2-check,copy2-build,cold-check,cold-check-emptycas"
 CORPUS_REV="HEAD"
+TOOLCHAIN=""
+DAEMON_MODE="off"
+ARCHIVE_DIR=""
 SETUP_ONLY=0
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    --runs) RUNS="${2:-}"; shift 2 ;;
-    --workload) WORKLOADS="${2:-}"; shift 2 ;;
-    --corpus-rev) CORPUS_REV="${2:-}"; shift 2 ;;
-    --setup-only) SETUP_ONLY=1; shift ;;
-    *) echo "bench: unknown argument: $1" >&2; exit 2 ;;
-  esac
-done
 
 die() { echo "bench: $*" >&2; exit 2; }
 log() { echo "bench: $*" >&2; }
+need_val() { [ "$#" -ge 2 ] || die "$1 requires a value"; }
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --runs) need_val "$@"; RUNS="$2"; shift 2 ;;
+    --workload) need_val "$@"; WORKLOADS="$2"; shift 2 ;;
+    --corpus-rev) need_val "$@"; CORPUS_REV="$2"; shift 2 ;;
+    --toolchain) need_val "$@"; [ -n "$2" ] || die "--toolchain must not be empty"; TOOLCHAIN="$2"; shift 2 ;;
+    --daemon) need_val "$@"; DAEMON_MODE="$2"; shift 2 ;;
+    --archive-dir) need_val "$@"; [ -n "$2" ] || die "--archive-dir must not be empty"; ARCHIVE_DIR="$2"; shift 2 ;;
+    --setup-only) SETUP_ONLY=1; shift ;;
+    *) die "unknown argument: $1" ;;
+  esac
+done
 
 case "$RUNS" in ''|*[!0-9]*) die "--runs must be a number" ;; esac
 [ "$RUNS" -ge 10 ] || die "--runs must be at least 10"
+case "$DAEMON_MODE" in
+  off|auto) ;;
+  *) die "--daemon must be off or auto: $DAEMON_MODE" ;;
+esac
 : "${XQUA_HOME:?bench: XQUA_HOME must be set}"
 : "${XQUA_BIN:?bench: XQUA_BIN must name a release xqua}"
 case "$XQUA_HOME" in
   /tmp|/tmp/*) die "XQUA_HOME must not be under /tmp" ;;
-  "$HOME"/.xqua-e2e/?*) ;;
-  *) die "XQUA_HOME must be under $HOME/.xqua-e2e/" ;;
+  "$HOME/.xqua"|"$HOME/.xqua"/*) die "XQUA_HOME must not be under $HOME/.xqua" ;;
+  "$HOME"/.cache/xqua-?*|"$HOME"/.xqua-e2e/?*) ;;
+  *) die "XQUA_HOME must be under $HOME/.cache/xqua-* or $HOME/.xqua-e2e/" ;;
 esac
 case "$XQUA_HOME" in *..*) die "XQUA_HOME must not contain .." ;; esac
 [ -x "$XQUA_BIN" ] || die "XQUA_BIN is not executable: $XQUA_BIN"
@@ -65,11 +79,65 @@ for w in ${WORKLOADS//,/ }; do
 done
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+HAS_TEST_HOOKS="$(PYTHONDONTWRITEBYTECODE=1 python3 -B -I - "$ROOT/scripts/bench" "$XQUA_BIN" <<'EOF'
+import sys
+sys.path.insert(0, sys.argv[1])
+import bench_common as bc
+print("true" if bc.has_test_hooks(sys.argv[2]) else "false")
+EOF
+)"
+[ "$HAS_TEST_HOOKS" = "false" ] || die "XQUA_BIN must not contain XQUA_TEST_ hooks: $XQUA_BIN"
+
+if [ -n "$ARCHIVE_DIR" ]; then
+  ARCHIVE_DIR="$(PYTHONDONTWRITEBYTECODE=1 python3 -B -I - "$ROOT/scripts/bench" "$ARCHIVE_DIR" "$ROOT" "$XQUA_HOME" <<'EOF'
+import sys
+sys.path.insert(0, sys.argv[1])
+import bench_common as bc
+try:
+    print(bc.validate_archive_dir(sys.argv[2], sys.argv[3], xqua_home=sys.argv[4]))
+except bc.BenchCommonError as exc:
+    print(f"bench: {exc}", file=sys.stderr)
+    sys.exit(2)
+EOF
+)" || exit 2
+fi
+
 export XQUA_HOME
-export RUSTUP_TOOLCHAIN="1.97.1-x86_64-unknown-linux-gnu"
-unset RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER RUSTC RUSTDOC CARGO_TARGET_DIR CARGO_BUILD_JOBS RUSTFLAGS CARGO_HOME
+unset RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER RUSTC RUSTDOC CARGO_TARGET_DIR CARGO_BUILD_JOBS RUSTFLAGS CARGO_HOME \
+  CI GITHUB_ACTIONS BUILDKITE GITLAB_CI CIRCLECI JENKINS_URL TF_BUILD
+if [ -n "$TOOLCHAIN" ]; then
+  RUSTUP_TOOLCHAIN="$TOOLCHAIN"
+else
+  unset RUSTUP_TOOLCHAIN
+  HOST_TRIPLE="$({ rustc -vV 2>/dev/null || true; } | awk '/^host:/ {print $2; exit}')"
+  [ -n "$HOST_TRIPLE" ] || HOST_TRIPLE="x86_64-unknown-linux-gnu"
+  RUSTUP_TOOLCHAIN="1.97.1-$HOST_TRIPLE"
+fi
+export RUSTUP_TOOLCHAIN
+
+if [ "$DAEMON_MODE" = "off" ]; then
+  export XQUA_NO_DAEMON=1
+else
+  unset XQUA_NO_DAEMON
+fi
+
+cleanup_bench() {
+  if [ -n "$ARCHIVE_DIR" ] && [ -d "${RUN_DIR:-}" ]; then
+    mkdir -p "$ARCHIVE_DIR/logs"
+    for lf in engine.log cargo.log fetch.log pairs.ndjson workloads.json; do
+      [ -f "$RUN_DIR/$lf" ] && cp "$RUN_DIR/$lf" "$ARCHIVE_DIR/logs/$lf" 2>/dev/null || true
+    done
+    cp "$H"/results/bench-*.json "$ARCHIVE_DIR/" 2>/dev/null || true
+  fi
+  if [ "$DAEMON_MODE" = "auto" ]; then
+    "$XQUA_BIN" daemon stop >/dev/null 2>&1 || true
+  fi
+}
+trap 'cleanup_bench' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 H="$XQUA_HOME"
-B="$H/bench"
+B="${H}-bench-ws"
 CORPUS="$B/corpus/ws"
 COPY2="$B/corpus/copy2"
 PLAIN="$B/plain/ws"
@@ -78,8 +146,8 @@ TINY_PLAIN="$B/tiny/plain"
 CARGO_HOME_PLAIN="$B/plain/cargo-home"
 STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 STAMP="$(date -u +%Y%m%dT%H%M%S%NZ)"
-RUN_DIR="$B/runs/$STAMP"
-mkdir -p "$RUN_DIR" "$H/results"
+RUN_DIR="$H/bench/runs/$STAMP"
+mkdir -p "$B" "$RUN_DIR" "$H/results"
 
 pin() { printf '[toolchain]\nchannel = "%s"\n' "$RUSTUP_TOOLCHAIN" >"$1/rust-toolchain.toml"; }
 
@@ -90,7 +158,7 @@ engine() { # engine <dir> <out.json> <args...>
 }
 
 vendor_dir() {
-  python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["data"]["receipt"]["vendor_id"])' "$1"
+  PYTHONDONTWRITEBYTECODE=1 python3 -B -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["data"]["receipt"]["vendor_id"])' "$1"
 }
 
 plain_cargo() { # plain_cargo <ws> <target> <sub> [args]
@@ -177,7 +245,7 @@ quiet_gate() {
 }
 
 fsync_probe() {
-  python3 -I - "$B/fsync-probe.bin" <<'EOF'
+  PYTHONDONTWRITEBYTECODE=1 python3 -B -I - "$B/fsync-probe.bin" <<'EOF'
 import json, os, sys, time
 path = sys.argv[1]
 fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
@@ -200,7 +268,7 @@ EOF
 # write plus fsync.
 DISK_GATE_US=5000
 disk_probe() {
-  python3 -I - "$B/fsync-probe-pair.bin" <<'EOF'
+  PYTHONDONTWRITEBYTECODE=1 python3 -B -I - "$B/fsync-probe-pair.bin" <<'EOF'
 import os, sys, time
 path = sys.argv[1]
 fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
@@ -221,7 +289,7 @@ now_ms() { echo $(($(date +%s%N) / 1000000)); }
 
 # record <workload> <engine_ms> <cargo_ms> <engine json> <first> [fsync_before_us fsync_after_us]
 record() {
-  python3 -I - "$@" "$QUIET" "$IDLE" "$BO" "$DISK_GATE_US" >>"$RUN_DIR/pairs.ndjson" <<'EOF'
+  PYTHONDONTWRITEBYTECODE=1 python3 -B -I - "$@" "$QUIET" "$IDLE" "$BO" "$DISK_GATE_US" >>"$RUN_DIR/pairs.ndjson" <<'EOF'
 import json, sys
 probes = sys.argv[6:-4]
 w, e_ms, c_ms, out, first = sys.argv[1:6]
@@ -301,7 +369,7 @@ run_workload() {
       s=$(now_ms); engine "$dir" "$out" "$sub" || die "$w engine run $i"; e=$(( $(now_ms) - s ))
       s=$(now_ms); cargo_side || die "$w cargo run $i"; c=$(( $(now_ms) - s ))
       record "$w" "$e" "$c" "$out" engine
-      python3 -I -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["data"]["executed"] == 0 else 1)' "$out" \
+      PYTHONDONTWRITEBYTECODE=1 python3 -B -I -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["data"]["executed"] == 0 else 1)' "$out" \
         || die "$w pair $i: the warm no-op executed units"
     done
   else
@@ -353,9 +421,9 @@ DIRTY=false
 DIFF_SHA="$(git -C "$ROOT" diff HEAD | sha256sum | cut -d' ' -f1)"
 OUT="$H/results/bench-$STAMP.json"
 [ ! -e "$OUT" ] || die "$OUT exists"
-python3 -I "$ROOT/scripts/bench/report.py" "$RUN_DIR/pairs.ndjson" "$WORKLOADS" >"$RUN_DIR/workloads.json" \
+PYTHONDONTWRITEBYTECODE=1 python3 -B -I "$ROOT/scripts/bench/report.py" "$RUN_DIR/pairs.ndjson" "$WORKLOADS" >"$RUN_DIR/workloads.json" \
   || die "the report failed"
-python3 -I - "$RUN_DIR/workloads.json" "$OUT" <<EOF
+PYTHONDONTWRITEBYTECODE=1 python3 -B -I - "$RUN_DIR/workloads.json" "$OUT" <<EOF
 import json, sys
 workloads_path, out_path = sys.argv[1:3]
 workloads = json.load(open(workloads_path))
@@ -368,11 +436,12 @@ def du(p):
 cpu = sh("grep -m1 'model name' /proc/cpuinfo | cut -d: -f2-").strip()
 doc = {"v": 1, "commit": "$COMMIT", "dirty": $( [ "$DIRTY" = true ] && echo True || echo False ),
        "diff_sha256": "$DIFF_SHA", "corpus_commit": "$(cat "$B/corpus-commit")", "runs": $RUNS,
+       "daemon_mode": "$DAEMON_MODE",
        "host": {"uname": sh("uname -a"), "cpu_model": cpu, "nproc": int(sh("nproc")),
                 "mem_bytes": int(sh("awk '/MemTotal/ {print \$2}' /proc/meminfo")) * 1024,
                 "fs_type": sh("stat -f -c %T '$H'"), "wsl": "microsoft" in sh("cat /proc/version").lower()},
-       "toolchain": {"rustc_vv": sh("rustc -vV"), "cargo_v": sh("cargo -V")},
-       "xqua": {"bin": "$XQUA_BIN", "version": sh("'$XQUA_BIN' version"), "sha256": sh("sha256sum '$XQUA_BIN' | cut -d' ' -f1")},
+       "toolchain": {"channel": "$RUSTUP_TOOLCHAIN", "rustc_vv": sh("rustc -vV"), "cargo_v": sh("cargo -V")},
+       "xqua": {"bin": "$XQUA_BIN", "version": sh("'$XQUA_BIN' version"), "sha256": sh("sha256sum '$XQUA_BIN' | cut -d' ' -f1"), "has_test_hooks": False},
        "started_at": "$STARTED_AT", "ended_at": "$ENDED_AT",
        "disk_gate_us": $DISK_GATE_US,
        "fsync_probe": {"before": json.loads('$FSYNC_BEFORE'), "after": json.loads('$FSYNC_AFTER')},

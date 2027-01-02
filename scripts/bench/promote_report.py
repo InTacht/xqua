@@ -8,7 +8,8 @@
       --out <promote-<stamp>.json> \
       [--min-quiet 8] \
       [--ci-rate-usd-per-min 0.008] \
-      [--require-publishable]
+      [--require-publishable] \
+      [--allow-target-loss]
 
 Pure Python 3 standard library. Opens --out with O_EXCL ("x") so result
 artifacts are never overwritten.
@@ -17,7 +18,14 @@ artifacts are never overwritten.
 import argparse
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import json
+import os
 import sys
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+import bench_common as bc  # noqa: E402
 
 VALID_SCENARIOS = ("S0", "S1", "S2", "S3", "S4a", "S4b", "S5")
 MEASURED_SCENARIOS = ("S0", "S1", "S2", "S3", "S4a", "S4b")
@@ -100,6 +108,11 @@ REQUIRED_DISK_PAIR_KEYS = (
     "disk_ok",
     "disk_after_ok",
 )
+VALID_DAEMON_MODES = ("off", "auto")
+VALID_INCREMENTAL_MODES = bc.VALID_INCREMENTAL_MODES
+DMI_SCAN_KEYS = bc.DMI_SCAN_KEYS
+is_aws_bare_metal_product = bc.is_aws_bare_metal_product
+classify_virt_kind = bc.classify_virt_kind
 
 
 class ReportError(Exception):
@@ -189,6 +202,9 @@ def validate_meta(meta):
     for key in ("wsl", "container"):
         if not isinstance(host[key], bool):
             raise ReportError(f"meta.host.{key} must be a boolean")
+    if "dmi_product_name" in host and host["dmi_product_name"] is not None:
+        if not isinstance(host["dmi_product_name"], str):
+            raise ReportError("meta.host.dmi_product_name must be a string")
     host = dict(host)
     host["bare_metal_linux"] = (
         host["os"] == "Linux"
@@ -196,6 +212,30 @@ def validate_meta(meta):
         and not host["container"]
         and host["virt_kind"] == "none"
     )
+
+    daemon_mode = meta.get("daemon_mode")
+    if daemon_mode is not None and daemon_mode not in VALID_DAEMON_MODES:
+        raise ReportError(
+            f"meta.daemon_mode must be one of {VALID_DAEMON_MODES}: {daemon_mode}"
+        )
+
+    incremental_mode = meta.get("incremental_mode")
+    if incremental_mode is not None and incremental_mode not in VALID_INCREMENTAL_MODES:
+        raise ReportError(
+            f"meta.incremental_mode must be one of {VALID_INCREMENTAL_MODES}: {incremental_mode}"
+        )
+
+    profile = meta.get("profile", "promote")
+    if profile not in ("promote", "cloud-diagnostic"):
+        raise ReportError(
+            f"meta.profile must be 'promote' or 'cloud-diagnostic': {profile}"
+        )
+
+    scenario_failures = meta.get("scenario_failures")
+    if scenario_failures is None:
+        scenario_failures = {}
+    elif not isinstance(scenario_failures, dict):
+        raise ReportError("meta.scenario_failures must be a JSON object")
 
     toolchain = meta["toolchain"]
     if not isinstance(toolchain, dict):
@@ -216,6 +256,10 @@ def validate_meta(meta):
 
     normalized = dict(meta)
     normalized["host"] = host
+    normalized["daemon_mode"] = daemon_mode
+    normalized["incremental_mode"] = incremental_mode
+    normalized["profile"] = profile
+    normalized["scenario_failures"] = scenario_failures
     return normalized
 
 
@@ -303,10 +347,12 @@ def population(pairs, min_quiet):
 def summarize_measured(pairs, sid, min_quiet, meta):
     ps = [{k: v for k, v in p.items() if k != "scenario"} for p in pairs if p["scenario"] == sid]
     quiet = [p for p in ps if p["quiet"]]
-    xm = med([p["xqua_ms"] for p in quiet])
-    cm = med([p["cargo_ms"] for p in quiet])
-    xp90 = p90([p["xqua_ms"] for p in quiet])
-    cp90 = p90([p["cargo_ms"] for p in quiet])
+    quiet_xqua = [p["xqua_ms"] for p in quiet]
+    quiet_cargo = [p["cargo_ms"] for p in quiet]
+    xm = med(quiet_xqua)
+    cm = med(quiet_cargo)
+    xp90 = p90(quiet_xqua)
+    cp90 = p90(quiet_cargo)
 
     sem_passed = sum(1 for p in ps if p["semantic_ok"])
     sem_failed = len(ps) - sem_passed
@@ -344,6 +390,8 @@ def summarize_measured(pairs, sid, min_quiet, meta):
         "cargo_p90_ms": cp90,
         "ratio_xqua_over_cargo": fmt_ratio(xm, cm),
         "speedup_x": fmt_ratio(cm, xm),
+        "spread": bc.compute_sample_spread(quiet_xqua),
+        "cargo_spread": bc.compute_sample_spread(quiet_cargo),
         "semantic_checks": {
             "passed": sem_passed,
             "failed": sem_failed,
@@ -398,6 +446,7 @@ def summarize_measured(pairs, sid, min_quiet, meta):
 
 
 def compute_s5(scenarios, worktrees, ci_rate):
+    present = []
     missing = []
     for src in S5_SOURCE_SCENARIOS:
         sc = scenarios.get(src)
@@ -405,11 +454,13 @@ def compute_s5(scenarios, worktrees, ci_rate):
             sc is None
             or sc.get("kind") != "measured"
             or sc.get("conclusive") is not True
-            or sc.get("verdict") not in ("PASS", "REPORTED")
+            or (sc.get("semantic_checks") or {}).get("failed", 0) > 0
             or sc.get("xqua_median_ms") is None
             or sc.get("cargo_median_ms") is None
         ):
             missing.append(src)
+        else:
+            present.append(src)
 
     assumptions = {
         "worktrees": worktrees,
@@ -418,12 +469,53 @@ def compute_s5(scenarios, worktrees, ci_rate):
         "events_per_100_prs": dict(S5_EVENTS_PER_100_PRS),
     }
 
+    wt_denom = Decimal(worktrees - 1)
+    ms_per_min = Decimal(60000)
+
+    def _sum_ms(sources, tool_key):
+        total = Decimal(0)
+        for src in sources:
+            count = S5_EVENTS_PER_100_PRS[src]
+            val = Decimal(scenarios[src][tool_key])
+            if src == "S1":
+                val = val / wt_denom
+            total += Decimal(count) * val
+        return total
+
     if missing:
+        partial_proxy = None
+        if present:
+            px_ms = _sum_ms(present, "xqua_median_ms")
+            pc_ms = _sum_ms(present, "cargo_median_ms")
+            px_min = px_ms / ms_per_min
+            pc_min = pc_ms / ms_per_min
+            psaved_min = pc_min - px_min
+            px_usd = px_min * ci_rate
+            pc_usd = pc_min * ci_rate
+            psaved_usd = pc_usd - px_usd
+            pspeedup = (
+                f"{(pc_ms / px_ms).quantize(Q_RATIO, rounding=ROUND_HALF_UP):.3f}"
+                if px_ms > 0
+                else None
+            )
+            partial_proxy = {
+                "included_events_per_100_prs": {
+                    src: S5_EVENTS_PER_100_PRS[src] for src in present
+                },
+                "xqua_ci_minutes_per_100_prs": f"{px_min.quantize(Q_MINUTES, rounding=ROUND_HALF_UP):.3f}",
+                "cargo_ci_minutes_per_100_prs": f"{pc_min.quantize(Q_MINUTES, rounding=ROUND_HALF_UP):.3f}",
+                "saved_ci_minutes_per_100_prs": f"{psaved_min.quantize(Q_MINUTES, rounding=ROUND_HALF_UP):.3f}",
+                "xqua_usd_per_100_prs": f"{px_usd.quantize(Q_USD, rounding=ROUND_HALF_UP):.4f}",
+                "cargo_usd_per_100_prs": f"{pc_usd.quantize(Q_USD, rounding=ROUND_HALF_UP):.4f}",
+                "saved_usd_per_100_prs": f"{psaved_usd.quantize(Q_USD, rounding=ROUND_HALF_UP):.4f}",
+                "speedup_x": pspeedup,
+            }
         return {
             "kind": "derived_proxy",
-            "verdict": "INCONCLUSIVE",
+            "verdict": "PARTIAL" if present else "INCONCLUSIVE",
             "conclusive": False,
             "source_scenarios": list(S5_SOURCE_SCENARIOS),
+            "present_sources": present,
             "missing_sources": missing,
             "assumptions": assumptions,
             "xqua_ci_minutes_per_100_prs": None,
@@ -433,22 +525,11 @@ def compute_s5(scenarios, worktrees, ci_rate):
             "cargo_usd_per_100_prs": None,
             "saved_usd_per_100_prs": None,
             "speedup_x": None,
+            "partial_proxy": partial_proxy,
         }
 
-    wt_denom = Decimal(worktrees - 1)
-    ms_per_min = Decimal(60000)
-
-    def total_ms(tool_key):
-        total = Decimal(0)
-        for src, count in S5_EVENTS_PER_100_PRS.items():
-            val = Decimal(scenarios[src][tool_key])
-            if src == "S1":
-                val = val / wt_denom
-            total += Decimal(count) * val
-        return total
-
-    xqua_ms = total_ms("xqua_median_ms")
-    cargo_ms = total_ms("cargo_median_ms")
+    xqua_ms = _sum_ms(S5_SOURCE_SCENARIOS, "xqua_median_ms")
+    cargo_ms = _sum_ms(S5_SOURCE_SCENARIOS, "cargo_median_ms")
     xqua_min = xqua_ms / ms_per_min
     cargo_min = cargo_ms / ms_per_min
     saved_min = cargo_min - xqua_min
@@ -466,6 +547,8 @@ def compute_s5(scenarios, worktrees, ci_rate):
         "verdict": "DERIVED",
         "conclusive": True,
         "source_scenarios": list(S5_SOURCE_SCENARIOS),
+        "present_sources": list(S5_SOURCE_SCENARIOS),
+        "missing_sources": [],
         "assumptions": assumptions,
         "xqua_ci_minutes_per_100_prs": f"{xqua_min.quantize(Q_MINUTES, rounding=ROUND_HALF_UP):.3f}",
         "cargo_ci_minutes_per_100_prs": f"{cargo_min.quantize(Q_MINUTES, rounding=ROUND_HALF_UP):.3f}",
@@ -498,6 +581,8 @@ def evaluate_publishability(meta, scenarios, min_quiet):
         reasons.append("repo_dirty")
     if meta.get("smoke") is True:
         reasons.append("smoke_run")
+    if meta.get("profile", "promote") != "promote":
+        reasons.append("profile_not_promote")
     if min_quiet < MIN_PUBLISHABLE_QUIET:
         reasons.append("min_quiet_below_8")
 
@@ -519,7 +604,15 @@ def evaluate_publishability(meta, scenarios, min_quiet):
             reasons.append("disk_gate_inconclusive:S0")
 
     for sid, sc in scenarios.items():
-        if sc.get("kind") != "measured":
+        kind = sc.get("kind")
+        if kind not in ("measured", "failed"):
+            continue
+        if kind == "failed":
+            reasons.append(f"scenario_failed:{sid}")
+            reasons.append(f"scenario_inconclusive:{sid}")
+            reasons.append(f"semantic_check_failed:{sid}")
+            if sid in DISK_GATED_SCENARIOS:
+                reasons.append(f"disk_gate_inconclusive:{sid}")
             continue
         if sc.get("conclusive") is not True:
             reasons.append(f"scenario_inconclusive:{sid}")
@@ -534,6 +627,8 @@ def evaluate_publishability(meta, scenarios, min_quiet):
         s5 = scenarios["S5"]
         if s5.get("verdict") != "DERIVED" or s5.get("conclusive") is not True:
             reasons.append("s5_missing_inputs")
+            for src in s5.get("missing_sources") or ():
+                reasons.append(f"s5_missing_source:{src}")
         else:
             for src in S5_SOURCE_SCENARIOS:
                 if src not in scenarios or scenarios[src].get("conclusive") is not True:
@@ -544,23 +639,106 @@ def evaluate_publishability(meta, scenarios, min_quiet):
     return (len(deduped) == 0, deduped)
 
 
+def evaluate_measurement_validity(meta, scenarios, min_quiet):
+    """Decouple measurement validity from target-bar attainment.
+
+    Returns (measurement_valid: bool, invalid_reasons: list[str], targets_met: bool).
+    Pure S0 target-bar losses (s0_failed and scenario_failed:S0 when S0 is
+    conclusive and semantic_checks.failed == 0) leave measurement_valid True
+    while setting targets_met False. Semantic check failures always invalidate
+    measurement_valid.
+    """
+    _, reasons = evaluate_publishability(meta, scenarios, min_quiet)
+    s0 = scenarios.get("S0")
+    s0_pure_target_loss = (
+        s0 is not None
+        and s0.get("conclusive") is True
+        and s0.get("verdict") == "FAIL"
+        and (s0.get("semantic_checks") or {}).get("failed", 0) == 0
+        and s0.get("xqua_median_ms") is not None
+        and (s0.get("cargo_median_ms") or 0) > 0
+    )
+    excluded = {"s0_failed", "scenario_failed:S0"} if s0_pure_target_loss else set()
+    invalid_reasons = [r for r in reasons if r not in excluded]
+    measurement_valid = len(invalid_reasons) == 0
+
+    s0_pass = s0 is not None and s0.get("verdict") == "PASS"
+    any_measured_fail = any(
+        sc.get("verdict") == "FAIL"
+        for sc in scenarios.values()
+        if sc.get("kind") in ("measured", "failed")
+    )
+    targets_met = bool(s0_pass and not any_measured_fail)
+    return (measurement_valid, invalid_reasons, targets_met)
+
+
+def build_failed_scenario_record(sid, failure_info, pairs):
+    """Build a structured non-discarded record for a failed measured scenario."""
+    sc_pairs = [p for p in pairs if p.get("scenario") == sid]
+    quiet_count = sum(1 for p in sc_pairs if p.get("quiet") is True)
+    sem_passed = sum(1 for p in sc_pairs if p.get("semantic_ok") is True)
+    sem_failed = sum(1 for p in sc_pairs if p.get("semantic_ok") is False)
+    if sem_failed == 0:
+        sem_failed = 1
+    record = {
+        "kind": "failed",
+        "verdict": "FAIL",
+        "conclusive": False,
+        "total_pairs": len(sc_pairs),
+        "quiet_pairs": quiet_count,
+        "xqua_median_ms": None,
+        "cargo_median_ms": None,
+        "xqua_p90_ms": None,
+        "cargo_p90_ms": None,
+        "ratio_xqua_over_cargo": None,
+        "speedup_x": None,
+        "failure_actor": failure_info.get("actor", "setup_failed"),
+        "phase": failure_info.get("phase", "unknown"),
+        "command": failure_info.get("command", ""),
+        "exit_code": failure_info.get("exit_code"),
+        "message": failure_info.get("message", ""),
+        "excerpt": failure_info.get("excerpt", ""),
+        "log_file": failure_info.get("log_file"),
+        "semantic_checks": {
+            "passed": sem_passed,
+            "failed": sem_failed,
+        },
+        "pairs": sc_pairs,
+    }
+    if failure_info.get("xqua_observed") is not None:
+        record["xqua_observed"] = failure_info["xqua_observed"]
+    if sid in DISK_GATED_SCENARIOS:
+        record["disk_gated"] = {"conclusive": False, "passed_pairs": 0}
+    return record
+
+
 def build_report(pairs, meta, scenario_ids, min_quiet, ci_rate):
     meta = validate_meta(meta)
     if not _is_int(min_quiet) or min_quiet < 1:
         raise ReportError(f"--min-quiet must be a positive integer: {min_quiet}")
 
+    scenario_failures = meta.get("scenario_failures") or {}
     scenarios = {}
     for sid in scenario_ids:
         if sid in MEASURED_SCENARIOS:
-            scenarios[sid] = summarize_measured(pairs, sid, min_quiet, meta)
+            if sid in scenario_failures:
+                scenarios[sid] = build_failed_scenario_record(
+                    sid, scenario_failures[sid], pairs
+                )
+            else:
+                scenarios[sid] = summarize_measured(pairs, sid, min_quiet, meta)
     if "S5" in scenario_ids:
         scenarios["S5"] = compute_s5(scenarios, meta["worktrees"], ci_rate)
 
     publishable, reasons = evaluate_publishability(meta, scenarios, min_quiet)
+    measurement_valid, invalid_reasons, targets_met = evaluate_measurement_validity(
+        meta, scenarios, min_quiet
+    )
 
     return {
         "v": 2,
         "suite": "promote-bench",
+        "profile": meta.get("profile", "promote"),
         "commit": meta["commit"],
         "dirty": meta["dirty"],
         "diff_sha256": meta["diff_sha256"],
@@ -570,6 +748,8 @@ def build_report(pairs, meta, scenario_ids, min_quiet, ci_rate):
         "worktrees": meta["worktrees"],
         "jobs": meta["jobs"],
         "smoke": bool(meta.get("smoke", False)),
+        "daemon_mode": meta["daemon_mode"],
+        "incremental_mode": meta["incremental_mode"],
         "started_at": meta["started_at"],
         "ended_at": meta["ended_at"],
         "host": meta["host"],
@@ -579,6 +759,9 @@ def build_report(pairs, meta, scenario_ids, min_quiet, ci_rate):
         "fsync_probe": meta["fsync_probe"],
         "publishable": publishable,
         "publishable_reasons": reasons,
+        "measurement_valid": measurement_valid,
+        "measurement_invalid_reasons": invalid_reasons,
+        "targets_met": targets_met,
         "scenarios": scenarios,
         "store_bytes": meta["store_bytes"],
         "pack_bytes": meta["pack_bytes"],
@@ -596,7 +779,9 @@ def write_exclusive(path, doc):
         raise ReportError(f"cannot write output file {path}: {exc}") from exc
 
 
-def print_summary_and_exit_code(doc, out_path, require_publishable):
+def print_summary_and_exit_code(
+    doc, out_path, require_publishable, allow_target_loss=False
+):
     failed = []
     inconclusive = []
 
@@ -617,6 +802,11 @@ def print_summary_and_exit_code(doc, out_path, require_publishable):
                     f"ungated={u['pairs']} ratio={u['ratio_xqua_over_cargo']} "
                     f"disk_after_slow={sc['disk_after_slow']}"
                 )
+        elif sc["kind"] == "failed":
+            print(
+                f"promote: {sid} [{sc.get('failure_actor', 'setup_failed')}/{sc.get('phase', 'unknown')}] "
+                f"exit={sc.get('exit_code')} FAIL"
+            )
         else:
             print(
                 f"promote: {sid} [derived_proxy] "
@@ -633,11 +823,26 @@ def print_summary_and_exit_code(doc, out_path, require_publishable):
                 if sc.get("semantic_checks", {}).get("failed", 0) > 0
                 else "bar_exceeded"
             )
-            failed.append((sid, reason))
-        elif sc["verdict"] == "INCONCLUSIVE":
+            if allow_target_loss and sid == "S0" and reason == "bar_exceeded":
+                print(
+                    f"promote: TARGET_LOSS {sid} {reason} (allowed by --allow-target-loss)"
+                )
+            else:
+                failed.append((sid, reason))
+        elif sc["verdict"] in ("INCONCLUSIVE", "PARTIAL"):
             inconclusive.append(sid)
 
     reasons_s = ",".join(doc["publishable_reasons"]) if doc["publishable_reasons"] else "none"
+    inv_s = (
+        ",".join(doc["measurement_invalid_reasons"])
+        if doc["measurement_invalid_reasons"]
+        else "none"
+    )
+    print(
+        f"promote: measurement_valid={'true' if doc['measurement_valid'] else 'false'} "
+        f"invalid_reasons={inv_s} "
+        f"targets_met={'true' if doc['targets_met'] else 'false'}"
+    )
     print(
         f"promote: publishable={'true' if doc['publishable'] else 'false'} "
         f"reasons={reasons_s}"
@@ -652,9 +857,14 @@ def print_summary_and_exit_code(doc, out_path, require_publishable):
         for sid in inconclusive:
             print(f"promote: INCONCLUSIVE {sid}", file=sys.stderr)
         return 3
-    if require_publishable and not doc["publishable"]:
-        print(f"promote: NOT_PUBLISHABLE {reasons_s}", file=sys.stderr)
-        return 4
+    if require_publishable:
+        if allow_target_loss:
+            if not doc["measurement_valid"]:
+                print(f"promote: NOT_PUBLISHABLE {inv_s}", file=sys.stderr)
+                return 4
+        elif not doc["publishable"]:
+            print(f"promote: NOT_PUBLISHABLE {reasons_s}", file=sys.stderr)
+            return 4
     return 0
 
 
@@ -673,7 +883,12 @@ def parse_args(argv):
     parser.add_argument(
         "--require-publishable",
         action="store_true",
-        help="Exit 4 if publishable is false",
+        help="Exit 4 if publishable is false (or measurement_valid is false with --allow-target-loss)",
+    )
+    parser.add_argument(
+        "--allow-target-loss",
+        action="store_true",
+        help="Allow pure S0 target-bar misses (> 1.15x cargo with zero semantic failures) to exit 0",
     )
     return parser.parse_args(argv)
 
@@ -687,7 +902,12 @@ def main(argv=None):
         pairs = load_pairs(args.pairs)
         doc = build_report(pairs, meta, scenarios, args.min_quiet, ci_rate)
         write_exclusive(args.out, doc)
-        return print_summary_and_exit_code(doc, args.out, args.require_publishable)
+        return print_summary_and_exit_code(
+            doc,
+            args.out,
+            args.require_publishable,
+            allow_target_loss=args.allow_target_loss,
+        )
     except SystemExit as exc:
         if isinstance(exc.code, int) and exc.code != 0:
             return 2

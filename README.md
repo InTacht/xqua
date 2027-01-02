@@ -205,6 +205,7 @@ Building with `--no-default-features` omits the `sim` subcommand (`xqua check -p
 - [Storage and Journal](docs/storage-and-journal.md): BLAKE3 CAS, record packs, run journal, write-ahead barrier, repair, and home v2 migration.
 - [Build Engine](docs/build-engine.md): Manifests, `Cargo.lock`, sparse fetch, `xqua.lock`, `--via cargo`, native engine, shared store, and ceilings.
 - [Workspaces and Sessions](docs/workspaces-and-sessions.md): `xqua.toml`, git bare stores, sessions, gated landing, and evidence/event logs.
+- [Benchmarks](docs/benchmarks.md): Methodology, rival fairness rules, harnesses (`promote.sh`, `bench_portable.py`, `bench_oss.py`, `bench_counts.py`), and 3-OS Cloud VM runbooks.
 - [Agents Guide](AGENTS.md): Hard invariants, lock ranks, and verification commands.
 - [Website](website/README.md): Source of the xqua.dev static site.
 
