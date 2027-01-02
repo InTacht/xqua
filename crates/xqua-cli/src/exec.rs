@@ -393,6 +393,7 @@ pub fn run(home: &Home, host: &Host<'_>, args: &ExecArgs) -> Result<(Value, i32)
             sink: Box::new(NullSink),
             kill_leftovers: false,
             grants: path_grants.as_ref(),
+            jobs: args.jobs,
         },
     )?;
     drop(store_hold);
@@ -523,6 +524,8 @@ pub(crate) struct BinRun<'a> {
     pub(crate) kill_leftovers: bool,
     /// Paths that the user opened to the binary.
     pub(crate) grants: Option<&'a PathGrants>,
+    /// Optional explicit `-j` job count for budget env export.
+    pub(crate) jobs: Option<u32>,
 }
 
 /// Phase 2: run the built binary lock-free and uncached.
@@ -554,7 +557,7 @@ pub(crate) fn run_bin(
             xqua_os::env_upsert(&mut env, "TMP", tmp.clone());
         }
         xqua_os::env_upsert(&mut env, "TMPDIR", tmp);
-        let policy = exec_sandbox(
+        let mut policy = exec_sandbox(
             &done.root,
             &done.workspace_root,
             &bin.path,
@@ -568,6 +571,7 @@ pub(crate) fn run_bin(
             run.sandbox,
             run.network,
         );
+        allow_managed_js_toolchains_ro(home, host, &mut policy);
         (Some(guard), Some(policy))
     };
 
@@ -596,7 +600,9 @@ pub(crate) fn run_bin(
         })
     };
 
-    let mut scheduler = Scheduler::new(home, host, Budget::from_config(&config));
+    let budget = Budget::for_jobs(&config, run.jobs);
+    budget.export_unkeyed_env(&mut env, None);
+    let mut scheduler = Scheduler::new(home, host, budget);
     if let Ok(exe) = std::env::current_exe() {
         scheduler = scheduler.with_supervisor(exe);
     }
@@ -632,6 +638,20 @@ enum TargetGrant<'a> {
     /// binary needs no Rust library beside it. One that links another library
     /// there, through an `$ORIGIN` run path, does not start.
     Program(&'a Path),
+}
+
+fn allow_managed_js_toolchains_ro(home: &Home, host: &Host<'_>, policy: &mut SandboxPolicy) {
+    let js_tc = home.path("toolchains/js");
+    if host.fs.metadata(&js_tc).is_ok_and(|m| m.is_dir) {
+        if !policy.ro_paths.contains(&js_tc) {
+            policy.ro_paths.push(js_tc.clone());
+        }
+        if let Ok(canon) = host.fs.canonicalize(&js_tc)
+            && !policy.ro_paths.contains(&canon)
+        {
+            policy.ro_paths.push(canon);
+        }
+    }
 }
 
 /// Phase 2 OS sandbox policy for `xqua exec` and `xqua xtask`.

@@ -271,6 +271,27 @@ impl Budget {
             .min(u32::MAX as u64) as u32;
         self.cpu.min(by_memory).max(1)
     }
+
+    /// Populate `env` with unkeyed runtime budget hints (`XQUA_EFFECTIVE_JOBS`,
+    /// `XQUA_CPU_BUDGET`, `XQUA_MEMORY_BUDGET_BYTES`) without overwriting any
+    /// key already present in `env` or `skip`.
+    pub fn export_unkeyed_env(
+        &self,
+        env: &mut BTreeMap<String, String>,
+        skip: Option<&BTreeMap<String, String>>,
+    ) {
+        for (name, value) in [
+            ("XQUA_EFFECTIVE_JOBS", self.max_jobs().to_string()),
+            ("XQUA_CPU_BUDGET", self.cpu.to_string()),
+            ("XQUA_MEMORY_BUDGET_BYTES", self.mem_bytes.to_string()),
+        ] {
+            let present = xqua_os::env_get(env, name).is_some()
+                || skip.is_some_and(|s| xqua_os::env_get(s, name).is_some());
+            if !present {
+                xqua_os::env_upsert(env, name, value);
+            }
+        }
+    }
 }
 
 /// Build the framed action key for `spec`, given the effective `PATH`.

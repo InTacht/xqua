@@ -89,6 +89,9 @@ pub enum TaskCmd {
         /// Parameter override, `K=V`.
         #[arg(long = "param", value_name = "K=V")]
         params: Vec<String>,
+        /// Caller environment variable injected ephemerally ONLY into the target task. Repeatable.
+        #[arg(long = "secret-env", value_name = "VAR")]
+        secret_env: Vec<String>,
         /// Validate, resolve parameters, and plan waves without executing.
         #[arg(long)]
         dry_run: bool,
@@ -207,6 +210,7 @@ pub fn run(home: &Home, host: &Host<'_>, args: &TaskArgs) -> Result<TaskRunOutpu
             name,
             in_session,
             params,
+            secret_env,
             dry_run,
             no_cache,
             jobs,
@@ -226,7 +230,7 @@ pub fn run(home: &Home, host: &Host<'_>, args: &TaskArgs) -> Result<TaskRunOutpu
                 None => None,
             };
             let parsed_params = resolve_cli_params(params)?;
-            let detail = run_task_in(
+            let detail = run_task_in_with_secrets(
                 home,
                 host,
                 TaskRunRequest {
@@ -244,6 +248,7 @@ pub fn run(home: &Home, host: &Host<'_>, args: &TaskArgs) -> Result<TaskRunOutpu
                     excerpt_budget: DEFAULT_EXCERPT_CAP_BYTES,
                     allow_daemon_auto_start: true,
                 },
+                secret_env,
                 &cwd,
             )?;
             Ok(TaskRunOutput::Run {
@@ -979,6 +984,22 @@ struct TaskExecutionResult {
     why_rerun: Option<WhyRerunEntry>,
 }
 
+fn validate_secret_env_names(names: &[String]) -> Result<()> {
+    for name in names {
+        if name.is_empty()
+            || name.contains('=')
+            || name.as_bytes().contains(&0)
+            || name.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        {
+            return Err(Error::usage(
+                "task.bad_secret_env",
+                format!("invalid --secret-env variable name {name:?}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Execute `task run` rooted at `cwd`.
 pub fn run_task_in(
     home: &Home,
@@ -986,13 +1007,34 @@ pub fn run_task_in(
     req: TaskRunRequest<'_>,
     cwd: &Path,
 ) -> Result<TaskRunDetail> {
+    run_task_in_with_secrets(home, host, req, &[], cwd)
+}
+
+fn run_task_in_with_secrets(
+    home: &Home,
+    host: &Host<'_>,
+    req: TaskRunRequest<'_>,
+    extra_secrets: &[String],
+    cwd: &Path,
+) -> Result<TaskRunDetail> {
+    validate_secret_env_names(extra_secrets)?;
     let req = TaskRunRequest {
         // The key of a task does not cover `stage_inputs` or its sandbox: for a
         // gate, every task executes.
         no_cache: req.no_cache || crate::run::is_gate_command(),
         ..req
     };
-    let tc = resolve_task_workspace(home, host, req.in_session, cwd)?;
+    let mut tc = resolve_task_workspace(home, host, req.in_session, cwd)?;
+    if !extra_secrets.is_empty()
+        && let Some(target) = tc.tasks.iter_mut().find(|t| t.name == req.name)
+    {
+        for name in extra_secrets {
+            if !target.secrets.contains(name) {
+                target.secrets.push(name.clone());
+            }
+        }
+    }
+    let tc = tc;
     let mut waves = build_waves(&tc.tasks, req.name)?;
     if cfg!(any(windows, target_os = "macos")) {
         waves = isolate_native_builds(waves);
@@ -1585,8 +1627,35 @@ fn execute_single_task(
     }
 
     let mut env = default_env(&rendered.env);
-    let tool = resolve_action_tool(&rendered.argv[0], &cwd_abs, &mut env, &rendered.env)?;
-    let sandbox = action_sandbox(&tc.ws_root, &tool.tool_path, task.sandbox, task.network);
+    let js_ctx = resolve_js_task_context(
+        home,
+        host,
+        &tc.ws_root,
+        &cwd_abs,
+        &rendered.argv,
+        task.sandbox,
+        &mut env,
+    )?;
+    let effective_argv: Vec<String> = match &js_ctx {
+        Some(ctx) => ctx.argv.clone(),
+        None => rendered.argv.clone(),
+    };
+    let tool_invoked = match &js_ctx {
+        Some(ctx) => ctx.program_str.as_str(),
+        None => rendered.argv[0].as_str(),
+    };
+    let tool = resolve_action_tool(tool_invoked, &cwd_abs, &mut env, &rendered.env)?;
+    let mut sandbox = action_sandbox(&tc.ws_root, &tool.tool_path, task.sandbox, task.network);
+    if let Some(ref mut sb) = sandbox {
+        allow_managed_js_toolchains_ro(home, host, sb);
+        if let Some(ref ctx) = js_ctx {
+            for ro in &ctx.extra_ro_paths {
+                if !sb.ro_paths.contains(ro) {
+                    sb.ro_paths.push(ro.clone());
+                }
+            }
+        }
+    }
 
     let mut scheduler = Scheduler::new(home, host, *budget);
     if let Ok(exe) = std::env::current_exe() {
@@ -1609,7 +1678,7 @@ fn execute_single_task(
         let host_label = format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS);
         let spec = ActionSpec {
             tool: tool.clone(),
-            argv: rendered.argv.clone(),
+            argv: effective_argv.clone(),
             cwd: rendered.cwd_rel.clone(),
             inputs,
             env,
@@ -1633,9 +1702,9 @@ fn execute_single_task(
             .as_ref()
             .is_some_and(|r| last_read_patch_racy(&cas, r));
 
-        // Bypass daemon IPC when staging inputs so the rank-28 lock stays held
-        // through atomic output promotion and staged snapshots are verified in-process.
-        let use_task_daemon = use_daemon && !task.stage_inputs;
+        // Bypass daemon IPC when staging inputs or holding JS materialization locks
+        // so rank-21/26/28 locks stay held in-process.
+        let use_task_daemon = use_daemon && !task.stage_inputs && js_ctx.is_none();
         // `ceiling: a cached task gets no longer wait for the build lock, because it keeps a
         // job slot meanwhile, revisit: when a cached task that builds JS, Python, or Go has
         // to wait longer than 120 s`.
@@ -1699,6 +1768,7 @@ fn execute_single_task(
                     &rendered.output_rels,
                 )?;
                 let mut base_env = BTreeMap::new();
+                budget.export_unkeyed_env(&mut base_env, Some(&spec.env));
                 xqua_os::env_upsert(
                     &mut base_env,
                     "XQUA_STAGE_IN",
@@ -1709,7 +1779,7 @@ fn execute_single_task(
                     "XQUA_STAGE_OUT",
                     stage.out_dir.to_string_lossy().into_owned(),
                 );
-                let staged_sandbox = staged_action_sandbox(
+                let mut staged_sandbox = staged_action_sandbox(
                     &tool.tool_path,
                     &stage.in_dir,
                     &stage.out_dir,
@@ -1717,6 +1787,16 @@ fn execute_single_task(
                     task.sandbox,
                     task.network,
                 );
+                if let Some(ref mut sb) = staged_sandbox {
+                    allow_managed_js_toolchains_ro(home, host, sb);
+                    if let Some(ref ctx) = js_ctx {
+                        for ro in &ctx.extra_ro_paths {
+                            if !sb.ro_paths.contains(ro) {
+                                sb.ro_paths.push(ro.clone());
+                            }
+                        }
+                    }
+                }
                 let snapshots = stage.snapshots.clone();
                 let req_run = RunRequest {
                     spec: spec.clone(),
@@ -1743,29 +1823,34 @@ fn execute_single_task(
                 held_lock = lock;
                 outcome
             }
-            None => scheduler.execute(RunRequest {
-                spec: spec.clone(),
-                workdir: tc.ws_root.clone(),
-                session: session_id.to_string(),
-                checkout: tc.context.checkout.clone(),
-                no_cache: effective_no_cache,
-                cancel: Some(cancel.clone()),
-                slot_wait: SlotWait::UntilCancelled,
-                base_env: BTreeMap::new(),
-                scratch: None,
-                inherit: Vec::new(),
-                sink: sink_box,
-                sandbox,
-                read_patch: effective_read_patch,
-                read_patch_allowed_ro: Vec::new(),
-                read_patch_root: None,
-                crate_reads: None,
-                staged_snapshots: None,
-                looks: None,
-            })?,
+            None => {
+                let mut base_env = BTreeMap::new();
+                budget.export_unkeyed_env(&mut base_env, Some(&spec.env));
+                scheduler.execute(RunRequest {
+                    spec: spec.clone(),
+                    workdir: tc.ws_root.clone(),
+                    session: session_id.to_string(),
+                    checkout: tc.context.checkout.clone(),
+                    no_cache: effective_no_cache,
+                    cancel: Some(cancel.clone()),
+                    slot_wait: SlotWait::UntilCancelled,
+                    base_env,
+                    scratch: None,
+                    inherit: Vec::new(),
+                    sink: sink_box,
+                    sandbox,
+                    read_patch: effective_read_patch,
+                    read_patch_allowed_ro: Vec::new(),
+                    read_patch_root: None,
+                    crate_reads: None,
+                    staged_snapshots: None,
+                    looks: None,
+                })?
+            }
         };
 
         let (mut redacted_stdout, mut redacted_stderr) = finish_sink_state(sink_state);
+        drop(js_ctx);
         let replayed = outcome.is_replayed();
         // With `no_cache`, only a run in progress can be replayed. A gate does not
         // take over the run of another requester.
@@ -1981,6 +2066,7 @@ fn execute_single_task(
     }
 
     crate::lock_wait::hand_to_task(&mut env);
+    budget.export_unkeyed_env(&mut env, None);
 
     let temp_dir = TempDirGuard::new(home, host)?;
     temp_dir.set_in(&mut env);
@@ -1999,7 +2085,7 @@ fn execute_single_task(
     let eph_res = scheduler.run_ephemeral_granted(
         EphemeralRequest {
             program: tool.tool_path,
-            argv: rendered.argv.clone(),
+            argv: effective_argv,
             workdir: cwd_abs,
             env,
             cancel: Some(cancel.clone()),
@@ -2010,6 +2096,7 @@ fn execute_single_task(
         path_grants.as_ref(),
     );
     drop(temp_dir);
+    drop(js_ctx);
     let eph = eph_res?;
     let mut done = finish_uncached_task(
         home,
@@ -2027,6 +2114,210 @@ fn execute_single_task(
         done.json_entry["path_grants"] = grants::to_json(path_grants, &eph.sandbox);
     }
     Ok(Some(done))
+}
+
+struct JsTaskContext {
+    _prepared: xqua_engine::js::JsPrepared,
+    program_str: String,
+    argv: Vec<String>,
+    extra_ro_paths: Vec<PathBuf>,
+}
+
+fn allow_managed_js_toolchains_ro(home: &Home, host: &Host<'_>, policy: &mut SandboxPolicy) {
+    let js_tc = home.path("toolchains/js");
+    if host.fs.metadata(&js_tc).is_ok_and(|m| m.is_dir) {
+        if !policy.ro_paths.contains(&js_tc) {
+            policy.ro_paths.push(js_tc.clone());
+        }
+        if let Ok(canon) = host.fs.canonicalize(&js_tc)
+            && !policy.ro_paths.contains(&canon)
+        {
+            policy.ro_paths.push(canon);
+        }
+    }
+}
+
+fn strip_node_modules_bin(arg: &str) -> Option<&str> {
+    let rest = arg
+        .strip_prefix("./node_modules/.bin/")
+        .or_else(|| arg.strip_prefix("node_modules/.bin/"))?;
+    if rest.is_empty() || rest.contains('/') || rest.contains('\\') {
+        return None;
+    }
+    Some(rest)
+}
+
+fn is_js_script_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("js")
+                || ext.eq_ignore_ascii_case("mjs")
+                || ext.eq_ignore_ascii_case("cjs")
+        })
+}
+
+fn prepend_env_path(env: &mut BTreeMap<String, String>, key: &str, dirs: &[&Path]) {
+    let sep = if cfg!(windows) { ';' } else { ':' };
+    let mut parts: Vec<String> = dirs
+        .iter()
+        .map(|d| d.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if let Some(existing) = xqua_os::env_get(env, key)
+        && !existing.is_empty()
+    {
+        parts.push(existing.to_string());
+    }
+    if !parts.is_empty() {
+        xqua_os::env_upsert(env, key, parts.join(&sep.to_string()));
+    }
+}
+
+fn resolve_js_task_context(
+    home: &Home,
+    host: &Host<'_>,
+    ws_root: &Path,
+    cwd_abs: &Path,
+    rendered_argv: &[String],
+    sandbox_mode: SandboxMode,
+    env: &mut BTreeMap<String, String>,
+) -> Result<Option<JsTaskContext>> {
+    let Some(first) = rendered_argv.first() else {
+        return Ok(None);
+    };
+    let Ok(detected) = xqua_eco_js::discover_workspace(host, cwd_abs, Some(ws_root), None) else {
+        return Ok(None);
+    };
+    let (Some(js_manifest), Some(lock_path)) = (&detected.js_manifest, &detected.js_lock) else {
+        return Ok(None);
+    };
+    let Ok(lock_bytes) = host.fs.read(lock_path) else {
+        return Ok(None);
+    };
+    let Ok(pkg_lock) = xqua_eco_js::PackageLock::parse(&lock_bytes, lock_path) else {
+        return Ok(None);
+    };
+    let mut top_bins: BTreeMap<String, (String, String)> = BTreeMap::new();
+    for pkg in pkg_lock.packages.values() {
+        let Some(after_nm) = pkg.install_path.strip_prefix("node_modules/") else {
+            continue;
+        };
+        if after_nm.contains("node_modules/") {
+            continue;
+        }
+        for (bin_name, bin_rel) in &pkg.bin {
+            top_bins
+                .entry(bin_name.clone())
+                .or_insert_with(|| (pkg.install_path.clone(), bin_rel.clone()));
+        }
+    }
+
+    let js_dir = js_manifest
+        .parent()
+        .unwrap_or(detected.root.as_path())
+        .to_path_buf();
+    let invoked_bin = strip_node_modules_bin(first)
+        .filter(|name| top_bins.contains_key(*name))
+        .or_else(|| {
+            top_bins
+                .contains_key(first.as_str())
+                .then_some(first.as_str())
+        });
+
+    let has_node_pin = first == "node" && {
+        let lock_file = js_dir.join("xqua.lock");
+        let root_lock = detected.root.join("xqua.lock");
+        let check = |p: &Path| {
+            xqua_eco_rust::xqua_lock::XquaLock::load(host, p)
+                .ok()
+                .flatten()
+                .is_some_and(|l| l.js_pin_for("node", xqua_eco_rust::HOST_TRIPLE).is_some())
+        };
+        check(&lock_file) || (root_lock != lock_file && check(&root_lock))
+    };
+
+    if invoked_bin.is_none() && !has_node_pin {
+        return Ok(None);
+    }
+
+    let cas = Cas::new(home, host);
+    let mut opts = xqua_engine::js::JsRunOptions::new(xqua_engine::js::JsMode::Test, &js_dir);
+    opts.ceiling = Some(ws_root.to_path_buf());
+    opts.sandbox = sandbox_mode;
+    let prepared = xqua_engine::js::prepare_js(host, home, &cas, &opts)?;
+
+    let pinned_node = prepared.action_spec().tool.tool_path.clone();
+    let pinned_node_str = pinned_node.to_string_lossy().into_owned();
+    let nm_dir = prepared.nm_dir().to_path_buf();
+    let nm_modules = nm_dir.join("node_modules");
+    let nm_bin = nm_modules.join(".bin");
+
+    let mut path_dirs: Vec<&Path> = Vec::new();
+    if let Some(parent) = pinned_node.parent() {
+        path_dirs.push(parent);
+    }
+    path_dirs.push(&nm_bin);
+    prepend_env_path(env, "PATH", &path_dirs);
+    prepend_env_path(env, "NODE_PATH", &[&nm_modules]);
+
+    let (program_str, argv) = if let Some(bin_name) = invoked_bin {
+        let (install_path, bin_rel) = &top_bins[bin_name];
+        let clean_rel = bin_rel.strip_prefix("./").unwrap_or(bin_rel);
+        let target_abs = nm_dir.join(install_path).join(clean_rel);
+        if is_js_script_path(&target_abs) {
+            let mut argv = Vec::with_capacity(rendered_argv.len() + 1);
+            argv.push(pinned_node_str.clone());
+            argv.push(target_abs.to_string_lossy().into_owned());
+            argv.extend(rendered_argv[1..].iter().cloned());
+            (pinned_node_str, argv)
+        } else {
+            let shim = {
+                #[cfg(windows)]
+                {
+                    let cmd = nm_bin.join(format!("{bin_name}.cmd"));
+                    if host.fs.metadata(&cmd).is_ok_and(|m| !m.is_dir) {
+                        cmd
+                    } else {
+                        nm_bin.join(bin_name)
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    nm_bin.join(bin_name)
+                }
+            };
+            let shim_str = shim.to_string_lossy().into_owned();
+            let mut argv = Vec::with_capacity(rendered_argv.len());
+            argv.push(shim_str.clone());
+            argv.extend(rendered_argv[1..].iter().cloned());
+            (shim_str, argv)
+        }
+    } else {
+        let mut argv = Vec::with_capacity(rendered_argv.len());
+        argv.push(pinned_node_str.clone());
+        for (idx, arg) in rendered_argv[1..].iter().enumerate() {
+            if idx == 0
+                && let Some(bin_name) = strip_node_modules_bin(arg)
+                && let Some((install_path, bin_rel)) = top_bins.get(bin_name)
+            {
+                let clean_rel = bin_rel.strip_prefix("./").unwrap_or(bin_rel);
+                let target_abs = nm_dir.join(install_path).join(clean_rel);
+                argv.push(target_abs.to_string_lossy().into_owned());
+            } else {
+                argv.push(arg.clone());
+            }
+        }
+        (pinned_node_str, argv)
+    };
+
+    let extra_ro_paths = prepared.read_patch().allowed_external_ro.clone();
+    Ok(Some(JsTaskContext {
+        _prepared: prepared,
+        program_str,
+        argv,
+        extra_ro_paths,
+    }))
 }
 
 /// Check the declared outputs of a task that ran past the action cache, and report

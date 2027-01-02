@@ -990,6 +990,13 @@ pub fn execute_bridge(
         })?;
     }
     let mut sandbox = bridge_sandbox(&bridge_paths, sandbox_mode, network);
+    if purpose == Purpose::Gate && sandbox.mode != xqua_os::SandboxMode::Off {
+        sandbox.ro_paths.extend(crate::run::sibling_worktrees(
+            host,
+            context,
+            &context.worktree,
+        ));
+    }
     sandbox.hold(xqua_os::HeldDir::create(&bridge_paths.1).map_err(setup)?);
     sandbox.hold_path(&bridge_paths.0)?;
     xqua_bridge::validate_target_dir_chain(containment, &bridge_paths.1, &bridge_paths.1, true)

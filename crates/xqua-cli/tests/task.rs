@@ -676,6 +676,160 @@ outputs = ["final.txt"]
 }
 
 #[test]
+fn task_cli_secret_env_scoped_to_single_target_task() {
+    let dir = xqua_test_support::scratch("task-cli-secret-env");
+    let home = fresh_home(&dir);
+    let ws = dir.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+
+    write(
+        &ws.join("xqua.toml"),
+        r#"[workspace]
+schema = 1
+name = "cli-sec-ws"
+members = []
+
+[[tasks]]
+name = "dep_a"
+argv = ["sh", "-c", "printf 'dep_a=%s\n' \"$DEPLOY_TOKEN\" > dep_a.txt"]
+outputs = ["dep_a.txt"]
+
+[[tasks]]
+name = "dep_b"
+argv = ["sh", "-c", "printf 'dep_b=%s\n' \"$DEPLOY_TOKEN\" > dep_b.txt"]
+outputs = ["dep_b.txt"]
+
+[[tasks]]
+name = "deploy"
+depends_on = ["dep_a", "dep_b"]
+argv = ["sh", "-c", "printf 'deploy=%s\n' \"$DEPLOY_TOKEN\" > deploy.txt && printf 'OUT=%s\n' \"$DEPLOY_TOKEN\" && printf 'ERR=%s\n' \"$DEPLOY_TOKEN\" >&2"]
+outputs = ["deploy.txt"]
+"#,
+    );
+
+    // Invalid variable name is rejected before running anything.
+    let bad = command(&home, &ws)
+        .args(["task", "run", "deploy", "--secret-env", "BAD=VAR", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(1));
+    assert_eq!(json_out(&bad)["error"]["code"], "task.bad_secret_env");
+
+    // Missing caller env fails closed on both dry-run and run.
+    let miss_dry = command(&home, &ws)
+        .env_remove("DEPLOY_TOKEN")
+        .args([
+            "task",
+            "run",
+            "deploy",
+            "--secret-env",
+            "DEPLOY_TOKEN",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(miss_dry.status.code(), Some(1));
+    assert_eq!(json_out(&miss_dry)["error"]["code"], "task.missing_secret");
+
+    let miss_run = command(&home, &ws)
+        .env_remove("DEPLOY_TOKEN")
+        .args([
+            "task",
+            "run",
+            "deploy",
+            "--secret-env",
+            "DEPLOY_TOKEN",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(miss_run.status.code(), Some(1));
+    assert_eq!(json_out(&miss_run)["error"]["code"], "task.missing_secret");
+
+    // Dry-run marks target ephemeral and deps cached, with zero secret bytes in stdout.
+    let secret = "cli_scoped_secret_9988776655";
+    let dry = command(&home, &ws)
+        .env("DEPLOY_TOKEN", secret)
+        .args([
+            "task",
+            "run",
+            "deploy",
+            "--secret-env",
+            "DEPLOY_TOKEN",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let dry_json = ok_json(&dry, "dry-run --secret-env");
+    assert_eq!(dry_json["data"]["waves"][0]["tasks"][0]["mode"], "cached");
+    assert_eq!(dry_json["data"]["waves"][0]["tasks"][1]["mode"], "cached");
+    assert_eq!(
+        dry_json["data"]["waves"][1]["tasks"][0]["mode"],
+        "ephemeral"
+    );
+    assert!(
+        !dry.stdout
+            .windows(secret.len())
+            .any(|w| w == secret.as_bytes())
+    );
+
+    // Real run passes DEPLOY_TOKEN ONLY to `deploy`, never to `dep_a` or `dep_b`,
+    // redacts stdout/stderr, and writes zero secret bytes to CAS/events/evidence/journal.
+    let ran = command(&home, &ws)
+        .env("DEPLOY_TOKEN", secret)
+        .args([
+            "task",
+            "run",
+            "deploy",
+            "--secret-env",
+            "DEPLOY_TOKEN",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let ran_json = ok_json(&ran, "run --secret-env");
+    assert_eq!(
+        ran_json["data"]["waves"][1]["tasks"][0]["mode"],
+        "ephemeral"
+    );
+    assert_eq!(
+        fs::read_to_string(ws.join("dep_a.txt")).unwrap(),
+        "dep_a=\n"
+    );
+    assert_eq!(
+        fs::read_to_string(ws.join("dep_b.txt")).unwrap(),
+        "dep_b=\n"
+    );
+    assert_eq!(
+        fs::read_to_string(ws.join("deploy.txt")).unwrap(),
+        format!("deploy={secret}\n")
+    );
+    assert!(
+        !ran.stdout
+            .windows(secret.len())
+            .any(|w| w == secret.as_bytes())
+    );
+    assert!(
+        !ran.stderr
+            .windows(secret.len())
+            .any(|w| w == secret.as_bytes())
+    );
+    assert!(
+        String::from_utf8_lossy(&ran.stderr).contains("[REDACTED]"),
+        "expected redacted output in stderr: {}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    for sub in ["cas", "events", "evidence", "journal"] {
+        assert!(
+            !contains_bytes_recursive(&home.join(sub), secret.as_bytes()),
+            "secret leaked into home/{sub}"
+        );
+    }
+}
+
+#[test]
 fn test_task_stage_inputs_lifecycle_mutation_protected_and_cleanup() {
     let dir = xqua_test_support::scratch("task-stage-inputs");
     let home = fresh_home(&dir);
@@ -1644,4 +1798,116 @@ mod consent {
             .collect();
         assert_eq!(tags, ["", "\tsandbox=off", "\tnetwork=true"], "{text}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn task_exports_unkeyed_budget_env_vars_and_respects_overrides() {
+    let dir = xqua_test_support::scratch("task-budget-env");
+    let home = fresh_home(&dir);
+    let ws = dir.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+
+    write(
+        &ws.join("xqua.toml"),
+        r#"[workspace]
+schema = 1
+name = "budget-demo"
+members = []
+
+[[tasks]]
+name = "show_ephemeral"
+argv = ["sh", "-c", "printf '%s|%s|%s\n' \"$XQUA_EFFECTIVE_JOBS\" \"$XQUA_CPU_BUDGET\" \"$XQUA_MEMORY_BUDGET_BYTES\" > eph.txt"]
+cache = false
+
+[[tasks]]
+name = "show_override"
+argv = ["sh", "-c", "printf '%s\n' \"$XQUA_EFFECTIVE_JOBS\" > ov.txt"]
+env = { XQUA_EFFECTIVE_JOBS = "99" }
+cache = false
+
+[[tasks]]
+name = "show_cached"
+argv = ["sh", "-c", "printf '%s\n' \"$XQUA_EFFECTIVE_JOBS\" > cached.txt"]
+inputs = ["xqua.toml"]
+outputs = ["cached.txt"]
+cache = true
+"#,
+    );
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+
+    let out = command(&home, &ws)
+        .env("XQUA_JOBS", "2")
+        .args(["task", "run", "--json", "show_ephemeral"])
+        .output()
+        .expect("run show_ephemeral");
+    assert!(
+        out.status.success(),
+        "{:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = fs::read_to_string(ws.join("eph.txt")).expect("read eph.txt");
+    let parts: Vec<&str> = stdout.trim().split('|').collect();
+    assert_eq!(parts.len(), 3, "unexpected budget output: {stdout}");
+    let eff: u32 = parts[0].parse().expect("effective jobs u32");
+    let cpu: u32 = parts[1].parse().expect("cpu budget u32");
+    let mem: u64 = parts[2].parse().expect("mem budget u64");
+    assert!((1..=2).contains(&eff), "XQUA_EFFECTIVE_JOBS={eff}");
+    assert!((1..=2).contains(&cpu), "XQUA_CPU_BUDGET={cpu}");
+    assert!(mem > 0, "XQUA_MEMORY_BUDGET_BYTES={mem}");
+
+    let ov = command(&home, &ws)
+        .env("XQUA_JOBS", "2")
+        .args(["task", "run", "--json", "show_override"])
+        .output()
+        .expect("run show_override");
+    assert!(
+        ov.status.success(),
+        "{:?}",
+        String::from_utf8_lossy(&ov.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(ws.join("ov.txt"))
+            .expect("read ov.txt")
+            .trim(),
+        "99"
+    );
+
+    let c1 = command(&home, &ws)
+        .env("XQUA_JOBS", "1")
+        .args(["task", "run", "--json", "show_cached"])
+        .output()
+        .expect("run show_cached 1");
+    assert!(
+        c1.status.success(),
+        "{:?}",
+        String::from_utf8_lossy(&c1.stderr)
+    );
+    let c1_j = json_out(&c1);
+    assert_eq!(
+        c1_j["data"]["waves"][0]["tasks"][0]["replayed"], false,
+        "{c1_j}"
+    );
+    assert_eq!(
+        fs::read_to_string(ws.join("cached.txt"))
+            .expect("read cached.txt")
+            .trim(),
+        "1"
+    );
+
+    let c2 = command(&home, &ws)
+        .env("XQUA_JOBS", "4")
+        .args(["task", "run", "--json", "show_cached"])
+        .output()
+        .expect("run show_cached 2");
+    assert!(
+        c2.status.success(),
+        "{:?}",
+        String::from_utf8_lossy(&c2.stderr)
+    );
+    let c2_j = json_out(&c2);
+    assert_eq!(
+        c2_j["data"]["waves"][0]["tasks"][0]["replayed"], true,
+        "budget env vars must stay unkeyed so cache replays across XQUA_JOBS: {c2_j}"
+    );
 }

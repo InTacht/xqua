@@ -28,6 +28,9 @@ pub struct ToolchainArgs {
 pub enum ToolchainCmd {
     /// Adopt the toolchain and write `xqua.lock`.
     Resolve {
+        /// Optional positional tool target (for example `tsgo`).
+        #[arg(value_name = "TARGET")]
+        target: Option<String>,
         /// Adopt the Lean 4 toolchain (`[[toolchain.lean]]`) instead of Rust.
         #[arg(long)]
         lean: bool,
@@ -76,6 +79,9 @@ pub enum ToolchainCmd {
     },
     /// Print the resolved identity, `rustc -vV`, and installed targets.
     Show {
+        /// Optional positional tool target (for example `tsgo`).
+        #[arg(value_name = "TARGET")]
+        target: Option<String>,
         /// Show the Lean 4 toolchain instead of Rust.
         #[arg(long)]
         lean: bool,
@@ -123,6 +129,17 @@ impl ToolchainArgs {
     }
 }
 
+fn parse_positional_target(target: Option<&str>) -> Result<bool> {
+    match target {
+        None => Ok(false),
+        Some("tsgo") => Ok(true),
+        Some(other) => Err(Error::usage(
+            "toolchain.invalid_arg",
+            format!("unknown toolchain target {other:?}; expected `tsgo`"),
+        )),
+    }
+}
+
 fn actor() -> Actor {
     Actor {
         user: std::env::var("USER").unwrap_or_else(|_| "unknown".to_string()),
@@ -143,6 +160,7 @@ fn subject() -> Subject {
 pub fn run(home: &Home, host: &Host<'_>, args: &ToolchainArgs) -> Result<Output> {
     match &args.cmd {
         ToolchainCmd::Resolve {
+            target,
             lean,
             channel,
             lake_dir,
@@ -159,8 +177,10 @@ pub fn run(home: &Home, host: &Host<'_>, args: &ToolchainArgs) -> Result<Output>
             manifest_path,
             ..
         } => {
+            let positional_tsgo = parse_positional_target(target.as_deref())?;
+            let tsgo = *tsgo || positional_tsgo;
             if *go {
-                if *js || *tsgo || *python || *lean || lake_dir.is_some() || channel.is_some() {
+                if *js || tsgo || *python || *lean || lake_dir.is_some() || channel.is_some() {
                     return Err(Error::usage(
                         "toolchain.invalid_arg",
                         "--go cannot be combined with --js, --tsgo, --python, --lean, --lake-dir, or --channel",
@@ -183,7 +203,7 @@ pub fn run(home: &Home, host: &Host<'_>, args: &ToolchainArgs) -> Result<Output>
                 );
             }
             if *python {
-                if *js || *tsgo || *lean || lake_dir.is_some() || channel.is_some() {
+                if *js || tsgo || *lean || lake_dir.is_some() || channel.is_some() {
                     return Err(Error::usage(
                         "toolchain.invalid_arg",
                         "--python cannot be combined with --js, --tsgo, --lean, --lake-dir, or --channel",
@@ -205,7 +225,7 @@ pub fn run(home: &Home, host: &Host<'_>, args: &ToolchainArgs) -> Result<Output>
                     manifest_path.as_deref(),
                 );
             }
-            if *js || *tsgo || tool.is_some() || path.is_some() || *fetch || registry.is_some() {
+            if *js || tsgo || tool.is_some() || path.is_some() || *fetch || registry.is_some() {
                 if *lean || lake_dir.is_some() || channel.is_some() {
                     return Err(Error::usage(
                         "toolchain.invalid_arg",
@@ -216,7 +236,7 @@ pub fn run(home: &Home, host: &Host<'_>, args: &ToolchainArgs) -> Result<Output>
                     home,
                     host,
                     *js,
-                    *tsgo,
+                    tsgo,
                     tool.as_deref(),
                     version.as_deref(),
                     path.as_deref(),
@@ -251,6 +271,7 @@ pub fn run(home: &Home, host: &Host<'_>, args: &ToolchainArgs) -> Result<Output>
             )
         }
         ToolchainCmd::Show {
+            target,
             lean,
             lake_dir,
             js,
@@ -261,8 +282,10 @@ pub fn run(home: &Home, host: &Host<'_>, args: &ToolchainArgs) -> Result<Output>
             manifest_path,
             ..
         } => {
+            let positional_tsgo = parse_positional_target(target.as_deref())?;
+            let tsgo = *tsgo || positional_tsgo;
             if *go {
-                if *js || *tsgo || *python || *lean || lake_dir.is_some() {
+                if *js || tsgo || *python || *lean || lake_dir.is_some() {
                     return Err(Error::usage(
                         "toolchain.invalid_arg",
                         "--go cannot be combined with --js, --tsgo, --python, or --lean",
@@ -271,7 +294,7 @@ pub fn run(home: &Home, host: &Host<'_>, args: &ToolchainArgs) -> Result<Output>
                 return show_go_cmd(host, tool.as_deref(), manifest_path.as_deref());
             }
             if *python {
-                if *js || *tsgo || *lean || lake_dir.is_some() {
+                if *js || tsgo || *lean || lake_dir.is_some() {
                     return Err(Error::usage(
                         "toolchain.invalid_arg",
                         "--python cannot be combined with --js, --tsgo, or --lean",
@@ -279,14 +302,14 @@ pub fn run(home: &Home, host: &Host<'_>, args: &ToolchainArgs) -> Result<Output>
                 }
                 return show_py_cmd(host, tool.as_deref(), manifest_path.as_deref());
             }
-            if *js || *tsgo || tool.is_some() {
+            if *js || tsgo || tool.is_some() {
                 if *lean || lake_dir.is_some() {
                     return Err(Error::usage(
                         "toolchain.invalid_arg",
                         "--js/--tsgo cannot be combined with --lean",
                     ));
                 }
-                return show_js_cmd(home, host, *tsgo, tool.as_deref(), manifest_path.as_deref());
+                return show_js_cmd(home, host, tsgo, tool.as_deref(), manifest_path.as_deref());
             }
             if *lean {
                 return show_lean_cmd(host, lake_dir.as_deref(), manifest_path.as_deref());
@@ -861,16 +884,16 @@ fn resolve_js_cmd(
                 None => xqua_eco_js::JsToolchainProbe::tool_version(&probe, kind, path)?,
             };
             specs.push(stage_js_tool(home, host, name, &ver, path)?);
+        } else if name == "tsgo"
+            && let Some((staged, _bin)) = find_staged_tsgo(home, host, &lock_path, version)?
+        {
+            specs.push(staged);
         } else if let Some(found) = xqua_eco_js::JsToolchainProbe::which(&probe, kind.bin_name())? {
             let ver = match version {
                 Some(ver) => ver.to_string(),
                 None => xqua_eco_js::JsToolchainProbe::tool_version(&probe, kind, &found)?,
             };
             specs.push(stage_js_tool(home, host, name, &ver, &found)?);
-        } else if name == "tsgo"
-            && let Some((staged, _bin)) = find_staged_tsgo(home, host, &lock_path, version)?
-        {
-            specs.push(staged);
         } else if names.len() > 1 {
             continue;
         } else {
@@ -889,16 +912,30 @@ fn resolve_js_cmd(
     for spec in &specs {
         write_js_pin(home, host, &lock_path, spec, locked)?;
     }
-    let data = json!({
-        "tools": specs
-            .iter()
-            .map(|spec| {
-                let binary_path = xqua_eco_js::resolve_locked_js_tool(host, home.root(), spec).ok();
-                js_spec_value(spec, binary_path.as_deref())
-            })
-            .collect::<Vec<_>>(),
+    let resolved_tools: Vec<(serde_json::Value, Option<String>)> = specs
+        .iter()
+        .map(|spec| {
+            let binary_path = xqua_eco_js::resolve_locked_js_tool(host, home.root(), spec).ok();
+            let binary_path_str = binary_path
+                .as_deref()
+                .map(|p| p.to_string_lossy().into_owned());
+            (js_spec_value(spec, binary_path.as_deref()), binary_path_str)
+        })
+        .collect();
+    let top_binary_path = if resolved_tools.len() == 1 {
+        resolved_tools[0].1.clone()
+    } else {
+        None
+    };
+    let tools_json: Vec<serde_json::Value> =
+        resolved_tools.into_iter().map(|(val, _)| val).collect();
+    let mut data = json!({
+        "tools": tools_json,
         "fetched": false,
     });
+    if let Some(bin_path) = top_binary_path {
+        data["binary_path"] = json!(bin_path);
+    }
     let human = specs
         .iter()
         .map(|spec| format!("{} {} {}", spec.tool, spec.version, spec.binary_hash))
@@ -1186,7 +1223,11 @@ fn js_spec_output(
     fetched: bool,
 ) -> Output {
     let binary_path = xqua_eco_js::resolve_locked_js_tool(host, home.root(), spec).ok();
+    let binary_path_str = binary_path
+        .as_deref()
+        .map(|p| p.to_string_lossy().into_owned());
     let data = json!({
+        "binary_path": binary_path_str,
         "tools": [js_spec_value(spec, binary_path.as_deref())],
         "fetched": fetched,
     });
@@ -1230,9 +1271,22 @@ fn show_js_cmd(
             "no matching [[toolchain.js]] pin in xqua.lock",
         ));
     }
+    let pin_count = pins.len();
+    let top_binary_path = if pin_count == 1 {
+        pins[0]
+            .get("binary_path")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+    } else {
+        None
+    };
+    let mut data = json!({"tools": pins});
+    if let Some(bin_path) = top_binary_path {
+        data["binary_path"] = json!(bin_path);
+    }
     Ok(Output::new(
-        json!({"tools": pins}),
-        format!("{} js toolchain pin(s)", pins.len()),
+        data,
+        format!("{pin_count} js toolchain pin(s)"),
     ))
 }
 

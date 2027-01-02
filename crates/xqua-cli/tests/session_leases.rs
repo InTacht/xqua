@@ -332,3 +332,174 @@ fn cli_session_status_lists_leases_via_sessions_leases() {
     paths.sort_unstable();
     assert_eq!(paths, ["docs/**", "src/a.rs"]);
 }
+
+#[test]
+fn cli_multi_repo_per_repo_base_and_shared_root_clones() {
+    let root = xqua_test_support::scratch("multi-repo-base-shared-root");
+    let home = root.join("home");
+    let repo_a = root.join("repo-a");
+    let repo_b = root.join("repo-b");
+    let ws = root.join("ws");
+    fs::create_dir_all(&home).expect("home");
+    fs::write(home.join("config.toml"), "[daemon]\nenabled = false\n").expect("config");
+    fs::create_dir_all(&repo_a).expect("repo-a");
+    fs::create_dir_all(&ws).expect("ws");
+
+    // Initialize repo-a and clone it to repo-b so both share an identical root commit.
+    fs::write(repo_a.join("README.md"), "template\n").expect("template");
+    git(&repo_a, &["init", "-b", "main"]);
+    git(&repo_a, &["add", "-A"]);
+    git(&repo_a, &["commit", "-m", "template root"]);
+    git(
+        &root,
+        &[
+            "clone",
+            repo_a.to_str().expect("utf8"),
+            repo_b.to_str().expect("utf8"),
+        ],
+    );
+
+    // Create distinct feature branches in each repo.
+    git(&repo_a, &["checkout", "-b", "feat-a"]);
+    fs::write(repo_a.join("a.txt"), "from-feat-a\n").expect("a.txt");
+    git(&repo_a, &["add", "-A"]);
+    git(&repo_a, &["commit", "-m", "feat-a"]);
+    git(&repo_a, &["checkout", "main"]);
+
+    git(&repo_b, &["checkout", "-b", "feat-b"]);
+    fs::write(repo_b.join("b.txt"), "from-feat-b\n").expect("b.txt");
+    git(&repo_b, &["add", "-A"]);
+    git(&repo_b, &["commit", "-m", "feat-b"]);
+    git(&repo_b, &["checkout", "main"]);
+
+    ok_json(
+        &home,
+        &ws,
+        &[
+            "workspace",
+            "init",
+            ws.to_str().expect("utf8"),
+            "--name",
+            "w",
+            "--json",
+        ],
+    );
+    // Both template clones register cleanly without repo.provisional_conflict.
+    ok_json(
+        &home,
+        &ws,
+        &[
+            "workspace",
+            "add",
+            repo_a.to_str().expect("utf8"),
+            "--pin",
+            "main",
+            "--json",
+        ],
+    );
+    ok_json(
+        &home,
+        &ws,
+        &[
+            "workspace",
+            "add",
+            repo_b.to_str().expect("utf8"),
+            "--pin",
+            "main",
+            "--json",
+        ],
+    );
+
+    // Per-repo --base <repo>=<ref> selects independent base branches per member.
+    let created = ok_json(
+        &home,
+        &ws,
+        &[
+            "session",
+            "new",
+            "--workspace",
+            "w",
+            "--slug",
+            "per-repo-base",
+            "--base",
+            "repo-a=feat-a",
+            "--base",
+            "repo-b=feat-b",
+            "--json",
+        ],
+    );
+    let repos = created["data"]["repos"].as_array().expect("repos");
+    assert_eq!(repos.len(), 2, "{created}");
+    let mut saw_a = false;
+    let mut saw_b = false;
+    for entry in repos {
+        let wt = PathBuf::from(entry["worktree"].as_str().expect("worktree"));
+        let name = wt.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name == "repo-a" {
+            assert_eq!(entry["base_ref"], "feat-a");
+            assert!(wt.join("a.txt").exists(), "feat-a file must be checked out");
+            saw_a = true;
+        } else if name == "repo-b" {
+            assert_eq!(entry["base_ref"], "feat-b");
+            assert!(wt.join("b.txt").exists(), "feat-b file must be checked out");
+            saw_b = true;
+        }
+    }
+    assert!(saw_a && saw_b, "expected both repo-a and repo-b: {created}");
+
+    // Uniform --base main continues to work across all members.
+    let uniform = ok_json(
+        &home,
+        &ws,
+        &[
+            "session",
+            "new",
+            "--workspace",
+            "w",
+            "--slug",
+            "uniform-base",
+            "--base",
+            "main",
+            "--json",
+        ],
+    );
+    for entry in uniform["data"]["repos"].as_array().expect("repos") {
+        assert_eq!(entry["base_ref"], "main");
+    }
+
+    // Unknown repo label or malformed --base fails closed.
+    err_json(
+        &home,
+        &ws,
+        &[
+            "session",
+            "new",
+            "--workspace",
+            "w",
+            "--slug",
+            "bad-repo",
+            "--base",
+            "nope=main",
+            "--json",
+        ],
+        1,
+        "session.repo_unknown",
+    );
+    err_json(
+        &home,
+        &ws,
+        &[
+            "session",
+            "new",
+            "--workspace",
+            "w",
+            "--slug",
+            "bad-base",
+            "--base",
+            "=main",
+            "--json",
+        ],
+        1,
+        "session.bad_base",
+    );
+}

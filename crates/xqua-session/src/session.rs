@@ -1,7 +1,7 @@
 //! Session transitions, gate binding, landing, abandonment, and recovery.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
@@ -24,8 +24,8 @@ use crate::{
     model::{
         Alloc, AllocEntry, Effect, ForkOrigin, ForkRequest, Pending, ReconcileMode, RepoReconcile,
         RepoRecord, RepoSnapshot, SessionId, SessionKind, SessionNamespace, SessionRecord,
-        SessionSnapshot, SessionState, SessionStats, SnapshotId, effects_for, validate_slug,
-        validate_snapshot_label,
+        SessionSnapshot, SessionState, SessionStats, SnapshotId, effects_for,
+        validate_session_label, validate_slug, validate_snapshot_label,
     },
     record::{CreationRequest, SessionFiles},
     snapshot::{
@@ -49,10 +49,14 @@ pub struct NewSession {
     pub repos: Vec<String>,
     /// Work or review.
     pub kind: SessionKind,
-    /// Base branch or `commit:<hex>`; absent uses the workspace pin.
+    /// Uniform base branch or `commit:<hex>`; absent uses the workspace pin.
     pub base: Option<String>,
+    /// Per-repo base overrides (`<repo_label> -> <ref>`).
+    pub repo_bases: BTreeMap<String, String>,
     /// Swarm label for the new session.
     pub namespace: SessionNamespace,
+    /// Optional human-readable label.
+    pub label: Option<String>,
 }
 
 impl NewSession {
@@ -64,7 +68,9 @@ impl NewSession {
             repos: Vec::new(),
             kind: SessionKind::Work,
             base: None,
+            repo_bases: BTreeMap::new(),
             namespace: SessionNamespace::default_ns(),
+            label: None,
         }
     }
 
@@ -76,7 +82,9 @@ impl NewSession {
             repos: Vec::new(),
             kind: SessionKind::Review,
             base: None,
+            repo_bases: BTreeMap::new(),
             namespace: SessionNamespace::default_ns(),
+            label: None,
         }
     }
 }
@@ -116,6 +124,8 @@ pub struct SessionSummary {
     pub repos: usize,
     /// Swarm label; default for orphans without a record.
     pub namespace: SessionNamespace,
+    /// Optional human-readable label.
+    pub label: Option<String>,
 }
 
 /// One repository's live state for `session status`.
@@ -162,6 +172,9 @@ impl<'a> Sessions<'a> {
     /// Create a session. Crash steps are `session.new.1` to `session.new.4`.
     pub fn create(&self, request: &NewSession) -> Result<SessionRecord> {
         validate_slug(&request.slug)?;
+        if let Some(label) = &request.label {
+            validate_session_label(label)?;
+        }
         match request.kind {
             SessionKind::Review => {
                 if request.workspace.is_none() && !request.repos.is_empty() {
@@ -194,12 +207,16 @@ impl<'a> Sessions<'a> {
             session: id.as_str().to_string(),
             repos: Vec::new(),
         };
+        let mut requested_data = json!({"slug": request.slug, "kind": request.kind.as_str()});
+        if let Some(label) = &request.label {
+            requested_data["label"] = json!(label);
+        }
         self.events()
             .append(
                 "session.new.requested",
                 actor.clone(),
                 subject.clone(),
-                json!({"slug": request.slug, "kind": request.kind.as_str()}),
+                requested_data,
             )
             .map_err(|error| {
                 Error::operational(
@@ -212,13 +229,12 @@ impl<'a> Sessions<'a> {
             })?;
         match self.create_inner(&id, request) {
             Ok(record) => {
+                let mut completed_data = json!({"id": id.as_str()});
+                if let Some(label) = &record.label {
+                    completed_data["label"] = json!(label);
+                }
                 self.events()
-                    .append(
-                        "session.new.completed",
-                        actor,
-                        subject,
-                        json!({"id": id.as_str()}),
-                    )
+                    .append("session.new.completed", actor, subject, completed_data)
                     .map_err(|error| {
                         Error::invariant(
                             "event.append_failed",
@@ -1326,6 +1342,7 @@ impl<'a> Sessions<'a> {
                         workspace: record.workspace.clone(),
                         repos: record.repos.len(),
                         namespace: record.namespace.clone(),
+                        label: record.label.clone(),
                     });
                 }
                 None => {
@@ -1348,6 +1365,7 @@ impl<'a> Sessions<'a> {
                             workspace: String::new(),
                             repos: 0,
                             namespace: SessionNamespace::default_ns(),
+                            label: None,
                         });
                     }
                 }
@@ -1394,6 +1412,7 @@ impl<'a> Sessions<'a> {
         let creation = CreationRequest {
             repos: request.repos.clone(),
             base: request.base.clone(),
+            repo_bases: request.repo_bases.clone(),
         };
         {
             let _lock = self.files.lock(id)?;
@@ -1451,6 +1470,7 @@ impl<'a> Sessions<'a> {
             reviewed: Vec::new(),
             forked_from: None,
             namespace: request.namespace.clone(),
+            label: request.label.clone(),
             queue_approvals,
         };
         {
@@ -1473,6 +1493,7 @@ impl<'a> Sessions<'a> {
                 &request.slug,
                 &request.repos,
                 request.base.as_deref(),
+                &request.repo_bases,
             )?;
         }
         {
@@ -1506,6 +1527,7 @@ impl<'a> Sessions<'a> {
                     &record.slug,
                     &request.repos,
                     request.base.as_deref(),
+                    &request.repo_bases,
                 )?
             };
             record.updated_at = self.now();
@@ -1555,6 +1577,7 @@ impl<'a> Sessions<'a> {
             &workspace,
             &request.repos,
             request.base.as_deref(),
+            &request.repo_bases,
         )?;
         Ok(Alloc {
             created_at: self.now(),
@@ -1575,6 +1598,7 @@ impl<'a> Sessions<'a> {
             &workspace,
             &request.repos,
             request.base.as_deref(),
+            &request.repo_bases,
         )?;
         Ok(Alloc {
             created_at: self.now(),
@@ -1589,6 +1613,7 @@ impl<'a> Sessions<'a> {
         workspace: &Workspace,
         labels: &[String],
         base: Option<&str>,
+        repo_bases: &BTreeMap<String, String>,
     ) -> Result<Vec<AllocEntry>> {
         if workspace.members.is_empty() {
             return Err(Error::usage(
@@ -1640,13 +1665,25 @@ impl<'a> Sessions<'a> {
             }
             chosen
         };
+        for key in repo_bases.keys() {
+            if !selected.iter().any(|(_, _, label)| label == key) {
+                return Err(Error::usage(
+                    "session.repo_unknown",
+                    format!("no selected workspace member has label {key}"),
+                ));
+            }
+        }
         let mut entries = Vec::new();
         for (member, meta, label) in selected {
             git.refresh_local_primary(&meta)?;
             let branch = format!("session/{id}/{slug}");
             let worktree = self.files.dir(id).join(&label);
             let path = worktree.to_string_lossy().into_owned();
-            let base = base.unwrap_or(&member.pin);
+            let base = repo_bases
+                .get(&label)
+                .map(String::as_str)
+                .or(base)
+                .unwrap_or(&member.pin);
             let (base_ref, base_commit) = self.resolve_base(&meta, base)?;
             entries.push(AllocEntry {
                 checkout_id: checkout_id(&member.repo, &path),
@@ -1673,9 +1710,10 @@ impl<'a> Sessions<'a> {
         slug: &str,
         labels: &[String],
         base: Option<&str>,
+        repo_bases: &BTreeMap<String, String>,
     ) -> Result<Vec<RepoSubject>> {
         let workspace = self.workspaces().load(workspace_name)?;
-        let entries = self.plan_members(id, slug, &workspace, labels, base)?;
+        let entries = self.plan_members(id, slug, &workspace, labels, base, repo_bases)?;
         let git = self.git();
         let mut reviewed = Vec::new();
         for entry in entries {
@@ -3090,6 +3128,7 @@ impl<'a> Sessions<'a> {
                 snapshot_id: request.from_snapshot.clone(),
             }),
             namespace: parent.namespace.clone(),
+            label: None,
             queue_approvals: parent.queue_approvals,
         };
         {

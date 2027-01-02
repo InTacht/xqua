@@ -344,6 +344,10 @@ impl CliMcpHandler {
                 cmd:
                     QueueCmd::Enter { id, .. } | QueueCmd::Step { id, .. } | QueueCmd::Leave { id, .. },
             } => id,
+            SessionCmd::Exec { session, .. } => match session {
+                Some(id) => id,
+                None => return self.admit(home, host, None, &self.base_cwd),
+            },
         };
         self.admit(home, host, Some(id.as_str()), &self.base_cwd)
     }
@@ -925,8 +929,9 @@ impl CliMcpHandler {
                 slug: req_str(args, "slug", "new")?,
                 repos: opt_str_vec(args, "repos"),
                 kind: opt_str(args, "kind").unwrap_or_else(|| "work".to_string()),
-                base: opt_str(args, "base"),
+                bases: opt_str(args, "base").into_iter().collect(),
                 namespace: opt_str(args, "namespace"),
+                label: opt_str(args, "label"),
                 json: true,
             },
             "open" => SessionCmd::Open {

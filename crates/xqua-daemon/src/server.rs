@@ -617,7 +617,7 @@ fn run_job(shared: Arc<Shared>, job: Job) {
     let host = Host::real();
     let budget = home
         .config(&host)
-        .map(|config| Budget::from_config(&config))
+        .map(|config| Budget::for_jobs(&config, None))
         .unwrap_or(Budget {
             cpu: 1,
             mem_bytes: 1,
@@ -634,6 +634,8 @@ fn run_job(shared: Arc<Shared>, job: Job) {
         shared: Arc::clone(&shared),
         key: job.key.clone(),
     });
+    let mut base_env = std::collections::BTreeMap::new();
+    budget.export_unkeyed_env(&mut base_env, Some(&job.spec.env));
     let request = RunRequest {
         spec: job.spec,
         workdir: job.workdir,
@@ -642,7 +644,7 @@ fn run_job(shared: Arc<Shared>, job: Job) {
         no_cache: job.no_cache,
         cancel: Some(job.token.clone()),
         slot_wait: SlotWait::UntilCancelled,
-        base_env: Default::default(),
+        base_env,
         scratch: None,
         inherit: Vec::new(),
         sandbox: job.sandbox.clone(),

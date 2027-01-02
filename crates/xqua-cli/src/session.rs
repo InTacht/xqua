@@ -1,11 +1,21 @@
-//! `xqua session new|ls|open|status|snapshot|snapshots|restore|fork|stats|gate|land|reconcile|abandon|recover|lease|queue`.
+//! `xqua session new|ls|open|status|exec|snapshot|snapshots|restore|fork|stats|gate|land|reconcile|abandon|recover|lease|queue`.
 
-use std::{collections::BTreeSet, path::PathBuf, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsString,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use clap::{Args, Subcommand};
 use serde_json::{Map, Value, json};
+use xqua_build::{
+    Budget, CancelToken, EphemeralRequest, EphemeralStdio, IN_ACTION_ENV, Scheduler, default_env,
+    parse_env,
+};
 use xqua_home::Home;
-use xqua_os::{Error, Host, Result};
+use xqua_os::{Error, Host, Result, SandboxMode};
+use xqua_record::{Actor, EventLog, Subject};
 use xqua_session::{
     ForkRequest, GateFailure, HelpLand, LeaseClaim, LeaseEntry, LeaseFilter, LeaseView, NewSession,
     QueueFilter, QueuePhase, QueueStep, QueueView, Recovery, RepoReconcile, SessionFiles,
@@ -14,7 +24,7 @@ use xqua_session::{
 };
 use xqua_workspace::{QueueApprovals, Workspaces};
 
-use crate::{output::Output, run};
+use crate::{fmt::TempDirGuard, grants, output::Output, run, task::SignalBridge};
 
 /// Sleep between blocked steps of `queue step --wait`.
 const QUEUE_POLL_MS: u64 = 500;
@@ -47,17 +57,22 @@ pub enum SessionCmd {
         /// `work` or `review`.
         #[arg(long, default_value = "work")]
         kind: String,
-        /// Base branch or `commit:<hex>`; defaults to the workspace pin.
-        #[arg(long)]
-        base: Option<String>,
+        /// Base branch, `commit:<hex>`, or per-repo `<repo>=<ref>` (repeatable).
+        /// Defaults to each member's workspace pin.
+        #[arg(long = "base")]
+        bases: Vec<String>,
         /// Swarm namespace, `[a-z0-9][a-z0-9-]{0,39}`; defaults to `default`.
         #[arg(long)]
         namespace: Option<String>,
+        /// Optional human-readable label persisted on the session record and events.
+        #[arg(long)]
+        label: Option<String>,
         /// Print the JSON envelope.
         #[arg(long)]
         json: bool,
     },
     /// List sessions, including pending-new and alloc-only orphans.
+    #[command(visible_alias = "list")]
     Ls {
         /// Only sessions in this namespace.
         #[arg(long)]
@@ -81,6 +96,41 @@ pub enum SessionCmd {
         /// Print the JSON envelope.
         #[arg(long)]
         json: bool,
+    },
+    /// Launch an arbitrary program confined to a session worktree inside xqua's OS sandbox.
+    Exec {
+        /// Session id; defaults to the session whose worktree contains the working directory.
+        #[arg(long)]
+        session: Option<String>,
+        /// Repository id or worktree label; required for multi-repo sessions outside a worktree.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Sandbox mode: auto, require, or off.
+        #[arg(long, value_name = "MODE")]
+        sandbox: Option<String>,
+        /// Allow network access outside the run.
+        #[arg(long)]
+        network: bool,
+        /// Let the program read and execute PATH. Repeatable.
+        #[arg(long = "ro-path", value_name = "PATH")]
+        ro_path: Vec<OsString>,
+        /// Let the program read, write, and execute PATH. Repeatable.
+        #[arg(long = "rw-path", value_name = "PATH")]
+        rw_path: Vec<OsString>,
+        /// Declare an environment value, `K=V`. Repeatable.
+        #[arg(long = "env", value_name = "K=V")]
+        envs: Vec<String>,
+        /// Print the JSON envelope.
+        #[arg(long)]
+        json: bool,
+        /// Program and arguments, after `--`.
+        #[arg(
+            last = true,
+            required = true,
+            allow_hyphen_values = true,
+            value_name = "CMD"
+        )]
+        command: Vec<String>,
     },
     /// Capture an O(1) CAS snapshot of session worktrees.
     Snapshot {
@@ -322,6 +372,7 @@ impl SessionArgs {
             SessionCmd::Ls { .. } => "session.ls",
             SessionCmd::Open { .. } => "session.open",
             SessionCmd::Status { .. } => "session.status",
+            SessionCmd::Exec { .. } => "session.exec",
             SessionCmd::Snapshot { .. } => "session.snapshot",
             SessionCmd::Snapshots { .. } => "session.snapshots",
             SessionCmd::SnapshotRm { .. } => "session.snapshot.rm",
@@ -365,6 +416,7 @@ impl SessionArgs {
             | SessionCmd::Ls { json, .. }
             | SessionCmd::Open { json, .. }
             | SessionCmd::Status { json, .. }
+            | SessionCmd::Exec { json, .. }
             | SessionCmd::Snapshot { json, .. }
             | SessionCmd::Snapshots { json, .. }
             | SessionCmd::SnapshotRm { json, .. }
@@ -403,8 +455,9 @@ pub fn run(home: &Home, host: &Host<'_>, args: &SessionArgs) -> Result<Output> {
             slug,
             repos,
             kind,
-            base,
+            bases,
             namespace,
+            label,
             ..
         } => new(
             &sessions,
@@ -412,8 +465,9 @@ pub fn run(home: &Home, host: &Host<'_>, args: &SessionArgs) -> Result<Output> {
             slug,
             repos,
             kind,
-            base.as_ref(),
+            bases,
             namespace.as_deref(),
+            label.as_deref(),
         ),
         SessionCmd::Ls { namespace, .. } => list(&sessions, namespace.as_deref()),
         SessionCmd::Open { id, .. } => {
@@ -421,6 +475,29 @@ pub fn run(home: &Home, host: &Host<'_>, args: &SessionArgs) -> Result<Output> {
             record_output(sessions.open(id.as_str())?)
         }
         SessionCmd::Status { id, .. } => status(&sessions, id),
+        SessionCmd::Exec {
+            session,
+            repo,
+            sandbox,
+            network,
+            ro_path,
+            rw_path,
+            envs,
+            json,
+            command,
+        } => exec_in_session(
+            home,
+            host,
+            session.as_deref(),
+            repo.as_deref(),
+            sandbox.as_deref(),
+            *network,
+            ro_path,
+            rw_path,
+            envs,
+            *json,
+            command,
+        ),
         SessionCmd::Snapshot {
             id,
             snapshot_id,
@@ -1130,14 +1207,16 @@ fn session_id(id: &str) -> Result<SessionId> {
     SessionId::parse(id.to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn new(
     sessions: &Sessions<'_>,
     workspace: Option<String>,
     slug: &str,
     repos: &[String],
     kind: &str,
-    base: Option<&String>,
+    bases: &[String],
     namespace: Option<&str>,
+    label: Option<&str>,
 ) -> Result<Output> {
     let kind = match kind {
         "work" => SessionKind::Work,
@@ -1149,18 +1228,294 @@ fn new(
             ));
         }
     };
+    let (base, repo_bases) = parse_bases(bases)?;
     let request = NewSession {
         workspace,
         slug: slug.to_string(),
         repos: repos.to_vec(),
         kind,
-        base: base.cloned(),
+        base,
+        repo_bases,
         namespace: namespace
             .map(SessionNamespace::parse)
             .transpose()?
             .unwrap_or_else(SessionNamespace::default_ns),
+        label: label.map(str::to_string),
     };
     record_output(sessions.create(&request)?)
+}
+
+fn parse_bases(raw: &[String]) -> Result<(Option<String>, BTreeMap<String, String>)> {
+    let mut uniform: Option<String> = None;
+    let mut per_repo: BTreeMap<String, String> = BTreeMap::new();
+    for entry in raw {
+        if let Some((repo, target)) = entry.split_once('=') {
+            if repo.is_empty() || target.is_empty() {
+                return Err(Error::usage(
+                    "session.bad_base",
+                    format!("per-repo --base must be <repo>=<ref>, not {entry:?}"),
+                ));
+            }
+            if per_repo
+                .insert(repo.to_string(), target.to_string())
+                .is_some()
+            {
+                return Err(Error::usage(
+                    "session.bad_base",
+                    format!("duplicate --base for repository {repo}"),
+                ));
+            }
+        } else {
+            if entry.is_empty() {
+                return Err(Error::usage("session.bad_base", "--base must not be empty"));
+            }
+            if uniform.replace(entry.clone()).is_some() {
+                return Err(Error::usage(
+                    "session.bad_base",
+                    "only one uniform --base <ref> may be provided; use --base <repo>=<ref> for per-repo bases",
+                ));
+            }
+        }
+    }
+    Ok((uniform, per_repo))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exec_in_session(
+    home: &Home,
+    host: &Host<'_>,
+    session_arg: Option<&str>,
+    repo_arg: Option<&str>,
+    sandbox_arg: Option<&str>,
+    network: bool,
+    ro_path: &[OsString],
+    rw_path: &[OsString],
+    envs: &[String],
+    json_mode: bool,
+    command: &[String],
+) -> Result<Output> {
+    if command.is_empty() {
+        return Err(Error::usage(
+            "session.empty_command",
+            "xqua session exec needs a program after --",
+        ));
+    }
+    let mode = match sandbox_arg {
+        Some(text) => SandboxMode::parse(text).ok_or_else(|| {
+            Error::usage(
+                "session.bad_sandbox",
+                "sandbox must be auto, require, or off",
+            )
+        })?,
+        None => SandboxMode::Auto,
+    };
+    let cwd = std::env::current_dir().map_err(|e| Error::from_io("session.cwd", e))?;
+    let record = match session_arg {
+        Some(raw) => {
+            let id = SessionId::parse(raw.to_string())?;
+            session_record(home, host, &id)?
+        }
+        None => {
+            let context = run::resolve_context(home, host, None, &cwd)?;
+            context.session.ok_or_else(|| {
+                Error::usage(
+                    "session.required",
+                    "pass --session <id> or run inside a session worktree",
+                )
+            })?
+        }
+    };
+    if record.kind != SessionKind::Work || record.repos.is_empty() {
+        return Err(Error::usage(
+            "session.no_worktree",
+            format!("session {} has no worktree to execute in", record.id),
+        ));
+    }
+    if record.state.is_terminal() {
+        return Err(Error::usage(
+            "session.not_active",
+            format!(
+                "session {} is in terminal state {}",
+                record.id,
+                record.state.as_str()
+            ),
+        ));
+    }
+    let repo_record = select_exec_repo(host, &record, repo_arg, &cwd)?;
+    let worktree = PathBuf::from(&repo_record.worktree);
+    if host.fs.metadata(&worktree).is_err() {
+        return Err(Error::operational(
+            "session.worktree_missing",
+            format!("session worktree {} does not exist", worktree.display()),
+        ));
+    }
+    let context = run::Context {
+        session: Some(record.clone()),
+        repo_id: repo_record.repo_id.clone(),
+        worktree: worktree.clone(),
+        checkout: repo_record.checkout_id.clone(),
+        gate_workspace: None,
+    };
+    let grant_specs = grants::specs_from_flags(ro_path, rw_path)?;
+    let roots = grants::Roots::find(home, host, &context, std::slice::from_ref(&worktree))?;
+    let path_grants = grants::resolve_typed(home, host, &roots, &grant_specs)?;
+
+    let mut declared = BTreeMap::new();
+    for text in envs {
+        let (name, value) = parse_env(text)?;
+        declared.insert(name, value);
+    }
+    let mut env = default_env(&declared);
+    let tool = run::resolve_action_tool(&command[0], &worktree, &mut env, &declared)?;
+
+    let scratch = TempDirGuard::new(home, host)?;
+    let tmp = scratch.path().to_string_lossy().into_owned();
+    #[cfg(windows)]
+    {
+        xqua_os::env_upsert(&mut env, "TEMP", tmp.clone());
+        xqua_os::env_upsert(&mut env, "TMP", tmp.clone());
+    }
+    xqua_os::env_upsert(&mut env, "TMPDIR", tmp);
+    xqua_os::env_upsert(&mut env, IN_ACTION_ENV, "1".to_string());
+
+    let mut sandbox = run::action_sandbox(&worktree, &tool.tool_path, mode, network);
+    if let Some(policy) = &mut sandbox {
+        policy.rw_paths.push(scratch.path().to_path_buf());
+        policy.own_pty = !json_mode;
+    }
+
+    let config = home.config(host)?;
+    let budget = Budget::for_jobs(&config, None);
+    budget.export_unkeyed_env(&mut env, None);
+    let mut scheduler = Scheduler::new(home, host, budget).with_leftovers_killed();
+    if let Ok(exe) = std::env::current_exe() {
+        scheduler = scheduler.with_supervisor(exe);
+    }
+    xqua_os::install_termination_flag();
+    let cancel = CancelToken::new();
+    let _signals = SignalBridge::new(cancel.clone());
+    let stdio = if json_mode {
+        EphemeralStdio::PipedInheritStdin
+    } else {
+        EphemeralStdio::InheritForeground
+    };
+    let outcome = scheduler.run_ephemeral_granted(
+        EphemeralRequest {
+            program: tool.tool_path,
+            argv: command.to_vec(),
+            workdir: worktree.clone(),
+            env,
+            cancel: Some(cancel),
+            sandbox,
+            stdio,
+            sink: if json_mode {
+                Box::new(crate::build::EnvelopeSink)
+            } else {
+                Box::new(run::CliSink)
+            },
+        },
+        path_grants.as_ref(),
+    )?;
+    drop(scratch);
+
+    let exit = outcome.outcome.exit_code();
+    let events = EventLog::new(home, host);
+    let actor = Actor {
+        user: std::env::var("USER").unwrap_or_else(|_| "unknown".to_string()),
+        session: record.id.clone(),
+        role: "session".to_string(),
+        tool: "xqua".to_string(),
+    };
+    let subject = Subject {
+        session: record.id.clone(),
+        repos: record.subject_repos(),
+    };
+    let mut event_data = json!({
+        "session": record.id,
+        "repo_id": repo_record.repo_id,
+        "argv": command,
+        "exit": exit,
+        "state": outcome.outcome.as_str(),
+        "sandbox": outcome.sandbox,
+    });
+    if let Some(label) = &record.label {
+        event_data["label"] = json!(label);
+    }
+    let _ = events.append("session.exec", actor, subject, event_data);
+
+    let mut data = json!({
+        "session": record.id,
+        "repo_id": repo_record.repo_id,
+        "worktree": repo_record.worktree,
+        "argv": command,
+        "exit": exit,
+        "state": outcome.outcome.as_str(),
+        "sandbox": outcome.sandbox,
+        "network": network,
+        "own_loopback": outcome.own_loopback,
+        "duration_ms": outcome.duration_ms,
+        "stdout": String::from_utf8_lossy(&outcome.stdout),
+        "stderr": String::from_utf8_lossy(&outcome.stderr),
+        "stdout_truncated": outcome.stdout_truncated,
+        "stderr_truncated": outcome.stderr_truncated,
+    });
+    if let Some(label) = &record.label {
+        data["label"] = json!(label);
+    }
+    if let Some(path_grants) = &path_grants {
+        grants::warn_unenforced("session.exec", &outcome.sandbox);
+        data["path_grants"] = grants::to_json(path_grants, &outcome.sandbox);
+    }
+    if exit != 0 {
+        if json_mode {
+            crate::output::print_data("session.exec", false, data);
+        }
+        std::process::exit(exit);
+    }
+    Ok(Output::new(data, String::new()))
+}
+
+fn select_exec_repo<'a>(
+    host: &Host<'_>,
+    record: &'a SessionRecord,
+    repo_arg: Option<&str>,
+    cwd: &Path,
+) -> Result<&'a xqua_session::RepoRecord> {
+    if let Some(name) = repo_arg {
+        return record
+            .repos
+            .iter()
+            .find(|repo| {
+                repo.repo_id == name
+                    || Path::new(&repo.worktree)
+                        .file_name()
+                        .and_then(|part| part.to_str())
+                        == Some(name)
+            })
+            .ok_or_else(|| {
+                Error::usage(
+                    "session.repo_unknown",
+                    format!("session {} has no repository {name}", record.id),
+                )
+            });
+    }
+    if record.repos.len() == 1 {
+        return Ok(&record.repos[0]);
+    }
+    let canon_cwd = crate::build::canon_simplified(host, cwd);
+    if let Some(found) = record.repos.iter().find(|repo| {
+        let wt = crate::build::canon_simplified(host, Path::new(&repo.worktree));
+        canon_cwd.starts_with(&wt)
+    }) {
+        return Ok(found);
+    }
+    Err(Error::usage(
+        "session.repo_required",
+        format!(
+            "session {} has multiple repositories; pass --repo <name>",
+            record.id
+        ),
+    ))
 }
 
 fn list(sessions: &Sessions<'_>, namespace: Option<&str>) -> Result<Output> {
@@ -1178,6 +1533,9 @@ fn list(sessions: &Sessions<'_>, namespace: Option<&str>) -> Result<Output> {
             let mut line = format!("{} {} {} repos={}", row.id, row.state, row.slug, row.repos);
             if !row.namespace.is_default() {
                 line.push_str(&format!(" ns={}", row.namespace));
+            }
+            if let Some(label) = &row.label {
+                line.push_str(&format!(" label={label}"));
             }
             line
         })
@@ -1304,6 +1662,9 @@ fn record_output(record: SessionRecord) -> Result<Output> {
         if let Some(snap) = &origin.snapshot_id {
             human.push_str(&format!("@{snap}"));
         }
+    }
+    if let Some(label) = &record.label {
+        human.push_str(&format!(" label={label}"));
     }
     let high_risk = record.listed_high_risk_paths();
     if !high_risk.is_empty() {
@@ -1541,11 +1902,16 @@ fn record_json(record: &SessionRecord) -> Value {
             }),
         );
     }
+    if let Some(label) = &record.label
+        && let Some(map) = value.as_object_mut()
+    {
+        map.insert("label".to_string(), json!(label));
+    }
     value
 }
 
 fn summary_json(summary: &SessionSummary) -> Value {
-    json!({
+    let mut value = json!({
         "id": summary.id,
         "slug": summary.slug,
         "kind": summary.kind.as_str(),
@@ -1554,5 +1920,11 @@ fn summary_json(summary: &SessionSummary) -> Value {
         "workspace": summary.workspace,
         "namespace": summary.namespace.as_str(),
         "repos": summary.repos,
-    })
+    });
+    if let Some(label) = &summary.label
+        && let Some(map) = value.as_object_mut()
+    {
+        map.insert("label".to_string(), json!(label));
+    }
+    value
 }
