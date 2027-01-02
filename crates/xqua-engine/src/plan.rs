@@ -190,6 +190,21 @@ pub struct RootBin {
     pub manifest_dir: PathBuf,
 }
 
+/// One selected root benchmark binary produced by `Mode::Bench`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BenchBin {
+    /// Owning package name.
+    pub package: String,
+    /// Benchmark target name.
+    pub name: String,
+    /// Compiled binary path under the engine artifact directory.
+    pub path: PathBuf,
+    /// Owning package's manifest directory.
+    pub manifest_dir: PathBuf,
+    /// Whether the standard test/bench harness (`--test`) was used.
+    pub harness: bool,
+}
+
 /// One root artifact uplifted to `<root>/target/[<target>/]<profile>/...`.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct UpliftedArtifact {
@@ -633,6 +648,12 @@ pub fn plan_with_cwd(
         return Err(refuse(
             "conformance.cross_test_unsupported",
             format!("cannot execute tests for non-host target `{target}`"),
+        ));
+    }
+    if args.mode == crate::Mode::Bench && target != HOST_TRIPLE && !args.no_run {
+        return Err(refuse(
+            "conformance.cross_bench_unsupported",
+            format!("cannot execute benchmarks for non-host target `{target}`"),
         ));
     }
     let canon_ctx_root = canon_simplified(host, &ctx.root);
@@ -1255,6 +1276,7 @@ fn find_cranelift_backend(host: &Host<'_>, sysroot: &Path) -> Option<PathBuf> {
 pub(crate) fn resolve(host: &Host<'_>, home: &Home, plan: &mut EnginePlan) -> Result<()> {
     let (inputs, args, ctx, root) = (&plan.inputs, &plan.args, &plan.ctx, &plan.root);
     let include_dev = args.mode == crate::Mode::Test
+        || args.mode == crate::Mode::Bench
         || args.tests
         || !args.test.is_empty()
         || args.examples
@@ -2362,6 +2384,7 @@ mod tests {
                 crate::Mode::Check,
                 crate::Mode::Build,
                 crate::Mode::Test,
+                crate::Mode::Bench,
                 crate::Mode::Rustc,
             ] {
                 assert_eq!(code_in(other, name, value), None, "{other:?} {name}");

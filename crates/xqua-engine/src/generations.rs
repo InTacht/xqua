@@ -121,6 +121,7 @@ fn slot_key(plan: &EnginePlan, layout: &Layout, unit: usize) -> String {
         Target::BinTest(index) => format!("bin-test:{}", pkg.bins[index].name),
         Target::Test(index) => format!("test:{}", pkg.tests[index].name),
         Target::ExampleTest(index) => format!("example-test:{}", pkg.examples[index].name),
+        Target::Bench(index) => format!("bench:{}", pkg.benches[index].name),
     };
     let version = if graph.pkg(unit).registry.is_some() {
         pkg.version.to_string()

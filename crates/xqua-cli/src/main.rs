@@ -11,6 +11,7 @@ use xqua_os::Host;
 
 mod affected_guard;
 mod agents;
+mod bench;
 mod build;
 mod capabilities;
 mod ci;
@@ -143,6 +144,8 @@ enum Cmd {
     Fmt(fmt::FmtArgs),
     /// Build one workspace binary on the native engine and execute it.
     Exec(exec::ExecArgs),
+    /// Build and run Rust benchmarks (`[[bench]]`) or profile the dev inner loop (`xqua bench loop`).
+    Bench(bench::BenchArgs),
     /// Build and run the workspace `xtask` binary (`xqua exec -p xtask --bin xtask`).
     Xtask(exec::XtaskArgs),
     /// Deterministic offline Rust, JS, Python, and Go code intelligence and impact analysis.
@@ -567,6 +570,32 @@ fn main() -> anyhow::Result<()> {
                     }
                     Err(error) => {
                         output::finish("exec", json, Err(error));
+                        return Ok(());
+                    }
+                }
+            };
+            drop(args);
+            std::process::exit(exit);
+        }
+        Cmd::Bench(mut args) => {
+            args.ceiling = ceiling;
+            let json = args.json();
+            let command = args.command();
+            let exit = {
+                let host = Host::real();
+                let result =
+                    open_home(&host, timeout_ns).and_then(|home| bench::run(&home, &host, &args));
+                match result {
+                    Ok((data, human, exit)) => {
+                        if json {
+                            output::print_data(command, exit == 0, data);
+                        } else if !human.is_empty() {
+                            println!("{human}");
+                        }
+                        exit
+                    }
+                    Err(error) => {
+                        output::finish(command, json, Err(error));
                         return Ok(());
                     }
                 }

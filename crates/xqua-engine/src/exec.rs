@@ -46,7 +46,7 @@ use crate::{
         self, ABSENT, BS_KEY, BsPre, ENV_UNKEYED, PreParts, RUSTC_KEY, RustcPre, SCRIPT_OUT,
         Tokens, UNSET,
     },
-    plan::{EnginePlan, RootBin, UpliftedArtifact, canon_simplified},
+    plan::{BenchBin, EnginePlan, RootBin, UpliftedArtifact, canon_simplified},
     progress::{ProgressLevel, ProgressReporter, SyncProgressReporter, UnitDisplay, UnitOutcome},
     publish_queue::PublishQueue,
     receipt,
@@ -298,6 +298,10 @@ pub struct EngineRun {
     pub sandbox: String,
     /// Root binaries uplifted when `exit == 0`; empty otherwise.
     pub uplifted_bins: Vec<RootBin>,
+    /// Compiled benchmark binaries in `Mode::Bench` when `exit == 0`; empty otherwise.
+    pub bench_bins: Vec<BenchBin>,
+    /// Engine artifact directory for this checkout/toolchain (`<home>/build/engine/dirs/<key>`).
+    pub engine_dir: PathBuf,
     /// Root artifacts (`bin`, `cdylib`, `staticlib`) uplifted in `Mode::Build`
     /// and `Mode::Rustc` (`Some([])` when build fails, `None` in other modes).
     pub uplifted_artifacts: Option<Vec<UpliftedArtifact>>,
@@ -1122,6 +1126,7 @@ fn unit_target_kind(graph: &UnitGraph, unit: usize) -> String {
         Target::BinTest(index) => format!("bin-test {}", pkg.bins[index].name),
         Target::Test(index) => format!("test {}", pkg.tests[index].name),
         Target::ExampleTest(index) => format!("example-test {}", pkg.examples[index].name),
+        Target::Bench(index) => format!("bench {}", pkg.benches[index].name),
     }
 }
 
@@ -1144,6 +1149,7 @@ fn unit_kind(graph: &UnitGraph, unit: usize) -> &'static str {
         Target::BinTest(_) => "bin-test",
         Target::Test(_) => "test",
         Target::ExampleTest(_) => "example-test",
+        Target::Bench(_) => "bench",
     }
 }
 
@@ -1662,6 +1668,34 @@ impl PreparedEngine {
         } else {
             Vec::new()
         };
+        let bench_bins = if exit == 0 && plan.args.mode == Mode::Bench {
+            plan.graph
+                .units
+                .iter()
+                .enumerate()
+                .filter_map(|(unit, u)| {
+                    if !u.root || u.key.mode != UnitMode::Build {
+                        return None;
+                    }
+                    let Target::Bench(index) = u.key.target else {
+                        return None;
+                    };
+                    let manifest = &plan.graph.packages[u.key.pkg].manifest;
+                    let bench = &manifest.benches[index];
+                    let path = rustc_args::artifacts(&plan.graph, &layout, unit).link?;
+                    Some(BenchBin {
+                        package: manifest.name.clone(),
+                        name: bench.name.clone(),
+                        path,
+                        manifest_dir: manifest.dir.clone(),
+                        harness: bench.harness,
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let engine_dir = layout.engine_dir.clone();
         let uplifted_artifacts = if matches!(plan.args.mode, Mode::Build | Mode::Rustc) {
             Some(if exit == 0 { uplifted_list } else { Vec::new() })
         } else {
@@ -1689,6 +1723,8 @@ impl PreparedEngine {
             tests,
             sandbox,
             uplifted_bins,
+            bench_bins,
+            engine_dir,
             uplifted_artifacts,
             target_dir,
             rustc,
@@ -6709,6 +6745,7 @@ impl Coordinator<'_> {
                 | Target::BinTest(_)
                 | Target::Test(_)
                 | Target::ExampleTest(_)
+                | Target::Bench(_)
         ) {
             return false;
         }

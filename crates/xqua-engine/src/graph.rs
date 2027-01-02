@@ -171,6 +171,7 @@ pub(crate) enum Target {
     BinTest(usize),
     Test(usize),
     ExampleTest(usize),
+    Bench(usize),
 }
 
 /// The rustc mode of a unit; `Run` for a build-script run.
@@ -396,8 +397,11 @@ impl UnitGraph {
                         });
                     }
                 }
-                Target::BuildScript | Target::Run | Target::Example(_) | Target::ExampleTest(_) => {
-                }
+                Target::BuildScript
+                | Target::Run
+                | Target::Example(_)
+                | Target::ExampleTest(_)
+                | Target::Bench(_) => {}
             }
         }
         out.into_iter().collect()
@@ -421,6 +425,7 @@ impl UnitGraph {
             Target::BinTest(index) => format!("bin {} test", pkg.bins[index].name),
             Target::Test(index) => format!("test {}", pkg.tests[index].name),
             Target::ExampleTest(index) => format!("example {} test", pkg.examples[index].name),
+            Target::Bench(index) => format!("bench {}", pkg.benches[index].name),
         };
         format!("{} {} ({target})", pkg.name, pkg.version)
     }
@@ -440,6 +445,7 @@ impl UnitGraph {
                 pkg.examples[index].name.replace('-', "_")
             }
             Target::Test(index) => pkg.tests[index].name.replace('-', "_"),
+            Target::Bench(index) => pkg.benches[index].name.replace('-', "_"),
             Target::BuildScript | Target::Run => "build_script_build".to_string(),
         }
     }
@@ -458,7 +464,8 @@ impl UnitGraph {
             | Target::LibTest
             | Target::BinTest(_)
             | Target::Test(_)
-            | Target::ExampleTest(_) => false,
+            | Target::ExampleTest(_)
+            | Target::Bench(_) => false,
             Target::BuildScript | Target::Run => true,
         }
     }
@@ -496,7 +503,8 @@ impl UnitGraph {
             | Target::LibTest
             | Target::BinTest(_)
             | Target::Test(_)
-            | Target::ExampleTest(_) => {
+            | Target::ExampleTest(_)
+            | Target::Bench(_) => {
                 vec!["bin".to_string()]
             }
             Target::Run => Vec::new(),
@@ -696,11 +704,26 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
             ));
         }
     }
+    for name in &inputs.args.bench {
+        let found =
+            inputs.selected.iter().any(|&pkg| {
+                let active = &active_map[&pkg];
+                packages[pkg].manifest.benches.iter().any(|b| {
+                    b.name == *name && b.required_features.iter().all(|f| active.contains(f))
+                })
+            });
+        if !found {
+            return Err(Error::operational(
+                "build.target_not_found",
+                format!("no bench target named `{name}` in selected packages"),
+            ));
+        }
+    }
     match (inputs.mode, &inputs.args.affected_filter) {
-        (Mode::Build | Mode::Rustc, Some(_)) => {
+        (Mode::Build | Mode::Bench | Mode::Rustc, Some(_)) => {
             return Err(Error::invariant(
                 "engine.affected_build_forbidden",
-                "affected_filter is forbidden in Mode::Build and Mode::Rustc",
+                "affected_filter is forbidden in Mode::Build, Mode::Bench, and Mode::Rustc",
             ));
         }
         (Mode::Test, Some(AffectedFilter::Check(_)))
@@ -727,7 +750,7 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
     let mode = match inputs.mode {
         Mode::Check => UnitMode::Check,
         Mode::Clippy => UnitMode::Clippy,
-        Mode::Build | Mode::Test | Mode::Rustc => UnitMode::Build,
+        Mode::Build | Mode::Test | Mode::Bench | Mode::Rustc => UnitMode::Build,
     };
     let args = inputs.args;
     let any_selector = args.lib
@@ -737,6 +760,8 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
         || !args.example.is_empty()
         || args.tests
         || !args.test.is_empty()
+        || args.benches
+        || !args.bench.is_empty()
         || args.doc
         || args.all_targets;
     let mut pre_roots = Vec::new();
@@ -938,7 +963,26 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
                 .collect();
             let host = packages[pkg].is_proc_macro();
 
-            if inputs.mode == Mode::Test {
+            if inputs.mode == Mode::Bench {
+                let active_benches: Vec<usize> = manifest
+                    .benches
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, b)| b.required_features.iter().all(|f| active.contains(f)))
+                    .map(|(i, _)| i)
+                    .collect();
+                for &index in &active_benches {
+                    let b = &manifest.benches[index];
+                    let selected = if args.bench.is_empty() {
+                        b.bench
+                    } else {
+                        args.bench.contains(&b.name)
+                    };
+                    if selected {
+                        pre_roots.push(builder.bench_unit(pkg, index, mode)?);
+                    }
+                }
+            } else if inputs.mode == Mode::Test {
                 if let Some(filter @ AffectedFilter::Test(_)) = &args.affected_filter {
                     // R8: gate test-target insertion BEFORE interning into builder.pre so
                     // unaffected targets and their exclusive dependencies are never compiled.
@@ -1810,6 +1854,49 @@ impl Builder<'_> {
         self.example_target_unit(pkg, example, mode, true, Vec::new())
     }
 
+    fn bench_unit(&mut self, pkg: usize, bench: usize, mode: UnitMode) -> Result<usize> {
+        let outer = std::mem::replace(&mut self.unwind, false);
+        let profile = self.profile(pkg, false);
+        let key = UnitKey {
+            pkg,
+            target: Target::Bench(bench),
+            kind: self.compile_kind(false),
+            mode,
+            profile: profile.clone(),
+            features: self.inputs.features.features(pkg, false),
+            crate_type_override: None,
+            extra_rustc_args: Vec::new(),
+        };
+        let (id, new) = self.intern(key.clone(), false);
+        if !new {
+            self.unwind = outer;
+            return Ok(id);
+        }
+        let mut deps = Vec::new();
+        if self.pkgs[pkg].has_rust_linkable_lib()
+            && let Some(lib) = &self.pkgs[pkg].manifest.lib
+        {
+            let name = lib.name.clone();
+            let unit = self.own_lib_unit(pkg, mode)?;
+            deps.push(UnitDep {
+                unit,
+                extern_name: Some(name),
+            });
+        }
+        deps.extend(self.normal_deps(pkg, false, mode)?);
+        deps.extend(self.dev_deps(pkg, false, mode)?);
+        if self.pkgs[pkg].has_script() {
+            let run = self.run_unit(pkg, false, &key.features, &profile)?;
+            deps.push(UnitDep {
+                unit: run,
+                extern_name: None,
+            });
+        }
+        self.pre[id].deps = deps;
+        self.unwind = outer;
+        Ok(id)
+    }
+
     fn example_target_unit(
         &mut self,
         pkg: usize,
@@ -2257,6 +2344,7 @@ fn check_target_names(graph: &UnitGraph) -> Result<()> {
             Target::Example(index) | Target::ExampleTest(index) => {
                 ("example", &manifest.examples[index].name)
             }
+            Target::Bench(index) => ("bench", &manifest.benches[index].name),
             _ => continue,
         };
         check_name(&manifest.dir.join("Cargo.toml"), what, name)?;
@@ -2493,7 +2581,7 @@ fn needs_object(graph: &UnitGraph, id: usize) -> bool {
 /// Bins, build scripts, and pure root cdylib/staticlib units take part in LTO themselves.
 fn lto_eligible(graph: &UnitGraph, id: usize) -> bool {
     match graph.units[id].key.target {
-        Target::Bin(_) | Target::Example(_) | Target::BuildScript => true,
+        Target::Bin(_) | Target::Example(_) | Target::Bench(_) | Target::BuildScript => true,
         Target::Lib => {
             graph.units[id].root
                 && !graph.has_rlib(id)
@@ -2578,6 +2666,7 @@ fn metadata(graph: &mut UnitGraph, toolchain_id: &str, target_triple: &str) -> R
             Target::ExampleTest(index) => {
                 format!("example-test:{}", pkg.manifest.examples[index].name)
             }
+            Target::Bench(index) => format!("bench:{}", pkg.manifest.benches[index].name),
         };
         let effective_triple = match key.kind {
             CompileKind::Host => xqua_eco_rust::HOST_TRIPLE,

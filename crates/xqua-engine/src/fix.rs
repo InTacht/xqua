@@ -1224,6 +1224,8 @@ mod tests {
             sandbox: "off".to_string(),
             uplifted_bins: Vec::new(),
             uplifted_artifacts: None,
+            bench_bins: Vec::new(),
+            engine_dir: PathBuf::new(),
             target_dir: PathBuf::new(),
             rustc: PathBuf::new(),
             diagnostics: DiagnosticsReport {

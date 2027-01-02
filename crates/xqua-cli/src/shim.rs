@@ -680,6 +680,7 @@ fn status(home: &Home, host: &Host<'_>, dir: Option<&Path>, cwd: &Path) -> Resul
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ShimTarget {
     Bridge(Vec<String>),
+    Bench(Vec<String>),
     Fmt(Vec<String>),
     Metadata(Vec<String>),
     Fetch(Vec<String>),
@@ -934,6 +935,78 @@ fn classify_cargo_argv(args: &[String]) -> Option<ShimTarget> {
             }
             out.extend(rest.iter().cloned());
             Some(ShimTarget::Bridge(out))
+        }
+        "bench" => {
+            let mut out = vec!["xqua".to_string(), "bench".to_string()];
+            if leading_quiet {
+                out.push("-q".to_string());
+            }
+            let mut i = 0;
+            while i < rest.len() {
+                let tok = rest[i].as_str();
+                if tok == "--" {
+                    out.extend(rest[i..].iter().cloned());
+                    break;
+                }
+                if matches!(
+                    tok,
+                    "--workspace"
+                        | "--all"
+                        | "--no-default-features"
+                        | "--all-features"
+                        | "--no-run"
+                        | "--locked"
+                        | "--offline"
+                        | "--frozen"
+                        | "-q"
+                        | "--quiet"
+                ) {
+                    if !matches!(tok, "--locked" | "--offline" | "--frozen") {
+                        out.push(if tok == "--all" {
+                            "--workspace".to_string()
+                        } else {
+                            tok.to_string()
+                        });
+                    }
+                    i += 1;
+                } else if matches!(
+                    tok,
+                    "-p" | "--package"
+                        | "--exclude"
+                        | "--bench"
+                        | "-F"
+                        | "--features"
+                        | "-j"
+                        | "--jobs"
+                        | "--manifest-path"
+                        | "--target-dir"
+                ) {
+                    let val = rest.get(i + 1)?;
+                    if val == "--" {
+                        return None;
+                    }
+                    out.push(tok.to_string());
+                    out.push(val.clone());
+                    i += 2;
+                } else if [
+                    "--package=",
+                    "--exclude=",
+                    "--bench=",
+                    "--features=",
+                    "--jobs=",
+                    "--manifest-path=",
+                    "--target-dir=",
+                ]
+                .iter()
+                .any(|p| tok.strip_prefix(p).is_some_and(|v| !v.is_empty()))
+                {
+                    out.push(tok.to_string());
+                    i += 1;
+                } else {
+                    return None;
+                }
+            }
+            Some(ShimTarget::Bench(out))
         }
         "fmt" => {
             if leading_quiet {
@@ -1232,6 +1305,27 @@ pub fn dispatch_cargo_shim(raw: &[OsString]) -> ! {
             match build::run_bridge(&home, &host, &bridge) {
                 Ok((data, exit)) => {
                     crate::print_bridge_human_summary(&bridge, &data, exit);
+                    std::process::exit(exit);
+                }
+                Err(err) => finish_shim_error(raw, next_depth, allow_fallback, err),
+            }
+        }
+        ShimTarget::Bench(argv) => {
+            let Ok(cli) = Cli::try_parse_from(&argv) else {
+                fallback_to_real_cargo(raw, next_depth);
+            };
+            let Cmd::Bench(bench_args) = cli.cmd else {
+                fallback_to_real_cargo(raw, next_depth);
+            };
+            let home = match crate::open_home(&host, timeout_ns) {
+                Ok(home) => home,
+                Err(err) => finish_shim_error(raw, next_depth, allow_fallback, err),
+            };
+            match crate::bench::run(&home, &host, &bench_args) {
+                Ok((_data, human, exit)) => {
+                    if !human.is_empty() {
+                        println!("{human}");
+                    }
                     std::process::exit(exit);
                 }
                 Err(err) => finish_shim_error(raw, next_depth, allow_fallback, err),

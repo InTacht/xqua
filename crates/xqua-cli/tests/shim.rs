@@ -688,7 +688,7 @@ fn test_shim_lock_wait() {
         (&["xtask", "check"], "real=50\n"),
         (&["nextest", "run"], "real=50\n"),
         (&["--config", "test", "xtask"], "real=50\n"),
-        (&["bench"], "real=\n"),
+        (&["doc"], "real=\n"),
         (&["+nightly", "test"], "real=\n"),
         (
             &["--color", "always", "-Zunstable-options", "bench"],
