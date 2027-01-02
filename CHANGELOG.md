@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+## [0.20.1] - 2027-01-02
+
 ### Added
 
 - `xqua-cli`: add `xqua clean --for-cache` to prune transient engine/cargo/scratch/receipt/trash state and run unreferenced CAS GC while keeping the shared store, toolchains, vendor crates, and journal intact.
