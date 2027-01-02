@@ -789,6 +789,105 @@ pub(crate) fn uses_cranelift(plan: &EnginePlan, unit: usize) -> bool {
     )
 }
 
+/// True when `path` is a standard system compiler directory rather than a
+/// project or test wrapper directory on `PATH`.
+#[cfg(target_os = "linux")]
+fn is_standard_system_cc(path: &Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    matches!(
+        parent.to_str(),
+        Some("/usr/bin" | "/bin" | "/usr/local/bin" | "/usr/sbin" | "/sbin")
+    ) || parent.to_string_lossy().starts_with("/nix/store/")
+}
+
+#[cfg(target_os = "linux")]
+fn custom_linker_flag_present(args: &[String]) -> bool {
+    args.iter().any(|arg| {
+        let lower = arg.as_str();
+        lower.contains("linker=")
+            || lower.contains("-fuse-ld=")
+            || lower.contains("-ld-path=")
+            || lower.contains("linker-features=")
+            || lower.starts_with("-B")
+            || lower.contains("link-arg=-B")
+            || lower.contains("link-args=")
+    })
+}
+
+/// Return `<sysroot>/lib/rustlib/<HOST_TRIPLE>/bin/gcc-ld` when stable sysroot
+/// `rust-lld` can be auto-selected safely for a Linux linking unit.
+fn auto_linux_lld_dir(
+    plan: &EnginePlan,
+    unit: usize,
+    to_link: &[usize],
+    runs: &[Option<Directives>],
+) -> Option<PathBuf> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (plan, unit, to_link, runs);
+        None
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let graph = &plan.graph;
+        let u = &graph.units[unit];
+        if !links(graph, unit) {
+            return None;
+        }
+        let target = match u.key.kind {
+            CompileKind::Host => HOST_TRIPLE,
+            CompileKind::Target => plan.target.as_str(),
+        };
+        if !target.contains("-unknown-linux-") {
+            return None;
+        }
+        if xqua_os::env_get(&plan.caller_env, "XQUA_AUTO_LLD") == Some("0") {
+            return None;
+        }
+        if plan.linker_for(u.key.kind).is_some() {
+            return None;
+        }
+        if custom_linker_flag_present(&u.key.extra_rustc_args)
+            || custom_linker_flag_present(plan.rustflags_for(u.key.kind))
+        {
+            return None;
+        }
+        for &run in to_link {
+            if let Some(Some(directives)) = runs.get(run)
+                && directives.link_args.iter().any(|(t, arg)| {
+                    link_arg_applies(graph, unit, run, t)
+                        && (arg.contains("-fuse-ld=")
+                            || arg.contains("-ld-path=")
+                            || arg.starts_with("-B"))
+                })
+            {
+                return None;
+            }
+        }
+        let path_var = xqua_os::env_get(&plan.default_env, "PATH").unwrap_or_default();
+        let cc = std::env::split_paths(path_var)
+            .map(|dir| dir.join("cc"))
+            .find(|cand| cand.is_file())?;
+        if !is_standard_system_cc(&cc) {
+            return None;
+        }
+        let bin_dir = plan
+            .sysroot
+            .join("lib")
+            .join("rustlib")
+            .join(HOST_TRIPLE)
+            .join("bin");
+        let gcc_ld = bin_dir.join("gcc-ld");
+        if bin_dir.join("rust-lld").is_file() && gcc_ld.join("ld.lld").is_file() {
+            Some(gcc_ld)
+        } else {
+            None
+        }
+    }
+}
+
 /// The rustc invocation of a compile unit. `runs[r]` holds the directives
 /// of every finished `RunScript` unit `r` and `outs[r]` its `OUT_DIR`.
 pub(crate) fn compile(
@@ -1033,6 +1132,11 @@ pub(crate) fn compile(
     if let Some(linker) = plan.linker_for(u.key.kind) {
         a.push("-C".into());
         a.push(format!("linker={}", linker.arg));
+    } else if let Some(gcc_ld) = auto_linux_lld_dir(plan, unit, to_link, runs) {
+        a.push("-C".into());
+        a.push(format!("link-arg=-B{}", gcc_ld.display()));
+        a.push("-C".into());
+        a.push("link-arg=-fuse-ld=lld".into());
     }
     if uses_cranelift(plan, unit) {
         a.push("-Z".into());

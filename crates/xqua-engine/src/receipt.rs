@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use xqua_bridge::{CrateHold, Note};
+use xqua_bridge::{CrateHold, Note, Purpose};
 use xqua_home::Home;
 use xqua_os::{Error, FileMode, Host, Result, atomic_write, replace_unsynced};
 
@@ -135,6 +135,56 @@ struct ReceiptLinker<'a> {
     target: Option<&'a str>,
 }
 
+const BYTE_WALK_INTERVAL_MS: u64 = 60_000;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct TargetBytesStamp {
+    v: u32,
+    last_checked_ms: u64,
+    bytes: u64,
+}
+
+fn target_bytes_stamp_path(home: &Home, target_dir: &Path) -> PathBuf {
+    let key = keys::key(
+        "xqua/target-bytes/v1",
+        &[target_dir.to_string_lossy().as_bytes()],
+    );
+    home.path("build/engine/owners")
+        .join(format!("target-{}.json", &key[..16]))
+}
+
+/// Cached byte total for `target_dir`. Avoids walking potentially large mixed
+/// target directories on every single-file edit while staying exact whenever
+/// the directory is unmeasured, near/over budget, or due for periodic refresh.
+fn cached_target_bytes(
+    host: &Host<'_>,
+    home: &Home,
+    target_dir: &Path,
+    now_ms: u64,
+    budget: u64,
+) -> u64 {
+    let stamp_path = target_bytes_stamp_path(home, target_dir);
+    let prev = std::fs::read(&stamp_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<TargetBytesStamp>(&bytes).ok())
+        .filter(|s| s.v == 1);
+    if let Some(prev) = prev
+        && prev.bytes <= budget
+        && prev.bytes.saturating_mul(2) <= budget
+        && now_ms.saturating_sub(prev.last_checked_ms) < BYTE_WALK_INTERVAL_MS
+    {
+        return prev.bytes;
+    }
+    let bytes = tree_bytes(target_dir);
+    let stamp = TargetBytesStamp {
+        v: 1,
+        last_checked_ms: now_ms,
+        bytes,
+    };
+    let _ = replace_unsynced(host.fs, &home.cas_tmp(), &stamp_path, &keys::canon(&stamp));
+    bytes
+}
+
 /// Rewrite the owner file, then write the receipt view unsynced (the
 /// authoritative receipt frame is committed through the journal).
 pub(crate) fn write(
@@ -144,6 +194,8 @@ pub(crate) fn write(
     _confirmed: &xqua_cas::Confirmed,
 ) -> Result<Written> {
     let plan = facts.plan;
+    let config = home.config(host)?;
+    let engine_budget = config.effective_engine_dir_budget_bytes();
     let path = owner_path(home, &plan.enginekey);
     let previous = std::fs::read(&path)
         .ok()
@@ -160,12 +212,12 @@ pub(crate) fn write(
     // A run that executed nothing wrote no artifact: the durable owner file
     // keeps its byte count and only its mtime is refreshed (GC
     // takes the later of `last_used_ms` and the mtime). Anything else, or a
-    // failed refresh, rewrites it durably.
-    let refreshed = match previous {
+    // failed refresh, rewrites it.
+    let refreshed = match &previous {
         Some(prev) if facts.executed == 0 && !facts.pruned => {
             owner.bytes = prev.bytes;
             owner.last_used_ms = prev.last_used_ms;
-            prev == owner
+            *prev == owner
                 && std::fs::File::options()
                     .write(true)
                     .open(&path)
@@ -175,18 +227,25 @@ pub(crate) fn write(
         _ => false,
     };
     if !refreshed {
-        if facts.executed > 0 || facts.pruned || owner.bytes == 0 {
+        let reuse_prev_bytes = previous.as_ref().is_some_and(|prev| {
+            !facts.pruned
+                && prev.bytes > 0
+                && prev.bytes.saturating_mul(2) <= engine_budget
+                && facts.ended_at.saturating_sub(prev.last_used_ms) < BYTE_WALK_INTERVAL_MS
+        });
+        if reuse_prev_bytes {
+            owner.bytes = previous.as_ref().map_or(0, |p| p.bytes);
+        } else if facts.executed > 0 || facts.pruned || owner.bytes == 0 {
             owner.bytes = tree_bytes(&plan.engine_dir);
         }
         owner.last_used_ms = facts.ended_at;
-        atomic_write(
-            host.fs,
-            &home.cas_tmp(),
-            &path,
-            &keys::canon(&owner),
-            FileMode::Private,
-        )
-        .map_err(|e| Error::from_io("engine.owner", e))?;
+        let payload = keys::canon(&owner);
+        let write_res = if plan.ctx.purpose == Purpose::Dev && previous.is_some() && !facts.pruned {
+            replace_unsynced(host.fs, &home.cas_tmp(), &path, &payload)
+        } else {
+            atomic_write(host.fs, &home.cas_tmp(), &path, &payload, FileMode::Private)
+        };
+        write_res.map_err(|e| Error::from_io("engine.owner", e))?;
     }
     let bytes = owner.bytes;
     let value = json!({
@@ -354,9 +413,14 @@ pub(crate) fn write(
     replace_unsynced(host.fs, &home.cas_tmp(), &path, &keys::canon(&value))
         .map_err(|e| Error::from_io("engine.receipt", e))?;
     let mut notes = Vec::new();
-    let config = home.config(host)?;
     let target_dir = plan.target_dir();
-    let target_bytes = tree_bytes(target_dir);
+    let target_bytes = cached_target_bytes(
+        host,
+        home,
+        target_dir,
+        facts.ended_at,
+        config.build_target_budget_bytes,
+    );
     if target_bytes > config.build_target_budget_bytes {
         notes.push(Note {
             kind: "build.target_over_budget",

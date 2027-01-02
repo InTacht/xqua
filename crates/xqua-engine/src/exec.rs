@@ -1088,6 +1088,14 @@ struct Coordinator<'r> {
     splice_shim: Option<Option<SpliceShim>>,
     /// Per-unit `XQUA_LD_SPLICE_DIR` (eligible local dev/test leaf units only).
     splice_dir: Vec<Option<PathBuf>>,
+    /// Per-unit ThinLTO module cache directory (`-C incremental=<dir>` on `lto = "thin"` root units).
+    thinlto_dir: Vec<Option<PathBuf>>,
+    /// Streaming test dispatch channel for `Mode::Test` compile-test pipelining.
+    stream_test_tx: Option<mpsc::Sender<test_run::StreamReadyUnit>>,
+    /// Cancel token for streaming tests (cancelled on compile failure).
+    stream_test_cancel: Option<xqua_build::CancelToken>,
+    /// Root test units already queued into the streaming test pool.
+    streamed_units: Vec<bool>,
 }
 
 #[derive(Clone, Debug)]
@@ -1219,6 +1227,8 @@ impl PreparedEngine {
             sentinels.push(ws_sentinel);
             ws_clock_dir = Some(dir);
         }
+        let stat_sentinels = sentinels.clone();
+        let stream_warm_hasher = warm_hasher.clone();
         let mut stat = StatCache::load(
             &layout.target_profile_dir.join("statcache"),
             sentinels,
@@ -1294,6 +1304,9 @@ impl PreparedEngine {
             sandbox_label: predicted.label(),
             read_patch_mode,
             remote: remote.as_ref(),
+            remote_actions: remote_actions.as_deref(),
+            stat_sentinels: &stat_sentinels,
+            warm_hasher: stream_warm_hasher.as_ref(),
             cancel: &cancel,
             progress,
             started_at,
@@ -1324,6 +1337,7 @@ impl PreparedEngine {
             mut co,
             result: loop_result,
             driven_ns,
+            streamed_tests,
         } = attempt;
         let uplifted = if loop_result.is_ok()
             && co.failure.is_none()
@@ -1401,6 +1415,7 @@ impl PreparedEngine {
                     read_patch_mode,
                     &cancel,
                     json_output,
+                    streamed_tests,
                 ) {
                     Ok(out) => out,
                     Err(err) => {
@@ -1716,6 +1731,9 @@ struct AttemptSetting<'a> {
     sandbox_label: String,
     read_patch_mode: ReadPatchMode,
     remote: Option<&'a Arc<dyn RemoteSharedStore>>,
+    remote_actions: Option<&'a dyn xqua_build::RemoteActionStore>,
+    stat_sentinels: &'a [Sentinel],
+    warm_hasher: Option<&'a Arc<dyn xqua_build::WarmFileHasher>>,
     cancel: &'a xqua_build::CancelToken,
     progress: ProgressLevel,
     started_at: u64,
@@ -1740,6 +1758,7 @@ struct Attempt<'a> {
     co: Coordinator<'a>,
     result: Result<()>,
     driven_ns: u64,
+    streamed_tests: BTreeMap<usize, test_run::SuiteSlotResult>,
 }
 
 impl<'a> AttemptSetting<'a> {
@@ -1907,6 +1926,10 @@ impl<'a> AttemptSetting<'a> {
             cc_cache_dir: vec![None; n],
             splice_shim: None,
             splice_dir: vec![None; n],
+            thinlto_dir: vec![None; n],
+            stream_test_tx: None,
+            stream_test_cancel: None,
+            streamed_units: vec![false; n],
             plan,
         };
         co.mark_local_units();
@@ -1917,6 +1940,38 @@ impl<'a> AttemptSetting<'a> {
             .clone()
             .unwrap_or_else(|| "cli".to_string());
         let checkout = plan.ctx.checkout_id.clone();
+        let root_test_count = plan
+            .graph
+            .units
+            .iter()
+            .filter(|u| {
+                u.root
+                    && matches!(
+                        u.key.target,
+                        Target::LibTest
+                            | Target::BinTest(_)
+                            | Target::Test(_)
+                            | Target::ExampleTest(_)
+                    )
+            })
+            .count();
+        let enable_stream_tests = plan.args.mode == Mode::Test
+            && !plan.args.no_run
+            && !plan.args.sequential
+            && plan.ctx.purpose != Purpose::Gate
+            && plan.jobs > 1
+            && root_test_count >= 2;
+        let streamed_results: Mutex<BTreeMap<usize, test_run::SuiteSlotResult>> =
+            Mutex::new(BTreeMap::new());
+        let stream_cancel = xqua_build::CancelToken::new();
+        let (stream_tx, stream_rx) = if enable_stream_tests {
+            let (tx, rx) = mpsc::channel::<test_run::StreamReadyUnit>();
+            co.stream_test_tx = Some(tx.clone());
+            co.stream_test_cancel = Some(stream_cancel.clone());
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
         let (job_tx, job_rx) = mpsc::channel::<Job>();
         let units = JobSource::Units(Arc::new(Mutex::new(job_rx)));
         let publications = co.publications.clone();
@@ -1924,8 +1979,74 @@ impl<'a> AttemptSetting<'a> {
         let spawned = std::sync::atomic::AtomicBool::new(false);
         let capacity = co.capacity.clone();
         let mut driven_ns = 0;
+        let stream_map = rustc_args::build_map(&plan.graph);
+        let stream_tmp_ready = Mutex::new(false);
         let loop_result = std::thread::scope(|scope| {
             let open = publications.as_ref().map(|queue| queue.close_on_drop());
+            if let Some(rx) = stream_rx {
+                let stream_stat = Mutex::new(
+                    StatCache::load(
+                        &self.layout.target_profile_dir.join("statcache"),
+                        self.stat_sentinels.to_vec(),
+                        false,
+                    )
+                    .with_warm_hasher(
+                        plan.inputs.workspace_root.clone(),
+                        self.warm_hasher.cloned(),
+                    ),
+                );
+                let stream_results_ref = &streamed_results;
+                let stream_map_ref = &stream_map;
+                let stream_tmp_ref = &stream_tmp_ready;
+                let stream_cancel_ref = &stream_cancel;
+                let cas = self.cas;
+                let layout = self.layout;
+                let tokens = self.tokens;
+                let remote_actions = self.remote_actions;
+                let held_roots = self.held_roots;
+                let sandbox_mode = self.sandbox_mode;
+                let sandbox_network = self.sandbox_network;
+                let read_patch_mode = self.read_patch_mode;
+                scope.spawn(move || {
+                    let _floor = xqua_os::rank_floor(28);
+                    while let Ok(ready) = rx.recv() {
+                        if cancel.is_cancelled()
+                            || stream_cancel_ref.is_cancelled()
+                            || xqua_os::termination_requested()
+                        {
+                            break;
+                        }
+                        if let Ok(Some(slot)) = test_run::run_streamed_unit(
+                            host,
+                            home,
+                            cas,
+                            plan,
+                            layout,
+                            stream_map_ref,
+                            tokens,
+                            &stream_stat,
+                            sched,
+                            remote_actions,
+                            held_roots,
+                            sandbox_mode,
+                            sandbox_network,
+                            read_patch_mode,
+                            stream_cancel_ref,
+                            root_test_count,
+                            &ready,
+                            stream_tmp_ref,
+                        ) {
+                            let failed_stop = !plan.args.no_fail_fast
+                                && matches!(&slot, test_run::SuiteSlotResult::Executed(_));
+                            stream_results_ref
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(ready.unit, slot);
+                            let _ = failed_stop;
+                        }
+                    }
+                });
+            }
             let mut ev_tx = Some(ev_tx);
             let mut ensure = || -> Result<()> {
                 if spawned.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -1979,6 +2100,12 @@ impl<'a> AttemptSetting<'a> {
             };
             let result = co.drive(&job_tx, &ev_rx, cancel, &mut ensure);
             driven_ns = host.clock.mono_ns().saturating_sub(start_ns);
+            // Close streaming test channel and cancel if compilation failed.
+            if result.is_err() || co.failure.is_some() {
+                stream_cancel.cancel();
+            }
+            co.stream_test_tx = None;
+            drop(stream_tx);
             // Drop `ensure` and its unmoved `ev_tx` before draining `ev_rx`;
             // otherwise an error returned before workers spawn self-deadlocks.
             #[allow(clippy::drop_non_drop)]
@@ -1994,6 +2121,11 @@ impl<'a> AttemptSetting<'a> {
             }
             result
         });
+        let streamed_tests = if loop_result.is_ok() && co.failure.is_none() {
+            streamed_results.into_inner().unwrap_or_default()
+        } else {
+            BTreeMap::new()
+        };
         // Every worker is joined. A run that ended in order holds no grant
         // (I1.3); one that failed returns what its units still held.
         let leaked = co.capacity.live();
@@ -2020,6 +2152,7 @@ impl<'a> AttemptSetting<'a> {
             co,
             result: loop_result,
             driven_ns,
+            streamed_tests,
         }
     }
 }
@@ -2651,6 +2784,11 @@ impl Coordinator<'_> {
             Ev::ClaimBusy => {
                 self.dispatched_at_ns[unit] = None;
             }
+            Ev::ExitFailed => {
+                if let Some(ref sc) = self.stream_test_cancel {
+                    sc.cancel();
+                }
+            }
             Ev::Cancel if matches!(prev, State::Running | State::MetaReady) => {
                 let elapsed = self.take_elapsed_ms(unit);
                 let ms = if self.reports[unit].action_key.is_some() {
@@ -2662,7 +2800,52 @@ impl Coordinator<'_> {
             }
             _ => {}
         }
+        if prev != State::Done && next == State::Done && self.stream_test_tx.is_some() {
+            self.maybe_stream_test_unit(unit);
+        }
         Ok(())
+    }
+
+    fn maybe_stream_test_unit(&mut self, unit: usize) {
+        if self.failure.is_some() {
+            return;
+        }
+        if !self.plan.graph.units[unit].root {
+            return;
+        }
+        let target = self.plan.graph.units[unit].key.target;
+        if !matches!(target, Target::LibTest | Target::BinTest(_)) {
+            return;
+        }
+        let active_compile = self.capacity.live() > 0 || self.reports[unit].action_key.is_some();
+        if !active_compile || !self.states.iter().any(|&s| !is_terminal(s)) {
+            return;
+        }
+        self.send_stream_test_unit(unit);
+    }
+
+    fn send_stream_test_unit(&mut self, unit: usize) {
+        if self.streamed_units[unit] || self.stream_test_tx.is_none() {
+            return;
+        }
+        let is_local = self.local(unit);
+        let accepts_local = is_local
+            || (self.incremental.is_on()
+                && self.marks.stands(incremental::Barrier::Reads)
+                && self.origin.contains(&Origin::Local));
+        let ready = test_run::StreamReadyUnit {
+            unit,
+            unit_key: self.key[unit].clone(),
+            is_local,
+            accepts_local,
+            runs: self.directives.clone(),
+            outs: self.run_out.clone(),
+        };
+        if let Some(ref tx) = self.stream_test_tx
+            && tx.send(ready).is_ok()
+        {
+            self.streamed_units[unit] = true;
+        }
     }
 
     /// The transitive lib units a unit compiles against.
@@ -5341,8 +5524,16 @@ impl Coordinator<'_> {
         };
         let unit_tokens = ext_tokens.as_ref().unwrap_or(&self.tokens);
         let argv_norm = unit_tokens.argv(&invocation.argv[1..]);
-        let env_norm = unit_tokens.env(&invocation.env, ENV_UNKEYED);
+        let mut env_norm = unit_tokens.env(&invocation.env, ENV_UNKEYED);
         let is_path = pkg.registry.is_none();
+        if is_path
+            && !matches!(u.key.target, Target::Run | Target::BuildScript)
+            && !unit_has_version_reading_ws_proc_macro(graph, unit)
+        {
+            for var in keys::PKG_VERSION_UNKEYED {
+                xqua_os::env_remove(&mut env_norm, var);
+            }
+        }
         let manifest_dir = pkg.manifest.dir.to_string_lossy();
         let manifest_path = pkg.manifest.manifest_path.to_string_lossy();
         let has_ws_env = env_norm.iter().any(|(k, v)| {
@@ -7100,6 +7291,26 @@ impl Coordinator<'_> {
             );
             self.splice_dir[unit] = Some(sdir);
         }
+        let thinlto_eligible = !is_run
+            && !self.gate
+            && self.incr_dir[unit].is_none()
+            && self.plan.graph.units[unit].lto == crate::graph::Lto::Run(Some("thin"))
+            && (!xqua_os::in_suite()
+                || std::env::var_os("XQUA_THINLTO_CACHE").as_deref()
+                    == Some(std::ffi::OsStr::new("1")))
+            && xqua_os::env_get(&self.plan.caller_env, "CARGO_INCREMENTAL") != Some("0")
+            && xqua_os::env_get(&self.plan.caller_env, "XQUA_THINLTO_CACHE") != Some("0")
+            && self.plan.args.incremental != Some(xqua_home::IncrementalMode::Off);
+        if thinlto_eligible {
+            let tdir = self.layout.target_profile_dir.join("thinlto").join(format!(
+                "{}-{}",
+                self.plan.graph.crate_name(unit),
+                self.plan.graph.units[unit].metadata
+            ));
+            self.thinlto_dir[unit] = Some(tdir);
+        } else {
+            self.thinlto_dir[unit] = None;
+        }
         let graph = &self.plan.graph;
         // The writable directories, open from here until the unit starts.
         let mut held = Vec::new();
@@ -7172,6 +7383,10 @@ impl Coordinator<'_> {
                 let sroot = self.require_owned(sdir)?;
                 held.push(HeldDir::create_below(sroot, sdir).map_err(io("engine.out_dir"))?);
             }
+            if let Some(tdir) = &self.thinlto_dir[unit] {
+                let troot = self.require_owned(tdir)?;
+                held.push(HeldDir::create_below(troot, tdir).map_err(io("engine.out_dir"))?);
+            }
             #[cfg(windows)]
             unlink_stale_link_outputs(&art);
             #[cfg(target_os = "macos")]
@@ -7220,6 +7435,9 @@ impl Coordinator<'_> {
         argv.extend(self.marks.args(graph, unit).into_iter().flatten());
         if let Some(dir) = self.incr_dir[unit].as_ref().filter(|_| self.incr[unit]) {
             argv.extend(dir.args());
+        } else if let Some(tdir) = &self.thinlto_dir[unit] {
+            argv.push("-C".to_string());
+            argv.push(format!("incremental={}", tdir.display()));
         }
         let mut sandbox = self.unit_policy(unit, is_run);
         for dir in held {
@@ -7269,6 +7487,15 @@ impl Coordinator<'_> {
             && dir_has_no_symlinks(cc_cache)
         {
             trace_skip_dir = std::fs::canonicalize(cc_cache)
+                .ok()
+                .map(xqua_os::simplify_windows_verbatim);
+        } else if !is_run
+            && let Some(tdir) = &self.thinlto_dir[unit]
+            && read_patch != ReadPatchMode::Off
+            && tdir.starts_with(&self.layout.engine_dir)
+            && dir_has_no_symlinks(tdir)
+        {
+            trace_skip_dir = std::fs::canonicalize(tdir)
                 .ok()
                 .map(xqua_os::simplify_windows_verbatim);
         }
@@ -7343,6 +7570,9 @@ impl Coordinator<'_> {
             }
             if let Some(sdir) = &self.splice_dir[unit] {
                 rw.push(sdir.clone());
+            }
+            if let Some(tdir) = &self.thinlto_dir[unit] {
+                rw.push(tdir.clone());
             }
             if self.graph().is_integration_test(unit) && self.plan.withheld_target_dir().is_none() {
                 rw.push(self.plan.target_dir().join("tmp"));
@@ -8369,6 +8599,49 @@ impl Coordinator<'_> {
             },
         }))
     }
+}
+
+/// Returns true when `unit` depends on a workspace proc-macro package whose
+/// `.rs` sources mention `CARGO_PKG_VERSION` (conservative guard against
+/// untracked `std::env::var("CARGO_PKG_VERSION*")` inside local proc-macros).
+fn unit_has_version_reading_ws_proc_macro(graph: &UnitGraph, unit: usize) -> bool {
+    let mut visited = BTreeSet::new();
+    let mut stack: Vec<usize> = graph.units[unit].deps.iter().map(|d| d.unit).collect();
+    while let Some(dep) = stack.pop() {
+        if !visited.insert(dep) {
+            continue;
+        }
+        let pkg = graph.pkg(dep);
+        if pkg.registry.is_none() && pkg.is_proc_macro() {
+            let mut dirs = vec![pkg.manifest.dir.clone()];
+            while let Some(dir) = dirs.pop() {
+                let Ok(entries) = std::fs::read_dir(&dir) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        if path
+                            .file_name()
+                            .is_some_and(|n| n != "target" && n != ".git")
+                        {
+                            dirs.push(path);
+                        }
+                    } else if path.extension().is_some_and(|e| e == "rs")
+                        && std::fs::read(&path)
+                            .ok()
+                            .is_some_and(|b| b.windows(17).any(|w| w == b"CARGO_PKG_VERSION"))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        for next in &graph.units[dep].deps {
+            stack.push(next.unit);
+        }
+    }
+    false
 }
 
 /// The window rule against the sentinel on the path's own device; a

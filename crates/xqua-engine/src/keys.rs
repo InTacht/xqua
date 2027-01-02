@@ -373,6 +373,17 @@ impl BsPre<'_> {
     }
 }
 
+/// Package version environment variables omitted from `RustcPre.env_norm` for
+/// workspace/path compile units whose compilation records actual `env!` /
+/// `option_env!` reads via rustc dep-info (`slot.env_deps`).
+pub(crate) const PKG_VERSION_UNKEYED: &[&str] = &[
+    "CARGO_PKG_VERSION",
+    "CARGO_PKG_VERSION_MAJOR",
+    "CARGO_PKG_VERSION_MINOR",
+    "CARGO_PKG_VERSION_PATCH",
+    "CARGO_PKG_VERSION_PRE",
+];
+
 /// Names never keyed: the jobserver path, the scheduler's additions, and the
 /// width.
 pub(crate) const ENV_UNKEYED: &[&str] = &[

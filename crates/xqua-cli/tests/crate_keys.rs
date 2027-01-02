@@ -416,7 +416,8 @@ fn test_crate_key_root_version_bump() {
     let first = world.build(&ws, &[]);
     first.assert_ran(&["app 0.1.0", "base 1.0.0", "leaf 1.0.0", "mid 1.0.0"]);
     world.relock(&ws, "0.1.1", &CHAIN);
-    world.build(&ws, &[]).assert_ran(&["app 0.1.1"]);
+    // `app` does not read `CARGO_PKG_VERSION*`, so the version cutoff keeps all units fresh.
+    world.build(&ws, &[]).assert_ran(&[]);
     assert_eq!(run_app(&ws), ["11", "5"]);
     world.build(&ws, &[]).assert_ran(&[]);
 }

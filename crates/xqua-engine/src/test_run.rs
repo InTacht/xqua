@@ -20,7 +20,7 @@ use xqua_bridge::{Note, Purpose};
 use xqua_build::{
     CancelToken, CaptureClock, CapturedReadPatch, CrateReads, DiagnosticLevel, DiagnosticSpan,
     DiagnosticSummary, EphemeralOutcome, NormalizeConfig, ProcessOutcome, RemoteActionStore,
-    Scheduler, Sink, Stream, SysfsReads, TracedEphemeralRequest, capture_confined_manifest,
+    Scheduler, Sink, Stream, SysfsReads, TracedEphemeralRequest, capture_confined_manifest_with,
     materialize_read_patch_tracked, parse_libtest_failure_diffs, tool_at,
 };
 use xqua_cas::{
@@ -378,6 +378,7 @@ fn confined_manifest_roots(
 }
 
 struct SuiteSpec {
+    unit: usize,
     suite_id: String,
     unit_label: String,
     exe: PathBuf,
@@ -417,7 +418,7 @@ struct DoctestSpec {
     no_cache_reason: Option<(&'static str, String)>,
 }
 
-struct ExecutedCapture {
+pub(crate) struct ExecutedCapture {
     /// Kept until the trace is evaluated, which follows links in there.
     temp: RunTempDir,
     outcome: EphemeralOutcome,
@@ -430,7 +431,7 @@ struct ExecutedCapture {
     remote_warning: Option<(String, String)>,
 }
 
-enum SuiteSlotResult {
+pub(crate) enum SuiteSlotResult {
     Cancelled,
     ReplayedLocal {
         record: TestResultRecord,
@@ -445,6 +446,52 @@ enum SuiteSlotResult {
         bytes_down: u64,
     },
     Executed(Box<ExecutedCapture>),
+}
+
+/// Ready root test unit streamed from `Coordinator` during `Mode::Test` compilation.
+pub(crate) struct StreamReadyUnit {
+    pub(crate) unit: usize,
+    pub(crate) unit_key: String,
+    pub(crate) is_local: bool,
+    pub(crate) accepts_local: bool,
+    pub(crate) runs: Vec<Option<Directives>>,
+    pub(crate) outs: Vec<PathBuf>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct TestDurations {
+    v: u32,
+    #[serde(default)]
+    suites: BTreeMap<String, u64>,
+}
+
+const TEST_DURATIONS_FILE: &str = "test-durations.json";
+
+fn load_test_durations(engine_dir: &Path) -> BTreeMap<String, u64> {
+    std::fs::read(engine_dir.join(TEST_DURATIONS_FILE))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<TestDurations>(&bytes).ok())
+        .filter(|d| d.v == 1)
+        .map(|d| d.suites)
+        .unwrap_or_default()
+}
+
+fn save_test_durations(
+    host: &Host<'_>,
+    home: &Home,
+    engine_dir: &Path,
+    durations: &BTreeMap<String, u64>,
+) {
+    let payload = TestDurations {
+        v: 1,
+        suites: durations.clone(),
+    };
+    let _ = xqua_os::replace_unsynced(
+        host.fs,
+        &home.cas_tmp(),
+        &engine_dir.join(TEST_DURATIONS_FILE),
+        &keys::canon(&payload),
+    );
 }
 
 enum RunnerEvent {
@@ -685,6 +732,7 @@ struct LptRecord {
     id: usize,
     class: u8,
     bytes: u64,
+    duration_ms: Option<u64>,
     name: String,
 }
 
@@ -693,11 +741,24 @@ fn sort_lpt_records(mut rows: Vec<LptRecord>, sequential: bool) -> Vec<LptRecord
         return rows;
     }
     rows.sort_by(|a, b| {
-        a.class
-            .cmp(&b.class)
-            .then(b.bytes.cmp(&a.bytes))
-            .then(a.name.cmp(&b.name))
-            .then(a.id.cmp(&b.id))
+        let a_dur = a.duration_ms.filter(|&d| d > 0);
+        let b_dur = b.duration_ms.filter(|&d| d > 0);
+        match (a_dur, b_dur) {
+            (Some(da), Some(db)) => db
+                .cmp(&da)
+                .then(a.class.cmp(&b.class))
+                .then(b.bytes.cmp(&a.bytes))
+                .then(a.name.cmp(&b.name))
+                .then(a.id.cmp(&b.id)),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => a
+                .class
+                .cmp(&b.class)
+                .then(b.bytes.cmp(&a.bytes))
+                .then(a.name.cmp(&b.name))
+                .then(a.id.cmp(&b.id)),
+        }
     });
     rows
 }
@@ -867,6 +928,7 @@ fn ordered_test_units(
     graph: &UnitGraph,
     sequential: bool,
     binary_bytes: impl Fn(usize) -> u64,
+    historical_durations: &BTreeMap<String, u64>,
 ) -> Vec<usize> {
     let mut out = Vec::new();
     for &pkg in &graph.selected {
@@ -907,11 +969,15 @@ fn ordered_test_units(
     }
     let rows = out
         .into_iter()
-        .map(|unit| LptRecord {
-            id: unit,
-            class: lpt_class(graph.units[unit].key.target),
-            bytes: binary_bytes(unit),
-            name: test_unit_tie_name(graph, unit),
+        .map(|unit| {
+            let sid = suite_id_for_unit(graph, unit);
+            LptRecord {
+                id: unit,
+                class: lpt_class(graph.units[unit].key.target),
+                bytes: binary_bytes(unit),
+                duration_ms: historical_durations.get(&sid).copied(),
+                name: test_unit_tie_name(graph, unit),
+            }
         })
         .collect();
     sort_lpt_records(rows, sequential)
@@ -1804,6 +1870,7 @@ fn evaluate_executed_capture(
     parsed: &ParsedOutput,
     capture: &ExecutedCapture,
     local_files: Option<&LocalFiles>,
+    stat_mutex: &Mutex<&mut StatCache>,
 ) -> Result<EvaluatedRun> {
     let seatbelt_net_enforced = matches!(
         capture.sandbox_status,
@@ -1814,11 +1881,19 @@ fn evaluate_executed_capture(
     );
     let captured = if let Some(conf_cfg) = confined {
         if seatbelt_net_enforced {
-            capture_confined_manifest(
+            capture_confined_manifest_with(
                 &plan.inputs.workspace_root,
                 &conf_cfg.manifest_roots,
                 &conf_cfg.excludes,
                 capture.t0,
+                |path| {
+                    let mut guard = stat_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                    match guard.file(path) {
+                        Ok(Some(h)) => Ok(Some(h.blob)),
+                        Ok(None) => Ok(None),
+                        Err(e) => Err(Error::from_io("readpatch.read", e)),
+                    }
+                },
             )?
         } else {
             CapturedReadPatch {
@@ -2334,6 +2409,7 @@ pub(crate) fn run(
     read_patch_mode: ReadPatchMode,
     cancel: &CancelToken,
     json_output: bool,
+    mut pre_results: BTreeMap<usize, SuiteSlotResult>,
 ) -> Result<TestRunOutcome> {
     let graph = &plan.graph;
     if !graph.doctests.is_empty() && !plan.rustdoc.is_file() {
@@ -2408,9 +2484,14 @@ pub(crate) fn run(
         test_cfg.strict_ro_workspace,
     );
 
-    let test_units = ordered_test_units(graph, plan.args.sequential, |unit| {
-        compiled_test_bytes(graph, layout, unit)
-    });
+    let mut historical_durations = load_test_durations(&layout.engine_dir);
+    let mut durations_dirty = false;
+    let test_units = ordered_test_units(
+        graph,
+        plan.args.sequential,
+        |unit| compiled_test_bytes(graph, layout, unit),
+        &historical_durations,
+    );
     let mut summary = TestSummary {
         suites_pruned: graph.pruned_suite_ids.len(),
         ..TestSummary::default()
@@ -2781,6 +2862,7 @@ pub(crate) fn run(
         });
         let cache_eligible = no_cache_reason.is_none();
         suites.push(SuiteSpec {
+            unit,
             suite_id,
             unit_label: graph.label(unit),
             exe,
@@ -3043,14 +3125,35 @@ pub(crate) fn run(
     };
 
     if !suites.is_empty() {
-        let mut slot_results: Vec<Option<SuiteSlotResult>> =
-            (0..suites.len()).map(|_| None).collect();
+        let mut slot_results: Vec<Option<SuiteSlotResult>> = suites
+            .iter()
+            .map(|spec| pre_results.remove(&spec.unit))
+            .collect();
         let mut par_user_terminated = false;
         let mut par_cancelled = false;
 
         if workers == 1 {
             let _bridge = SignalBridge::new(cancel);
             for (suite_idx, spec) in suites.iter().enumerate() {
+                if let Some(existing) = slot_results[suite_idx].as_ref() {
+                    match existing {
+                        SuiteSlotResult::Cancelled => {}
+                        SuiteSlotResult::ReplayedLocal { stdout, stderr, .. }
+                        | SuiteSlotResult::ReplayedRemote { stdout, stderr, .. } => {
+                            flush_replayed_output(&spec.header, stdout, stderr, json_output);
+                        }
+                        SuiteSlotResult::Executed(cap) => {
+                            let parsed = parse_test_output(&cap.outcome.stdout);
+                            flush_suite_output(
+                                &spec.header,
+                                &cap.outcome,
+                                &parsed.failing,
+                                json_output,
+                            );
+                        }
+                    }
+                    continue;
+                }
                 if check_cancel(cancel) {
                     par_cancelled = true;
                     stopped = true;
@@ -3447,7 +3550,11 @@ pub(crate) fn run(
                         &parsed,
                         &cap,
                         local_files.as_ref(),
+                        &stat_mutex,
                     )?;
+                    historical_durations
+                        .insert(spec.suite_id.clone(), cap.outcome.duration_ms.max(1));
+                    durations_dirty = true;
                     if observed_read_patch_backend.is_none()
                         && evaluated.read_patch_backend != "off"
                     {
@@ -3886,6 +3993,7 @@ pub(crate) fn run(
                         &parsed,
                         &cap,
                         local_files.as_ref(),
+                        &stat_mutex,
                     )?;
                     if observed_read_patch_backend.is_none()
                         && evaluated.read_patch_backend != "off"
@@ -4085,6 +4193,9 @@ pub(crate) fn run(
         })?;
     }
 
+    if durations_dirty {
+        save_test_durations(host, home, &layout.engine_dir, &historical_durations);
+    }
     let (test_cache_roots, witness_cap_exceeded) =
         build_bounded_cache_roots(root_records, root_blobs);
     summary.test_cache_roots = test_cache_roots;
@@ -4116,6 +4227,395 @@ pub(crate) fn run(
         witness_cap_exceeded: false,
         remote_stats,
     })
+}
+
+/// Execute or replay one ready root test binary while remaining compile units
+/// are still linking. Returns `Ok(None)` when the unit should be deferred to
+/// the post-compile pass (for example when quarantined or when local-unit
+/// state is not yet final).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_streamed_unit(
+    host: &Host<'_>,
+    home: &Home,
+    cas: &Cas<'_>,
+    plan: &EnginePlan,
+    layout: &Layout,
+    map: &BuildMap,
+    tokens: &Tokens,
+    stat: &Mutex<StatCache>,
+    sched: &Scheduler<'_>,
+    remote: Option<&dyn RemoteActionStore>,
+    held_roots: &[Arc<HeldDir>],
+    sandbox_mode: SandboxMode,
+    _sandbox_network: bool,
+    read_patch_mode: ReadPatchMode,
+    cancel: &CancelToken,
+    total_test_units: usize,
+    ready: &StreamReadyUnit,
+    tmp_ready: &Mutex<bool>,
+) -> Result<Option<SuiteSlotResult>> {
+    if cancel.is_cancelled() || xqua_os::termination_requested() {
+        return Ok(None);
+    }
+    let graph = &plan.graph;
+    let unit = ready.unit;
+    let Some(exe) = rustc_args::artifacts(graph, layout, unit).link else {
+        return Ok(None);
+    };
+    if !exe.is_file() {
+        return Ok(None);
+    }
+    let is_gate = plan.ctx.purpose == Purpose::Gate;
+    if is_gate {
+        return Ok(None);
+    }
+    let test_cfg = &plan.test_policy.config;
+    let flag = plan.args.test_sandbox_override();
+    let mut posture = TestPosture::resolve(test_cfg, flag, DEFAULT_TEST_NETWORK);
+    if let Some(ceiling) = plan.args.ceiling() {
+        posture = posture.within(ceiling);
+    }
+    if let Some(profile) = &plan.test_policy.capability_profile {
+        posture.within_capability_profile(profile);
+    }
+    let (test_sandbox_mode, test_network) = (posture.mode, posture.network);
+    let effective_rp_mode = if test_sandbox_mode == TestSandboxMode::Off {
+        ReadPatchMode::Off
+    } else if test_cfg.cache == TestCacheMode::Require && !plan.args.no_test_cache {
+        ReadPatchMode::Require
+    } else {
+        read_patch_mode
+    };
+    let replay_scope = if test_cfg.env_isolation == xqua_home::TestEnvIsolation::Strict
+        && posture.confines()
+        && !test_network
+    {
+        "portable"
+    } else {
+        "local"
+    };
+    let allow_confined = cfg!(target_os = "macos") && posture.confines();
+    let confined_candidate = cfg!(target_os = "macos")
+        && posture.confines()
+        && !test_network
+        && effective_rp_mode != ReadPatchMode::Off;
+    let external_path_deps = confined_candidate && has_external_path_deps(host, plan);
+    let confined_enabled =
+        confined_candidate && test_cfg.strict_ro_workspace && !external_path_deps;
+    let expanded_test_inputs = if confined_enabled {
+        expand_test_inputs(
+            host,
+            &plan.inputs.workspace_root,
+            &plan.test_policy.test_inputs,
+        )?
+    } else {
+        Vec::new()
+    };
+    let suite_id = suite_id_for_unit(graph, unit);
+    let now_ms = host.clock.wall_ms();
+    let ws_key = quarantine::workspace_key(host, &plan.inputs.workspace_root);
+    let ledger = quarantine::load_ledger_readonly(host, home, &ws_key)?
+        .unwrap_or_else(|| FlakeLedger::empty(ws_key));
+    let quarantined = ledger.is_quarantined(&suite_id, &plan.test_policy.pinned_quarantine, now_ms);
+    let suspected = ledger.is_suspected(&suite_id);
+
+    let u = &graph.units[unit];
+    let pkg_manifest = &graph.packages[u.key.pkg].manifest;
+    let is_it = graph.is_integration_test(unit);
+    let own_run = graph.own_run(unit);
+    let out_dir = own_run.and_then(|r| ready.outs.get(r).map(PathBuf::as_path));
+    let own_directive_envs = own_run
+        .and_then(|r| ready.runs.get(r).and_then(|o| o.as_ref()))
+        .map(|d| d.envs.as_slice())
+        .unwrap_or(&[]);
+    let bin_exes = if is_it {
+        rustc_args::bin_exes_map(plan, pkg_manifest, &u.key.features)
+    } else {
+        BTreeMap::new()
+    };
+    let plugin_search_dirs: Vec<PathBuf> =
+        rustc_args::plugin_search_paths(plan, layout, &map.plugins[unit], &ready.runs, false)
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+    let placeholder_scratch = home.path("build/scratch");
+    let mut base_env = rustc_args::resolve_test_env(
+        plan,
+        layout,
+        u.key.pkg,
+        &graph.crate_name(unit),
+        own_run,
+        &map.plugins[unit],
+        &ready.runs,
+        &ready.outs,
+        &u.key.features,
+        is_it,
+        Some(&placeholder_scratch),
+    );
+    if posture.confines() {
+        confine_home(
+            host,
+            plan,
+            &mut base_env,
+            own_directive_envs,
+            &placeholder_scratch,
+        );
+    }
+    let target_label = target_label_for_unit(graph, unit);
+    let target_exact_key = match u.key.target {
+        Target::LibTest => Some((
+            pkg_manifest.name.clone(),
+            "lib".to_string(),
+            pkg_manifest.name.clone(),
+        )),
+        Target::BinTest(i) => Some((
+            pkg_manifest.name.clone(),
+            "bin".to_string(),
+            pkg_manifest.bins[i].name.clone(),
+        )),
+        Target::Test(i) => Some((
+            pkg_manifest.name.clone(),
+            "test".to_string(),
+            pkg_manifest.tests[i].name.clone(),
+        )),
+        _ => None,
+    };
+    let mut effective_test_args = plan.args.test_args.clone();
+    if plan.args.test_name.is_none()
+        && effective_test_args.is_empty()
+        && let Some(ref key) = target_exact_key
+        && let Some(exact_tests) = plan.args.per_target_tests.get(key)
+        && !exact_tests.is_empty()
+    {
+        effective_test_args.push("--exact".to_string());
+        effective_test_args.extend(exact_tests.iter().cloned());
+    }
+    let eff_confinement =
+        confined_enabled.then(|| resolve_effective_confinement(test_cfg.confinement, is_it));
+    let confinement_tag = eff_confinement.map(|mode| {
+        confined_key_tag(
+            mode,
+            &plan.inputs.workspace_root,
+            &pkg_manifest.dir,
+            &expanded_test_inputs,
+        )
+    });
+    let workers = effective_workers(plan.jobs, plan.args.sequential, total_test_units);
+    let cargo_bin = rustc_args::cargo_exe(plan).map(PathBuf::from);
+    let sandbox_posture = (
+        test_sandbox_mode.as_str(),
+        test_network,
+        test_cfg.strict_ro_workspace,
+    );
+    let external_pkgs = external_pkg_dirs(plan);
+    let mut suite_key = {
+        let mut guard = stat.lock().unwrap_or_else(|e| e.into_inner());
+        test_cache::compute_bin_test_key(
+            &BinTestKeyInputs {
+                target: &plan.target,
+                package_name: &pkg_manifest.name,
+                target_label: &target_label,
+                exe: &exe,
+                bin_exes: &bin_exes,
+                plugin_search_dirs: &plugin_search_dirs,
+                out_dir,
+                own_directive_envs,
+                test_name: plan.args.test_name.as_deref(),
+                test_args: &effective_test_args,
+                workers,
+                env_exec: &base_env.exec,
+                tokens,
+                pkg_dir: &pkg_manifest.dir,
+                scratch_dir: &placeholder_scratch,
+                cargo_exe: cargo_bin.as_deref(),
+                isolation_mode: base_env.isolation_mode,
+                env_allowlist: &test_cfg.env_allowlist,
+                sandbox_posture,
+                replay_scope: suite_scope(confined_enabled, replay_scope, ready.is_local),
+                confinement_tag: confinement_tag.as_deref(),
+            },
+            &mut guard,
+        )?
+    };
+    separate_untracked_records(&mut suite_key, &external_pkgs);
+    suite_key.accepts_local = ready.accepts_local;
+
+    let tmp = plan.target_dir().join("tmp");
+    let needs_tmp = is_it;
+    if needs_tmp {
+        xqua_bridge::validate_target_dir_chain(
+            plan.containment_root(),
+            plan.target_dir(),
+            &tmp,
+            true,
+        )?;
+    }
+    let tracked_external_ro = staged_sibling_bins(plan, layout, &bin_exes);
+    let allowed_external_ro = build_allowed_external_ro(
+        plan,
+        layout,
+        &exe,
+        out_dir,
+        &ready.outs,
+        &bin_exes,
+        &tracked_external_ro,
+        &plugin_search_dirs,
+        &tmp,
+        test_network,
+    );
+    let machine_ro = test_access::Machine {
+        env: &plan.user_env,
+        workspace_root: &plan.inputs.workspace_root,
+        xqua_home: home.root(),
+    }
+    .readable(host, test_network);
+    let sandbox_policy = if let Some(mode) = eff_confinement {
+        let mut engine_overrides = vec![
+            exe.clone(),
+            layout.target_deps.clone(),
+            layout.host_deps.clone(),
+        ];
+        if let Some(parent) = exe.parent() {
+            engine_overrides.push(parent.to_path_buf());
+        }
+        if let Some(out) = out_dir {
+            engine_overrides.push(out.to_path_buf());
+        }
+        engine_overrides.extend(bin_exe_roots(plan, &bin_exes));
+        engine_overrides.extend(tracked_external_ro.iter().cloned());
+        engine_overrides.extend(plugin_search_dirs.iter().cloned());
+        Some(build_confined_sandbox_policy(
+            &plan.inputs.workspace_root,
+            &pkg_manifest.dir,
+            plan.target_dir(),
+            mode,
+            test_sandbox_mode,
+            &allowed_external_ro,
+            &engine_overrides,
+            &expanded_test_inputs,
+            &tmp,
+        )?)
+    } else {
+        build_test_sandbox_policy(
+            &plan.inputs.workspace_root,
+            test_sandbox_mode,
+            test_network,
+            test_cfg.strict_ro_workspace,
+            &allowed_external_ro,
+            &machine_ro,
+            &tmp,
+        )
+    };
+    let sandbox_policy = hold_roots(sandbox_policy, held_roots);
+    let mut argv = vec![exe.to_string_lossy().into_owned()];
+    if let Some(name) = &plan.args.test_name {
+        argv.push(name.clone());
+    }
+    argv.extend(effective_test_args.iter().cloned());
+    let workdir = pkg_manifest.dir.clone();
+
+    let cache_eligible = !plan.args.no_test_cache
+        && test_cfg.cache != TestCacheMode::Off
+        && !plan.args.rerun_flaky
+        && effective_rp_mode != ReadPatchMode::Off
+        && !(confined_candidate && (!test_cfg.strict_ro_workspace || external_path_deps))
+        && !quarantined
+        && !suspected
+        && base_env.env_isolated;
+
+    let open_network_label = test_network
+        .then(|| {
+            xqua_os::predict_status(&SandboxPolicy {
+                mode: test_sandbox_mode.os_mode().unwrap_or(SandboxMode::Off),
+                network: test_network,
+                ..SandboxPolicy::default()
+            })
+            .map(|status| status.label())
+            .ok()
+        })
+        .flatten();
+
+    let lookup = if cache_eligible {
+        let mut guard = stat.lock().unwrap_or_else(|e| e.into_inner());
+        let stat_ref_mutex = Mutex::new(&mut *guard);
+        lookup_cas_or_kept(
+            cas,
+            remote,
+            &layout.engine_dir,
+            &suite_id,
+            &plan.inputs.workspace_root,
+            &stat_ref_mutex,
+            &suite_key,
+            false,
+            test_sandbox_mode,
+            allow_confined,
+            open_network_label.as_deref(),
+        )?
+    } else {
+        CacheLookup::Miss {
+            stale_reason: None,
+            remote_warning: None,
+        }
+    };
+
+    let result = match lookup {
+        CacheLookup::HitLocal {
+            record,
+            stdout,
+            stderr,
+        } => SuiteSlotResult::ReplayedLocal {
+            record,
+            stdout,
+            stderr,
+        },
+        CacheLookup::HitRemote {
+            record,
+            stdout,
+            stderr,
+            read_patch_bytes,
+            bytes_down,
+        } => SuiteSlotResult::ReplayedRemote {
+            record,
+            stdout,
+            stderr,
+            read_patch_bytes,
+            bytes_down,
+        },
+        CacheLookup::Miss {
+            stale_reason,
+            remote_warning,
+        } => {
+            let mut exec_env = base_env;
+            apply_test_threads_env(&mut exec_env.exec, 1, &plan.args.test_args);
+            let mut cap = execute_suite_traced(
+                host,
+                home,
+                plan,
+                sched,
+                cancel,
+                &tmp,
+                needs_tmp,
+                tmp_ready,
+                &exe,
+                &argv,
+                &workdir,
+                &exec_env,
+                sandbox_policy,
+                effective_rp_mode,
+                eff_confinement.is_some(),
+                Box::new(NullSink),
+            )?;
+            cap.stale_reason = stale_reason;
+            cap.remote_warning = remote_warning;
+            if cap.outcome.outcome == ProcessOutcome::Cancelled {
+                SuiteSlotResult::Cancelled
+            } else {
+                SuiteSlotResult::Executed(Box::new(cap))
+            }
+        }
+    };
+    let _ = (sandbox_mode, &ready.unit_key);
+    Ok(Some(result))
 }
 
 /// Whether every sandboxed suite so far had its own loopback, after one more with
@@ -4203,6 +4703,7 @@ fn run_parallel_suites(
     let mut any_failed = false;
     let mut user_terminated = false;
     let mut next_flush_idx = 0usize;
+    let pre_done: Vec<bool> = slot_results.iter().map(Option::is_some).collect();
 
     let flush_slot = |idx: usize, slot: &SuiteSlotResult, json_output: bool| {
         let header = &suites[idx].header;
@@ -4219,15 +4720,49 @@ fn run_parallel_suites(
         }
     };
 
+    while next_flush_idx < suites.len() {
+        let Some(slot) = slot_results[next_flush_idx].as_ref() else {
+            break;
+        };
+        flush_slot(next_flush_idx, slot, json_output);
+        next_flush_idx += 1;
+    }
+
+    let remaining_to_run = pre_done.iter().filter(|&&done| !done).count();
+    if remaining_to_run == 0 {
+        for (suite_idx, slot_opt) in slot_results.iter().enumerate() {
+            match slot_opt {
+                Some(SuiteSlotResult::Cancelled) => any_cancelled = true,
+                Some(SuiteSlotResult::Executed(cap)) => {
+                    let warn_lenient = suites[suite_idx].quarantined
+                        && !plan.args.rerun_flaky
+                        && !is_gate
+                        && quarantine_mode == QuarantineMode::Warn;
+                    if !warn_lenient && map_failure(cap.outcome.outcome).is_some() {
+                        any_failed = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let cancelled = user_terminated || any_cancelled || cancel.is_cancelled();
+        let stopped = (any_failed && !plan.args.no_fail_fast && flake_retries == 0) || cancelled;
+        return Ok((user_terminated, cancelled, stopped));
+    }
+
     std::thread::scope(|s| {
         for _ in 0..workers {
             let tx = ev_tx.clone();
-            s.spawn(|| {
+            let pre_done = &pre_done;
+            let next_idx = &next_idx;
+            let stop_dispatch = &stop_dispatch;
+            let budget = &budget;
+            s.spawn(move || {
                 let _floor = xqua_os::rank_floor(28);
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let mut guard = WorkerPanicGuard {
                         armed: true,
-                        stop_dispatch: &stop_dispatch,
+                        stop_dispatch,
                         cancel,
                         ev_tx: &tx,
                     };
@@ -4235,6 +4770,9 @@ fn run_parallel_suites(
                         let idx = next_idx.fetch_add(1, Ordering::Relaxed);
                         if idx >= suites.len() || check_cancel(cancel) {
                             break;
+                        }
+                        if pre_done[idx] {
+                            continue;
                         }
                         #[cfg(feature = "test-hooks")]
                         maybe_test_worker_panic(idx);
@@ -4455,6 +4993,8 @@ fn run_parallel_suites(
 
 #[cfg(test)]
 mod tests {
+    use xqua_build::capture_confined_manifest;
+
     use super::*;
 
     #[test]
@@ -4597,8 +5137,23 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
             id,
             class: lpt_class(target),
             bytes,
+            duration_ms: None,
             name: name.to_string(),
         }
+    }
+
+    #[test]
+    fn test_lpt_prefers_historical_duration_over_binary_size() {
+        let mut fast_big = lpt_row(0, Target::Test(0), 100_000, "big_fast");
+        fast_big.duration_ms = Some(120);
+        let mut slow_small = lpt_row(1, Target::LibTest, 10_000, "small_slow");
+        slow_small.duration_ms = Some(4_500);
+        let unseen = lpt_row(2, Target::Test(1), 200_000, "unseen");
+        let sorted = sort_lpt_records(vec![unseen, fast_big, slow_small], false);
+        assert_eq!(
+            sorted.iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![1, 0, 2]
+        );
     }
 
     #[test]

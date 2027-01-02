@@ -2462,6 +2462,24 @@ pub fn capture_confined_manifest(
     exclude_under_root: &[PathBuf],
     t0: CaptureClock,
 ) -> Result<CapturedReadPatch> {
+    capture_confined_manifest_with(root, ro_paths, exclude_under_root, t0, |path| {
+        hash_regular_file_blob(path)
+    })
+}
+
+/// As [`capture_confined_manifest`], routing regular-file hashing through
+/// `hash_file` (for example `StatCache` backed by `WarmHashCache`) while
+/// preserving `t0` compile-window raciness checks.
+pub fn capture_confined_manifest_with<FFile>(
+    root: &Path,
+    ro_paths: &[PathBuf],
+    exclude_under_root: &[PathBuf],
+    t0: CaptureClock,
+    mut hash_file: FFile,
+) -> Result<CapturedReadPatch>
+where
+    FFile: FnMut(&Path) -> Result<Option<String>>,
+{
     let backend = ReadPatchBackend::ConfinedSeatbeltV1;
     let canonical_root = canonicalize_lenient(root);
     let lexical_root = lexical_normalize_abs(root);
@@ -2634,7 +2652,7 @@ pub fn capture_confined_manifest(
                 outside_samples.insert(format!("special:{rel_str}"));
                 continue;
             }
-            match hash_regular_file_blob(&candidate)? {
+            match hash_file(&candidate)? {
                 Some(blob) => {
                     racy |= may_have_changed(&candidate, Some(&blob), t0, None);
                     entries.insert(ReadPatchEntry::File {
